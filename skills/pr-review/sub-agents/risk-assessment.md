@@ -27,18 +27,14 @@ review verdicts.
 
 ## Procedure
 
-The invocation examples use Claude's config directory. On Pi, replace
-`CLAUDE_CONFIG_DIR` with `PI_CODING_AGENT_DIR`; on Codex, with
-`CODEX_HOME`. The same substitution applies to every invocation below.
-
 1. Run the Tier 1 metadata script and write the changed-file lists,
    each to a per-run-unique temporary file (always, before step 2):
    ```bash
    TIER1_FILE="$(mktemp /tmp/risk-tier1.XXXXXX.input)"
-   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-tier1.sh" > "${TIER1_FILE}"
+   bash "${FULLSEND_SKILLS_DIR}/pr-risk-assessment/scripts/risk-tier1.sh" > "${TIER1_FILE}"
    SAMPLE_FILE="$(mktemp /tmp/risk-score-sample.XXXXXX.input)"
    PR_FILES_FILE="$(mktemp /tmp/risk-pr-files.XXXXXX.input)"
-   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-files.sh" "${SAMPLE_FILE}" "${PR_FILES_FILE}"
+   bash "${FULLSEND_SKILLS_DIR}/pr-risk-assessment/scripts/risk-files.sh" "${SAMPLE_FILE}" "${PR_FILES_FILE}"
    ```
    Pass the Tier 1 file to `risk-score.sh` unmodified, including any
    UNKNOWN values.
@@ -48,7 +44,7 @@ The invocation examples use Claude's config directory. On Pi, replace
    `while IFS= read -r f; do ...; done < "${PR_FILES_FILE}"` loop, never
    typing a file name. When the PR exceeds the per-file cap (more than 20
    changed files), first run
-   `bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-score.sh" --sample "${SAMPLE_FILE}" > "${SAMPLE_FILE}.paths"`
+   `bash "${FULLSEND_SKILLS_DIR}/pr-risk-assessment/scripts/risk-score.sh" --sample "${SAMPLE_FILE}" > "${SAMPLE_FILE}.paths"`
    and loop over `"${SAMPLE_FILE}.paths"` instead. Average the
    per-file results per dimension and write the **unrounded** averages
    (the script rounds them before banding) to a temporary tier2 file as `DIMENSION=value` lines; if no changed
@@ -69,7 +65,7 @@ The invocation examples use Claude's config directory. On Pi, replace
    files — omit the flags for tiers you did not produce, and pass
    `--docs-only` for a docs/config-only PR:
    ```bash
-   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-score.sh" \
+   bash "${FULLSEND_SKILLS_DIR}/pr-risk-assessment/scripts/risk-score.sh" \
      --tier1 "${TIER1_FILE}" --tier2 "${TIER2_FILE}" --tier3 "${TIER3_FILE}"
    ```
 
@@ -84,12 +80,10 @@ The invocation examples use Claude's config directory. On Pi, replace
    when applicable, `degraded`. Never recompute, adjust, or round the
    script's score; on a rationale/score conflict, revise the rationale
    or re-check the inputs you passed — never the score. If the
-   invocation fails for environmental reasons (script missing, the
-   runtime config directory variable — `CLAUDE_CONFIG_DIR`,
-   `PI_CODING_AGENT_DIR`, or `CODEX_HOME` for the active runtime —
-   unset, `jq` unavailable), set `degraded` or omit `risk_assessment` —
-   never fabricate or hand-compute a score. #1672 tracks the durable
-   runtime-neutral fix.
+   invocation fails for environmental reasons (script missing,
+   `${FULLSEND_SKILLS_DIR}` unset, `jq` unavailable), set `degraded` or
+   omit `risk_assessment` — never fabricate or hand-compute a score.
+   #1672 tracks the durable runtime-neutral fix.
    Return the result as a raw JSON object (no markdown code fences).
 
 ## Output format
