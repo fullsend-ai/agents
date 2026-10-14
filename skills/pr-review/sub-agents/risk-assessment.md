@@ -27,15 +27,11 @@ review verdicts.
 
 ## Procedure
 
-The invocation examples use Claude's config directory. On Pi, replace
-`CLAUDE_CONFIG_DIR` with `PI_CODING_AGENT_DIR`; on Codex, with
-`CODEX_HOME`. The same substitution applies to every invocation below.
-
 1. Run the Tier 1 metadata script and capture its output to a
    per-run-unique temporary file:
    ```bash
    TIER1_FILE="$(mktemp /tmp/risk-tier1.XXXXXX.input)"
-   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-tier1.sh" > "${TIER1_FILE}"
+   bash "${FULLSEND_SKILLS_DIR}/pr-risk-assessment/scripts/risk-tier1.sh" > "${TIER1_FILE}"
    ```
    Pass the file to `risk-score.sh` unmodified, including any UNKNOWN
    values.
@@ -63,7 +59,7 @@ The invocation examples use Claude's config directory. On Pi, replace
    files — omit the flags for tiers you did not produce, and pass
    `--docs-only` for a docs/config-only PR:
    ```bash
-   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-score.sh" \
+   bash "${FULLSEND_SKILLS_DIR}/pr-risk-assessment/scripts/risk-score.sh" \
      --tier1 "${TIER1_FILE}" --tier2 "${TIER2_FILE}" --tier3 "${TIER3_FILE}"
    ```
 
@@ -78,12 +74,10 @@ The invocation examples use Claude's config directory. On Pi, replace
    when applicable, `degraded`. Never recompute, adjust, or round the
    script's score; on a rationale/score conflict, revise the rationale
    or re-check the inputs you passed — never the score. If the
-   invocation fails for environmental reasons (script missing, the
-   runtime config directory variable — `CLAUDE_CONFIG_DIR`,
-   `PI_CODING_AGENT_DIR`, or `CODEX_HOME` for the active runtime —
-   unset, `jq` unavailable), set `degraded` or omit `risk_assessment` —
-   never fabricate or hand-compute a score. #1672 tracks the durable
-   runtime-neutral fix.
+   invocation fails for environmental reasons (script missing,
+   `${FULLSEND_SKILLS_DIR}` unset, `jq` unavailable), set `degraded` or
+   omit `risk_assessment` — never fabricate or hand-compute a score.
+   #1672 tracks the durable runtime-neutral fix.
    Return the result as a raw JSON object (no markdown code fences).
 
 ## Output format

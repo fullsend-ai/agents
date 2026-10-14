@@ -167,14 +167,10 @@ response directly.
 
 ## Procedure
 
-The examples use Claude's config directory. On Pi, replace
-`CLAUDE_CONFIG_DIR` with `PI_CODING_AGENT_DIR`; on Codex, with
-`CODEX_HOME` — in every invocation below.
-
 1. **Capture Tier 1 signals to a file:**
    ```bash
    TIER1_FILE="$(mktemp /tmp/risk-tier1.XXXXXX.input)"
-   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-tier1.sh" > "${TIER1_FILE}"
+   bash "${FULLSEND_SKILLS_DIR}/pr-risk-assessment/scripts/risk-tier1.sh" > "${TIER1_FILE}"
    ```
    Create every other input file the same way — per-run-unique `mktemp`
    paths, never fixed predictable paths:
@@ -193,7 +189,7 @@ The examples use Claude's config directory. On Pi, replace
    `path=lines_changed` line per changed file to a per-run-unique sample
    file and run
    ```bash
-   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-score.sh" --sample "${SAMPLE_FILE}"
+   bash "${FULLSEND_SKILLS_DIR}/pr-risk-assessment/scripts/risk-score.sh" --sample "${SAMPLE_FILE}"
    ```
    It prints at most 20 paths, sorted by lines changed descending with
    ties broken by path ascending; run the Tier 2 commands on those
@@ -218,7 +214,7 @@ The examples use Claude's config directory. On Pi, replace
 
 5. **Invoke score mode:**
    ```bash
-   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-score.sh" \
+   bash "${FULLSEND_SKILLS_DIR}/pr-risk-assessment/scripts/risk-score.sh" \
      --tier1 "${TIER1_FILE}" --tier2 "${TIER2_FILE}" --tier3 "${TIER3_FILE}"
    ```
    Omit the flag for any tier whose file you did not produce. Pass
@@ -238,8 +234,7 @@ The examples use Claude's config directory. On Pi, replace
    all-UNKNOWN signals, or Tier 2 deepening failed); never when a tier
    is intentionally skipped (e.g. Tier 3 with no linked issue). If the
    invocation itself fails for environmental reasons — the script file
-   is missing or unreadable, the runtime config variable
-   (`CLAUDE_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, or `CODEX_HOME`) is
+   is missing or unreadable, `${FULLSEND_SKILLS_DIR}` is
    unset, or `jq` is unavailable — set `degraded` (or omit
    `risk_assessment` entirely); never fabricate or hand-compute a
    score. #1672 tracks the runtime-neutral fix.
