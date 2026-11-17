@@ -387,8 +387,13 @@ Re-running triage posts the result differently per tracker:
 - **GitLab:** every run, a retry included, posts the `sufficient` or
   `in-progress` result as a new note and never edits an earlier one.
 - **GitHub and Jira:** the `sufficient` and `in-progress` results edit the
-  earlier marked comment until fullsend-ai/fullsend#9399 lands, which is
-  expected to make them post a new comment each run as well.
+  earlier marked comment. The open PR fullsend-ai/fullsend#9399 makes them
+  post a new comment each run as well.
+
+Because triage also runs when an issue is edited, an issue that is edited
+often collects one triage note per run on GitLab. fullsend-ai/fullsend#9334
+accepts that cost; fullsend-ai/fullsend#9335 is the follow-up that brings
+each run down to one compact comment.
 
 ### Jira setup
 
