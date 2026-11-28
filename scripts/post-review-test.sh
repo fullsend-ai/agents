@@ -6049,6 +6049,20 @@ ft_check "finding-thread-github-open-duplicate-inconclusive" "no resolve" ft_log
 ft_check "finding-thread-github-open-duplicate-inconclusive" "notice links each thread with a next step" \
   ft_notice_has $'**Finding threads left open (2):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): more than one open thread carries this open finding, and their history does not show which one is current. **Next step:** keep one thread open for the finding and resolve the other copies manually.\n2. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r12): more than one open thread carries this open finding, and their history does not show which one is current. **Next step:** keep one thread open for the finding and resolve the other copies manually.'
 
+# An open finding whose newest thread is already resolved while an older copy
+# is still open: nothing is resolved (the finding keeps an open thread) and
+# the older copy is listed.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' true '[]' fullsend-ai-review Bot "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-open-current-resolved-keeps-open" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-open-current-resolved-keeps-open" "no reply" ft_no_reply
+ft_check "finding-thread-github-open-current-resolved-keeps-open" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-open-current-resolved-keeps-open" "older open thread untouched" ft_untouched T1
+ft_check "finding-thread-github-open-current-resolved-keeps-open" "notice lists the open thread" \
+  ft_notice_has $'**Finding threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): the newest thread of this open finding is already resolved, so this older open copy was left alone. **Next step:**'
+
 # A missing first-comment time is inconclusive too.
 MOCK_REVIEW_THREADS_JSON="$(ft_threads \
   "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "")" \

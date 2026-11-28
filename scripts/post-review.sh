@@ -1309,6 +1309,9 @@ _finding_thread_settle() {
 # each older duplicate the current thread supersedes gets an explanation
 # that links the current thread, then is resolved; an open id's current
 # thread stays open. Every thread goes through _finding_thread_settle.
+# When an open id's newest thread is already resolved, its older open copies
+# are left alone (status open-current-resolved) so the finding keeps an open
+# thread.
 # When the threads' history does not single out a current thread, nothing is
 # resolved and each open thread is listed (status ambiguous for a settled
 # id, ambiguous-open for an open one). An open id with one thread, or whose
@@ -1416,6 +1419,7 @@ forge_reconcile_finding_threads() {
   done < <(jq -c '.[]?' <<< "${settled}")
 
   if [[ -n "${listing}" ]]; then
+    local open_url
     while IFS= read -r id; do
       [[ -z "${id}" ]] && continue
       marker="<!-- fullsend:review-resolve finding=${id} head=${head} -->"
@@ -1424,6 +1428,16 @@ forge_reconcile_finding_threads() {
         "${_FINDING_THREAD_CLASSIFY}" <<< "${listing}")"
       if [[ "$(jq -r '.status' <<< "${verdict}")" == "ambiguous" ]]; then
         _finding_thread_ambiguous "${id}" "ambiguous-open" "${verdict}"
+        continue
+      fi
+      # The newest thread is already resolved while older copies are still
+      # open: resolving them would close the finding's last open thread, so
+      # leave them all open and list them.
+      if [[ "$(jq -r '.status' <<< "${verdict}")" == "already-resolved" ]] \
+          && jq -e '(.stale | length) > 0' <<< "${verdict}" >/dev/null 2>&1; then
+        while IFS= read -r open_url; do
+          _finding_thread_entry "${id}" "open-current-resolved" "${open_url}"
+        done < <(jq -r '.stale[]?.url' <<< "${verdict}")
         continue
       fi
       _finding_thread_supersede "${id}" "${verdict}" "open"
@@ -3243,6 +3257,7 @@ if jq -e 'length > 0' <<< "${FINDING_THREADS_SETTLED}" >/dev/null 2>&1 \
         "human-owned": ["the thread was not started by the review bot", "resolve it manually if the change fixed the finding"],
         "ambiguous": ["more than one open thread carries this finding, and their history does not show which one is current", "resolve the threads the change fixed manually"],
         "ambiguous-open": ["more than one open thread carries this open finding, and their history does not show which one is current", "keep one thread open for the finding and resolve the other copies manually"],
+        "open-current-resolved": ["the newest thread of this open finding is already resolved, so this older open copy was left alone", "reopen the newest thread, or keep this one open and resolve the other copies manually"],
         "changed-head": ["the PR head moved after this review", "confirm the latest commit keeps the fix, then resolve the thread manually"],
         "other-comment": ["someone other than the review bot commented in the thread", "answer the comment, then resolve the thread when settled"],
         "not-resolvable": ["the review bot cannot resolve this thread", "resolve it manually"],

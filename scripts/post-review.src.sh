@@ -1853,6 +1853,7 @@ if jq -e 'length > 0' <<< "${FINDING_THREADS_SETTLED}" >/dev/null 2>&1 \
         "human-owned": ["the thread was not started by the review bot", "resolve it manually if the change fixed the finding"],
         "ambiguous": ["more than one open thread carries this finding, and their history does not show which one is current", "resolve the threads the change fixed manually"],
         "ambiguous-open": ["more than one open thread carries this open finding, and their history does not show which one is current", "keep one thread open for the finding and resolve the other copies manually"],
+        "open-current-resolved": ["the newest thread of this open finding is already resolved, so this older open copy was left alone", "reopen the newest thread, or keep this one open and resolve the other copies manually"],
         "changed-head": ["the PR head moved after this review", "confirm the latest commit keeps the fix, then resolve the thread manually"],
         "other-comment": ["someone other than the review bot commented in the thread", "answer the comment, then resolve the thread when settled"],
         "not-resolvable": ["the review bot cannot resolve this thread", "resolve it manually"],
