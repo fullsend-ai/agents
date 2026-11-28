@@ -198,6 +198,7 @@ _GITLAB_FINDING_THREAD_NORM='
     | {
         id,
         url: (if ($notes[0].id | type) == "number" then $pr_url + "#note_" + ($notes[0].id | tostring) else $pr_url end),
+        created_at: ($notes[0].created_at // ""),
         resolved: ($notes[0].resolved == true),
         can_resolve: ($notes[0].resolvable == true),
         comments_complete: true,

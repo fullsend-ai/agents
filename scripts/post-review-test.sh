@@ -5809,14 +5809,15 @@ FT_RESOLVED_LEDGER='.dispositions == [{id: "f_fix1", status: "resolved_by_change
 
 # A GitHub review thread. $1 id, $2 first comment body, $3 isResolved,
 # $4 extra comment nodes (JSON array), $5 first comment author login,
-# $6 first comment author type.
+# $6 first comment author type, $7 first comment time (every thread gets the
+# same time by default, so threads of one id tie unless a case sets it).
 ft_thread() {
   jq -nc --arg id "$1" --arg body "$2" --argjson resolved "${3:-false}" --argjson extra "${4:-[]}" \
-    --arg login "${5:-fullsend-ai-review}" --arg type "${6:-Bot}" '
+    --arg login "${5:-fullsend-ai-review}" --arg type "${6:-Bot}" --arg created "${7-2026-11-26T12:00:00Z}" '
     {id: $id, isResolved: $resolved, isOutdated: false, viewerCanResolve: true,
      path: "src/add.go", line: 2, originalLine: 2, resolvedBy: null,
      comments: {pageInfo: {hasNextPage: false}, nodes: ([
-       {body: $body, outdated: false, viewerDidAuthor: ($type == "Bot"),
+       {body: $body, outdated: false, viewerDidAuthor: ($type == "Bot"), createdAt: $created,
         url: ("https://github.com/test-org/test-repo/pull/99#discussion_r1" + ($id | ltrimstr("T"))),
         author: {__typename: $type, login: $login}}] + $extra)}}'
 }
@@ -5929,13 +5930,192 @@ ft_check "finding-thread-github-human-owned-stays-open" "no resolve" ft_log_lack
 ft_check "finding-thread-github-human-owned-stays-open" "notice lists the open thread" \
   ft_notice_has $'**Finding threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): the thread was not started by the review bot. **Next step:**'
 
-# Two open review-bot threads with the same stamp: neither is touched.
+# Two open review-bot threads with the same stamp and no single newest one
+# (their first comments share a time): neither is touched, and the notice
+# links each of them.
 MOCK_REVIEW_THREADS_JSON="$(ft_threads "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.')" "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong again.')")"
 export MOCK_REVIEW_THREADS_JSON
 ft_github_case "finding-thread-github-ambiguous-stays-open" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
 ft_check "finding-thread-github-ambiguous-stays-open" "no reply" ft_no_reply
 ft_check "finding-thread-github-ambiguous-stays-open" "no resolve" ft_log_lacks "resolveReviewThread(input"
 ft_check "finding-thread-github-ambiguous-stays-open" "notice explains" ft_notice_has "more than one open thread carries this finding"
+ft_check "finding-thread-github-ambiguous-stays-open" "notice links every thread" \
+  ft_notice_has $'**Finding threads left open (2):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): more than one open thread carries this finding, and their history does not show which one is current. **Next step:** resolve the threads the change fixed manually.\n2. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r12): '
+
+# Duplicate finding threads across review runs. Each run posts an open
+# finding again, so one id owns one thread per run; the thread the latest run
+# started is current and the older copies are stale.
+FT_RUN1="2026-11-26T12:21:48Z"
+FT_RUN2="2026-11-26T13:15:09Z"
+FT_RUN3="2026-11-26T14:38:40Z"
+FT_STALE_MARKER="<!-- fullsend:review-stale finding=f_fix1 head=${FT_HEAD_SHA} -->"
+FT_OPEN_REVIEW="$(jq -c '.dispositions = [{id: "f_fix1", status: "open", rationale: "The sum is still wrong.", evidence: "src/add.go:2 still returns a - b"}]' <<< "${BASE_REVIEW}")"
+FT_OPEN_LEDGER='([.findings[] | select(.id == "f_fix1")] | length) == 1 and .dispositions == [{id: "f_fix1", status: "open"}]'
+ft_resolved() { ft_log_has "threadId=$1 -f query=mutation"; }
+ft_not_resolved() { ft_log_lacks "threadId=$1 -f query=mutation"; }
+ft_untouched() { ft_log_lacks "threadId=$1 "; }
+ft_stale_reply_on() { ft_log_has "threadId=$1 -f body=${FT_STALE_MARKER}"; }
+
+# Settled finding: the current thread gets the explanation of the fix and the
+# older copies get a duplicate explanation linking it. All are resolved.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")" \
+  "$(ft_thread T3 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN3}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-settled-duplicates-resolved" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-settled-duplicates-resolved" "current thread explained" \
+  ft_log_has "threadId=T3 -f body=<!-- fullsend:review-resolve finding=f_fix1 head=${FT_HEAD_SHA} -->"
+ft_check "finding-thread-github-settled-duplicates-resolved" "older copy T1 explained" ft_stale_reply_on T1
+ft_check "finding-thread-github-settled-duplicates-resolved" "older copy T2 explained" ft_stale_reply_on T2
+ft_check "finding-thread-github-settled-duplicates-resolved" "duplicate explanation links the current thread" \
+  ft_log_has "older copy of a finding that a newer review thread also carries: https://github.com/test-org/test-repo/pull/99#discussion_r13"
+ft_check "finding-thread-github-settled-duplicates-resolved" "duplicate explanation names the fix" \
+  ft_log_has "A later review found this finding fixed at commit ${FT_HEAD_SHA:0:12}; the newer thread explains why."
+ft_check "finding-thread-github-settled-duplicates-resolved" "T1 resolved" ft_resolved T1
+ft_check "finding-thread-github-settled-duplicates-resolved" "T2 resolved" ft_resolved T2
+ft_check "finding-thread-github-settled-duplicates-resolved" "T3 resolved" ft_resolved T3
+ft_check "finding-thread-github-settled-duplicates-resolved" "notice lists the fixed thread" \
+  ft_notice_has "resolved 1 earlier finding thread(s) this change fixed: [1](https://github.com/test-org/test-repo/pull/99#discussion_r13)."
+ft_check "finding-thread-github-settled-duplicates-resolved" "notice lists the duplicates" \
+  ft_notice_has "**Duplicate finding threads:** resolved 2 older copy(ies) of a finding that a newer thread carries: [1](https://github.com/test-org/test-repo/pull/99#discussion_r11), [2](https://github.com/test-org/test-repo/pull/99#discussion_r12)."
+ft_check "finding-thread-github-settled-duplicates-resolved" "nothing left open" \
+  bash -c '! grep -qF "left open" "$1"' _ "${TMPDIR}/last-thread-notice.txt"
+
+# Open finding carried across runs: the stale prior thread is explained and
+# resolved, and the current thread stays open with no reply.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-open-duplicate-resolved" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-open-duplicate-resolved" "stale thread explained" ft_stale_reply_on T1
+ft_check "finding-thread-github-open-duplicate-resolved" "explanation says the finding is open" \
+  ft_reply_has "The finding is still open. Follow up in the newer thread."
+ft_check "finding-thread-github-open-duplicate-resolved" "explanation links the current thread" \
+  ft_reply_has "newer review thread also carries: https://github.com/test-org/test-repo/pull/99#discussion_r12"
+ft_check "finding-thread-github-open-duplicate-resolved" "explanation carries no finding id in its text" \
+  bash -c '[[ "$(grep -c "f_fix1" "$1")" == 1 ]]' _ "${TMPDIR}/last-thread-reply.txt"
+ft_check "finding-thread-github-open-duplicate-resolved" "stale thread resolved" ft_resolved T1
+ft_check "finding-thread-github-open-duplicate-resolved" "explanation before resolve" \
+  bash -c 'reply=$(grep -n "threadId=T1 -f body=" "$1" | head -1 | cut -d: -f1); resolve=$(grep -n "threadId=T1 -f query=mutation" "$1" | head -1 | cut -d: -f1); [[ -n "${reply}" && -n "${resolve}" && "${reply}" -lt "${resolve}" ]]' _ "${GH_LOG}"
+ft_check "finding-thread-github-open-duplicate-resolved" "current thread untouched" ft_untouched T2
+ft_check "finding-thread-github-open-duplicate-resolved" "notice lists the duplicate only" \
+  ft_notice_has "**Duplicate finding threads:** resolved 1 older copy(ies) of a finding that a newer thread carries: [1](https://github.com/test-org/test-repo/pull/99#discussion_r11)."
+ft_check "finding-thread-github-open-duplicate-resolved" "no fixed-thread line" \
+  bash -c '! grep -qF "this change fixed" "$1"' _ "${TMPDIR}/last-thread-notice.txt"
+
+# The finding re-reported at its place this run (the run posts T2): the same
+# outcome, and the id stays on the row.
+ft_github_case "finding-thread-github-reported-duplicate-resolved" \
+  "$(jq -c '.findings = [{severity: "medium", category: "logic-error", file: "src/add.go", line: 2, id: "f_fix1", description: "The sum is still wrong.", remediation: "Return a + b."}]' <<< "${BASE_REVIEW}")" \
+  "${FT_PRIOR}" '[.findings[] | select(.id == "f_fix1")] | length == 1'
+ft_check "finding-thread-github-reported-duplicate-resolved" "stale thread resolved" ft_resolved T1
+ft_check "finding-thread-github-reported-duplicate-resolved" "current thread untouched" ft_untouched T2
+
+# A rerun finds its own duplicate explanation and only resolves.
+FT_OWN_STALE_REPLY="$(jq -nc --arg body "${FT_STALE_MARKER}
+**Resolved by the review agent:** earlier run." '[{body: $body, outdated: false, viewerDidAuthor: true, createdAt: "2026-11-26T13:20:00Z", url: "https://github.com/test-org/test-repo/pull/99#discussion_r301", author: {__typename: "Bot", login: "fullsend-ai-review"}}]')"
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false "${FT_OWN_STALE_REPLY}" fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-duplicate-rerun-does-not-repeat-reply" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-duplicate-rerun-does-not-repeat-reply" "no second reply" ft_no_reply
+ft_check "finding-thread-github-duplicate-rerun-does-not-repeat-reply" "stale thread resolved" ft_resolved T1
+ft_check "finding-thread-github-duplicate-rerun-does-not-repeat-reply" "current thread untouched" ft_untouched T2
+
+# A settled finding whose current thread an earlier attempt already resolved:
+# the leftover older copy is still a duplicate (its marker is reused, so no
+# second reply), not the finding's thread.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false "${FT_OWN_STALE_REPLY}" fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' true '[]' fullsend-ai-review Bot "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-settled-duplicate-after-current-resolved" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-settled-duplicate-after-current-resolved" "no reply" ft_no_reply
+ft_check "finding-thread-github-settled-duplicate-after-current-resolved" "stale thread resolved" ft_resolved T1
+ft_check "finding-thread-github-settled-duplicate-after-current-resolved" "resolved thread untouched" ft_untouched T2
+
+# Inconclusive history for an open finding (the threads' first comments share
+# a time): nothing is resolved, and each thread is listed with a next step.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-open-duplicate-inconclusive" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-open-duplicate-inconclusive" "no reply" ft_no_reply
+ft_check "finding-thread-github-open-duplicate-inconclusive" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-open-duplicate-inconclusive" "notice links each thread with a next step" \
+  ft_notice_has $'**Finding threads left open (2):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): more than one open thread carries this open finding, and their history does not show which one is current. **Next step:** keep one thread open for the finding and resolve the other copies manually.\n2. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r12): more than one open thread carries this open finding, and their history does not show which one is current. **Next step:** keep one thread open for the finding and resolve the other copies manually.'
+
+# A missing first-comment time is inconclusive too.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-open-duplicate-missing-time" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-open-duplicate-missing-time" "no reply" ft_no_reply
+ft_check "finding-thread-github-open-duplicate-missing-time" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-open-duplicate-missing-time" "notice explains" ft_notice_has "more than one open thread carries this open finding"
+
+# An open finding with a single thread needs nothing: no reply, no notice.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-open-single-thread-untouched" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-open-single-thread-untouched" "no reply" ft_no_reply
+ft_check "finding-thread-github-open-single-thread-untouched" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-open-single-thread-untouched" "no notice" ft_no_notice
+
+# A person replied in the stale copy: it stays open and is listed.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false "${FT_HUMAN_REPLY}" fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-stale-human-reply-stays-open" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-stale-human-reply-stays-open" "no reply" ft_no_reply
+ft_check "finding-thread-github-stale-human-reply-stays-open" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-stale-human-reply-stays-open" "notice lists the stale thread" \
+  ft_notice_has $'**Finding threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): someone other than the review bot commented in this older copy of a finding thread. **Next step:**'
+
+# A per-thread API failure is reported and does not fail the run.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON MOCK_RESOLVE_THREAD_FAIL=1
+ft_github_case "finding-thread-github-stale-resolve-failure-reported" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-stale-resolve-failure-reported" "explanation posted" ft_stale_reply_on T1
+ft_check "finding-thread-github-stale-resolve-failure-reported" "notice explains" \
+  ft_notice_has "1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): the explanation was posted in this older copy of a finding thread, but it could not be resolved. **Next step:** resolve it manually."
+unset MOCK_RESOLVE_THREAD_FAIL
+export MOCK_THREAD_REPLY_FAIL=1
+ft_github_case "finding-thread-github-stale-reply-failure-reported" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-stale-reply-failure-reported" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-stale-reply-failure-reported" "notice explains" \
+  ft_notice_has "the explanation could not be posted in this older copy of a finding thread, so it was left open"
+unset MOCK_THREAD_REPLY_FAIL
+export MOCK_REVIEW_THREAD_NODE_FAIL=1
+ft_github_case "finding-thread-github-stale-refetch-failure-reported" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-stale-refetch-failure-reported" "no reply" ft_no_reply
+ft_check "finding-thread-github-stale-refetch-failure-reported" "notice explains" \
+  ft_notice_has "this older copy of a finding thread could not be re-read"
+unset MOCK_REVIEW_THREAD_NODE_FAIL
+export MOCK_REVIEW_THREADS_FAIL=1
+ft_github_case "finding-thread-github-open-fetch-failure-silent" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-open-fetch-failure-silent" "no reply" ft_no_reply
+ft_check "finding-thread-github-open-fetch-failure-silent" "no notice" ft_no_notice
+unset MOCK_REVIEW_THREADS_FAIL
+
+# The PR head moved after the review: the stale copy stays open.
+MOCK_REVIEW_THREADS_JSON="$(FT_HEAD=1111111111111111111111111111111111111111 ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-stale-changed-head-stays-open" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-stale-changed-head-stays-open" "no reply" ft_no_reply
+ft_check "finding-thread-github-stale-changed-head-stays-open" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-stale-changed-head-stays-open" "notice explains" \
+  ft_notice_has "this older copy of a finding thread was left open because the PR head moved after this review"
 
 # A resolved historical thread with the same stamp does not make the open one
 # ambiguous.
@@ -6085,10 +6265,12 @@ unset MOCK_REVIEW_THREADS_JSON
 # GitLab: merge-request discussions. The review bot is the review-token user.
 export MOCK_GITLAB_REVIEW_ACTOR="review-bot"
 ft_discussion() {
-  # $1 discussion id, $2 first note body, $3 resolved, $4 extra notes (JSON array), $5 first note author
-  jq -nc --arg id "$1" --arg body "$2" --argjson resolved "${3:-false}" --argjson extra "${4:-[]}" --arg author "${5:-review-bot}" '
+  # $1 discussion id, $2 first note body, $3 resolved, $4 extra notes (JSON array), $5 first note author,
+  # $6 first note time, $7 first note id
+  jq -nc --arg id "$1" --arg body "$2" --argjson resolved "${3:-false}" --argjson extra "${4:-[]}" --arg author "${5:-review-bot}" \
+    --arg created "${6:-2026-11-26T12:00:00.000Z}" --argjson nid "${7:-11}" '
     {id: $id, individual_note: false,
-     notes: ([{id: 11, body: $body, system: false, resolvable: true, resolved: $resolved, author: {username: $author}}] + $extra)}'
+     notes: ([{id: $nid, body: $body, system: false, resolvable: true, resolved: $resolved, created_at: $created, author: {username: $author}}] + $extra)}'
 }
 ft_gitlab_case() {
   rm -f "${TMPDIR}/last-thread-reply.txt" "${TMPDIR}/last-thread-notice.txt"
@@ -6121,6 +6303,33 @@ ft_gitlab_case "finding-thread-gitlab-reply-neutralizes-quick-actions-evidence" 
 ft_check "finding-thread-gitlab-reply-neutralizes-quick-actions-evidence" "reply posted" ft_log_has "curl POST https://gitlab.com/api/v4/projects/test-org%2Ftest-repo/merge_requests/99/discussions/D1/notes"
 ft_check "finding-thread-gitlab-reply-neutralizes-quick-actions-evidence" "no line starts with a slash" ft_reply_line_absent '^[[:space:]]*/'
 ft_check "finding-thread-gitlab-reply-neutralizes-quick-actions-evidence" "text kept" ft_reply_has '\/close'
+
+# Duplicate discussions of an open finding: the older copy is explained and
+# resolved; the newer one stays open.
+MOCK_GITLAB_DISCUSSIONS_JSON="[$(ft_discussion D1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' review-bot 2026-11-26T12:21:48.120Z 11),$(ft_discussion D2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' review-bot 2026-11-26T13:15:09.450Z 21)]"
+export MOCK_GITLAB_DISCUSSIONS_JSON
+ft_gitlab_case "finding-thread-gitlab-open-duplicate-resolved" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-gitlab-open-duplicate-resolved" "stale discussion explained" \
+  ft_log_has "curl POST https://gitlab.com/api/v4/projects/test-org%2Ftest-repo/merge_requests/99/discussions/D1/notes"
+ft_check "finding-thread-gitlab-open-duplicate-resolved" "reply carries the stale marker" ft_reply_has "${FT_STALE_MARKER}"
+ft_check "finding-thread-gitlab-open-duplicate-resolved" "reply links the current discussion" \
+  ft_reply_has "https://gitlab.com/test-org/test-repo/-/merge_requests/99#note_21"
+ft_check "finding-thread-gitlab-open-duplicate-resolved" "stale discussion resolved" \
+  ft_log_has "curl PUT https://gitlab.com/api/v4/projects/test-org%2Ftest-repo/merge_requests/99/discussions/D1"
+ft_check "finding-thread-gitlab-open-duplicate-resolved" "current discussion untouched" ft_log_lacks "curl PUT https://gitlab.com/api/v4/projects/test-org%2Ftest-repo/merge_requests/99/discussions/D2"
+ft_check "finding-thread-gitlab-open-duplicate-resolved" "notice lists the duplicate" \
+  ft_notice_has "resolved 1 older copy(ies) of a finding that a newer thread carries: [1](https://gitlab.com/test-org/test-repo/-/merge_requests/99#note_11)."
+
+# The same discussions with one time: inconclusive, nothing resolved.
+MOCK_GITLAB_DISCUSSIONS_JSON="[$(ft_discussion D1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' review-bot 2026-11-26T12:21:48.120Z 11),$(ft_discussion D2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' review-bot 2026-11-26T12:21:48.120Z 21)]"
+export MOCK_GITLAB_DISCUSSIONS_JSON
+ft_gitlab_case "finding-thread-gitlab-open-duplicate-inconclusive" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-gitlab-open-duplicate-inconclusive" "no reply" ft_no_reply
+ft_check "finding-thread-gitlab-open-duplicate-inconclusive" "no resolve" ft_log_lacks "curl PUT"
+ft_check "finding-thread-gitlab-open-duplicate-inconclusive" "notice links both discussions" \
+  ft_notice_has $'#note_11): more than one open thread carries this open finding'
+ft_check "finding-thread-gitlab-open-duplicate-inconclusive" "notice links the second discussion" \
+  ft_notice_has $'2. [Thread](https://gitlab.com/test-org/test-repo/-/merge_requests/99#note_21): '
 
 MOCK_GITLAB_DISCUSSIONS_JSON="[$(ft_discussion D1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[{"id":12,"body":"Please also cover zero.","system":false,"resolvable":true,"resolved":false,"author":{"username":"alice"}}]')]"
 export MOCK_GITLAB_DISCUSSIONS_JSON

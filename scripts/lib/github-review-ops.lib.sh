@@ -360,7 +360,7 @@ forge_resolve_outdated_review_threads() {
 #
 # Normalized thread shape shared with gitlab-review-ops.lib.sh and read by
 # forge_reconcile_finding_threads in review-ops.lib.sh:
-#   {id, url, resolved, can_resolve, comments_complete,
+#   {id, url, resolved, can_resolve, comments_complete, created_at,
 #    comments: [{body, review_bot, own}]}
 # can_resolve is GitLab-only (whether the discussion is resolvable at all).
 # GitHub threads omit it: viewerCanResolve is an unreliable proxy for bot
@@ -368,11 +368,13 @@ forge_resolve_outdated_review_threads() {
 # review_bot: written by a trusted review-bot login (a Bot account), the same
 # logins post-review trusts for stamps. own: written by this token's own Bot
 # account, so a person's PAT never makes their replies count as the bot's.
+# created_at: when the thread's first comment was posted (ISO 8601, UTC), so
+# the review run that started each thread can be told apart.
 
 _FINDING_THREAD_FIELDS='id isResolved
   comments(first: 100) {
     pageInfo { hasNextPage }
-    nodes { url body viewerDidAuthor author { __typename login } }
+    nodes { url body createdAt viewerDidAuthor author { __typename login } }
   }'
 
 # Run a jq program with norm (raw GraphQL thread -> normalized thread) in
@@ -390,6 +392,7 @@ _github_finding_thread_jq() {
         {
           id,
           url: ((.comments.nodes // [])[0].url // ""),
+          created_at: ((.comments.nodes // [])[0].createdAt // ""),
           resolved: (.isResolved == true),
           comments_complete: ((.comments.pageInfo.hasNextPage // false) == false),
           comments: [ (.comments.nodes // [])[] | select(type == "object")
