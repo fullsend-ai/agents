@@ -954,7 +954,12 @@ def _both_fields(**overrides):
 
 _REAL_RUN = subprocess.run
 _REAL_SCAN = "real"
-_HAVE_GITLEAKS = shutil.which("gitleaks") is not None
+_REAL_GITLEAKS = os.environ.get("GITLEAKS_BIN") or shutil.which("gitleaks")
+_HAVE_GITLEAKS = _REAL_GITLEAKS is not None
+# Scanner discovery is part of scan_public_text: metadata tests point
+# GITLEAKS_BIN at this path so they pass without an installed gitleaks, while
+# FakeForge intercepts the execution.
+_FAKE_GITLEAKS_BIN = "/fake/bin/gitleaks"
 # Most metadata tests do not exercise the scanner: fake a clean scan for them.
 _CLEAN_SCAN = 0
 
@@ -976,7 +981,7 @@ class FakeForge:
     def __call__(self, cmd, input=None, **kwargs):
         if os.path.basename(cmd[0]) == "gitleaks":
             if self.scan is _REAL_SCAN:
-                return _REAL_RUN(cmd, input=input, **kwargs)
+                return _REAL_RUN([_REAL_GITLEAKS, *cmd[1:]], input=input, **kwargs)
             return subprocess.CompletedProcess(cmd, self.scan, stdout=b"", stderr=b"")
         self.calls.append((list(cmd), input))
         joined = " ".join(cmd)
@@ -1026,7 +1031,12 @@ class FakeForge:
         return None
 
 
-_METADATA_ENV = {**_SCHEMA_ENV, "FIX_RESULT_SECRET_SCAN": "passed", "FULLSEND_FORGE": "github"}
+_METADATA_ENV = {
+    **_SCHEMA_ENV,
+    "FIX_RESULT_SECRET_SCAN": "passed",
+    "FULLSEND_FORGE": "github",
+    "GITLEAKS_BIN": _FAKE_GITLEAKS_BIN,
+}
 
 
 @patch.dict(os.environ, _METADATA_ENV)
