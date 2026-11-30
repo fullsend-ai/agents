@@ -1229,7 +1229,9 @@ def apply_pr_metadata(data, repo, pr_number, schema_validated, secret_scan_passe
 # and listed in the PR summary. A disposition's reply and resolve are always
 # attempted: viewerCanResolve is an unreliable proxy for bot tokens, so the
 # mutation response decides the outcome. Outdated threads made only of outdated
-# review-bot comments are resolved with the same conditions post-review uses.
+# review-bot comments are resolved with the same conditions post-review uses;
+# that sweep attempts the resolve the same way, without the viewerCanResolve
+# lookup.
 # Forge failures never change the exit code.
 # ---------------------------------------------------------------------------
 
@@ -1250,7 +1252,6 @@ _THREADS_QUERY = """query($owner: String!, $name: String!, $number: Int!, $curso
           id
           isResolved
           isOutdated
-          viewerCanResolve
           comments(first: 100) {
             pageInfo { hasNextPage }
             nodes { databaseId url body outdated viewerDidAuthor author { __typename login } }
@@ -1700,7 +1701,6 @@ def reconcile_finding_threads(
             thread.get("id") is None
             or thread.get("id") in targeted
             or thread.get("isResolved") is not False
-            or thread.get("viewerCanResolve") is not True
             or thread.get("isOutdated") is not True
             or not _thread_comments_complete(thread)
             or not comments

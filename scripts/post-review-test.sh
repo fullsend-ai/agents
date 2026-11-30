@@ -4588,9 +4588,11 @@ run_select_test "select-skips-already-resolved" \
   "$(jq -nc --argjson t "${RESOLVED}" '[$t]')" \
   ""
 
-run_select_test "select-skips-no-permission" \
+# viewerCanResolve is unreliable for bot tokens: a false value does not
+# gate selection, the resolve mutation decides.
+run_select_test "select-ignores-viewer-cannot-resolve" \
   "$(jq -nc --argjson t "${NO_PERM}" '[$t]')" \
-  ""
+  "PRRT_noperm"
 
 run_select_test "select-skips-human-comment" \
   "$(jq -nc --argjson t "${HUMAN}" '[$t]')" \
@@ -4738,8 +4740,14 @@ run_outdated_integration "human-comment-no-mutation" \
 run_outdated_integration "current-thread-no-mutation" \
   "${CURRENT_ENVELOPE}" no-gh-call "resolveReviewThread"
 
-run_outdated_integration "no-permission-no-mutation" \
-  "${NOPERM_ENVELOPE}" no-gh-call "resolveReviewThread"
+run_outdated_integration "no-permission-still-attempts-resolve" \
+  "${NOPERM_ENVELOPE}" gh-call "threadId=PRRT_noperm"
+
+run_outdated_integration "no-permission-resolve-succeeds-log" \
+  "${NOPERM_ENVELOPE}" stdout "Resolved 1 outdated review-agent thread(s)"
+
+run_outdated_integration "no-permission-resolve-fail-still-posts" \
+  "${NOPERM_ENVELOPE}" gh-call "fullsend post-review" "" "1"
 
 run_outdated_integration "threads-fetch-fail-nonfatal" \
   "" stdout "skipping outdated-thread resolution" "1"
