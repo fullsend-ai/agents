@@ -65,11 +65,15 @@ open prior id a disposition, never reuse a closed id, and let the
 post-script mint ids for new findings. Keep `f_...` ids in the JSON
 result only. Do not write them in review prose.
 
-For an id settled `resolved_by_change`, the post-script replies in that
-id's one review-bot thread with the rationale and evidence, then resolves
-the thread. It leaves the thread open when the match is human-owned or
-ambiguous, anyone other than the review bot commented in it, or the PR
-head moved.
+For an id settled `resolved_by_change`, the post-script replies in the
+id's current review-bot thread (the newest one) with the rationale and
+evidence, then resolves the thread. An id can own several threads across
+runs; the post-script also explains and resolves the older duplicate
+copies, linking the current thread. For an id the review keeps open, only
+the older duplicates are resolved and the current thread stays open; if the
+newest thread is already resolved, the older open copies are left alone. It
+leaves a thread open when the match is human-owned or ambiguous, anyone
+other than the review bot commented in it, or the PR head moved.
 
 ## Fix agent
 
