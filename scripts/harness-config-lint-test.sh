@@ -940,19 +940,20 @@ test_positive_fixtures() {
     return 1
   fi
 
-  local found_examples=0
-  for fixture_file in "${examples_fixtures_good_dir}"/*.yaml; do
-    [[ -f "${fixture_file}" ]] || continue
-    found_examples=$((found_examples + 1))
-    local fixture_name
-    fixture_name="$(basename "${fixture_file}")"
+  for fixture_name in "${expected_example_passes[@]}"; do
+    local fixture_file="${examples_fixtures_good_dir}/${fixture_name}"
+    if [[ ! -f "${fixture_file}" ]]; then
+      echo "Missing examples fixture: ${fixture_name}"
+      found_error=1
+      continue
+    fi
 
-      local output
-      local exit_code=0
-      # Create a temporary subdirectory under root temp for this fixture (auto-cleaned via EXIT trap)
-      local test_dir
-      FIXTURE_COUNTER=$((FIXTURE_COUNTER + 1))
-      test_dir="${FIXTURE_ROOT_TEMP}/positive-examples-${FIXTURE_COUNTER}-${fixture_name%.*}"
+    local output
+    local exit_code=0
+    # Create a temporary subdirectory under root temp for this fixture (auto-cleaned via EXIT trap)
+    local test_dir
+    FIXTURE_COUNTER=$((FIXTURE_COUNTER + 1))
+    test_dir="${FIXTURE_ROOT_TEMP}/positive-examples-${FIXTURE_COUNTER}-${fixture_name%.*}"
       mkdir -p "${test_dir}/examples/test-harness/harness" "${test_dir}/examples/test-harness/schemas" || {
         echo "Failed to create temporary directory for examples fixture ${fixture_name}"
         found_error=1
@@ -1039,17 +1040,6 @@ test_positive_fixtures() {
         continue
       fi
     done
-
-  # Check that all expected examples fixtures were found
-  if [[ ${found_examples} -ne ${#expected_example_passes[@]} ]]; then
-    echo "Expected ${#expected_example_passes[@]} examples fixtures, found ${found_examples}"
-    for expected in "${expected_example_passes[@]}"; do
-      if [[ ! -f "${examples_fixtures_good_dir}/${expected}" ]]; then
-        echo "Missing examples fixture: ${expected}"
-        found_error=1
-      fi
-    done
-  fi
 
   for fixture_name in "${expected_passes[@]}"; do
     local fixture_file="${fixtures_dir}/${fixture_name}"
