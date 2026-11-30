@@ -121,11 +121,6 @@ check_validation_loop_at_path() {
 
   # For per-location blocks, allow inheritance only when applicable inherited schema exists
   if [[ "${path}" != "." ]]; then
-    local per_location_script
-    per_location_script="$(yq "${path}.validation_loop.script" "${harness}")" || {
-      echo "${harness_name}: yq failed to extract script at ${location}"
-      return 1
-    }
     # Check YAML type of per-location schema to distinguish null from string "null"
     local per_location_type_selector
     per_location_type_selector="${path}.validation_loop.schema | type"
