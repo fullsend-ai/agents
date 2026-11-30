@@ -2511,7 +2511,7 @@ class TestFindingThreads(unittest.TestCase):
         self.assertEqual(forge.order, [("reply", "T2"), ("resolve", "T2"), ("reply", "T1"), ("resolve", "T1")])
         current, stale = forge.replies[0][1], forge.replies[1][1]
         self.assertIn("Fixed by the fix agent", current)
-        self.assertIn(f"<!-- fullsend:fix-stale finding=f_aaa disposition=fixed head={HEAD} -->", stale)
+        self.assertIn(f"<!-- fullsend:fix-stale finding=f_aaa disposition=fixed head={HEAD} current=T2 -->", stale)
         self.assertIn("discussion_r2", stale)
         self.assertIn(f"/commit/{HEAD}", stale)
         self.assertIn("`f_aaa` (fixed): replied and resolved — [thread](https://github.com/org/repo/pull/42#discussion_r2)", forge.summary)
@@ -2712,7 +2712,7 @@ class TestFindingThreads(unittest.TestCase):
 
     def test_duplicates_rerun_does_not_duplicate_replies(self):
         current_marker = f"<!-- fullsend:fix-reply finding=f_aaa disposition=fixed head={HEAD} -->"
-        stale_marker = f"<!-- fullsend:fix-stale finding=f_aaa disposition=fixed head={HEAD} -->"
+        stale_marker = f"<!-- fullsend:fix-stale finding=f_aaa disposition=fixed head={HEAD} current=T2 -->"
         forge = FakeThreadsForge(self._runs(
             ("T1", 1, self.T_OLD, _comment(11, FIXER, f"{stale_marker}\nSuperseded.", viewer=True)),
             ("T2", 2, self.T_NEW, _comment(12, FIXER, f"{current_marker}\nFixed.", viewer=True)),
@@ -2720,6 +2720,23 @@ class TestFindingThreads(unittest.TestCase):
         self._run(_thread_result(_action("f_aaa", "fixed")), forge)
         self.assertEqual(forge.replies, [])
         self.assertEqual(forge.resolved, ["T2", "T1"])
+
+    def test_stale_pointer_marker_for_older_current_thread_is_not_reused(self):
+        # An earlier run pointed T1 at T2 but could not resolve it. A newer review
+        # thread (T3) at the same head must get its own pointer in T1.
+        old_marker = f"<!-- fullsend:fix-stale finding=f_aaa disposition=fixed head={HEAD} current=T2 -->"
+        forge = FakeThreadsForge(self._runs(
+            ("T1", 1, self.T_OLD, _comment(11, FIXER, f"{old_marker}\nSuperseded.", viewer=True)),
+            ("T2", 2, self.T_MID),
+            ("T3", 3, self.T_NEW),
+            T2={"resolved": True},
+        ))
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        t1_replies = [body for tid, body in forge.replies if tid == "T1"]
+        self.assertEqual(len(t1_replies), 1)
+        self.assertIn("current=T3", t1_replies[0])
+        self.assertIn("discussion_r3", t1_replies[0])
+        self.assertIn("T1", forge.resolved)
 
     def test_resolved_duplicates_are_not_touched_on_rerun(self):
         forge = FakeThreadsForge(

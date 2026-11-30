@@ -1571,8 +1571,13 @@ def _reply_body(action, disposition, marker, commit_url):
     return f"{marker}\n{text}"
 
 
-def _stale_marker(finding_id, disposition, head_sha):
-    return f"<!-- fullsend:fix-stale finding={finding_id} disposition={disposition} head={head_sha} -->"
+def _stale_marker(finding_id, disposition, head_sha, current_id):
+    # current_id binds the marker to the thread the pointer links, so a newer
+    # current thread at the same head gets a fresh pointer instead of reusing one.
+    return (
+        f"<!-- fullsend:fix-stale finding={finding_id} disposition={disposition}"
+        f" head={head_sha} current={current_id} -->"
+    )
 
 
 def _stale_body(disposition, marker, current_url, commit_url):
@@ -1841,7 +1846,7 @@ def reconcile_finding_threads(
             if _unread_replies(_thread_comments(t), trusted, known):
                 entry("stale-new-reply", t)
                 continue
-            marker = _stale_marker(fid, disposition, head_sha)
+            marker = _stale_marker(fid, disposition, head_sha, thread.get("id"))
             failed, reason = _reply_and_resolve(
                 t,
                 marker,
