@@ -2685,13 +2685,47 @@ class TestFindingThreads(unittest.TestCase):
         mixed = _bot_thread("T2", "f_mix", 2, _comment(3, HUMAN, outdated=True), outdated=True, c_outdated=True)
         current_comment = _bot_thread("T3", "f_cur", 4, outdated=True)  # comment not outdated
         incomplete = _bot_thread("T4", "f_inc", 5, outdated=True, c_outdated=True, more_comments=True)
-        not_resolvable = _bot_thread("T5", "f_nr", 6, outdated=True, c_outdated=True, can_resolve=False)
-        forge = FakeThreadsForge([eligible, mixed, current_comment, incomplete, not_resolvable])
+        forge = FakeThreadsForge([eligible, mixed, current_comment, incomplete])
         rc, _ = self._run(_thread_result(), forge)
         self.assertEqual(rc, 0)
         self.assertEqual(forge.resolved, ["T1"])
         self.assertEqual(forge.replies, [])
         self.assertIn("Resolved 1 outdated review-bot thread(s)", forge.summary)
+
+    def test_outdated_sweep_viewer_cannot_resolve_still_attempts_resolve(self):
+        # viewerCanResolve is unreliable for bot tokens: the mutation decides.
+        forge = FakeThreadsForge([_bot_thread("T1", "f_old", 1, outdated=True, c_outdated=True, can_resolve=False)])
+        rc, _ = self._run(_thread_result(), forge)
+        self.assertEqual(rc, 0)
+        self.assertEqual(forge.resolved, ["T1"])
+        self.assertIn("Resolved 1 outdated review-bot thread(s)", forge.summary)
+        self.assertEqual(self._attention(forge), "")
+
+    def test_outdated_sweep_viewer_cannot_resolve_and_resolve_fails_reported(self):
+        failing = _bot_thread("T1", "f_old", 1, outdated=True, c_outdated=True, can_resolve=False)
+        other = _bot_thread("T2", "f_two", 2, outdated=True, c_outdated=True, can_resolve=False)
+        forge = FakeThreadsForge([failing, other], fail_resolve={"T1"})
+        rc, out = self._run(_thread_result(), forge)
+        self.assertEqual(rc, 0)
+        self.assertEqual(forge.resolved, ["T2"])
+        self.assertIn("Could not resolve an outdated review thread", out)
+        attention = self._attention(forge)
+        self.assertIn("`f_old`: outdated review-bot thread could not be resolved", attention)
+        self.assertIn("discussion_r1", attention)
+        self.assertIn("**Next step:** resolve the thread manually", attention)
+
+    def test_outdated_sweep_keeps_safety_checks_when_viewer_cannot_resolve(self):
+        kw = {"can_resolve": False}
+        not_outdated = _bot_thread("T1", "f_a", 1, c_outdated=True, **kw)
+        resolved = _bot_thread("T2", "f_b", 2, outdated=True, c_outdated=True, resolved=True, **kw)
+        current_comment = _bot_thread("T3", "f_c", 3, outdated=True, **kw)
+        human = _bot_thread("T4", "f_d", 4, _comment(5, HUMAN, outdated=True), outdated=True, c_outdated=True, **kw)
+        incomplete = _bot_thread("T5", "f_e", 6, outdated=True, c_outdated=True, more_comments=True, **kw)
+        empty = _thread("T6", [], outdated=True, **kw)
+        forge = FakeThreadsForge([not_outdated, resolved, current_comment, human, incomplete, empty])
+        rc, _ = self._run(_thread_result(), forge)
+        self.assertEqual(rc, 0)
+        self.assertEqual(forge.resolved, [])
 
     def _outdated_bot_thread(self, tid="T1", fid="f_aaa", cid=1):
         return _bot_thread(tid, fid, cid, outdated=True, c_outdated=True)

@@ -311,19 +311,19 @@ forge_get_finding_comment_links() {
 #
 # A thread is eligible when all of the following hold:
 #   - still unresolved
-#   - the viewer can resolve it
 #   - the thread is outdated (the diff position no longer exists)
 #   - every fetched comment is outdated and authored by the viewer
 #     (human / other-bot comments are left alone, even if outdated)
 #   - there is at least one comment
 #   - comment pagination is complete — an incomplete page might hide a
 #     human comment, so skip rather than guess
+# viewerCanResolve is not consulted: it is an unreliable proxy for bot
+# tokens, so the resolve mutation's response decides instead.
 _select_outdated_review_thread_ids() {
   jq -r '
     .[]
     | select(.id != null)
     | select(.isResolved == false)
-    | select(.viewerCanResolve == true)
     | select(.isOutdated == true)
     | select((.comments.pageInfo.hasNextPage // false) == false)
     | select((.comments.nodes // [] | length) > 0)
@@ -361,7 +361,6 @@ forge_resolve_outdated_review_threads() {
             id
             isResolved
             isOutdated
-            viewerCanResolve
             comments(first: 100) {
               pageInfo { hasNextPage }
               nodes {

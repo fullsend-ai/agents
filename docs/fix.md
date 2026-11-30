@@ -161,8 +161,8 @@ The post-script leaves a thread open and changes nothing in it when:
   schema-validated and secret-scanned.
 
 The post-script also resolves outdated review-bot threads under the same
-conditions as the review post-script: the thread is unresolved, resolvable,
-and outdated, and every one of its comments is fully read, outdated, and from
+conditions as the review post-script: the thread is unresolved and
+outdated, and every one of its comments is fully read, outdated, and from
 the review bot. The sweep never touches a thread a finding action names,
 whatever its outcome, and runs only when the result was schema-validated and
 secret-scanned, the threads were read completely, and the PR head is still the
