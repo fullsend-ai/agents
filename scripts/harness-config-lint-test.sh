@@ -807,13 +807,14 @@ test_negative_fixtures() {
     fi
 
     # Copy harness-config-bad files that might be referenced
-    # Extract the list of referenced files from the YAML
+    # Extract the list of referenced files from the YAML (skip on yq failure, e.g., invalid YAML)
+    local refs_raw
+    if ! refs_raw="$(yq -r '.validation_loop.schema, .forge[]?.validation_loop.schema, .overlays[]?.validation_loop.schema' "${fixture_file}" 2>/dev/null)"; then
+      # yq failed (e.g., invalid YAML) - this will be caught by test_validation_loop_schema, so skip reference extraction
+      refs_raw=""
+    fi
     local referenced_files
-    referenced_files="$(yq -r '.validation_loop.schema, .forge[]?.validation_loop.schema, .overlays[]?.validation_loop.schema' "${fixture_file}" | grep "^harness-config-bad/" || true)" || {
-      echo "Failed to extract referenced files from fixture ${fixture_name}"
-      found_error=1
-      continue
-    }
+    referenced_files="$(grep "^harness-config-bad/" <<< "${refs_raw}" || true)"
     if [[ -n "${referenced_files}" ]]; then
       mkdir -p "${test_dir}/harness-config-bad"
       while IFS= read -r ref; do
@@ -882,7 +883,7 @@ test_negative_fixtures() {
         continue
       }
       # Run test with test_dir as REPO_ROOT (so examples/ is scanned)
-      output="$(HARNESS_DIR="${test_dir}" REPO_ROOT="${test_dir}" ${test_func} 2>&1)" || exit_code=$?
+      output="$(HARNESS_DIR="${test_dir}" REPO_ROOT="${test_dir}" ALLOW_EXAMPLES_ONLY=1 ${test_func} 2>&1)" || exit_code=$?
     else
       # Run the test with HARNESS_DIR set to temp dir containing only this fixture
       # Use test_dir as both HARNESS_DIR and REPO_ROOT so resolve_root is the fixture directory
@@ -928,11 +929,23 @@ test_positive_fixtures() {
 
   # Test positive examples/*/harness fixtures from test-fixtures with looser validation rules
   local examples_fixtures_good_dir="${SCRIPT_DIR}/test-fixtures/harness-config-good-examples"
-  if [[ -d "${examples_fixtures_good_dir}" ]]; then
-    for fixture_file in "${examples_fixtures_good_dir}"/*.yaml; do
-      [[ -f "${fixture_file}" ]] || continue
-      local fixture_name
-      fixture_name="$(basename "${fixture_file}")"
+  local expected_example_passes=(
+    "schema-with-absolute-path-example.yaml"
+    "schema-with-env-var-example.yaml"
+    "schema-with-internal-dotdot-example.yaml"
+  )
+
+  if [[ ! -d "${examples_fixtures_good_dir}" ]]; then
+    echo "positive examples fixtures directory not found: ${examples_fixtures_good_dir}"
+    return 1
+  fi
+
+  local found_examples=0
+  for fixture_file in "${examples_fixtures_good_dir}"/*.yaml; do
+    [[ -f "${fixture_file}" ]] || continue
+    found_examples=$((found_examples + 1))
+    local fixture_name
+    fixture_name="$(basename "${fixture_file}")"
 
       local output
       local exit_code=0
@@ -1024,6 +1037,16 @@ test_positive_fixtures() {
         echo "${output}"
         found_error=1
         continue
+      fi
+    done
+
+  # Check that all expected examples fixtures were found
+  if [[ ${found_examples} -ne ${#expected_example_passes[@]} ]]; then
+    echo "Expected ${#expected_example_passes[@]} examples fixtures, found ${found_examples}"
+    for expected in "${expected_example_passes[@]}"; do
+      if [[ ! -f "${examples_fixtures_good_dir}/${expected}" ]]; then
+        echo "Missing examples fixture: ${expected}"
+        found_error=1
       fi
     done
   fi
