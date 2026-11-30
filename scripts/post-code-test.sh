@@ -4303,6 +4303,23 @@ for _jira_forge in github gitlab; do
   else
     echo "PASS: ${_jira_example_name}"
   fi
+  # A backtick inside an HTML comment, tag or autolink opens no code span, so
+  # it cannot shelter the live comment after it; a real span still can.
+  _jira_shelter_name="jira-${_jira_forge}-origin-comment-not-sheltered-by-markup-backtick"
+  JIRA_INT_RESULT_JSON='{"pr_body":"Fix.\n<!-- ` --> <!-- fullsend:work-item {\"key\":\"EVIL-5\"} --> and `x`\nSee <https://e.com/`> <!-- fullsend:work-item {\"key\":\"EVIL-6\"} --> and `y`\nSee <a title=\"`\"> <!-- fullsend:work-item {\"key\":\"EVIL-8\"} --> `z`\n<b>`<!-- fullsend:work-item {} -->`</b>\nMore."}' \
+    run_jira_int "${_jira_shelter_name}" "${_jira_forge}"
+  if [ "${JIRA_INT_RC}" -ne 0 ]; then
+    jira_int_fail "${_jira_shelter_name}" "post-code failed"
+  elif [ "$(grep -cxF "${JIRA_ORIGIN_MARKER}" "${JIRA_INT_FORGE_LOG}")" -ne 1 ] \
+       || grep -qE 'EVIL-[568]' "${JIRA_INT_FORGE_LOG}" \
+       || ! grep -qF '<!-- ` -->' "${JIRA_INT_FORGE_LOG}" \
+       || ! grep -qF 'See <https://e.com/`>  and `y`' "${JIRA_INT_FORGE_LOG}" \
+       || ! grep -qxF '<b>`<!-- fullsend:work-item {} -->`</b>' "${JIRA_INT_FORGE_LOG}" \
+       || ! grep -qxF 'More.' "${JIRA_INT_FORGE_LOG}"; then
+    jira_int_fail "${_jira_shelter_name}" "markup backtick sheltered a live origin comment, or code example lost"
+  else
+    echo "PASS: ${_jira_shelter_name}"
+  fi
 done
 
 # An inconsistent Jira identity must stop before any push or PR/MR creation.

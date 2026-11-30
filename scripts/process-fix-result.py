@@ -794,13 +794,36 @@ def _mask_inline_code(text, source=None):
     return "\n".join(out)
 
 
+# Inline raw HTML and autolinks (CommonMark 6.5 and 6.6). They bind tighter than
+# a code span when they start earlier, so a backtick inside one is literal text
+# and opens no span.
+_HTML_ATTR = (
+    r"\s+[A-Za-z_:][A-Za-z0-9_.:-]*"
+    r"(?:\s*=\s*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?"
+)
+_INLINE_HTML_RE = re.compile(
+    r"<!--.*?-->"
+    r"|<\?.*?\?>"
+    r"|<!\[CDATA\[.*?\]\]>"
+    r"|<![A-Za-z]+\s[^>]*>"
+    rf"|</[A-Za-z][A-Za-z0-9-]*\s*>"
+    rf"|<[A-Za-z][A-Za-z0-9-]*(?:{_HTML_ATTR})*\s*/?>"
+    r"|<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>"
+    r"|<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9]"
+    r"(?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*>",
+    re.DOTALL,
+)
+
+
 def _mask_span_segment(text):
     """Mask the inline code spans of one segment.
 
     A span is a backtick run closed by a run of equal length within one
     paragraph. Outside a span a backslash escapes the next character, so an
-    escaped backtick is literal text and cannot open a span; this is why the
-    scan is not a single regex.
+    escaped backtick is literal text and cannot open a span, and an HTML
+    comment, tag or autolink is skipped whole (see _INLINE_HTML_RE), so a
+    backtick inside one cannot open a span; this is why the scan is not a
+    single regex. A comment that is never closed is not skipped.
     """
     out = []
     pos = 0
@@ -811,6 +834,12 @@ def _mask_span_segment(text):
             out.append(text[pos : pos + 2])
             pos += 2
             continue
+        if ch == "<":
+            html = _INLINE_HTML_RE.match(text, pos)
+            if html:
+                out.append(html.group(0))
+                pos = html.end()
+                continue
         if ch != "`":
             out.append(ch)
             pos += 1

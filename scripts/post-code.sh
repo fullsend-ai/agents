@@ -4806,13 +4806,25 @@ fi
 # first (scanning left to right, so the earliest construct wins as in
 # CommonMark) and removes only comments outside it. A backslash-escaped
 # backtick opens no span, and an unclosed fence is not treated as code, so
-# neither can shelter a comment. Indented code is not recognized, so a comment
-# there is removed.
+# neither can shelter a comment. An ordinary HTML comment, tag or autolink is
+# consumed whole the same way, so a backtick inside one cannot open a span that
+# shelters a live comment. An ordinary comment that is unclosed runs to the end
+# of the text, or stops before a work-item opener, which is still removed.
+# Indented code is not recognized, so a comment there
+# is removed.
 _WORK_ITEM_STRIP_JQ='gsub(
   "(?<keep>"
   + "\\\\[\\\\`]"
   + "|(?<![^\\n]) {0,3}(?<bf>`{3,})[^\\n`]*\\n(?:[\\s\\S]*?\\n)? {0,3}\\k<bf>[`~]*[ \\t]*(?![^\\n])"
   + "|(?<![^\\n]) {0,3}(?<tf>~{3,})[^\\n]*\\n(?:[\\s\\S]*?\\n)? {0,3}\\k<tf>[`~]*[ \\t]*(?![^\\n])"
+  + "|<!--(?!\\s*fullsend:work-item\\b)(?:(?!<!--\\s*fullsend:work-item\\b)[\\s\\S])*?(?:-->|(?=<!--\\s*fullsend:work-item\\b)|\\z)"
+  + "|<\\?[\\s\\S]*?\\?>"
+  + "|<!\\[CDATA\\[[\\s\\S]*?\\]\\]>"
+  + "|<![A-Za-z]+\\s[^>]*>"
+  + "|</[A-Za-z][A-Za-z0-9-]*\\s*>"
+  + "|<[A-Za-z][A-Za-z0-9-]*(?:\\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\\s*=\\s*(?:[^\\s\"\\x27=<>`]+|\\x27[^\\x27]*\\x27|\"[^\"]*\"))?)*\\s*/?>"
+  + "|<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\\s<>]*>"
+  + "|<[A-Za-z0-9.!#$%&\\x27*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*>"
   + "|(?<!`)(?<t>`+)(?!`)[^\\n]*?(?<!`)\\k<t>(?!`)"
   + ")|<!--\\s*fullsend:work-item\\b(?:[\\s\\S]*?-->)?"
   ; (.keep // ""); "i")'
