@@ -1351,8 +1351,65 @@ def _gh_graphql(query, **variables):
     result = subprocess.run(cmd, check=True, capture_output=True, text=True)
     data = json.loads(result.stdout)
     if not isinstance(data, dict) or data.get("errors"):
-        raise ValueError("GraphQL request returned errors")
+        raise ValueError(_graphql_errors_text(data) or "GraphQL request returned errors")
     return data.get("data") or {}
+
+
+def _graphql_errors_text(data):
+    """'TYPE: message' for each GraphQL error in a response, joined by '; '."""
+    if not isinstance(data, dict) or not isinstance(data.get("errors"), list):
+        return ""
+    parts = []
+    for err in data["errors"]:
+        if not isinstance(err, dict) or not err.get("message"):
+            continue
+        kind = err.get("type")
+        message = str(err["message"])
+        parts.append(f"{kind}: {message}" if isinstance(kind, str) and kind else message)
+    return "; ".join(parts)
+
+
+FAILURE_REASON_MAX = 300
+_SECRET_PATTERNS = (
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----.*", re.I), "[REDACTED PRIVATE KEY]"),
+    (re.compile(r"gh[pousr]_[A-Za-z0-9_]{20,}"), "[REDACTED]"),
+    (re.compile(r"github_pat_[A-Za-z0-9_]+"), "[REDACTED]"),
+    (re.compile(r"glpat-[A-Za-z0-9_-]{20,}"), "[REDACTED]"),
+    (re.compile(r"(x-access-token|oauth2):[^@\s]+"), r"\1:[REDACTED]"),
+    (re.compile(r"(://[^/:@\s]+):[^@\s/]+@"), r"\1:[REDACTED]@"),
+    (re.compile(r"\b(Bearer|Basic)\s+\S+", re.I), r"\1 [REDACTED]"),
+    (re.compile(r"\b(token)\s+[A-Za-z0-9._-]{20,}", re.I), r"\1 [REDACTED]"),
+)
+
+
+def _failure_reason(exc):
+    """A one-line, credential-free reason for a failed gh GraphQL call.
+
+    gh exits non-zero on GraphQL errors and still prints the response, so its
+    errors (with their type, such as FORBIDDEN) come first; otherwise what gh
+    printed on stderr (an HTTP status or transport error), then the exception.
+    """
+    text = ""
+    if isinstance(exc, subprocess.CalledProcessError):
+        try:
+            text = _graphql_errors_text(json.loads(exc.stdout or ""))
+        except ValueError:
+            text = ""
+        text = text or exc.stderr or f"gh exited with status {exc.returncode}"
+    text = str(text or exc)
+    # Control characters become spaces rather than being deleted: deleting one
+    # could join the halves of a token the redaction below would then miss.
+    text = " ".join(_CONTROL_CHARS_RE.sub(" ", text).split())
+    text = text.removeprefix("gh: ")
+    for pattern, replacement in _SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
+    for name in ("GH_TOKEN", "GITHUB_TOKEN", "PUSH_TOKEN"):
+        token = os.environ.get(name, "")
+        if token:
+            text = text.replace(token, "[REDACTED]")
+    if len(text) > FAILURE_REASON_MAX:
+        text = text[:FAILURE_REASON_MAX] + "..."
+    return text
 
 
 def fetch_review_threads(repo, pr_number):
@@ -1534,10 +1591,16 @@ def reconcile_finding_threads(
         done.add(fid)
         disposition = action["disposition"]
 
-        def entry(status, thread=None, *, fid=fid, disposition=disposition):
+        def entry(status, thread=None, reason="", *, fid=fid, disposition=disposition):
             url = _thread_url(thread) if thread else ""
             entries.append(
-                {"finding_id": fid, "disposition": disposition, "status": status, "url": url or pr_url}
+                {
+                    "finding_id": fid,
+                    "disposition": disposition,
+                    "status": status,
+                    "url": url or pr_url,
+                    "reason": reason,
+                }
             )
 
         if counts[fid] > 1:
@@ -1617,9 +1680,13 @@ def reconcile_finding_threads(
             try:
                 _gh_graphql(_RESOLVE_MUTATION, threadId=thread.get("id"))
             except (subprocess.CalledProcessError, ValueError, OSError) as e:
-                detail = _sanitize(getattr(e, "stderr", None) or e)
-                print(f"::warning::Could not resolve the thread for {fid}: {detail}", file=sys.stderr)
-                entry("resolve-failed", thread)
+                reason = _failure_reason(e)
+                print(
+                    f"::warning::Could not resolve the thread for {fid}"
+                    f" ({_sanitize(_thread_url(thread) or pr_url)}): {_sanitize(reason)}",
+                    file=sys.stderr,
+                )
+                entry("resolve-failed", thread, reason)
                 continue
         entry("resolved", thread)
 
@@ -1649,15 +1716,20 @@ def reconcile_finding_threads(
             _gh_graphql(_RESOLVE_MUTATION, threadId=thread["id"])
             outdated_resolved += 1
         except (subprocess.CalledProcessError, ValueError, OSError) as e:
-            detail = _sanitize(getattr(e, "stderr", None) or e)
-            print(f"::warning::Could not resolve an outdated review thread: {detail}", file=sys.stderr)
+            reason = _failure_reason(e)
+            url = _thread_url(thread) or pr_url
+            print(
+                f"::warning::Could not resolve an outdated review thread ({_sanitize(url)}): {_sanitize(reason)}",
+                file=sys.stderr,
+            )
             stamped = _owned_finding_id(thread, trusted) or ""
             entries.append(
                 {
                     "finding_id": stamped,
                     "disposition": "",
                     "status": "outdated-resolve-failed",
-                    "url": _thread_url(thread) or pr_url,
+                    "url": url,
+                    "reason": reason,
                 }
             )
     if outdated_resolved:
@@ -1675,10 +1747,15 @@ def render_finding_threads(entries, outdated_resolved):
         label = f"`{e['finding_id']}`" if e["finding_id"] else "Outdated thread"
         disposition = f" ({e['disposition']})" if e["disposition"] else ""
         link = f"[thread]({e['url']})"
+        # A code span keeps the forge's error text from rendering as Markdown or HTML.
+        reason = (e.get("reason") or "").replace("`", "'")
+        reason = f" **Reason:** `{reason}`." if reason else ""
         if next_step is None:
             done.append(f"- {label}{disposition}: {what} — {link}")
         else:
-            attention.append(f"{len(attention) + 1}. {label}{disposition}: {what} — {link}. **Next step:** {next_step}.")
+            attention.append(
+                f"{len(attention) + 1}. {label}{disposition}: {what} — {link}.{reason} **Next step:** {next_step}."
+            )
     sections = []
     if done or outdated_resolved:
         lines = list(done)

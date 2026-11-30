@@ -454,12 +454,36 @@ cat > "${MOCK_BIN}/gh" <<MOCKEOF
 # gh api graphql — review-thread fetch and resolveReviewThread mutation.
 # MOCK_REVIEW_THREADS_JSON overrides the default empty-thread list.
 # MOCK_REVIEW_THREADS_FAIL / MOCK_RESOLVE_THREAD_FAIL simulate errors.
+# MOCK_RESOLVE_THREAD_FAIL picks how a resolve fails: graphql (a GraphQL error
+# in a successful response), transport (no response, an error on stderr),
+# secret (credentials on stderr), anything else a GraphQL FORBIDDEN error the
+# way gh reports one. MOCK_RESOLVE_THREAD_FAIL_ID limits it to one thread.
 if [[ "\$1" == "api" && "\$2" == "graphql" ]]; then
   echo "gh \$*" >> "${GH_LOG}"
   if [[ "\$*" == *"resolveReviewThread"* ]]; then
-    if [[ -n "\${MOCK_RESOLVE_THREAD_FAIL:-}" ]]; then
-      echo '{"errors":[{"message":"forbidden"}]}' >&2
-      exit 1
+    if [[ -n "\${MOCK_RESOLVE_THREAD_FAIL:-}" && ( -z "\${MOCK_RESOLVE_THREAD_FAIL_ID:-}" || "\$*" == *"threadId=\${MOCK_RESOLVE_THREAD_FAIL_ID} "* ) ]]; then
+      case "\${MOCK_RESOLVE_THREAD_FAIL}" in
+        graphql)
+          echo '{"data":{"resolveReviewThread":null},"errors":[{"type":"NOT_FOUND","message":"Could not resolve to a node with the \`global\` id"}]}'
+          exit 0
+          ;;
+        transport)
+          echo 'Post "https://api.github.com/graphql": dial tcp: lookup api.github.com: no such host' >&2
+          exit 1
+          ;;
+        secret)
+          printf '%s\n' "HTTP 401: Bad credentials" "Authorization: Bearer abc.def.ghi" \
+            "token ghs_\$(printf '%036d' 0) x-access-token:\${GH_TOKEN}@github.com \${GH_TOKEN}" \
+            "see https://alice:opaque-password@example.com/x" >&2
+          exit 1
+          ;;
+        *)
+          # gh prints the response, then the error message on stderr.
+          echo '{"data":{"resolveReviewThread":null},"errors":[{"type":"FORBIDDEN","path":["resolveReviewThread"],"message":"Resource not accessible by integration"}]}'
+          echo 'gh: Resource not accessible by integration' >&2
+          exit 1
+          ;;
+      esac
     fi
     echo '{"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}'
     exit 0
@@ -4606,6 +4630,7 @@ run_outdated_integration() {
   mkdir -p "${run_dir}/iteration-1/output"
   echo "${COMMENT_RESULT}" > "${run_dir}/iteration-1/output/agent-result.json"
   : > "${GH_LOG}"
+  rm -f "${TMPDIR}/last-thread-notice.txt"
 
   local exit_code=0
   # shellcheck disable=SC2030,SC2031
@@ -4652,6 +4677,23 @@ run_outdated_integration() {
         echo "FAIL: ${test_name} — expected gh call '${pattern}' not found"
         echo "Actual calls:"
         cat "${GH_LOG}"
+        FAILURES=$((FAILURES + 1))
+        return
+      fi
+      ;;
+    notice)
+      if ! grep -qF -- "${pattern}" "${TMPDIR}/last-thread-notice.txt" 2>/dev/null; then
+        echo "FAIL: ${test_name} — expected PR notice '${pattern}' not found"
+        echo "Actual notice:"
+        cat "${TMPDIR}/last-thread-notice.txt" 2>/dev/null
+        FAILURES=$((FAILURES + 1))
+        return
+      fi
+      ;;
+    no-notice)
+      if [[ -e "${TMPDIR}/last-thread-notice.txt" ]]; then
+        echo "FAIL: ${test_name} — unexpected PR notice"
+        cat "${TMPDIR}/last-thread-notice.txt"
         FAILURES=$((FAILURES + 1))
         return
       fi
@@ -4708,8 +4750,25 @@ run_outdated_integration "threads-fetch-fail-still-posts" \
 run_outdated_integration "resolve-fail-nonfatal" \
   "${ELIGIBLE_ENVELOPE}" stdout "Failed to resolve review thread" "" "1"
 
+run_outdated_integration "resolve-fail-gives-reason" \
+  "${ELIGIBLE_ENVELOPE}" stdout "::warning::Failed to resolve review thread PRRT_eligible: FORBIDDEN: Resource not accessible by integration" "" "1"
+
+run_outdated_integration "resolve-fail-links-thread" \
+  "$(wrap_threads "$(jq -nc --argjson t "${ELIGIBLE}" '[$t | .comments.nodes[0].url = "https://github.com/test-org/test-repo/pull/99#discussion_r7"]')")" \
+  stdout "::warning::Failed to resolve review thread https://github.com/test-org/test-repo/pull/99#discussion_r7: FORBIDDEN:" "" "1"
+
 run_outdated_integration "resolve-fail-still-posts" \
   "${ELIGIBLE_ENVELOPE}" gh-call "fullsend post-review" "" "1"
+
+# An outdated thread that fails to resolve is not part of any finding
+# reconciliation; the PR notice still lists it with its link, the reason and
+# the next step.
+OUTDATED_LINKED_ENVELOPE="$(wrap_threads "$(jq -nc --argjson t "${ELIGIBLE}" '[$t | .comments.nodes[0].url = "https://github.com/test-org/test-repo/pull/99#discussion_r7"]')")"
+run_outdated_integration "resolve-fail-outdated-notice" \
+  "${OUTDATED_LINKED_ENVELOPE}" notice $'**Outdated review threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r7): the review bot could not resolve this outdated thread. **Reason:** `FORBIDDEN: Resource not accessible by integration`. **Next step:** resolve it manually.' "" "1"
+
+run_outdated_integration "resolve-ok-no-outdated-notice" \
+  "${ELIGIBLE_ENVELOPE}" no-notice ""
 
 run_gitlab_outdated_noop_test() {
   local test_name="gitlab-outdated-threads-noop"
@@ -5849,6 +5908,8 @@ ft_check() {
 }
 ft_log_has() { grep -qF -- "$1" "${GH_LOG}"; }
 ft_log_lacks() { ! grep -qF -- "$1" "${GH_LOG}"; }
+# $1 test name, $2 text expected in that case's script output.
+ft_stdout_has() { grep -qF -- "$2" "${TMPDIR}/stdout-$1.log"; }
 ft_reply_has() { grep -qF -- "$1" "${TMPDIR}/last-thread-reply.txt" 2>/dev/null; }
 ft_no_reply() { [[ ! -e "${TMPDIR}/last-thread-reply.txt" ]]; }
 # The finding-thread notice is a separate comment posted after the review, not
@@ -6163,9 +6224,54 @@ MOCK_REVIEW_THREADS_JSON="$(ft_threads \
 export MOCK_REVIEW_THREADS_JSON MOCK_RESOLVE_THREAD_FAIL=1
 ft_github_case "finding-thread-github-stale-resolve-failure-reported" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
 ft_check "finding-thread-github-stale-resolve-failure-reported" "explanation posted" ft_stale_reply_on T1
-ft_check "finding-thread-github-stale-resolve-failure-reported" "notice explains" \
-  ft_notice_has "1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): the explanation was posted in this older copy of a finding thread, but it could not be resolved. **Next step:** resolve it manually."
+ft_check "finding-thread-github-stale-resolve-failure-reported" "notice explains with the reason" \
+  ft_notice_has "1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): the explanation was posted in this older copy of a finding thread, but it could not be resolved. **Reason:** \`FORBIDDEN: Resource not accessible by integration\`. **Next step:** resolve it manually."
+ft_check "finding-thread-github-stale-resolve-failure-reported" "log links the thread with the reason" \
+  ft_stdout_has "finding-thread-github-stale-resolve-failure-reported" \
+  "::warning::Could not resolve finding review thread https://github.com/test-org/test-repo/pull/99#discussion_r11: FORBIDDEN: Resource not accessible by integration — left open"
+
+# Other GraphQL errors, transport failures and credentials in the error.
+export MOCK_RESOLVE_THREAD_FAIL=graphql
+ft_github_case "finding-thread-github-resolve-graphql-error-reason" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-resolve-graphql-error-reason" "notice gives the GraphQL error" \
+  ft_notice_has "could not be resolved. **Reason:** \`NOT_FOUND: Could not resolve to a node with the 'global' id\`. **Next step:** resolve it manually."
+ft_check "finding-thread-github-resolve-graphql-error-reason" "log gives the GraphQL error" \
+  ft_stdout_has "finding-thread-github-resolve-graphql-error-reason" "discussion_r11: NOT_FOUND: Could not resolve to a node"
+export MOCK_RESOLVE_THREAD_FAIL=transport
+ft_github_case "finding-thread-github-resolve-transport-reason" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-resolve-transport-reason" "notice gives the transport error" \
+  ft_notice_has "could not be resolved. **Reason:** \`Post \"https://api.github.com/graphql\": dial tcp: lookup api.github.com: no such host\`. **Next step:**"
+export MOCK_RESOLVE_THREAD_FAIL=secret
+ft_github_case "finding-thread-github-resolve-reason-redacted" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-resolve-reason-redacted" "notice keeps the useful part" \
+  ft_notice_has "**Reason:** \`HTTP 401: Bad credentials Authorization: Bearer [REDACTED] token [REDACTED] x-access-token:[REDACTED]@github.com [REDACTED] see https://alice:[REDACTED]@example.com/x\`."
+for ft_secret in "ghs_000000" "abc.def.ghi" "fake-token" "opaque-password"; do
+  ft_check "finding-thread-github-resolve-reason-redacted" "no ${ft_secret} in the notice" \
+    bash -c '! grep -qF -- "$1" "$2"' _ "${ft_secret}" "${TMPDIR}/last-thread-notice.txt"
+  # post-review masks its own token first; that line is the only expected copy.
+  ft_check "finding-thread-github-resolve-reason-redacted" "no ${ft_secret} in the log" \
+    bash -c '! grep -v "^::add-mask::" "$2" | grep -qF -- "$1"' _ "${ft_secret}" "${TMPDIR}/stdout-finding-thread-github-resolve-reason-redacted.log"
+done
 unset MOCK_RESOLVE_THREAD_FAIL
+
+# One thread's failed resolve leaves it open without stopping the others.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")" \
+  "$(ft_thread T3 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN3}")")"
+export MOCK_REVIEW_THREADS_JSON MOCK_RESOLVE_THREAD_FAIL=1 MOCK_RESOLVE_THREAD_FAIL_ID=T1
+ft_github_case "finding-thread-github-resolve-failure-continues" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-resolve-failure-continues" "T2 resolved" ft_resolved T2
+ft_check "finding-thread-github-resolve-failure-continues" "T3 resolved" ft_resolved T3
+ft_check "finding-thread-github-resolve-failure-continues" "notice lists the others as resolved" \
+  ft_notice_has "**Duplicate finding threads:** resolved 1 older copy(ies) of a finding that a newer thread carries: [1](https://github.com/test-org/test-repo/pull/99#discussion_r12)."
+ft_check "finding-thread-github-resolve-failure-continues" "notice lists the failed thread with its reason" \
+  ft_notice_has $'**Finding threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): the explanation was posted in this older copy of a finding thread, but it could not be resolved. **Reason:** `FORBIDDEN: Resource not accessible by integration`. **Next step:** resolve it manually.'
+unset MOCK_RESOLVE_THREAD_FAIL MOCK_RESOLVE_THREAD_FAIL_ID
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON
 export MOCK_THREAD_REPLY_FAIL=1
 ft_github_case "finding-thread-github-stale-reply-failure-reported" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
 ft_check "finding-thread-github-stale-reply-failure-reported" "no resolve" ft_log_lacks "resolveReviewThread(input"
@@ -6300,7 +6406,7 @@ ft_github_case "finding-thread-github-viewer-cannot-resolve-failure-reported" "$
 ft_check "finding-thread-github-viewer-cannot-resolve-failure-reported" "reply posted" ft_log_has "addPullRequestReviewThreadReply"
 ft_check "finding-thread-github-viewer-cannot-resolve-failure-reported" "resolve attempted" ft_log_has "resolveReviewThread(input"
 ft_check "finding-thread-github-viewer-cannot-resolve-failure-reported" "notice links the thread with a next step" \
-  ft_notice_has $'**Finding threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): the explanation was posted, but the thread could not be resolved. **Next step:** resolve it manually.'
+  ft_notice_has $'**Finding threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): the explanation was posted, but the thread could not be resolved. **Reason:** `FORBIDDEN: Resource not accessible by integration`. **Next step:** resolve it manually.'
 unset MOCK_RESOLVE_THREAD_FAIL
 MOCK_REVIEW_THREADS_JSON="$(ft_threads "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.')")"
 export MOCK_REVIEW_THREADS_JSON

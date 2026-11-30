@@ -206,9 +206,10 @@ _FINDING_THREAD_CLASSIFY='
 # thread a concurrent run already resolved counts as done.
 #
 # Prints the outcome: resolved, already-resolved, fetch-failed, reply-failed,
-# resolve-failed, or the re-read status that kept it open.
+# resolve-failed, or the re-read status that kept it open. resolve-failed is
+# followed by a tab and the forge's sanitized reason when it gave one.
 _finding_thread_settle() {
-  local id="$1" thread_id="$2" head="$3" marker="$4" body="$5" fresh verdict status
+  local id="$1" thread_id="$2" head="$3" marker="$4" body="$5" fresh verdict status url reason
 
   if ! fresh="$(forge_fetch_finding_thread "${thread_id}")" \
       || ! jq -e 'type == "object" and has("thread")' <<< "${fresh}" >/dev/null 2>&1; then
@@ -224,6 +225,7 @@ _finding_thread_settle() {
     echo "${status}"
     return 0
   fi
+  url="$(jq -r '.thread.url // ""' <<< "${fresh}")"
 
   if [[ "$(jq -r '.replied' <<< "${verdict}")" != "true" ]]; then
     if ! forge_reply_finding_thread "${thread_id}" "${body}"; then
@@ -238,14 +240,14 @@ _finding_thread_settle() {
     fi
   fi
 
-  if forge_resolve_finding_thread "${thread_id}"; then
+  if reason="$(forge_resolve_finding_thread "${thread_id}")"; then
     echo "resolved"
   elif fresh="$(forge_fetch_finding_thread "${thread_id}")" \
       && jq -e '.thread.resolved == true' <<< "${fresh}" >/dev/null 2>&1; then
     echo "resolved"
   else
-    echo "::warning::Could not resolve a finding review thread" >&2
-    echo "resolve-failed"
+    echo "::warning::Could not resolve finding review thread $(_gha_sanitize "${url:-${PR_URL}}")${reason:+: $(_gha_sanitize "${reason}")} — left open" >&2
+    printf 'resolve-failed\t%s\n' "${reason//$'\t'/ }"
   fi
 }
 
@@ -278,17 +280,25 @@ _finding_thread_settle() {
 # open-fetch-failed): duplicate copies could not be ruled out. An open id
 # with one readable thread is not listed: nothing about it needs a person.
 #
-# Prints a JSON array of {id, status, url}. A duplicate's status is
-# superseded once resolved, or stale-<outcome> when it stays open. Forge
-# errors are reported per thread and never fail the caller.
+# Prints a JSON array of {id, status, url}, plus reason when a resolve failed
+# and the forge said why. A duplicate's status is superseded once resolved, or
+# stale-<outcome> when it stays open. Forge errors are reported per thread and
+# never fail the caller.
 forge_reconcile_finding_threads() {
   local settled="$1" head="$2" still_open="${3:-[]}"
   local entries listing item id rationale evidence marker stale_marker verdict status url thread_id body
 
   entries='[]'
+  # $2 is a status, optionally followed by a tab and the failure reason.
   _finding_thread_entry() {
-    entries=$(jq -c --arg id "$1" --arg status "$2" --arg url "${3:-}" --arg pr_url "${PR_URL}" \
-      '. + [{id: $id, status: $status, url: (if $url == "" then $pr_url else $url end)}]' <<< "${entries}")
+    local entry_status="${2%%$'\t'*}" entry_reason=""
+    if [[ "$2" == *$'\t'* ]]; then
+      entry_reason="${2#*$'\t'}"
+    fi
+    entries=$(jq -c --arg id "$1" --arg status "${entry_status}" --arg url "${3:-}" --arg reason "${entry_reason}" \
+      --arg pr_url "${PR_URL}" '
+      . + [{id: $id, status: $status, url: (if $url == "" then $pr_url else $url end)}
+           + (if $reason == "" then {} else {reason: $reason} end)]' <<< "${entries}")
   }
   # List every open thread of an id whose current thread is unclear.
   _finding_thread_ambiguous() {
