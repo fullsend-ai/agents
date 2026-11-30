@@ -87,7 +87,10 @@ fi
 # Resolve still-open GitHub review threads whose only comments are
 # outdated inline comments authored by the review agent. A later push
 # marks those threads isOutdated; leaving them unresolved keeps them
-# in the PR's unresolved-review state. Best-effort (GitLab no-op).
+# in the PR's unresolved-review state. Best-effort (GitLab no-op). A thread
+# that cannot be resolved is kept in OUTDATED_THREAD_FAILURES ({url, reason})
+# and listed in the PR notice once the review is published.
+OUTDATED_THREAD_FAILURES='[]'
 forge_resolve_outdated_review_threads
 
 # Find the agent result — prefer the validated iteration when set.
@@ -1892,10 +1895,29 @@ if jq -e 'length > 0' <<< "${FINDING_THREADS_SETTLED}" >/dev/null 2>&1 \
          else empty end) ]
     | join("\n\n")
   ' <<< "${FINDING_THREAD_ENTRIES}")"
-  if [[ -n "${FINDING_THREADS_NOTICE}" ]]; then
-    forge_post_comment "${FINDING_THREADS_NOTICE}" \
-      || echo "::warning::Failed to post the finding thread notice"
-  fi
+fi
+
+# Outdated threads the sweep above could not resolve. The finding threads
+# notice does not cover them, so list each one here with its link, the
+# sanitized reason and the manual next step.
+jq -e 'type == "array"' <<< "${OUTDATED_THREAD_FAILURES}" >/dev/null 2>&1 || OUTDATED_THREAD_FAILURES='[]'
+OUTDATED_THREADS_NOTICE="$(jq -r --arg pr_url "${PR_URL}" '
+  if length == 0 then empty else
+    "**Outdated review threads left open (\(length)):**\n"
+    + ([ to_entries[]
+         # A code span keeps the forge error text from rendering as Markdown or HTML.
+         | ((.value.reason // "") | gsub("`"; "\u0027")) as $reason
+         | "\(.key + 1). [Thread](\(if (.value.url // "") == "" then $pr_url else .value.url end)): the review bot could not resolve this outdated thread."
+           + (if $reason == "" then "" else " **Reason:** `\($reason)`." end)
+           + " **Next step:** resolve it manually." ] | join("\n"))
+  end
+' <<< "${OUTDATED_THREAD_FAILURES}")"
+if [[ -n "${OUTDATED_THREADS_NOTICE}" ]]; then
+  FINDING_THREADS_NOTICE="${FINDING_THREADS_NOTICE:+${FINDING_THREADS_NOTICE}$'\n\n'}${OUTDATED_THREADS_NOTICE}"
+fi
+if [[ -n "${FINDING_THREADS_NOTICE:-}" ]]; then
+  forge_post_comment "${FINDING_THREADS_NOTICE}" \
+    || echo "::warning::Failed to post the finding thread notice"
 fi
 
 # ---------------------------------------------------------------------------

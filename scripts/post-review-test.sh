@@ -473,7 +473,8 @@ if [[ "\$1" == "api" && "\$2" == "graphql" ]]; then
           ;;
         secret)
           printf '%s\n' "HTTP 401: Bad credentials" "Authorization: Bearer abc.def.ghi" \
-            "token ghs_\$(printf '%036d' 0) x-access-token:\${GH_TOKEN}@github.com \${GH_TOKEN}" >&2
+            "token ghs_\$(printf '%036d' 0) x-access-token:\${GH_TOKEN}@github.com \${GH_TOKEN}" \
+            "see https://alice:opaque-password@example.com/x" >&2
           exit 1
           ;;
         *)
@@ -4629,6 +4630,7 @@ run_outdated_integration() {
   mkdir -p "${run_dir}/iteration-1/output"
   echo "${COMMENT_RESULT}" > "${run_dir}/iteration-1/output/agent-result.json"
   : > "${GH_LOG}"
+  rm -f "${TMPDIR}/last-thread-notice.txt"
 
   local exit_code=0
   # shellcheck disable=SC2030,SC2031
@@ -4675,6 +4677,23 @@ run_outdated_integration() {
         echo "FAIL: ${test_name} — expected gh call '${pattern}' not found"
         echo "Actual calls:"
         cat "${GH_LOG}"
+        FAILURES=$((FAILURES + 1))
+        return
+      fi
+      ;;
+    notice)
+      if ! grep -qF -- "${pattern}" "${TMPDIR}/last-thread-notice.txt" 2>/dev/null; then
+        echo "FAIL: ${test_name} — expected PR notice '${pattern}' not found"
+        echo "Actual notice:"
+        cat "${TMPDIR}/last-thread-notice.txt" 2>/dev/null
+        FAILURES=$((FAILURES + 1))
+        return
+      fi
+      ;;
+    no-notice)
+      if [[ -e "${TMPDIR}/last-thread-notice.txt" ]]; then
+        echo "FAIL: ${test_name} — unexpected PR notice"
+        cat "${TMPDIR}/last-thread-notice.txt"
         FAILURES=$((FAILURES + 1))
         return
       fi
@@ -4740,6 +4759,16 @@ run_outdated_integration "resolve-fail-links-thread" \
 
 run_outdated_integration "resolve-fail-still-posts" \
   "${ELIGIBLE_ENVELOPE}" gh-call "fullsend post-review" "" "1"
+
+# An outdated thread that fails to resolve is not part of any finding
+# reconciliation; the PR notice still lists it with its link, the reason and
+# the next step.
+OUTDATED_LINKED_ENVELOPE="$(wrap_threads "$(jq -nc --argjson t "${ELIGIBLE}" '[$t | .comments.nodes[0].url = "https://github.com/test-org/test-repo/pull/99#discussion_r7"]')")"
+run_outdated_integration "resolve-fail-outdated-notice" \
+  "${OUTDATED_LINKED_ENVELOPE}" notice $'**Outdated review threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r7): the review bot could not resolve this outdated thread. **Reason:** `FORBIDDEN: Resource not accessible by integration`. **Next step:** resolve it manually.' "" "1"
+
+run_outdated_integration "resolve-ok-no-outdated-notice" \
+  "${ELIGIBLE_ENVELOPE}" no-notice ""
 
 run_gitlab_outdated_noop_test() {
   local test_name="gitlab-outdated-threads-noop"
@@ -6215,8 +6244,8 @@ ft_check "finding-thread-github-resolve-transport-reason" "notice gives the tran
 export MOCK_RESOLVE_THREAD_FAIL=secret
 ft_github_case "finding-thread-github-resolve-reason-redacted" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
 ft_check "finding-thread-github-resolve-reason-redacted" "notice keeps the useful part" \
-  ft_notice_has "**Reason:** \`HTTP 401: Bad credentials Authorization: Bearer [REDACTED] token [REDACTED] x-access-token:[REDACTED]@github.com [REDACTED]\`."
-for ft_secret in "ghs_000000" "abc.def.ghi" "fake-token"; do
+  ft_notice_has "**Reason:** \`HTTP 401: Bad credentials Authorization: Bearer [REDACTED] token [REDACTED] x-access-token:[REDACTED]@github.com [REDACTED] see https://alice:[REDACTED]@example.com/x\`."
+for ft_secret in "ghs_000000" "abc.def.ghi" "fake-token" "opaque-password"; do
   ft_check "finding-thread-github-resolve-reason-redacted" "no ${ft_secret} in the notice" \
     bash -c '! grep -qF -- "$1" "$2"' _ "${ft_secret}" "${TMPDIR}/last-thread-notice.txt"
   # post-review masks its own token first; that line is the only expected copy.

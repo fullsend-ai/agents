@@ -339,6 +339,10 @@ forge_resolve_outdated_review_threads() {
       url=$(jq -r --arg id "${id}" 'first(.[] | select(.id == $id) | .comments.nodes[0].url // empty) // ""' \
         <<< "${nodes_json}" 2>/dev/null) || url=""
       echo "::warning::Failed to resolve review thread $(_gha_sanitize "${url:-${id}}")${reason:+: $(_gha_sanitize "${reason}")}"
+      # Keep the failure so the caller can list it in the PR notice.
+      OUTDATED_THREAD_FAILURES="$(jq -c --arg url "${url}" --arg reason "${reason}" \
+        '. + [{url: $url, reason: $reason}]' <<< "${OUTDATED_THREAD_FAILURES:-[]}" 2>/dev/null)" \
+        || OUTDATED_THREAD_FAILURES='[]'
     fi
   done <<< "${ids}"
 
@@ -509,6 +513,7 @@ _github_graphql_failure_reason() {
       -e 's/github_pat_[A-Za-z0-9_]+/[REDACTED]/g' \
       -e 's/glpat-[A-Za-z0-9_-]{20,}/[REDACTED]/g' \
       -e 's/(x-access-token|oauth2):[^@[:space:]]+/\1:[REDACTED]/g' \
+      -e 's|(://[^/:@[:space:]]+):[^@[:space:]/]+@|\1:[REDACTED]@|g' \
       -e 's/\b(Bearer|Basic)[[:space:]]+[^[:space:]]+/\1 [REDACTED]/gI' \
       -e 's/\b(token)[[:space:]]+[A-Za-z0-9._-]{20,}/\1 [REDACTED]/gI')"
   if [[ -n "${REVIEW_TOKEN:-}" ]]; then

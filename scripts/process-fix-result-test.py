@@ -1287,6 +1287,12 @@ class TestFailureReason(unittest.TestCase):
         err = OSError("bad -----BEGIN RSA " + "PRIVATE KEY-----\nMIIabc\n-----END RSA " + "PRIVATE KEY-----")
         self.assertEqual(mod._failure_reason(err), "bad [REDACTED PRIVATE KEY]")
 
+    def test_redacts_url_userinfo_password(self):
+        err = OSError("fetch https://alice:opaque-password@example.com/x failed")
+        reason = mod._failure_reason(err)
+        self.assertNotIn("opaque-password", reason)
+        self.assertEqual(reason, "fetch https://alice:[REDACTED]@example.com/x failed")
+
 
 class TestBuildPrBody(unittest.TestCase):
     def test_preserves_closing_reference_and_verification(self):

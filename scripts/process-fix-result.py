@@ -1376,6 +1376,7 @@ _SECRET_PATTERNS = (
     (re.compile(r"github_pat_[A-Za-z0-9_]+"), "[REDACTED]"),
     (re.compile(r"glpat-[A-Za-z0-9_-]{20,}"), "[REDACTED]"),
     (re.compile(r"(x-access-token|oauth2):[^@\s]+"), r"\1:[REDACTED]"),
+    (re.compile(r"(://[^/:@\s]+):[^@\s/]+@"), r"\1:[REDACTED]@"),
     (re.compile(r"\b(Bearer|Basic)\s+\S+", re.I), r"\1 [REDACTED]"),
     (re.compile(r"\b(token)\s+[A-Za-z0-9._-]{20,}", re.I), r"\1 [REDACTED]"),
 )
