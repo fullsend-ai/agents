@@ -489,11 +489,19 @@ if [[ "\$1" == "api" && "\$2" == "graphql" ]]; then
     for arg in "\$@"; do
       [[ "\${arg}" == threadId=* ]] && tid="\${arg#threadId=}"
     done
+    node_json="\${MOCK_REVIEW_THREAD_NODE_JSON:-\${MOCK_REVIEW_THREADS_JSON:-{\}}}"
+    # MOCK_REVIEW_THREAD_NODE_AFTER_RESOLVE_JSON (when set) replaces the node
+    # response once any thread has been resolved in this run, so a test can
+    # have the current thread change while older copies are being handled.
+    if [[ -n "\${MOCK_REVIEW_THREAD_NODE_AFTER_RESOLVE_JSON:-}" ]] \\
+        && grep -q 'threadId=.* -f query=mutation' "${GH_LOG}"; then
+      node_json="\${MOCK_REVIEW_THREAD_NODE_AFTER_RESOLVE_JSON}"
+    fi
     jq -c --arg tid "\${tid}" '
       .data.repository.pullRequest as \$pr
       | {data: {node: (first(\$pr.reviewThreads.nodes[]? | select(.id == \$tid)
                              | . + {pullRequest: {headRefOid: \$pr.headRefOid}}) // null)}}
-    ' <<< "\${MOCK_REVIEW_THREAD_NODE_JSON:-\${MOCK_REVIEW_THREADS_JSON:-{\}}}"
+    ' <<< "\${node_json}"
     exit 0
   fi
   if [[ -n "\${MOCK_REVIEW_THREADS_FAIL:-}" ]]; then
@@ -6082,6 +6090,26 @@ ft_check "finding-thread-github-open-current-resolved-after-listing" "older open
 ft_check "finding-thread-github-open-current-resolved-after-listing" "notice lists the open thread" \
   ft_notice_has $'**Finding threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): the newest thread of this open finding is already resolved, so this older open copy was left alone. **Next step:**'
 unset MOCK_REVIEW_THREAD_NODE_JSON
+
+# Two older copies: the newest thread is open when the first copy is handled
+# and resolved by the time the second is. The first copy is resolved, and the
+# second is left open and listed so the finding keeps an open thread.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")" \
+  "$(ft_thread T3 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN3}")")"
+MOCK_REVIEW_THREAD_NODE_AFTER_RESOLVE_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")" \
+  "$(ft_thread T3 '<!-- finding:f_fix1 --> The sum is wrong.' true '[]' fullsend-ai-review Bot "${FT_RUN3}")")"
+export MOCK_REVIEW_THREADS_JSON MOCK_REVIEW_THREAD_NODE_AFTER_RESOLVE_JSON
+ft_github_case "finding-thread-github-open-current-resolved-between-copies" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-open-current-resolved-between-copies" "first older copy resolved" ft_resolved T1
+ft_check "finding-thread-github-open-current-resolved-between-copies" "second older copy untouched" ft_untouched T2
+ft_check "finding-thread-github-open-current-resolved-between-copies" "current thread not changed" ft_not_mutated T3
+ft_check "finding-thread-github-open-current-resolved-between-copies" "notice lists the copy left open" \
+  ft_notice_has $'**Finding threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r12): the newest thread of this open finding is already resolved, so this older open copy was left alone. **Next step:**'
+unset MOCK_REVIEW_THREAD_NODE_AFTER_RESOLVE_JSON
 
 # The newest thread of an open finding cannot be re-read just before its older
 # copy is resolved: it is not confirmed open, so the older copy is left open

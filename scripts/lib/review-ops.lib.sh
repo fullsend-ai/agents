@@ -267,8 +267,9 @@ _finding_thread_settle() {
 # When an open id's newest thread is already resolved, its older open copies
 # are left alone (status open-current-resolved) so the finding keeps an open
 # thread. The same holds when the newest thread was open in the listing but
-# is resolved or gone when re-read just before its older copies are resolved
-# (status open-current-resolved), or cannot be re-read (status
+# is resolved or gone when re-read just before each older copy is resolved
+# (status open-current-resolved; the copies not yet handled are left open),
+# or cannot be re-read (status
 # open-current-unreadable: the newest thread is not confirmed open).
 # When the threads' history does not single out a current thread, nothing is
 # resolved and each open thread is listed (status ambiguous for a settled
@@ -300,34 +301,33 @@ forge_reconcile_finding_threads() {
   # classifier verdict, $3 kind (settled or open).
   _finding_thread_supersede() {
     local sid="$1" sverdict="$2" kind="$3" stale current_url stale_id stale_url stale_body outcome
-    local current_id current_fresh keep_status="" keep_url
+    local current_id current_fresh keep_status=""
     current_url="$(jq -r '.url' <<< "${sverdict}")"
-    # An open finding's current thread must still be open right before its
-    # older copies are resolved: the listing is a snapshot, and resolving the
-    # copies after the current thread was resolved or deleted would leave the
-    # finding with no open thread. When it cannot be confirmed open, leave the
-    # copies alone and list them.
+    # An open finding's current thread must still be open right before each
+    # of its older copies is resolved: the listing is a snapshot, and another
+    # run or a person can resolve or delete the current thread while earlier
+    # copies are being handled. Resolving a copy after that would leave the
+    # finding with no open thread. So the current thread is re-read before
+    # every older copy, not once for all of them. When it cannot be confirmed
+    # open, that copy and the ones after it are left alone and listed.
     current_id="$(jq -r '.thread_id // empty' <<< "${sverdict}")"
-    if [[ "${kind}" == "open" && -n "${current_id}" ]] \
-        && jq -e '(.stale | length) > 0' <<< "${sverdict}" >/dev/null 2>&1; then
-      if ! current_fresh="$(forge_fetch_finding_thread "${current_id}")" \
-          || ! jq -e 'type == "object" and has("thread")' <<< "${current_fresh}" >/dev/null 2>&1; then
-        echo "::warning::Could not re-read a finding review thread — older copies left open" >&2
-        keep_status="open-current-unreadable"
-      elif ! jq -e '.thread != null and .thread.resolved != true' <<< "${current_fresh}" >/dev/null 2>&1; then
-        keep_status="open-current-resolved"
-      fi
-      if [[ -n "${keep_status}" ]]; then
-        while IFS= read -r keep_url; do
-          _finding_thread_entry "${sid}" "${keep_status}" "${keep_url}"
-        done < <(jq -r '.stale[]?.url' <<< "${sverdict}")
-        return 0
-      fi
-    fi
     while IFS= read -r stale; do
       [[ -z "${stale}" ]] && continue
       stale_id="$(jq -r '.thread_id // empty' <<< "${stale}")"
       stale_url="$(jq -r '.url' <<< "${stale}")"
+      if [[ "${kind}" == "open" && -n "${current_id}" && -z "${keep_status}" ]]; then
+        if ! current_fresh="$(forge_fetch_finding_thread "${current_id}")" \
+            || ! jq -e 'type == "object" and has("thread")' <<< "${current_fresh}" >/dev/null 2>&1; then
+          echo "::warning::Could not re-read a finding review thread — older copies left open" >&2
+          keep_status="open-current-unreadable"
+        elif ! jq -e '.thread != null and .thread.resolved != true' <<< "${current_fresh}" >/dev/null 2>&1; then
+          keep_status="open-current-resolved"
+        fi
+      fi
+      if [[ -n "${keep_status}" ]]; then
+        _finding_thread_entry "${sid}" "${keep_status}" "${stale_url}"
+        continue
+      fi
       outcome="$(jq -r '.status' <<< "${stale}")"
       if [[ "${outcome}" == "ready" && -n "${stale_id}" ]]; then
         stale_body="$(jq -rn --arg marker "${stale_marker}" --arg current "${current_url}" \
