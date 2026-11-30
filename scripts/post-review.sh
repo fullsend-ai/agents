@@ -1313,11 +1313,14 @@ _finding_thread_settle() {
 # are left alone (status open-current-resolved) so the finding keeps an open
 # thread. The same holds when the newest thread was open in the listing but
 # is resolved or gone when re-read just before its older copies are resolved
-# (status open-current-resolved), or cannot be re-read (stale-fetch-failed).
+# (status open-current-resolved), or cannot be re-read (status
+# open-current-unreadable: the newest thread is not confirmed open).
 # When the threads' history does not single out a current thread, nothing is
 # resolved and each open thread is listed (status ambiguous for a settled
-# id, ambiguous-open for an open one). An open id with one thread, or whose
-# threads cannot be read, is not listed: nothing about it needs a person.
+# id, ambiguous-open for an open one). An open id whose threads cannot be
+# read completely, or not at all, is listed too (open-incomplete and
+# open-fetch-failed): duplicate copies could not be ruled out. An open id
+# with one readable thread is not listed: nothing about it needs a person.
 #
 # Prints a JSON array of {id, status, url}. A duplicate's status is
 # superseded once resolved, or stale-<outcome> when it stays open. Forge
@@ -1355,7 +1358,7 @@ forge_reconcile_finding_threads() {
       if ! current_fresh="$(forge_fetch_finding_thread "${current_id}")" \
           || ! jq -e 'type == "object" and has("thread")' <<< "${current_fresh}" >/dev/null 2>&1; then
         echo "::warning::Could not re-read a finding review thread — older copies left open" >&2
-        keep_status="stale-fetch-failed"
+        keep_status="open-current-unreadable"
       elif ! jq -e '.thread != null and .thread.resolved != true' <<< "${current_fresh}" >/dev/null 2>&1; then
         keep_status="open-current-resolved"
       fi
@@ -1443,31 +1446,40 @@ forge_reconcile_finding_threads() {
     _finding_thread_entry "${id}" "$(_finding_thread_settle "${id}" "${thread_id}" "${head}" "${marker}" "${body}")" "${url}"
   done < <(jq -c '.[]?' <<< "${settled}")
 
-  if [[ -n "${listing}" ]]; then
-    local open_url
-    while IFS= read -r id; do
-      [[ -z "${id}" ]] && continue
-      marker="<!-- fullsend:review-resolve finding=${id} head=${head} -->"
-      stale_marker="<!-- fullsend:review-stale finding=${id} head=${head} -->"
-      verdict="$(jq -c --arg id "${id}" --arg head "${head}" --arg marker "${marker}" --arg stale_marker "${stale_marker}" \
-        "${_FINDING_THREAD_CLASSIFY}" <<< "${listing}")"
-      if [[ "$(jq -r '.status' <<< "${verdict}")" == "ambiguous" ]]; then
-        _finding_thread_ambiguous "${id}" "ambiguous-open" "${verdict}"
-        continue
-      fi
-      # The newest thread is already resolved while older copies are still
-      # open: resolving them would close the finding's last open thread, so
-      # leave them all open and list them.
-      if [[ "$(jq -r '.status' <<< "${verdict}")" == "already-resolved" ]] \
-          && jq -e '(.stale | length) > 0' <<< "${verdict}" >/dev/null 2>&1; then
-        while IFS= read -r open_url; do
-          _finding_thread_entry "${id}" "open-current-resolved" "${open_url}"
-        done < <(jq -r '.stale[]?.url' <<< "${verdict}")
-        continue
-      fi
-      _finding_thread_supersede "${id}" "${verdict}" "open"
-    done < <(jq -r '.[]? | select(type == "string")' <<< "${still_open}")
-  fi
+  local open_url open_status
+  while IFS= read -r id; do
+    [[ -z "${id}" ]] && continue
+    if [[ -z "${listing}" ]]; then
+      _finding_thread_entry "${id}" "open-fetch-failed"
+      continue
+    fi
+    marker="<!-- fullsend:review-resolve finding=${id} head=${head} -->"
+    stale_marker="<!-- fullsend:review-stale finding=${id} head=${head} -->"
+    verdict="$(jq -c --arg id "${id}" --arg head "${head}" --arg marker "${marker}" --arg stale_marker "${stale_marker}" \
+      "${_FINDING_THREAD_CLASSIFY}" <<< "${listing}")"
+    open_status="$(jq -r '.status' <<< "${verdict}")"
+    if [[ "${open_status}" == "ambiguous" ]]; then
+      _finding_thread_ambiguous "${id}" "ambiguous-open" "${verdict}"
+      continue
+    fi
+    # The listing is incomplete, so older copies of this open finding cannot
+    # be ruled out: nothing is resolved, and the finding is listed.
+    if jq -e '.complete | not' <<< "${listing}" >/dev/null 2>&1; then
+      _finding_thread_entry "${id}" "open-incomplete" "$(jq -r '.url' <<< "${verdict}")"
+      continue
+    fi
+    # The newest thread is already resolved while older copies are still
+    # open: resolving them would close the finding's last open thread, so
+    # leave them all open and list them.
+    if [[ "${open_status}" == "already-resolved" ]] \
+        && jq -e '(.stale | length) > 0' <<< "${verdict}" >/dev/null 2>&1; then
+      while IFS= read -r open_url; do
+        _finding_thread_entry "${id}" "open-current-resolved" "${open_url}"
+      done < <(jq -r '.stale[]?.url' <<< "${verdict}")
+      continue
+    fi
+    _finding_thread_supersede "${id}" "${verdict}" "open"
+  done < <(jq -r '.[]? | select(type == "string")' <<< "${still_open}")
 
   printf '%s\n' "${entries}"
 }
@@ -3283,6 +3295,9 @@ if jq -e 'length > 0' <<< "${FINDING_THREADS_SETTLED}" >/dev/null 2>&1 \
         "ambiguous": ["more than one open thread carries this finding, and their history does not show which one is current", "resolve the threads the change fixed manually"],
         "ambiguous-open": ["more than one open thread carries this open finding, and their history does not show which one is current", "keep one thread open for the finding and resolve the other copies manually"],
         "open-current-resolved": ["the newest thread of this open finding is already resolved, so this older open copy was left alone", "reopen the newest thread, or keep this one open and resolve the other copies manually"],
+        "open-current-unreadable": ["the newest thread of this open finding could not be re-read, so this older open copy was left alone", "confirm the newest thread is open before resolving this copy; if it is resolved, reopen it or keep this one open"],
+        "open-fetch-failed": ["the review threads could not be read, so older copies of this open finding could not be checked", "look for older copies of this finding, keep one thread open and resolve the other copies manually"],
+        "open-incomplete": ["the review threads could not be read completely, so older copies of this open finding could not be checked", "look for older copies of this finding, keep one thread open and resolve the other copies manually"],
         "changed-head": ["the PR head moved after this review", "confirm the latest commit keeps the fix, then resolve the thread manually"],
         "other-comment": ["someone other than the review bot commented in the thread", "answer the comment, then resolve the thread when settled"],
         "not-resolvable": ["the review bot cannot resolve this thread", "resolve it manually"],

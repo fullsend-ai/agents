@@ -6083,6 +6083,22 @@ ft_check "finding-thread-github-open-current-resolved-after-listing" "notice lis
   ft_notice_has $'**Finding threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): the newest thread of this open finding is already resolved, so this older open copy was left alone. **Next step:**'
 unset MOCK_REVIEW_THREAD_NODE_JSON
 
+# The newest thread of an open finding cannot be re-read just before its older
+# copy is resolved: it is not confirmed open, so the older copy is left open
+# and listed with a notice that does not claim a newer thread carries the
+# finding.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON MOCK_REVIEW_THREAD_NODE_FAIL=1
+ft_github_case "finding-thread-github-open-current-unreadable" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-open-current-unreadable" "no reply" ft_no_reply
+ft_check "finding-thread-github-open-current-unreadable" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-open-current-unreadable" "older open thread untouched" ft_untouched T1
+ft_check "finding-thread-github-open-current-unreadable" "notice asks to confirm the newest thread is open" \
+  ft_notice_has $'**Finding threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): the newest thread of this open finding could not be re-read, so this older open copy was left alone. **Next step:** confirm the newest thread is open before resolving this copy;'
+unset MOCK_REVIEW_THREAD_NODE_FAIL
+
 # A missing first-comment time is inconclusive too.
 MOCK_REVIEW_THREADS_JSON="$(ft_threads \
   "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "")" \
@@ -6132,13 +6148,27 @@ export MOCK_REVIEW_THREAD_NODE_FAIL=1
 ft_github_case "finding-thread-github-stale-refetch-failure-reported" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
 ft_check "finding-thread-github-stale-refetch-failure-reported" "no reply" ft_no_reply
 ft_check "finding-thread-github-stale-refetch-failure-reported" "notice explains" \
-  ft_notice_has "this older copy of a finding thread could not be re-read"
+  ft_notice_has "the newest thread of this open finding could not be re-read, so this older open copy was left alone"
 unset MOCK_REVIEW_THREAD_NODE_FAIL
 export MOCK_REVIEW_THREADS_FAIL=1
-ft_github_case "finding-thread-github-open-fetch-failure-silent" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
-ft_check "finding-thread-github-open-fetch-failure-silent" "no reply" ft_no_reply
-ft_check "finding-thread-github-open-fetch-failure-silent" "no notice" ft_no_notice
+ft_github_case "finding-thread-github-open-fetch-failure-listed" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-open-fetch-failure-listed" "no reply" ft_no_reply
+ft_check "finding-thread-github-open-fetch-failure-listed" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-open-fetch-failure-listed" "notice lists the open finding with a next step" \
+  ft_notice_has $'**Finding threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99): the review threads could not be read, so older copies of this open finding could not be checked. **Next step:**'
 unset MOCK_REVIEW_THREADS_FAIL
+
+# An incomplete listing (more pages than were read) hides possible older
+# copies of an open finding: nothing is resolved, and the finding is listed.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  | jq -c '.data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage = true')"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-open-incomplete-listing-listed" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-open-incomplete-listing-listed" "no reply" ft_no_reply
+ft_check "finding-thread-github-open-incomplete-listing-listed" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-open-incomplete-listing-listed" "notice lists the open finding with a next step" \
+  ft_notice_has $'**Finding threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99): the review threads could not be read completely, so older copies of this open finding could not be checked. **Next step:**'
 
 # The PR head moved after the review: the stale copy stays open.
 MOCK_REVIEW_THREADS_JSON="$(FT_HEAD=1111111111111111111111111111111111111111 ft_threads \
