@@ -46,6 +46,10 @@ if ! command -v jq &>/dev/null; then
   echo "ERROR: jq is required but not found in PATH" >&2
   exit 1
 fi
+if ! command -v python3 &>/dev/null; then
+  echo "ERROR: python3 is required but not found in PATH" >&2
+  exit 1
+fi
 
 # Verify yq is the mikefarah version (not the python kiss lyuk version)
 YQ_VERSION=$(yq --version 2>&1)
@@ -79,7 +83,6 @@ check_validation_loop_at_path() {
   local harness="$1"
   local path="$2"
   local location="${3:-.}"
-  local top_level_script="${4:-}"
   local harness_name
   harness_name="$(basename "${harness}")"
 
@@ -180,11 +183,6 @@ check_validation_loop_at_path() {
         echo "${harness_name}: ${location} validation_loop has script but no schema (and no top-level schema to inherit)"
         return 1
       fi
-    fi
-    # For same-script inheritance, schema was either not null/empty or has valid top-level schema
-    # If we reach here with same script, inheritance is valid
-    if [[ -n "${top_level_script}" && "${per_location_script}" == "${top_level_script}" ]]; then
-      return 0
     fi
   fi
 
@@ -328,8 +326,8 @@ check_single_document() {
 
 # Top-level callback functions for forge/overlay iteration
 _check_validation_loop_callback() {
-  local h="$1" p="$2" loc="$3" top_script="$4"
-  check_validation_loop_at_path "${h}" "${p}" "${loc}" "${top_script}" || return 1
+  local h="$1" p="$2" loc="$3"
+  check_validation_loop_at_path "${h}" "${p}" "${loc}" || return 1
 }
 
 _check_hardcoded_callback() {
@@ -535,6 +533,7 @@ test_validation_loop_schema() {
 
     # Check top-level validation_loop
     check_validation_loop_at_path "${harness}" "." "top-level" || found_error=1
+    local top_level_script=""
 
     # Extract top-level script for comparison with per-location blocks
     local top_level_script=""
@@ -571,9 +570,8 @@ test_validation_loop_schema() {
     harness_name="$(basename "${harness}")"
 
     check_single_document "${harness}" || found_error=1
-    check_validation_loop_at_path "${harness}" "." "top-level" "is_harness_dir=false" || found_error=1
+    check_validation_loop_at_path "${harness}" "." "top-level" || found_error=1
 
-    local top_level_script=""
     local has_top_level_validation_loop
     has_top_level_validation_loop="$(yq 'has("validation_loop")' "${harness}")" || {
       echo "${harness_name}: yq failed to check has validation_loop"
@@ -597,12 +595,10 @@ test_validation_loop_schema() {
         if [[ -z "${top_level_schema}" ]] || [[ "${top_level_schema}" == "null" ]]; then
           echo "${harness_name}: top-level validation_loop has script but no schema"
           found_error=1
-        else
-          top_level_script="${top_level_schema}"
         fi
       fi
     fi
-    for_each_forge_and_overlay_location "${harness}" _check_validation_loop_callback "${top_level_script}" "is_harness_dir=false" || found_error=1
+    for_each_forge_and_overlay_location "${harness}" _check_validation_loop_callback || found_error=1
   done
 
   if [[ ${harness_count} -eq 0 ]]; then
@@ -858,20 +854,32 @@ test_negative_fixtures() {
 
     # Copy schemas directory if it exists (one level up from harness-config-bad)
     if [[ -d "${test_fixtures_parent}/schemas" ]]; then
-      cp -r "${test_fixtures_parent}/schemas" "${test_dir}/" 2>/dev/null || true
+      cp -r "${test_fixtures_parent}/schemas" "${test_dir}/" || {
+        echo "Failed to copy schemas directory for fixture ${fixture_name}"
+        found_error=1
+        continue
+      }
     fi
 
     # Copy harness-config-bad files that might be referenced
     # Extract the list of referenced files from the YAML
     local referenced_files
-    referenced_files="$(yq -r '.validation_loop.schema, .forge[]?.validation_loop.schema, .overlays[]?.validation_loop.schema' "${fixture_file}" 2>/dev/null | grep "^harness-config-bad/" || true)"
+    referenced_files="$(yq -r '.validation_loop.schema, .forge[]?.validation_loop.schema, .overlays[]?.validation_loop.schema' "${fixture_file}" | grep "^harness-config-bad/" || true)" || {
+      echo "Failed to extract referenced files from fixture ${fixture_name}"
+      found_error=1
+      continue
+    }
     if [[ -n "${referenced_files}" ]]; then
       mkdir -p "${test_dir}/harness-config-bad"
       while IFS= read -r ref; do
         local source_file
         source_file="${test_fixtures_parent}/harness-config-bad/$(basename "${ref}")"
         if [[ -f "${source_file}" ]]; then
-          cp "${source_file}" "${test_dir}/$(dirname "${ref}")/" 2>/dev/null || true
+          cp "${source_file}" "${test_dir}/$(dirname "${ref}")/" || {
+            echo "Failed to copy referenced file ${ref} for fixture ${fixture_name}"
+            found_error=1
+            continue
+          }
         fi
       done <<< "${referenced_files}"
     fi
@@ -968,9 +976,8 @@ test_positive_fixtures() {
     "null-schema-inheritance.yaml"
     "overlay-valid-inheritance.yaml"
     "forge-schema-only-empty-override.yaml"
-    "forge-same-script-empty-schema.yaml"
-    "overlay-schema-only-empty-with-inherited-script.yaml"
     "forge-empty-schema-inherits-top-level.yaml"
+    "overlay-schema-only-empty-with-inherited-script.yaml"
     "schema-with-consecutive-dots.yaml"
   )
 
@@ -1035,7 +1042,11 @@ test_positive_fixtures() {
         }
         # Copy schema files from test-fixtures/harness-config-good-examples/
         if [[ -f "${examples_fixtures_good_dir}/test-schema.json" ]]; then
-          cp "${examples_fixtures_good_dir}/test-schema.json" "${test_dir}/examples/test-harness/schemas/" 2>/dev/null || true
+          cp "${examples_fixtures_good_dir}/test-schema.json" "${test_dir}/examples/test-harness/schemas/" || {
+            echo "Failed to copy schema file for fixture ${fixture_name}"
+            found_error=1
+            continue
+          }
         fi
       fi
 
@@ -1099,7 +1110,11 @@ test_positive_fixtures() {
     }
     # Copy schema files from test-fixtures/schemas (not from harness-config-good/schemas)
     if [[ -d "${SCRIPT_DIR}/test-fixtures/schemas" ]]; then
-      cp -r "${SCRIPT_DIR}/test-fixtures/schemas"/* "${test_dir}/schemas/" 2>/dev/null || true
+      cp -r "${SCRIPT_DIR}/test-fixtures/schemas"/* "${test_dir}/schemas/" || {
+        echo "Failed to copy schema files for fixture ${fixture_name}"
+        found_error=1
+        continue
+      }
     fi
 
     # Run all three tests on this fixture with test_dir as both HARNESS_DIR and REPO_ROOT
