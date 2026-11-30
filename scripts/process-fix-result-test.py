@@ -2162,8 +2162,8 @@ HUMAN = {"__typename": "User", "login": "alice"}
 FIXER = {"__typename": "Bot", "login": "org-coder"}
 
 
-def _comment(cid, author, body="", outdated=False, viewer=False):
-    return {
+def _comment(cid, author, body="", outdated=False, viewer=False, created=None):
+    comment = {
         "databaseId": cid,
         "url": f"https://github.com/org/repo/pull/42#discussion_r{cid}",
         "body": body,
@@ -2171,6 +2171,9 @@ def _comment(cid, author, body="", outdated=False, viewer=False):
         "viewerDidAuthor": viewer,
         "author": author,
     }
+    if created is not None:
+        comment["createdAt"] = created
+    return comment
 
 
 def _thread(tid, comments, resolved=False, outdated=False, can_resolve=True, more_comments=False):
@@ -2184,7 +2187,13 @@ def _thread(tid, comments, resolved=False, outdated=False, can_resolve=True, mor
 
 
 def _bot_thread(tid, finding_id, cid, *extra, **kw):
-    first = _comment(cid, BOT, f"Problem here.\n\n<!-- finding:{finding_id} -->", outdated=kw.pop("c_outdated", False))
+    first = _comment(
+        cid,
+        BOT,
+        f"Problem here.\n\n<!-- finding:{finding_id} -->",
+        outdated=kw.pop("c_outdated", False),
+        created=kw.pop("created", None),
+    )
     return _thread(tid, [first, *extra], **kw)
 
 
@@ -2213,9 +2222,24 @@ class FakeThreadsForge:
     """Fake gh for review-thread GraphQL calls plus the summary comment."""
 
     def __init__(
-        self, pages, head=HEAD, fail_fetch=False, fail_reply=(), fail_resolve=(), heads=(), resolve_failure=None
+        self,
+        pages,
+        head=HEAD,
+        fail_fetch=False,
+        fail_reply=(),
+        fail_resolve=(),
+        heads=(),
+        resolve_failure=None,
+        states=None,
+        fail_state=(),
     ):
         self.pages = pages if pages and isinstance(pages[0], list) else [pages]
+        # Thread id -> successive isResolved values a single-thread re-read
+        # returns (None: the thread is gone); the last one stays. Threads not
+        # listed read as resolved once this fake resolved them.
+        self.states = {tid: list(values) for tid, values in (states or {}).items()}
+        self.fail_state = set(fail_state)
+        self.state_reads = []
         self.head = head
         # PR heads reported by successive reads; the last one stays.
         self.heads = list(heads)
@@ -2268,6 +2292,18 @@ class FakeThreadsForge:
             }
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload))
         thread_id = self._arg(cmd, "threadId")
+        if "node(id:" in query:
+            self.state_reads.append(thread_id)
+            if thread_id in self.fail_state:
+                raise subprocess.CalledProcessError(1, cmd, stderr="HTTP 502")
+            values = self.states.get(thread_id)
+            if values:
+                resolved = values.pop(0) if len(values) > 1 else values[0]
+            else:
+                listed = next(t for page in self.pages for t in page if t["id"] == thread_id)
+                resolved = listed["isResolved"] or thread_id in self.resolved
+            node = None if resolved is None else {"isResolved": resolved}
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"data": {"node": node}}))
         if "addPullRequestReviewThreadReply" in query:
             if thread_id in self.fail_reply:
                 raise subprocess.CalledProcessError(1, cmd, stderr="HTTP 403")
@@ -2432,10 +2468,14 @@ class TestFindingThreads(unittest.TestCase):
         self.assertIn("(https://github.com/org/repo/pull/42)", attention)
 
     def test_ambiguous_match_left_open(self):
+        # No first-comment times: the history cannot show which is newest.
         forge = FakeThreadsForge([_bot_thread("T1", "f_aaa", 1), _bot_thread("T2", "f_aaa", 2)])
         self._run(_thread_result(_action("f_aaa", "fixed")), forge)
         self.assertEqual((forge.replies, forge.resolved), ([], []))
-        self.assertIn("more than one review-bot thread", self._attention(forge))
+        attention = self._attention(forge)
+        self.assertEqual(attention.count("more than one open review-bot thread"), 2)
+        self.assertIn("discussion_r1", attention)
+        self.assertIn("discussion_r2", attention)
 
     def test_resolved_historical_match_does_not_block_open_thread(self):
         forge = FakeThreadsForge([_bot_thread("T1", "f_aaa", 1, resolved=True), _bot_thread("T2", "f_aaa", 2)])
@@ -2450,7 +2490,252 @@ class TestFindingThreads(unittest.TestCase):
         ])
         self._run(_thread_result(_action("f_aaa", "fixed")), forge)
         self.assertEqual((forge.replies, forge.resolved), ([], []))
-        self.assertIn("more than one review-bot thread", self._attention(forge))
+        self.assertEqual(self._attention(forge).count("more than one open review-bot thread"), 2)
+
+    # Issue #2210: one finding id carried by a thread from each review run.
+    T_OLD = "2026-11-28T10:00:00Z"
+    T_MID = "2026-11-29T10:00:00Z"
+    T_NEW = "2026-11-30T10:00:00Z"
+
+    def _runs(self, *specs, **kw):
+        """Threads of f_aaa: (tid, cid, created, extra comments...) per run."""
+        threads = []
+        for tid, cid, created, *extra in specs:
+            threads.append(_bot_thread(tid, "f_aaa", cid, *extra, created=created, **kw.get(tid, {})))
+        return threads
+
+    def test_duplicates_fixed_resolve_current_then_point_and_resolve_stale(self):
+        forge = FakeThreadsForge(self._runs(("T1", 1, self.T_OLD), ("T2", 2, self.T_NEW)))
+        rc, _ = self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual(rc, 0)
+        self.assertEqual(forge.order, [("reply", "T2"), ("resolve", "T2"), ("reply", "T1"), ("resolve", "T1")])
+        current, stale = forge.replies[0][1], forge.replies[1][1]
+        self.assertIn("Fixed by the fix agent", current)
+        self.assertIn(f"<!-- fullsend:fix-stale finding=f_aaa disposition=fixed head={HEAD} -->", stale)
+        self.assertIn("discussion_r2", stale)
+        self.assertIn(f"/commit/{HEAD}", stale)
+        self.assertIn("`f_aaa` (fixed): replied and resolved — [thread](https://github.com/org/repo/pull/42#discussion_r2)", forge.summary)
+        self.assertIn("`f_aaa` (fixed): older copy of the thread; pointed to the newest thread and resolved", forge.summary)
+        self.assertEqual(self._attention(forge), "")
+        self.assertEqual(forge.state_reads, [])
+
+    def test_duplicates_declined_resolve_all(self):
+        forge = FakeThreadsForge(self._runs(("T2", 2, self.T_NEW), ("T1", 1, self.T_OLD), ("T3", 3, self.T_MID)))
+        self._run(_thread_result(_action("f_aaa", "declined")), forge)
+        self.assertEqual(forge.order[:2], [("reply", "T2"), ("resolve", "T2")])
+        self.assertEqual(sorted(forge.resolved), ["T1", "T2", "T3"])
+        self.assertIn("The fix agent declined this finding.", forge.replies[1][1])
+        self.assertEqual(self._attention(forge), "")
+
+    def test_duplicates_fractional_seconds_pick_newest(self):
+        forge = FakeThreadsForge(self._runs(("T1", 1, "2026-11-30T10:00:00Z"), ("T2", 2, "2026-11-30T10:00:00.5Z")))
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual(forge.order[0], ("reply", "T2"))
+        self.assertIn("discussion_r2", forge.replies[1][1])
+
+    def test_duplicates_needs_human_keeps_current_open_and_resolves_stale(self):
+        forge = FakeThreadsForge(self._runs(("T1", 1, self.T_OLD), ("T2", 2, self.T_NEW)))
+        self._run(_thread_result(_action("f_aaa", "needs_human", "disagree", reason="Needs a product call.")), forge)
+        self.assertEqual(forge.order, [("reply", "T2"), ("reply", "T1"), ("resolve", "T1")])
+        self.assertEqual(forge.state_reads, ["T2"])
+        self.assertIn("Needs a human decision", forge.replies[0][1])
+        self.assertIn("still needs a human decision", forge.replies[1][1])
+        attention = self._attention(forge)
+        self.assertIn("(1)", attention)
+        self.assertIn("`f_aaa` (needs_human): replied; left open for a human decision — "
+                      "[thread](https://github.com/org/repo/pull/42#discussion_r2)", attention)
+
+    def test_needs_human_rereads_current_before_each_stale_copy(self):
+        # The current thread is resolved by someone after the first copy.
+        forge = FakeThreadsForge(
+            self._runs(("T1", 1, self.T_OLD), ("T2", 2, self.T_MID), ("T3", 3, self.T_NEW)),
+            states={"T3": [False, True]},
+        )
+        rc, _ = self._run(_thread_result(_action("f_aaa", "needs_human")), forge)
+        self.assertEqual(rc, 0)
+        self.assertEqual(forge.state_reads, ["T3", "T3"])
+        self.assertEqual(forge.resolved, ["T1"])
+        attention = self._attention(forge)
+        self.assertIn("left open because the newest thread is resolved or gone", attention)
+        self.assertIn("discussion_r2", attention)
+
+    def test_needs_human_current_gone_or_unreadable_leaves_stale_open(self):
+        for kwargs, status in (
+            ({"states": {"T2": [None]}}, "newest thread is resolved or gone"),
+            ({"fail_state": {"T2"}}, "newest thread could not be re-read"),
+        ):
+            with self.subTest(status=status):
+                forge = FakeThreadsForge(self._runs(("T1", 1, self.T_OLD), ("T2", 2, self.T_NEW)), **kwargs)
+                rc, _ = self._run(_thread_result(_action("f_aaa", "needs_human")), forge)
+                self.assertEqual(rc, 0)
+                self.assertEqual(forge.order, [("reply", "T2")])
+                self.assertIn(status, self._attention(forge))
+
+    def test_needs_human_with_resolved_newest_leaves_older_copy_open(self):
+        forge = FakeThreadsForge(self._runs(("T1", 1, self.T_OLD), ("T2", 2, self.T_NEW), T2={"resolved": True}))
+        self._run(_thread_result(_action("f_aaa", "needs_human")), forge)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        attention = self._attention(forge)
+        self.assertIn("newest thread is resolved or gone", attention)
+        self.assertIn("discussion_r1", attention)
+
+    def test_fixed_with_resolved_newest_points_and_resolves_older_copy(self):
+        forge = FakeThreadsForge(self._runs(("T1", 1, self.T_OLD), ("T2", 2, self.T_NEW), T2={"resolved": True}))
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual(forge.order, [("reply", "T1"), ("resolve", "T1")])
+        self.assertIn("discussion_r2", forge.replies[0][1])
+        self.assertIn("thread was already resolved", forge.summary)
+        self.assertEqual(self._attention(forge), "")
+
+    def test_duplicates_with_tied_or_missing_times_are_ambiguous(self):
+        for created in ((self.T_NEW, self.T_NEW), (self.T_OLD, None), (self.T_OLD, "yesterday")):
+            with self.subTest(created=created):
+                forge = FakeThreadsForge(self._runs(("T1", 1, created[0]), ("T2", 2, created[1])))
+                rc, _ = self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+                self.assertEqual(rc, 0)
+                self.assertEqual((forge.replies, forge.resolved), ([], []))
+                attention = self._attention(forge)
+                self.assertEqual(attention.count("history does not show which is newest"), 2)
+                self.assertIn("discussion_r1", attention)
+                self.assertIn("discussion_r2", attention)
+
+    def test_resolved_thread_with_tied_time_makes_open_duplicates_ambiguous(self):
+        forge = FakeThreadsForge(
+            self._runs(("T1", 1, self.T_OLD), ("T2", 2, self.T_NEW), ("T3", 3, self.T_NEW), T3={"resolved": True})
+        )
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        self.assertEqual(self._attention(forge).count("history does not show which is newest"), 2)
+
+    def test_stale_copy_with_unseen_human_reply_left_open(self):
+        threads = self._runs(
+            ("T1", 1, self.T_OLD, _comment(10, HUMAN, "Still broken for nulls.")),
+            ("T2", 2, self.T_MID),
+            ("T3", 3, self.T_NEW),
+        )
+        manifest = {"complete": True, "threads": [
+            {"finding_id": "f_aaa", "comments": [{"id": c["databaseId"], "body": c["body"]}
+                                                 for c in t["comments"]["nodes"] if c["databaseId"] != 10]}
+            for t in threads
+        ]}
+        forge = FakeThreadsForge(threads)
+        rc, _ = self._run(_thread_result(_action("f_aaa", "needs_human")), forge, manifest=manifest)
+        self.assertEqual(rc, 0)
+        self.assertEqual(forge.resolved, ["T2"])
+        self.assertNotIn("T1", [t for t, _ in forge.replies])
+        attention = self._attention(forge)
+        self.assertIn("older copy of the thread has a human reply the fix agent did not read", attention)
+        self.assertIn("discussion_r1", attention)
+
+    def test_stale_copy_with_seen_human_reply_resolved(self):
+        threads = self._runs(("T1", 1, self.T_OLD, _comment(10, HUMAN, "Nit.")), ("T2", 2, self.T_NEW))
+        manifest = {"complete": True, "threads": [
+            {"finding_id": "f_aaa", "comments": [{"id": c["databaseId"], "body": c["body"]} for c in t["comments"]["nodes"]]}
+            for t in threads
+        ]}
+        forge = FakeThreadsForge(threads)
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge, manifest=manifest)
+        self.assertEqual(sorted(forge.resolved), ["T1", "T2"])
+
+    def test_stale_copy_with_truncated_comments_left_open(self):
+        forge = FakeThreadsForge(
+            self._runs(("T1", 1, self.T_OLD), ("T2", 2, self.T_NEW), T1={"more_comments": True})
+        )
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual(forge.resolved, ["T2"])
+        self.assertIn("older copy of the thread could not be read completely", self._attention(forge))
+
+    def test_incomplete_listing_lists_each_open_copy(self):
+        # Only the first page is read; a later page could hold more copies.
+        forge = FakeThreadsForge([
+            self._runs(("T1", 1, self.T_OLD), ("T2", 2, self.T_NEW)),
+            [_bot_thread("T9", "f_other", 9)],
+        ])
+        with patch.object(mod, "THREAD_PAGE_CAP", 1):
+            rc, _ = self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual(rc, 0)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        attention = self._attention(forge)
+        self.assertEqual(attention.count("could not be read completely"), 2)
+        self.assertIn("discussion_r1", attention)
+        self.assertIn("discussion_r2", attention)
+
+    def test_duplicates_with_changed_head_list_each_thread(self):
+        forge = FakeThreadsForge(self._runs(("T1", 1, self.T_OLD), ("T2", 2, self.T_NEW)), head="b" * 40)
+        self._run(_thread_result(_action("f_aaa", "declined")), forge)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        attention = self._attention(forge)
+        self.assertEqual(attention.count("the PR head changed after this run"), 2)
+        self.assertIn("discussion_r1", attention)
+        self.assertIn("discussion_r2", attention)
+
+    def test_stale_copies_kept_when_current_not_settled(self):
+        for kwargs in ({"fail_reply": {"T2"}}, {"fail_resolve": {"T2"}}):
+            with self.subTest(**{k: sorted(v) for k, v in kwargs.items()}):
+                forge = FakeThreadsForge(self._runs(("T1", 1, self.T_OLD), ("T2", 2, self.T_NEW)), **kwargs)
+                rc, _ = self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+                self.assertEqual(rc, 0)
+                self.assertNotIn("T1", forge.resolved)
+                self.assertNotIn("T1", [t for t, _ in forge.replies])
+                attention = self._attention(forge)
+                self.assertIn("left open because the newest thread was not settled", attention)
+                self.assertIn("discussion_r1", attention)
+
+    def test_stale_copies_kept_when_current_has_unseen_reply(self):
+        forge = FakeThreadsForge(
+            self._runs(("T1", 1, self.T_OLD), ("T2", 2, self.T_NEW, _comment(10, HUMAN, "Wait.")))
+        )
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        attention = self._attention(forge)
+        self.assertIn("human reply the fix agent did not read", attention)
+        self.assertIn("newest thread was not settled", attention)
+
+    def test_stale_copy_failures_reported_per_thread(self):
+        forge = FakeThreadsForge(
+            self._runs(("T1", 1, self.T_OLD), ("T2", 2, self.T_MID), ("T3", 3, "2026-11-29T12:00:00Z"),
+                       ("T4", 4, self.T_NEW)),
+            fail_reply={"T1"},
+            fail_resolve={"T2"},
+        )
+        rc, out = self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual(rc, 0)
+        self.assertEqual(sorted(forge.resolved), ["T3", "T4"])
+        self.assertIn("Could not reply to an older thread for f_aaa", out)
+        self.assertIn("Could not resolve an older thread for f_aaa", out)
+        attention = self._attention(forge)
+        self.assertIn("the pointer to the newest thread could not be posted in this older copy", attention)
+        self.assertIn("discussion_r1", attention)
+        self.assertIn("the pointer to the newest thread was posted but this older copy could not be resolved", attention)
+        self.assertIn("discussion_r2", attention)
+        self.assertNotIn("discussion_r3", attention)
+
+    def test_duplicates_rerun_does_not_duplicate_replies(self):
+        current_marker = f"<!-- fullsend:fix-reply finding=f_aaa disposition=fixed head={HEAD} -->"
+        stale_marker = f"<!-- fullsend:fix-stale finding=f_aaa disposition=fixed head={HEAD} -->"
+        forge = FakeThreadsForge(self._runs(
+            ("T1", 1, self.T_OLD, _comment(11, FIXER, f"{stale_marker}\nSuperseded.", viewer=True)),
+            ("T2", 2, self.T_NEW, _comment(12, FIXER, f"{current_marker}\nFixed.", viewer=True)),
+        ))
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual(forge.replies, [])
+        self.assertEqual(forge.resolved, ["T2", "T1"])
+
+    def test_resolved_duplicates_are_not_touched_on_rerun(self):
+        forge = FakeThreadsForge(
+            self._runs(("T1", 1, self.T_OLD), ("T2", 2, self.T_NEW), T1={"resolved": True}, T2={"resolved": True})
+        )
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        self.assertEqual(self._attention(forge), "")
+
+    def test_outdated_sweep_skips_stale_copies(self):
+        forge = FakeThreadsForge(self._runs(
+            ("T1", 1, self.T_OLD), ("T2", 2, self.T_NEW),
+            T1={"outdated": True, "c_outdated": True, "more_comments": False},
+        ), fail_reply={"T2"})
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual(forge.resolved, [])
 
     def test_human_owned_thread_left_open(self):
         # A human started the thread and pasted the stamp; a reply from the
