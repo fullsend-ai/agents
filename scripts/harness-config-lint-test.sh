@@ -10,6 +10,8 @@
 #
 # Run from the repo root:
 #   bash scripts/harness-config-lint-test.sh
+#
+# Integrated into Makefile's script-test target (line 111).
 
 set -euo pipefail
 
