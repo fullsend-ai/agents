@@ -1320,7 +1320,9 @@ _finding_thread_settle() {
 # thread stays open. Every thread goes through _finding_thread_settle.
 # When an open id's newest thread is already resolved, its older open copies
 # are left alone (status open-current-resolved) so the finding keeps an open
-# thread.
+# thread. The same holds when the newest thread was open in the listing but
+# is resolved or gone when re-read just before its older copies are resolved
+# (status open-current-resolved), or cannot be re-read (stale-fetch-failed).
 # When the threads' history does not single out a current thread, nothing is
 # resolved and each open thread is listed (status ambiguous for a settled
 # id, ambiguous-open for an open one). An open id with one thread, or whose
@@ -1349,7 +1351,30 @@ forge_reconcile_finding_threads() {
   # classifier verdict, $3 kind (settled or open).
   _finding_thread_supersede() {
     local sid="$1" sverdict="$2" kind="$3" stale current_url stale_id stale_url stale_body outcome
+    local current_id current_fresh keep_status="" keep_url
     current_url="$(jq -r '.url' <<< "${sverdict}")"
+    # An open finding's current thread must still be open right before its
+    # older copies are resolved: the listing is a snapshot, and resolving the
+    # copies after the current thread was resolved or deleted would leave the
+    # finding with no open thread. When it cannot be confirmed open, leave the
+    # copies alone and list them.
+    current_id="$(jq -r '.thread_id // empty' <<< "${sverdict}")"
+    if [[ "${kind}" == "open" && -n "${current_id}" ]] \
+        && jq -e '(.stale | length) > 0' <<< "${sverdict}" >/dev/null 2>&1; then
+      if ! current_fresh="$(forge_fetch_finding_thread "${current_id}")" \
+          || ! jq -e 'type == "object" and has("thread")' <<< "${current_fresh}" >/dev/null 2>&1; then
+        echo "::warning::Could not re-read a finding review thread — older copies left open" >&2
+        keep_status="stale-fetch-failed"
+      elif ! jq -e '.thread != null and .thread.resolved != true' <<< "${current_fresh}" >/dev/null 2>&1; then
+        keep_status="open-current-resolved"
+      fi
+      if [[ -n "${keep_status}" ]]; then
+        while IFS= read -r keep_url; do
+          _finding_thread_entry "${sid}" "${keep_status}" "${keep_url}"
+        done < <(jq -r '.stale[]?.url' <<< "${sverdict}")
+        return 0
+      fi
+    fi
     while IFS= read -r stale; do
       [[ -z "${stale}" ]] && continue
       stale_id="$(jq -r '.thread_id // empty' <<< "${stale}")"
