@@ -128,71 +128,240 @@ forge_get_human_dismissals() {
 
 # Classify one finding id against normalized threads (see the forge libs).
 # Input: {complete, head_sha, threads}. Args: $id, $head (the commit this
-# review evaluated), $marker (the reply idempotency marker). Output:
-# {status, thread_id, url, replied}. Only "ready" may be acted on.
+# review evaluated), $marker (the reply idempotency marker for the current
+# thread), $stale_marker (the same for an older duplicate). Output:
+# {status, thread_id, url, replied, stale: [{status, thread_id, url, replied}]}
+# plus threads: [{thread_id, url}] when status is "ambiguous". Only "ready"
+# may be acted on, for the current thread and for each stale entry alike.
 #
-# The thread must be the single unresolved thread whose first comment is a
-# review-bot comment carrying exactly this id's stamp and no other. A stamp
-# in a human reply never makes a thread the finding's thread.
+# The finding's threads are the ones whose first comment is a review-bot
+# comment carrying exactly this id's stamp and no other. A stamp in a human
+# reply never makes a thread the finding's thread.
+#
+# Each review run posts an open finding again, so one id can own several
+# threads, one per run. The current thread is the one the latest run started:
+# the single owned thread (resolved or not) whose first comment is strictly
+# newer than every other owned thread's. Every other unresolved owned thread
+# is an older copy and is listed in stale. When there is more than one open
+# thread and no single newest one (a missing or unreadable time, or a tie),
+# nothing is current or stale: the status is "ambiguous" and every open
+# thread is listed so a person can decide.
 _FINDING_THREAD_CLASSIFY='
   def stamps: [ scan("<!--[[:space:]]+finding:(f_[A-Za-z0-9]+)[[:space:]]+-->") | .[0] ] | unique;
+  # [seconds, fraction] of the first comment time (ISO 8601, UTC), or null.
+  def started_at:
+    (.created_at // "") as $s
+    | if ($s | type) == "string" and ($s | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"))
+      then [ ($s | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601),
+             ($s | (capture("\\.(?<f>[0-9]+)Z$").f // "0") | ("0." + .) | tonumber) ]
+      else null end;
+  def thread_status($live):
+    if (.comments_complete | not) then "incomplete"
+    elif $head == "" or ($live | ascii_downcase) != ($head | ascii_downcase) then "changed-head"
+    elif any(.comments[]; (.review_bot or .own) | not) then "other-comment"
+    elif .can_resolve == false then "not-resolvable"
+    else "ready"
+    end;
+  def verdict($status; $t; $m):
+    {
+      status: $status,
+      thread_id: ($t.id // null),
+      url: ($t.url // ""),
+      replied: ($t != null and any($t.comments[]?; .own and (.body | contains($m))))
+    };
   (.head_sha // "") as $live
   | [ (.threads // [])[] | select(any(.comments[]?; .body | stamps | index($id) != null)) ] as $cand
   | [ $cand[] | select((.comments[0].review_bot // false) and ((.comments[0].body // "") | stamps) == [$id]) ] as $owned
   | [ $owned[] | select(.resolved | not) ] as $open
-  | if (.complete | not) then {status: "incomplete", thread: (if ($owned | length) == 1 then $owned[0] else null end)}
-    elif ($cand | length) == 0 then {status: "missing", thread: null}
-    elif ($owned | length) == 0 then {status: "human-owned", thread: $cand[0]}
-    elif ($open | length) == 0 then {status: "already-resolved", thread: $owned[0]}
-    elif ($open | length) > 1 then {status: "ambiguous", thread: $open[0]}
-    else $open[0] as $t
-      | if ($t.comments_complete | not) then {status: "incomplete", thread: $t}
-        elif $head == "" or ($live | ascii_downcase) != ($head | ascii_downcase) then {status: "changed-head", thread: $t}
-        elif any($t.comments[]; (.review_bot or .own) | not) then {status: "other-comment", thread: $t}
-        elif $t.can_resolve == false then {status: "not-resolvable", thread: $t}
-        else {status: "ready", thread: $t}
-        end
+  | ([ $owned[] | started_at ]) as $times
+  | (if ($times | length) > 0 and all($times[]; . != null)
+        and ([ $times[] | select(. == ($times | max)) ] | length) == 1
+     then first($owned[] | select(started_at == ($times | max)))
+     else null end) as $latest
+  | if (.complete | not) then verdict("incomplete"; (if ($owned | length) == 1 then $owned[0] else null end); $marker) + {stale: []}
+    elif ($cand | length) == 0 then verdict("missing"; null; $marker) + {stale: []}
+    elif ($owned | length) == 0 then verdict("human-owned"; $cand[0]; $marker) + {stale: []}
+    elif ($open | length) == 0 then verdict("already-resolved"; $owned[0]; $marker) + {stale: []}
+    elif ($open | length) > 1 and $latest == null then
+      verdict("ambiguous"; $open[0]; $marker)
+      + {stale: [], threads: [ $open[] | {thread_id: .id, url: (.url // "")} ]}
+    else (if $latest != null then $latest else $open[0] end) as $t
+      | verdict((if $t.resolved then "already-resolved" else ($t | thread_status($live)) end); $t; $marker)
+      + {stale: [ $open[] | select(.id != $t.id) | . as $s | verdict(($s | thread_status($live)); $s; $stale_marker) ]}
     end
-  | {
-      status,
-      thread_id: (.thread.id // null),
-      url: (.thread.url // ""),
-      replied: (.thread != null and any(.thread.comments[]?; .own and (.body | contains($marker))))
-    }
 '
 
-# Resolve the review threads of prior findings this review settled.
+# Settle one finding thread: re-read it, post the explanation once, resolve.
+#
+# $1 id, $2 thread id, $3 head, $4 the reply marker this thread is checked
+# for, $5 the explanation body (led by that marker).
+#
+# The thread is re-read just before acting and left open when the PR head
+# moved, anyone but the review bot commented in it (a person, or another bot
+# such as the fix agent), it cannot be read completely, or the forge marks it
+# not resolvable. The reply and resolve mutations are attempted and their
+# responses decide the outcome. The explanation is posted first, and only
+# when the thread has none with this marker yet, so a rerun at the same head
+# never posts it twice; when it cannot be posted the thread stays open. A
+# thread a concurrent run already resolved counts as done.
+#
+# Prints the outcome: resolved, already-resolved, fetch-failed, reply-failed,
+# resolve-failed, or the re-read status that kept it open. resolve-failed is
+# followed by a tab and the forge's sanitized reason when it gave one.
+_finding_thread_settle() {
+  local id="$1" thread_id="$2" head="$3" marker="$4" body="$5" fresh verdict status url reason
+
+  if ! fresh="$(forge_fetch_finding_thread "${thread_id}")" \
+      || ! jq -e 'type == "object" and has("thread")' <<< "${fresh}" >/dev/null 2>&1; then
+    echo "::warning::Could not re-read a finding review thread — left open" >&2
+    echo "fetch-failed"
+    return 0
+  fi
+  verdict="$(jq -c --arg id "${id}" --arg head "${head}" --arg marker "${marker}" --arg stale_marker "${marker}" \
+    '{complete: true, head_sha: .head_sha, threads: ([.thread] | map(select(. != null)))} | '"${_FINDING_THREAD_CLASSIFY}" \
+    <<< "${fresh}")"
+  status="$(jq -r '.status' <<< "${verdict}")"
+  if [[ "${status}" != "ready" ]]; then
+    echo "${status}"
+    return 0
+  fi
+  url="$(jq -r '.thread.url // ""' <<< "${fresh}")"
+
+  if [[ "$(jq -r '.replied' <<< "${verdict}")" != "true" ]]; then
+    if ! forge_reply_finding_thread "${thread_id}" "${body}"; then
+      if fresh="$(forge_fetch_finding_thread "${thread_id}")" \
+          && jq -e '.thread.resolved == true' <<< "${fresh}" >/dev/null 2>&1; then
+        echo "already-resolved"
+      else
+        echo "::warning::Could not post the explanation in a finding review thread — left open" >&2
+        echo "reply-failed"
+      fi
+      return 0
+    fi
+  fi
+
+  if reason="$(forge_resolve_finding_thread "${thread_id}")"; then
+    echo "resolved"
+  elif fresh="$(forge_fetch_finding_thread "${thread_id}")" \
+      && jq -e '.thread.resolved == true' <<< "${fresh}" >/dev/null 2>&1; then
+    echo "resolved"
+  else
+    echo "::warning::Could not resolve finding review thread $(_gha_sanitize "${url:-${PR_URL}}")${reason:+: $(_gha_sanitize "${reason}")} — left open" >&2
+    printf 'resolve-failed\t%s\n' "${reason//$'\t'/ }"
+  fi
+}
+
+# Resolve the review threads of prior findings this review settled, and the
+# older duplicate threads of prior findings it carries.
 #
 # $1 — JSON array of {id, rationale, evidence}: prior ids whose effective
 #      ledger status is resolved_by_change (rationale and evidence given, and
 #      the id not reported again).
 # $2 — the head SHA the review evaluated.
+# $3 — JSON array of prior ids this review keeps open (effective status open
+#      or reclassified). Optional; defaults to none.
 #
-# Each id must map to one exact, review-bot-stamped, unresolved thread (see
-# _FINDING_THREAD_CLASSIFY). The thread is re-read just before acting and
-# left open when the PR head moved, anyone but the review bot commented in
-# it (a person, or another bot such as the fix agent), it cannot be read
-# completely, or the forge marks it not resolvable. The reply and resolve
-# mutations are attempted and their responses decide the outcome. An
-# explanation is posted first, led by a marker so a rerun at the same head
-# never posts it twice; when the explanation cannot be posted the thread
-# stays open. A thread a concurrent run already resolved counts as done.
+# A settled id's current thread (see _FINDING_THREAD_CLASSIFY) gets the
+# explanation of the fix and is resolved. For settled and open ids alike,
+# each older duplicate the current thread supersedes gets an explanation
+# that links the current thread, then is resolved; an open id's current
+# thread stays open. Every thread goes through _finding_thread_settle.
+# When an open id's newest thread is already resolved, its older open copies
+# are left alone (status open-current-resolved) so the finding keeps an open
+# thread. The same holds when the newest thread was open in the listing but
+# is resolved or gone when re-read just before each older copy is resolved
+# (status open-current-resolved; the copies not yet handled are left open),
+# or cannot be re-read (status
+# open-current-unreadable: the newest thread is not confirmed open).
+# When the threads' history does not single out a current thread, nothing is
+# resolved and each open thread is listed (status ambiguous for a settled
+# id, ambiguous-open for an open one). An open id whose threads cannot be
+# read completely, or not at all, is listed too (open-incomplete and
+# open-fetch-failed): duplicate copies could not be ruled out. An open id
+# with one readable thread is not listed: nothing about it needs a person.
 #
-# Prints a JSON array of {id, status, url}. Forge errors are reported per
-# thread and never fail the caller.
+# Prints a JSON array of {id, status, url}, plus reason when a resolve failed
+# and the forge said why. A duplicate's status is superseded once resolved, or
+# stale-<outcome> when it stays open. Forge errors are reported per thread and
+# never fail the caller.
 forge_reconcile_finding_threads() {
-  local settled="$1" head="$2"
-  local entries listing item id rationale evidence marker verdict status url thread_id fresh body
+  local settled="$1" head="$2" still_open="${3:-[]}"
+  local entries listing item id rationale evidence marker stale_marker verdict status url thread_id body
 
   entries='[]'
+  # $2 is a status, optionally followed by a tab and the failure reason.
   _finding_thread_entry() {
-    entries=$(jq -c --arg id "$1" --arg status "$2" --arg url "${3:-}" --arg pr_url "${PR_URL}" \
-      '. + [{id: $id, status: $status, url: (if $url == "" then $pr_url else $url end)}]' <<< "${entries}")
+    local entry_status="${2%%$'\t'*}" entry_reason=""
+    if [[ "$2" == *$'\t'* ]]; then
+      entry_reason="${2#*$'\t'}"
+    fi
+    entries=$(jq -c --arg id "$1" --arg status "${entry_status}" --arg url "${3:-}" --arg reason "${entry_reason}" \
+      --arg pr_url "${PR_URL}" '
+      . + [{id: $id, status: $status, url: (if $url == "" then $pr_url else $url end)}
+           + (if $reason == "" then {} else {reason: $reason} end)]' <<< "${entries}")
+  }
+  # List every open thread of an id whose current thread is unclear.
+  _finding_thread_ambiguous() {
+    local thread_url
+    while IFS= read -r thread_url; do
+      _finding_thread_entry "$1" "$2" "${thread_url}"
+    done < <(jq -r '.threads[]?.url' <<< "$3")
+  }
+  # Resolve the older duplicates of an id's current thread. $1 id, $2 the
+  # classifier verdict, $3 kind (settled or open).
+  _finding_thread_supersede() {
+    local sid="$1" sverdict="$2" kind="$3" stale current_url stale_id stale_url stale_body outcome
+    local current_id current_fresh keep_status=""
+    current_url="$(jq -r '.url' <<< "${sverdict}")"
+    # An open finding's current thread must still be open right before each
+    # of its older copies is resolved: the listing is a snapshot, and another
+    # run or a person can resolve or delete the current thread while earlier
+    # copies are being handled. Resolving a copy after that would leave the
+    # finding with no open thread. So the current thread is re-read before
+    # every older copy, not once for all of them. When it cannot be confirmed
+    # open, that copy and the ones after it are left alone and listed.
+    current_id="$(jq -r '.thread_id // empty' <<< "${sverdict}")"
+    while IFS= read -r stale; do
+      [[ -z "${stale}" ]] && continue
+      stale_id="$(jq -r '.thread_id // empty' <<< "${stale}")"
+      stale_url="$(jq -r '.url' <<< "${stale}")"
+      if [[ "${kind}" == "open" && -n "${current_id}" && -z "${keep_status}" ]]; then
+        if ! current_fresh="$(forge_fetch_finding_thread "${current_id}")" \
+            || ! jq -e 'type == "object" and has("thread")' <<< "${current_fresh}" >/dev/null 2>&1; then
+          echo "::warning::Could not re-read a finding review thread — older copies left open" >&2
+          keep_status="open-current-unreadable"
+        elif ! jq -e '.thread != null and .thread.resolved != true' <<< "${current_fresh}" >/dev/null 2>&1; then
+          keep_status="open-current-resolved"
+        fi
+      fi
+      if [[ -n "${keep_status}" ]]; then
+        _finding_thread_entry "${sid}" "${keep_status}" "${stale_url}"
+        continue
+      fi
+      outcome="$(jq -r '.status' <<< "${stale}")"
+      if [[ "${outcome}" == "ready" && -n "${stale_id}" ]]; then
+        stale_body="$(jq -rn --arg marker "${stale_marker}" --arg current "${current_url}" \
+          --arg sha "${head:0:12}" --arg kind "${kind}" '
+          $marker + "\n"
+          + "**Resolved by the review agent:** this is an older copy of a finding that a newer review thread also carries"
+          + (if $current == "" then "." else ": " + $current end) + "\n\n"
+          + (if $kind == "settled"
+             then "A later review found this finding fixed at commit " + $sha + "; the newer thread explains why.\n\n"
+             else "The finding is still open. Follow up in the newer thread.\n\n" end)
+          + "_Resolving this duplicate. Unresolve it if you disagree._"')"
+        outcome="$(_finding_thread_settle "${sid}" "${stale_id}" "${head}" "${stale_marker}" "${stale_body}")"
+      fi
+      if [[ "${outcome}" == "resolved" ]]; then
+        _finding_thread_entry "${sid}" "superseded" "${stale_url}"
+      else
+        _finding_thread_entry "${sid}" "stale-${outcome}" "${stale_url}"
+      fi
+    done < <(jq -c '.stale[]?' <<< "${sverdict}")
   }
 
   if ! listing="$(forge_fetch_finding_threads)" \
       || ! jq -e 'type == "object" and (.threads | type) == "array"' <<< "${listing}" >/dev/null 2>&1; then
-    echo "::warning::Could not read review threads — threads of resolved findings left open" >&2
+    echo "::warning::Could not read review threads — finding threads left open" >&2
     listing=""
   fi
 
@@ -206,72 +375,76 @@ forge_reconcile_finding_threads() {
       continue
     fi
     marker="<!-- fullsend:review-resolve finding=${id} head=${head} -->"
+    stale_marker="<!-- fullsend:review-stale finding=${id} head=${head} -->"
 
-    verdict="$(jq -c --arg id "${id}" --arg head "${head}" --arg marker "${marker}" \
+    verdict="$(jq -c --arg id "${id}" --arg head "${head}" --arg marker "${marker}" --arg stale_marker "${stale_marker}" \
       "${_FINDING_THREAD_CLASSIFY}" <<< "${listing}")"
     status="$(jq -r '.status' <<< "${verdict}")"
     url="$(jq -r '.url' <<< "${verdict}")"
     thread_id="$(jq -r '.thread_id // empty' <<< "${verdict}")"
+    if [[ "${status}" == "ambiguous" ]]; then
+      _finding_thread_ambiguous "${id}" "ambiguous" "${verdict}"
+      continue
+    fi
+    _finding_thread_supersede "${id}" "${verdict}" "settled"
     if [[ "${status}" != "ready" ]]; then
       _finding_thread_entry "${id}" "${status}" "${url}"
       continue
     fi
 
-    # Re-read the thread's current state immediately before acting on it.
-    if ! fresh="$(forge_fetch_finding_thread "${thread_id}")" \
-        || ! jq -e 'type == "object" and has("thread")' <<< "${fresh}" >/dev/null 2>&1; then
-      echo "::warning::Could not re-read the review thread of a resolved finding — left open" >&2
-      _finding_thread_entry "${id}" "fetch-failed" "${url}"
-      continue
-    fi
-    verdict="$(jq -c --arg id "${id}" --arg head "${head}" --arg marker "${marker}" \
-      '{complete: true, head_sha: .head_sha, threads: ([.thread] | map(select(. != null)))} | '"${_FINDING_THREAD_CLASSIFY}" \
-      <<< "${fresh}")"
-    status="$(jq -r '.status' <<< "${verdict}")"
-    if [[ "${status}" != "ready" ]]; then
-      _finding_thread_entry "${id}" "${status}" "${url}"
-      continue
-    fi
-
-    if [[ "$(jq -r '.replied' <<< "${verdict}")" != "true" ]]; then
-      body="$(jq -rn --arg marker "${marker}" --arg id "${id}" --arg sha "${head:0:12}" \
-        --arg rationale "${rationale}" --arg evidence "${evidence}" '
-        # Untrusted model text: no HTML comments (a stamp or marker could be
-        # forged), no finding ids, bounded length.
-        # Text-removing steps run first and the "<!--" escape last, so
-        # removing an id cannot join its neighbours into a new "<!--".
-        def clean:
-          gsub("\r\n?"; "\n")
-          | gsub("\\b" + $id + "\\b"; "") | gsub("\\bf_[0-9a-f]{16}\\b"; "")
-          | gsub("<!--"; "&lt;!--")
-          | .[0:1500];
-        $marker + "\n"
-        + "**Resolved by the review agent:** a later review found this finding fixed at commit " + $sha + ".\n\n"
-        + "**Why:** " + ($rationale | clean) + "\n\n"
-        + "**Evidence:** " + ($evidence | clean) + "\n\n"
-        + "_Resolving this thread. Unresolve it if you disagree._"')"
-      if ! forge_reply_finding_thread "${thread_id}" "${body}"; then
-        if fresh="$(forge_fetch_finding_thread "${thread_id}")" \
-            && jq -e '.thread.resolved == true' <<< "${fresh}" >/dev/null 2>&1; then
-          _finding_thread_entry "${id}" "already-resolved" "${url}"
-        else
-          echo "::warning::Could not post the explanation in the review thread of a resolved finding — left open" >&2
-          _finding_thread_entry "${id}" "reply-failed" "${url}"
-        fi
-        continue
-      fi
-    fi
-
-    if forge_resolve_finding_thread "${thread_id}"; then
-      _finding_thread_entry "${id}" "resolved" "${url}"
-    elif fresh="$(forge_fetch_finding_thread "${thread_id}")" \
-        && jq -e '.thread.resolved == true' <<< "${fresh}" >/dev/null 2>&1; then
-      _finding_thread_entry "${id}" "resolved" "${url}"
-    else
-      echo "::warning::Could not resolve the review thread of a resolved finding" >&2
-      _finding_thread_entry "${id}" "resolve-failed" "${url}"
-    fi
+    body="$(jq -rn --arg marker "${marker}" --arg id "${id}" --arg sha "${head:0:12}" \
+      --arg rationale "${rationale}" --arg evidence "${evidence}" '
+      # Untrusted model text: no HTML comments (a stamp or marker could be
+      # forged), no finding ids, bounded length.
+      # Text-removing steps run first and the "<!--" escape last, so
+      # removing an id cannot join its neighbours into a new "<!--".
+      def clean:
+        gsub("\r\n?"; "\n")
+        | gsub("\\b" + $id + "\\b"; "") | gsub("\\bf_[0-9a-f]{16}\\b"; "")
+        | gsub("<!--"; "&lt;!--")
+        | .[0:1500];
+      $marker + "\n"
+      + "**Resolved by the review agent:** a later review found this finding fixed at commit " + $sha + ".\n\n"
+      + "**Why:** " + ($rationale | clean) + "\n\n"
+      + "**Evidence:** " + ($evidence | clean) + "\n\n"
+      + "_Resolving this thread. Unresolve it if you disagree._"')"
+    _finding_thread_entry "${id}" "$(_finding_thread_settle "${id}" "${thread_id}" "${head}" "${marker}" "${body}")" "${url}"
   done < <(jq -c '.[]?' <<< "${settled}")
+
+  local open_url open_status
+  while IFS= read -r id; do
+    [[ -z "${id}" ]] && continue
+    if [[ -z "${listing}" ]]; then
+      _finding_thread_entry "${id}" "open-fetch-failed"
+      continue
+    fi
+    marker="<!-- fullsend:review-resolve finding=${id} head=${head} -->"
+    stale_marker="<!-- fullsend:review-stale finding=${id} head=${head} -->"
+    verdict="$(jq -c --arg id "${id}" --arg head "${head}" --arg marker "${marker}" --arg stale_marker "${stale_marker}" \
+      "${_FINDING_THREAD_CLASSIFY}" <<< "${listing}")"
+    open_status="$(jq -r '.status' <<< "${verdict}")"
+    if [[ "${open_status}" == "ambiguous" ]]; then
+      _finding_thread_ambiguous "${id}" "ambiguous-open" "${verdict}"
+      continue
+    fi
+    # The listing is incomplete, so older copies of this open finding cannot
+    # be ruled out: nothing is resolved, and the finding is listed.
+    if jq -e '.complete | not' <<< "${listing}" >/dev/null 2>&1; then
+      _finding_thread_entry "${id}" "open-incomplete" "$(jq -r '.url' <<< "${verdict}")"
+      continue
+    fi
+    # The newest thread is already resolved while older copies are still
+    # open: resolving them would close the finding's last open thread, so
+    # leave them all open and list them.
+    if [[ "${open_status}" == "already-resolved" ]] \
+        && jq -e '(.stale | length) > 0' <<< "${verdict}" >/dev/null 2>&1; then
+      while IFS= read -r open_url; do
+        _finding_thread_entry "${id}" "open-current-resolved" "${open_url}"
+      done < <(jq -r '.stale[]?.url' <<< "${verdict}")
+      continue
+    fi
+    _finding_thread_supersede "${id}" "${verdict}" "open"
+  done < <(jq -r '.[]? | select(type == "string")' <<< "${still_open}")
 
   printf '%s\n' "${entries}"
 }
