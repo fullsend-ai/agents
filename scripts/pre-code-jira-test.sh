@@ -8,6 +8,12 @@
 
 set -euo pipefail
 
+# GitHub Actions sets GITHUB_ACTIONS=true in every step, and the Jira
+# client-credentials cases assert that a minted token is masked with the
+# GHA-only ::add-mask:: command. Set it explicitly so those assertions do not
+# depend on the caller's environment.
+export GITHUB_ACTIONS="${GITHUB_ACTIONS:-true}"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=test-lib.sh
 source "${SCRIPT_DIR}/test-lib.sh"
@@ -695,6 +701,7 @@ run_skip_test "client-credentials-runs-child-check" \
   "MOCK_JIRA_CHILDREN=${HAS_CHILDREN}
 MOCK_JIRA_EXPECT_BEARER=1
 MOCK_JIRA_EXPECT_API_URL=${GATEWAY_URL}
+GITHUB_ACTIONS=true
 JIRA_TOKEN=
 JIRA_USER_EMAIL=
 JIRA_API_URL=${GATEWAY_URL}

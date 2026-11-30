@@ -31,6 +31,8 @@
 #   - Post a summary comment on the PR documenting fixes and disagreements
 #   - Apply a proposed pr_title / pr_body (after schema validation and the
 #     result-file secret scan pass; skipped on a concurrent edit; non-fatal)
+#   - Reply to and resolve the review-bot finding threads the agent gave a
+#     disposition, and resolve outdated review-bot threads (GitHub; non-fatal)
 #   - Apply labels (needs-human) if the iteration cap is approaching
 #
 # Required environment variables:
@@ -56,6 +58,10 @@
 #                       forge-reported merge conflict the agent reconciled
 #   POST_FAILURE_DETAIL_MAX_LINES
 #                     — max lines of failure detail in issue/PR comments (default: 30)
+#   RUNNER_TEMP       — GitHub: directory holding the finding-thread manifest
+#                       pre-fix wrote for the agent
+#   FULLSEND_APP_SET  — GitHub: app-set prefix whose -review bot is also
+#                       trusted as a finding-thread author
 #
 # Exit codes:
 #   0  — branch pushed, PR updated
@@ -171,6 +177,9 @@ GITHUB_FIX_OPS_SH_LOADED=1
 #   PUSH_TOKEN     — GitHub App installation token (GH_TOKEN as fallback)
 #   GIT_BOT_EMAIL  — the App bot's noreply address; only a commit it
 #                    authored keeps an existing Authored-by trailer
+#   FORGE_PUSHED_SHA_FILE — optional; after a successful push, receives the
+#                    commit origin/BRANCH was published at, which can differ
+#                    from HEAD when the local branch could not be moved
 # origin must carry push credentials (forge_set_push_remote) for the final
 # fetch.
 
@@ -356,6 +365,11 @@ _signed_push_repo_id() {
   echo "${id}"
 }
 
+# _forge_record_pushed SHA — writes SHA to FORGE_PUSHED_SHA_FILE when set.
+_forge_record_pushed() {
+  [ -z "${FORGE_PUSHED_SHA_FILE:-}" ] || printf '%s\n' "$1" > "${FORGE_PUSHED_SHA_FILE}"
+}
+
 # _signed_push_update_ref BRANCH BEFORE AFTER FORCE — moves refs/heads/BRANCH
 # from BEFORE (all zeros: create) to AFTER. updateRefs applies it only while
 # the ref is still at BEFORE, the compare-and-swap --force-with-lease needs,
@@ -404,10 +418,12 @@ forge_push_branch() {
         echo "error: no remote-tracking ref origin/${branch} to lease on; refusing the non-fast-forward update" >&2
         return 1
       }
-      git push --force-with-lease="refs/heads/${branch}:${lease}" -u origin -- "${branch}"
+      git push --force-with-lease="refs/heads/${branch}:${lease}" -u origin -- "${branch}" || return
+      _forge_record_pushed "$(git rev-parse "refs/heads/${branch}")"
       return
     fi
-    git push "$@" -u origin -- "${branch}"
+    git push "$@" -u origin -- "${branch}" || return
+    _forge_record_pushed "$(git rev-parse "refs/heads/${branch}")"
     return
   fi
   _SIGNED_PUSH_DIR="$(mktemp -d)"
@@ -456,6 +472,7 @@ _forge_push_branch() {
   else
     _signed_push_update_ref "${branch}" "${remote_sha:-${_SIGNED_PUSH_ZERO}}" "${tip}" false || return 1
   fi
+  _forge_record_pushed "${tip}"
 
   # The push is complete once the ref moved; failing to move the local
   # branch is a warning, not a failed push.
@@ -660,6 +677,160 @@ forge_get_workspace_dir() {
 forge_append_path() {
   local dir="$1"
   echo "${dir}" >> "${GITHUB_PATH:-/dev/null}"
+}
+
+# --- Finding threads ---
+
+# finding_threads_manifest_path — where pre-fix writes the finding-thread
+# manifest and post-fix reads it back (issue #2187). harness/fix.yaml mounts
+# the same path into the sandbox as /sandbox/workspace/finding-threads.json.
+# Fails when RUNNER_TEMP is unset (outside GitHub Actions).
+finding_threads_manifest_path() {
+  [[ -n "${RUNNER_TEMP:-}" ]] || return 1
+  printf '%s/fullsend-fix-finding-threads.json\n' "${RUNNER_TEMP}"
+}
+
+# _finding_threads_manifest_from_nodes COMPLETE HEAD_SHA — reads a JSON array
+# of reviewThreads.nodes on stdin and prints the manifest. A thread is listed
+# when it is unresolved and its first comment is a trusted review-bot comment
+# carrying exactly one <!-- finding:f_... --> stamp. Every comment in the
+# thread is kept, human replies included. Trusted review bots are
+# <org>-review, fullsend-ai-review and, when FULLSEND_APP_SET is set,
+# <app-set>-review (the same identities post-review trusts).
+_finding_threads_manifest_from_nodes() {
+  local complete="$1" head_sha="$2"
+  jq -c --argjson complete "${complete}" --arg head "${head_sha}" \
+    --arg org "${REPO_FULL_NAME%%/*}" --arg app_set "${FULLSEND_APP_SET:-}" '
+    ([ ($org + "-review"), ($org + "-review[bot]"),
+       "fullsend-ai-review", "fullsend-ai-review[bot]",
+       (if $app_set == "" then empty else ($app_set + "-review"), ($app_set + "-review[bot]") end)
+     ] | map(ascii_downcase)) as $trusted
+    | def review_bot:
+        (.author.__typename // "") == "Bot"
+        and (((.author.login // "") | ascii_downcase) as $l | ($trusted | index($l)) != null);
+    [ .[]
+      | select(type == "object" and .isResolved == false)
+      | (.comments.nodes // [] | map(select(type == "object"))) as $cs
+      | select(($cs | length) > 0)
+      | select($cs[0] | review_bot)
+      | ([ $cs[0].body // "" | scan("<!--[[:space:]]+finding:(f_[A-Za-z0-9]+)[[:space:]]+-->") | .[0] ] | unique) as $ids
+      | select(($ids | length) == 1)
+      | {
+          finding_id: $ids[0],
+          url: ($cs[0].url // ""),
+          path: .path,
+          line: .line,
+          is_outdated: (.isOutdated == true),
+          comments_complete: ((.comments.pageInfo.hasNextPage // false) | not),
+          comments: [ $cs[] | {
+            id: .databaseId,
+            author: (.author.login // "ghost"),
+            review_bot: review_bot,
+            created_at: .createdAt,
+            url: .url,
+            body: (.body // "")
+          } ]
+        }
+    ] as $threads
+    | ([ $threads | group_by(.finding_id)[] | select(length > 1) | .[0].finding_id ]) as $dups
+    | {
+        complete: $complete,
+        head_sha: $head,
+        threads: [ $threads[] | . + {ambiguous: (.finding_id as $f | ($dups | index($f)) != null)} ]
+      }
+  '
+}
+
+# forge_write_finding_threads_manifest PATH — write the open review-bot
+# finding threads of the PR to PATH for the fix agent (issue #2187).
+# Best-effort: a failed or truncated fetch writes a manifest with
+# complete=false (and whatever threads were read) and still succeeds, so the
+# run is never blocked on it.
+forge_write_finding_threads_manifest() {
+  local out="$1"
+  local owner name query cursor has_next page response page_nodes nodes_json
+  local head_sha complete tmp
+  local -a gh_args
+
+  owner="${REPO_FULL_NAME%%/*}"
+  name="${REPO_FULL_NAME##*/}"
+  cursor=""
+  has_next="true"
+  page=0
+  nodes_json="[]"
+  head_sha=""
+  complete="true"
+
+  query='query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+    repository(owner: $owner, name: $name) {
+      pullRequest(number: $number) {
+        headRefOid
+        reviewThreads(first: 100, after: $cursor) {
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            isResolved
+            isOutdated
+            path
+            line
+            comments(first: 100) {
+              pageInfo { hasNextPage }
+              nodes {
+                databaseId
+                url
+                body
+                createdAt
+                author { __typename login }
+              }
+            }
+          }
+        }
+      }
+    }
+  }'
+
+  while [[ "${has_next}" == "true" ]]; do
+    page=$((page + 1))
+    if [[ "${page}" -gt 20 ]]; then
+      gha_echo warning "Review thread pagination hit page cap — finding-thread manifest is incomplete"
+      complete="false"
+      break
+    fi
+    gh_args=(api graphql
+      -f owner="${owner}"
+      -f name="${name}"
+      -F number="${PR_NUMBER}"
+      -f query="${query}")
+    if [[ -n "${cursor}" ]]; then
+      gh_args+=(-f cursor="${cursor}")
+    fi
+    if ! response="$(GH_TOKEN="${PUSH_TOKEN:-${GH_TOKEN:-}}" gh "${gh_args[@]}" 2>/dev/null)" \
+      || ! jq -e '(.errors // []) == [] and (.data.repository.pullRequest.reviewThreads.nodes | type) == "array"' \
+        <<< "${response}" >/dev/null 2>&1; then
+      gha_echo warning "Could not read review threads — finding-thread manifest is incomplete"
+      complete="false"
+      break
+    fi
+    page_nodes="$(jq -c '.data.repository.pullRequest.reviewThreads.nodes' <<< "${response}")"
+    nodes_json="$(jq -c --argjson page "${page_nodes}" '. + $page' <<< "${nodes_json}")"
+    head_sha="$(jq -r '.data.repository.pullRequest.headRefOid // empty' <<< "${response}")"
+    has_next="$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage // false' <<< "${response}")"
+    cursor="$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.endCursor // empty' <<< "${response}")"
+    if [[ "${has_next}" == "true" && -z "${cursor}" ]]; then
+      gha_echo warning "Review thread page missing cursor — finding-thread manifest is incomplete"
+      complete="false"
+      break
+    fi
+  done
+
+  tmp="$(mktemp "${out}.XXXXXX")" || return 0
+  if _finding_threads_manifest_from_nodes "${complete}" "${head_sha}" <<< "${nodes_json}" > "${tmp}" \
+    && mv -f "${tmp}" "${out}"; then
+    echo "Wrote finding-thread manifest: $(jq '.threads | length' "${out}") open thread(s), complete=${complete}"
+  else
+    rm -f "${tmp}"
+    gha_echo warning "Could not write the finding-thread manifest"
+  fi
+  return 0
 }
 # END bundled: lib/github-fix-ops.lib.sh
     ;;
@@ -1137,6 +1308,32 @@ patch_added_lines() {
 [[ -n "${POST_FAILURE_REPORT_SH_LOADED:-}" ]] && return 0
 POST_FAILURE_REPORT_SH_LOADED=1
 
+# Resolve trusted system filters before repo-installed tools can change PATH.
+# Raw diagnostics may contain credentials, including ones redacted by callers.
+_post_failure_system_filter() {
+  local tool="$1" resolved=""
+  if ! resolved="$(command -p -v "${tool}")" || [[ "${resolved}" != /* ]] || [ ! -x "${resolved}" ]; then
+    printf 'ERROR: required system filter %s is unavailable in the system default PATH\n' "${tool}" >&2
+    return 1
+  fi
+  printf '%s' "${resolved}"
+}
+# In executed bundles, return is invalid and exit is reached.
+# shellcheck disable=SC2317
+_POST_FAILURE_SED="$(_post_failure_system_filter sed)" || { return 1 2>/dev/null || exit 1; }
+# In executed bundles, return is invalid and exit is reached.
+# shellcheck disable=SC2317
+_POST_FAILURE_AWK="$(_post_failure_system_filter awk)" || { return 1 2>/dev/null || exit 1; }
+# In executed bundles, return is invalid and exit is reached.
+# shellcheck disable=SC2317
+_POST_FAILURE_TAIL="$(_post_failure_system_filter tail)" || { return 1 2>/dev/null || exit 1; }
+# In executed bundles, return is invalid and exit is reached.
+# shellcheck disable=SC2317
+_POST_FAILURE_CAT="$(_post_failure_system_filter cat)" || { return 1 2>/dev/null || exit 1; }
+# In executed bundles, return is invalid and exit is reached.
+# shellcheck disable=SC2317
+_POST_FAILURE_GREP="$(_post_failure_system_filter grep)" || { return 1 2>/dev/null || exit 1; }
+
 # shellcheck source=forge-transient-retry.lib.sh
 # BEGIN bundled: lib/forge-transient-retry.lib.sh
 # forge-transient-retry.lib.sh — Retry forge CLI/API calls on 5xx/timeouts.
@@ -1307,7 +1504,7 @@ _sanitize_workflow_value() {
 # stripping mid-string :: (e.g. std::string in compiler output).
 sanitize_comment_workflow_commands() {
   local value="$1"
-  value="$(printf '%s\n' "${value}" | sed -E \
+  value="$(printf '%s\n' "${value}" | "${_POST_FAILURE_SED}" -E \
     -e 's/^::(warning|error|notice|debug|group|endgroup):://')"
   value="${value//%0A/}"
   value="${value//%0a/}"
@@ -1341,7 +1538,7 @@ gha_echo() {
 }
 
 _redact_multiline_pem() {
-  awk '
+  "${_POST_FAILURE_AWK}" '
     # OpenSSH/RSA/EC/DSA/PKCS8 PEM headers end in "...private key-----".
     # OpenPGP'"'"'s ASCII-armor format instead ends in "...private key
     # block-----" (issue #239) -- the optional "( block)?" covers both
@@ -1375,31 +1572,10 @@ _redact_literal_token() {
     return 0
   fi
 
-  export REDACT_LITERAL_TOKEN="${token}"
-  awk '
-    BEGIN {
-      token = ENVIRON["REDACT_LITERAL_TOKEN"]
-      repl = "[REDACTED]"
-    }
-    {
-      s = $0
-      while ((i = index(s, token)) > 0) {
-        s = substr(s, 1, i - 1) repl substr(s, i + length(token))
-      }
-      print s
-    }
-  ' <<< "${detail}" | {
-    local line result=""
-    while IFS= read -r line || [ -n "${line}" ]; do
-      if [ -n "${result}" ]; then
-        result="${result}"$'\n'"${line}"
-      else
-        result="${line}"
-      fi
-    done
-    printf '%s' "${result}"
-  }
-  unset REDACT_LITERAL_TOKEN
+  # Keep credentials inside Bash: PATH may include repo-installed tools by
+  # the time a failure is reported. Quoting the pattern makes glob characters
+  # in tokens literal, and replacement text is not scanned again.
+  printf '%s' "${detail//"${token}"/[REDACTED]}"
 }
 
 # Strip tokens and truncate noisy command output before posting publicly.
@@ -1408,7 +1584,7 @@ sanitize_failure_detail() {
   local max_lines="${2:-${POST_FAILURE_DETAIL_MAX_LINES}}"
 
   detail="$(printf '%s\n' "${detail}" \
-    | sed -E \
+    | "${_POST_FAILURE_SED}" -E \
       -e 's/gh[pousr]_[A-Za-z0-9_]{20,}/[REDACTED]/g' \
       -e 's/github_pat_[A-Za-z0-9_]+/[REDACTED]/g' \
       -e 's/glpat-[A-Za-z0-9_-]{20,}/[REDACTED]/g' \
@@ -1430,7 +1606,7 @@ sanitize_failure_detail() {
   detail="$(sanitize_comment_workflow_commands "${detail}")"
 
   if [ "${max_lines}" -gt 0 ]; then
-    detail="$(printf '%s\n' "${detail}" | tail -n "${max_lines}")"
+    detail="$(printf '%s\n' "${detail}" | "${_POST_FAILURE_TAIL}" -n "${max_lines}")"
   fi
 
   printf '%s' "${detail}"
@@ -1444,13 +1620,13 @@ set_post_failure() {
 categorize_push_failure() {
   local push_output="$1"
 
-  if echo "${push_output}" | grep -qiE \
+  if echo "${push_output}" | "${_POST_FAILURE_GREP}" -qiE \
     'workflow.*without.*workflows?[[:space:]]+permission|refusing to allow.*GitHub App.*workflow'; then
     echo "push-workflow-permission"
     return 0
   fi
 
-  if echo "${push_output}" | grep -qiE \
+  if echo "${push_output}" | "${_POST_FAILURE_GREP}" -qiE \
     'non-fast-forward|rejected|fetch first|protected branch|GH006|permission denied|not a fast forward|rule violations'; then
     echo "push-rejected"
     return 0
@@ -1480,7 +1656,7 @@ post_failure_category_label() {
 post_failure_security_note() {
   case "$1" in
     push-workflow-permission)
-      cat <<'EOF'
+      "${_POST_FAILURE_CAT}" <<'EOF'
 > **Security boundary:** the coder app intentionally lacks `workflows` write permission. Changes to `.github/workflows/` must be made outside the agent (e.g., via a manual PR). Re-run the agent without workflow file changes, or apply those changes separately.
 EOF
       ;;
@@ -1524,8 +1700,8 @@ build_post_failure_comment() {
   fi
 
   if [ -n "${sanitized_detail}" ]; then
-    indented_detail="$(printf '%s\n' "${sanitized_detail}" | sed 's/^/    /')"
-    detail_block="$(cat <<EOF
+    indented_detail="$(printf '%s\n' "${sanitized_detail}" | "${_POST_FAILURE_SED}" 's/^/    /')"
+    detail_block="$("${_POST_FAILURE_CAT}" <<EOF
 
 **Details:**
 ${indented_detail}
@@ -1542,7 +1718,7 @@ EOF
   fi
 
   if [ "${category}" = "uncommitted-work" ]; then
-    cat <<EOF
+    "${_POST_FAILURE_CAT}" <<EOF
 ⚠️ **${agent_kind} agent killed before committing** — uncommitted work discarded (exit code ${exit_code})
 
 The ${agent_kind} agent left uncommitted changes in the extracted repo and produced no commit to push. The run was likely killed (timeout) before \`git commit\` executed, so this work was discarded and no PR was opened.
@@ -1556,7 +1732,7 @@ EOF
     return 0
   fi
 
-  cat <<EOF
+  "${_POST_FAILURE_CAT}" <<EOF
 ⚠️ **Post-${agent_kind} script failed** — ${label} (exit code ${exit_code})
 
 The ${agent_kind} agent completed, but the post-${agent_kind} script failed before finishing.
@@ -1706,26 +1882,38 @@ report_post_failure_to_issue() {
   fi
   POST_FAILURE_REPORTED=true
 
+  local category="${POST_FAILURE_CATEGORY:-post-script-error}"
+  local detail="${POST_FAILURE_DETAIL:-Post-code script failed before push or PR creation completed.}"
+  local body
+  # REPO_FULL_NAME is required by post-code.src.sh setup.
+  # Reporting must not replace the original failure, even if rendering fails.
+  # shellcheck disable=SC2153
+  if ! body="$(build_post_failure_comment \
+    "code" "${exit_code}" "${category}" "${detail}" \
+    "${REPO_FULL_NAME}" "/fs-code")"; then
+    gha_echo warning "Could not build the post-code failure comment; see workflow logs"
+    return 0
+  fi
+
   # An external tracker may have no corresponding target-forge issue. The
   # workflow status notification remains the source-of-truth; do not guess a
-  # target issue number and risk commenting on unrelated work.
+  # target issue number and risk commenting on unrelated work. A caller that
+  # can write to the tracker defines post_external_failure_comment
+  # (post-code does, for Jira); its result never changes this exit path.
   if [ "${EXTERNAL_WORK_ITEM:-false}" = "true" ]; then
+    if declare -F post_external_failure_comment >/dev/null 2>&1 \
+       && post_external_failure_comment "${body}"; then
+      return 0
+    fi
     gha_echo warning "Post-code failure for ${WORK_ITEM_KEY:-external work item}; see workflow logs"
     return 0
   fi
 
   _post_failure_ensure_token
 
-  local category="${POST_FAILURE_CATEGORY:-post-script-error}"
-  local detail="${POST_FAILURE_DETAIL:-Post-code script failed before push or PR creation completed.}"
-  local body
+  # ISSUE_NUMBER is required by post-code.src.sh for forge work items.
   # shellcheck disable=SC2153
   safe_issue_number="$(_sanitize_workflow_value "${ISSUE_NUMBER}")"
-  # ISSUE_NUMBER and REPO_FULL_NAME are required by post-code.src.sh before sourcing.
-  # shellcheck disable=SC2153
-  body="$(build_post_failure_comment \
-    "code" "${exit_code}" "${category}" "${detail}" \
-    "${REPO_FULL_NAME}" "/fs-code")"
 
   gha_echo warning "Posting failure comment to issue #${safe_issue_number}..."
   if declare -F forge_post_issue_comment >/dev/null 2>&1; then
@@ -3570,12 +3758,17 @@ ${REBASE_OUTPUT}"
   # or reset — the agent rewrote history so the remote branch diverged.
   # force-with-lease is safe: it still rejects if someone else pushed in
   # the meantime.
+  #
+  # Finding threads (issue #2195) need the commit the push published and the
+  # PR head it replaced: GitHub moves the PR head some seconds after a push.
+  FIX_PRE_PUSH_HEAD_SHA="$(git rev-parse -q --verify "refs/remotes/origin/${BRANCH}" 2>/dev/null || true)"
+  FORGE_PUSHED_SHA_FILE="$(mktemp)"
   echo "Pushing branch ${BRANCH}..."
   PUSH_OUTPUT="$(forge_push_branch "${BRANCH}" 2>&1)" && PUSH_RC=0 || PUSH_RC=$?
   print_sanitized_gha_log "${PUSH_OUTPUT}"
 
   if [ "${PUSH_RC}" -ne 0 ]; then
-    if echo "${PUSH_OUTPUT}" | grep -qi "non-fast-forward\|rejected\|fetch first\|not a fast forward"; then
+    if echo "${PUSH_OUTPUT}" | "${_POST_FAILURE_GREP}" -qi "non-fast-forward\|rejected\|fetch first\|not a fast forward"; then
       gha_echo warning "Plain push failed (non-fast-forward) — retrying with --force-with-lease"
       FORCE_PUSH_OUTPUT=""
       if ! FORCE_PUSH_OUTPUT="$(forge_push_branch "${BRANCH}" --force-with-lease 2>&1)"; then
@@ -3643,9 +3836,11 @@ else
   # and passed (FIX_RESULT_SECRET_SCAN=passed). gitleaks is only installed on
   # push runs, so install it for a metadata-only (no-push) run that proposes
   # metadata; if that fails the summary is still posted without the update.
+  # Finding-thread replies (issue #2187) carry agent text too, so a run that
+  # recorded finding dispositions needs the scan as well.
   if ! command -v gitleaks >/dev/null 2>&1 \
-    && jq -e '(.pr_title // "") != "" or (.pr_body // "") != ""' "${RESULT_FILE}" >/dev/null 2>&1; then
-    install_gitleaks || gha_echo warning "Could not install gitleaks — proposed PR metadata will not be applied"
+    && jq -e '(.pr_title // "") != "" or (.pr_body // "") != "" or any(.actions[]?; (.disposition // "") != "")' "${RESULT_FILE}" >/dev/null 2>&1; then
+    install_gitleaks || gha_echo warning "Could not install gitleaks — proposed PR metadata and finding-thread replies will not be applied"
   fi
   FIX_RESULT_SECRET_SCAN=skipped
   if command -v gitleaks >/dev/null 2>&1; then
@@ -3656,6 +3851,9 @@ else
     # too: a secret written with \uXXXX escapes does not match in the raw file.
     jq -r '(.pr_title // "") | strings' "${RESULT_FILE}" > "${SCAN_DIR}/pr_title.txt" 2>/dev/null || true
     jq -r '(.pr_body // "") | strings' "${RESULT_FILE}" > "${SCAN_DIR}/pr_body.txt" 2>/dev/null || true
+    # Finding-thread replies post the decoded action text the same way.
+    jq -r '.actions[]? | (.description // ""), (.reason // "") | strings' "${RESULT_FILE}" \
+      > "${SCAN_DIR}/actions.txt" 2>/dev/null || true
     if ! gitleaks detect --source "${SCAN_DIR}" --no-git --redact 2>/dev/null; then
       rm -rf "${SCAN_DIR}"
       post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
@@ -3664,10 +3862,33 @@ else
     FIX_RESULT_SECRET_SCAN=passed
   fi
 
+  # Finding threads (GitHub, issue #2187): the processor replies to and
+  # resolves review-bot finding threads only while the live PR head is the
+  # commit this run left behind, and compares thread replies with the
+  # manifest pre-fix gave the agent. After a push that is the commit the push
+  # published (issue #2195), not HEAD: a signed push can leave the local
+  # branch on the unsigned commits.
+  FIX_PUBLISHED_HEAD_SHA=""
+  FIX_FINDING_THREADS_MANIFEST=""
+  if [ "${FULLSEND_FORGE}" = "github" ]; then
+    if [ "${NO_PUSH}" = "true" ]; then
+      FIX_PUBLISHED_HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
+    else
+      FIX_PUBLISHED_HEAD_SHA="$(cat "${FORGE_PUSHED_SHA_FILE}" 2>/dev/null || true)"
+      rm -f "${FORGE_PUSHED_SHA_FILE}"
+      [ -n "${FIX_PUBLISHED_HEAD_SHA}" ] \
+        || gha_echo warning "Could not tell which commit the push published — finding threads are not reconciled"
+    fi
+    FIX_FINDING_THREADS_MANIFEST="$(finding_threads_manifest_path || true)"
+  fi
+
   echo "Processing agent-result.json: ${RESULT_FILE}"
   PROCESS_EXIT=0
   SIGNOFF_STRIPPED_COUNT="${SIGNOFF_STRIPPED_COUNT}" \
   FIX_RESULT_SECRET_SCAN="${FIX_RESULT_SECRET_SCAN}" \
+  FIX_PUBLISHED_HEAD_SHA="${FIX_PUBLISHED_HEAD_SHA}" \
+  FIX_PRE_PUSH_HEAD_SHA="${FIX_PRE_PUSH_HEAD_SHA:-}" \
+  FIX_FINDING_THREADS_MANIFEST="${FIX_FINDING_THREADS_MANIFEST}" \
     python3 "${PROCESS_SCRIPT}" "${RESULT_FILE}" "${REPO_FULL_NAME}" "${PR_NUMBER}" || PROCESS_EXIT=$?
   if [ "${PROCESS_EXIT}" -eq 1 ]; then
     post_fail_to_pr process-output-failed \

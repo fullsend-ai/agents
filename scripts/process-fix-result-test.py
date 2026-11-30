@@ -1271,6 +1271,29 @@ class TestSanitize(unittest.TestCase):
         self.assertEqual(_sanitize(text), "abred 100%25 %3A%3Aerror%3A%3Ax %250A")
 
 
+class TestFailureReason(unittest.TestCase):
+    def test_one_line_and_bounded(self):
+        err = subprocess.CalledProcessError(1, ["gh"], output="", stderr="gh: first\r\nsecond\x1b[31m " + "x" * 400)
+        reason = mod._failure_reason(err)
+        self.assertTrue(reason.startswith("first second "), reason)
+        self.assertEqual(len(reason), mod.FAILURE_REASON_MAX + 3)
+        self.assertTrue(reason.endswith("..."))
+
+    def test_exit_status_when_gh_prints_nothing(self):
+        self.assertEqual(mod._failure_reason(subprocess.CalledProcessError(2, ["gh"])), "gh exited with status 2")
+
+    def test_redacts_private_key(self):
+        # Split so the repo's private-key detector does not flag the fixture.
+        err = OSError("bad -----BEGIN RSA " + "PRIVATE KEY-----\nMIIabc\n-----END RSA " + "PRIVATE KEY-----")
+        self.assertEqual(mod._failure_reason(err), "bad [REDACTED PRIVATE KEY]")
+
+    def test_redacts_url_userinfo_password(self):
+        err = OSError("fetch https://alice:opaque-password@example.com/x failed")
+        reason = mod._failure_reason(err)
+        self.assertNotIn("opaque-password", reason)
+        self.assertEqual(reason, "fetch https://alice:[REDACTED]@example.com/x failed")
+
+
 class TestBuildPrBody(unittest.TestCase):
     def test_preserves_closing_reference_and_verification(self):
         merged = build_pr_body("New description.", LIVE_BODY)
@@ -2127,6 +2150,643 @@ class TestPrMetadataSchema(unittest.TestCase):
         self.assertFalse(self._valid(pr_title="t", pr_title_base_sha256="abc"))
         self.assertFalse(self._valid(pr_title="t", pr_title_base_sha256=_sha("x").upper()))
         self.assertFalse(self._valid(pr_title="t", pr_title_base_sha256=_sha("x") + "\n"))
+
+
+# ---------------------------------------------------------------------------
+# Finding threads (issue #2187)
+# ---------------------------------------------------------------------------
+
+HEAD = "a" * 40
+BOT = {"__typename": "Bot", "login": "org-review"}
+HUMAN = {"__typename": "User", "login": "alice"}
+FIXER = {"__typename": "Bot", "login": "org-coder"}
+
+
+def _comment(cid, author, body="", outdated=False, viewer=False):
+    return {
+        "databaseId": cid,
+        "url": f"https://github.com/org/repo/pull/42#discussion_r{cid}",
+        "body": body,
+        "outdated": outdated,
+        "viewerDidAuthor": viewer,
+        "author": author,
+    }
+
+
+def _thread(tid, comments, resolved=False, outdated=False, can_resolve=True, more_comments=False):
+    return {
+        "id": tid,
+        "isResolved": resolved,
+        "isOutdated": outdated,
+        "viewerCanResolve": can_resolve,
+        "comments": {"pageInfo": {"hasNextPage": more_comments}, "nodes": comments},
+    }
+
+
+def _bot_thread(tid, finding_id, cid, *extra, **kw):
+    first = _comment(cid, BOT, f"Problem here.\n\n<!-- finding:{finding_id} -->", outdated=kw.pop("c_outdated", False))
+    return _thread(tid, [first, *extra], **kw)
+
+
+def _action(finding_id, disposition, type_=None, **kw):
+    type_ = type_ or ("disagree" if disposition == "declined" else "fix")
+    a = {"type": type_, "finding": f"finding {finding_id}", "finding_id": finding_id, "disposition": disposition}
+    if type_ == "fix":
+        a["description"] = kw.get("description", "Rejected empty input.")
+    else:
+        a["reason"] = kw.get("reason", "The caller already validates this.")
+    return a
+
+
+def _thread_result(*actions):
+    return {
+        "pr_number": 42,
+        "trigger_source": "bot",
+        "actions": list(actions) or [{"type": "fix", "finding": "ci", "description": "Fixed lint."}],
+        "summary": "Done.",
+        "tests_passed": True,
+        "files_changed": [],
+    }
+
+
+class FakeThreadsForge:
+    """Fake gh for review-thread GraphQL calls plus the summary comment."""
+
+    def __init__(
+        self, pages, head=HEAD, fail_fetch=False, fail_reply=(), fail_resolve=(), heads=(), resolve_failure=None
+    ):
+        self.pages = pages if pages and isinstance(pages[0], list) else [pages]
+        self.head = head
+        # PR heads reported by successive reads; the last one stays.
+        self.heads = list(heads)
+        self.reads = 0
+        self.fail_fetch = fail_fetch
+        self.fail_reply = set(fail_reply)
+        self.fail_resolve = set(fail_resolve)
+        # (stdout, stderr, exit code) gh gives for a resolve in fail_resolve.
+        self.resolve_failure = resolve_failure or ("", "HTTP 403", 1)
+        self.calls = []
+        self.replies = []
+        self.resolved = []
+        self.order = []
+        self.summary = None
+
+    @staticmethod
+    def _arg(cmd, name):
+        prefix = f"{name}="
+        return next((a[len(prefix):] for a in cmd if a.startswith(prefix)), None)
+
+    def __call__(self, cmd, **kwargs):
+        self.calls.append(cmd)
+        if cmd[:3] == ["gh", "pr", "comment"]:
+            self.summary = kwargs.get("input")
+            return subprocess.CompletedProcess(cmd, 0, stdout="")
+        assert cmd[:3] == ["gh", "api", "graphql"], cmd
+        query = self._arg(cmd, "query")
+        if "reviewThreads" in query:
+            if self.fail_fetch:
+                raise subprocess.CalledProcessError(1, cmd, stderr="HTTP 502")
+            cursor = self._arg(cmd, "cursor")
+            index = int(cursor) if cursor else 0
+            if not cursor:
+                self.reads += 1
+                if self.heads:
+                    self.head = self.heads.pop(0)
+            has_next = index + 1 < len(self.pages)
+            payload = {
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "headRefOid": self.head,
+                            "reviewThreads": {
+                                "pageInfo": {"hasNextPage": has_next, "endCursor": str(index + 1) if has_next else None},
+                                "nodes": self.pages[index],
+                            },
+                        }
+                    }
+                }
+            }
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload))
+        thread_id = self._arg(cmd, "threadId")
+        if "addPullRequestReviewThreadReply" in query:
+            if thread_id in self.fail_reply:
+                raise subprocess.CalledProcessError(1, cmd, stderr="HTTP 403")
+            self.replies.append((thread_id, self._arg(cmd, "body")))
+            self.order.append(("reply", thread_id))
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"data": {}}')
+        if "resolveReviewThread" in query:
+            if thread_id in self.fail_resolve:
+                stdout, stderr, code = self.resolve_failure
+                if code == 0:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=stdout)
+                raise subprocess.CalledProcessError(code, cmd, output=stdout, stderr=stderr)
+            self.resolved.append(thread_id)
+            self.order.append(("resolve", thread_id))
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"data": {}}')
+        raise AssertionError(f"unexpected graphql call: {query}")
+
+
+def _manifest(finding_id, thread):
+    """A pre-fix manifest listing every comment of the thread with its body."""
+    comments = [{"id": c["databaseId"], "body": c["body"]} for c in thread["comments"]["nodes"]]
+    return {"complete": True, "threads": [{"finding_id": finding_id, "comments": comments}]}
+
+
+_THREADS_ENV = {
+    **_SCHEMA_ENV,
+    "FIX_RESULT_SECRET_SCAN": "passed",
+    "FULLSEND_FORGE": "github",
+    "FIX_PUBLISHED_HEAD_SHA": HEAD,
+    "FIX_FINDING_THREADS_MANIFEST": "",
+    "GITHUB_SERVER_URL": "https://github.com",
+}
+
+
+@patch.dict(os.environ, _THREADS_ENV)
+class TestFindingThreads(unittest.TestCase):
+    def _run(self, data, forge, manifest=None, env=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = os.path.join(tmp, "agent-result.json")
+            with open(result, "w") as f:
+                json.dump(data, f)
+            extra = dict(env or {})
+            if manifest is not None:
+                path = os.path.join(tmp, "manifest.json")
+                with open(path, "w") as f:
+                    json.dump(manifest, f)
+                extra["FIX_FINDING_THREADS_MANIFEST"] = path
+            out = io.StringIO()
+            with patch.dict(os.environ, extra), patch("subprocess.run", side_effect=forge), \
+                    patch("time.sleep") as sleep, \
+                    contextlib.redirect_stderr(out), contextlib.redirect_stdout(out):
+                rc = main([result, "org/repo", "42"])
+        self.sleeps = [c.args[0] for c in sleep.call_args_list]
+        return rc, out.getvalue()
+
+    def _attention(self, forge):
+        body = forge.summary or ""
+        marker = "**Finding threads that need attention"
+        return body[body.index(marker):] if marker in body else ""
+
+    def test_fixed_replies_then_resolves(self):
+        forge = FakeThreadsForge([_bot_thread("T1", "f_aaa", 1)])
+        rc, _ = self._run(_thread_result(_action("f_aaa", "fixed", description="Rejected empty input.")), forge)
+        self.assertEqual(rc, 0)
+        self.assertEqual(forge.order, [("reply", "T1"), ("resolve", "T1")])
+        (_, body), = forge.replies
+        self.assertIn(f"<!-- fullsend:fix-reply finding=f_aaa disposition=fixed head={HEAD} -->", body)
+        self.assertIn(f"https://github.com/org/repo/commit/{HEAD}", body)
+        self.assertIn("Rejected empty input.", body)
+        self.assertIn("`f_aaa` (fixed): replied and resolved", forge.summary)
+        self.assertIn("discussion_r1", forge.summary)
+        self.assertEqual(self._attention(forge), "")
+
+    def test_declined_replies_with_reason_then_resolves(self):
+        forge = FakeThreadsForge([_bot_thread("T1", "f_aaa", 1)])
+        self._run(_thread_result(_action("f_aaa", "declined", reason="Duplicate of the input check.")), forge)
+        self.assertEqual(forge.order, [("reply", "T1"), ("resolve", "T1")])
+        self.assertIn("Declined by the fix agent:** Duplicate of the input check.", forge.replies[0][1])
+
+    def test_reply_does_not_rejoin_text_split_by_carriage_returns(self):
+        # The secret scan sees the raw text; the posted reply must not delete
+        # characters and so reassemble a token the scan saw split.
+        forge = FakeThreadsForge([_bot_thread("T1", "f_aaa", 1)])
+        self._run(_thread_result(_action("f_aaa", "fixed", description="ghp_abcd\refgh\r\nijkl")), forge)
+        body = forge.replies[0][1]
+        self.assertNotIn("\r", body)
+        self.assertNotIn("ghp_abcdefgh", body)
+        self.assertIn("ghp_abcd\nefgh\nijkl", body)
+
+    def test_needs_human_replies_and_stays_open(self):
+        forge = FakeThreadsForge([_bot_thread("T1", "f_aaa", 1)])
+        self._run(_thread_result(_action("f_aaa", "needs_human", "disagree", reason="Needs a product call.")), forge)
+        self.assertEqual(forge.resolved, [])
+        self.assertIn("Needs a human decision:** Needs a product call.", forge.replies[0][1])
+        attention = self._attention(forge)
+        self.assertIn("(1)", attention)
+        self.assertIn("`f_aaa` (needs_human): replied; left open", attention)
+        self.assertIn("discussion_r1", attention)
+        self.assertIn("**Next step:**", attention)
+
+    def test_human_reply_seen_by_agent_allows_resolve(self):
+        thread = _bot_thread("T1", "f_aaa", 1, _comment(2, HUMAN, "Please also cover nulls."))
+        manifest = _manifest("f_aaa", thread)
+        forge = FakeThreadsForge([thread])
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge, manifest=manifest)
+        self.assertEqual(forge.resolved, ["T1"])
+
+    def test_human_reply_edited_after_manifest_leaves_thread_untouched(self):
+        read = _bot_thread("T1", "f_aaa", 1, _comment(2, HUMAN, "Looks fine."))
+        manifest = _manifest("f_aaa", read)
+        edited = _bot_thread("T1", "f_aaa", 1, _comment(2, HUMAN, "Actually, do not merge this."))
+        forge = FakeThreadsForge([edited])
+        rc, _ = self._run(_thread_result(_action("f_aaa", "fixed")), forge, manifest=manifest)
+        self.assertEqual(rc, 0)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        self.assertIn("human reply the fix agent did not read", self._attention(forge))
+
+    def test_edited_reply_by_token_owner_human_leaves_thread_untouched(self):
+        # A human-owned PAT makes viewerDidAuthor true for that person's replies.
+        read = _bot_thread("T1", "f_aaa", 1, _comment(2, HUMAN, "Looks fine.", viewer=True))
+        manifest = _manifest("f_aaa", read)
+        edited = _bot_thread("T1", "f_aaa", 1, _comment(2, HUMAN, "Actually, do not merge this.", viewer=True))
+        forge = FakeThreadsForge([edited])
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge, manifest=manifest)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        self.assertIn("human reply the fix agent did not read", self._attention(forge))
+
+    def test_new_reply_by_token_owner_human_leaves_thread_untouched(self):
+        thread = _bot_thread("T1", "f_aaa", 1, _comment(2, HUMAN, "One more thing.", viewer=True))
+        manifest = _manifest("f_aaa", _bot_thread("T1", "f_aaa", 1))
+        forge = FakeThreadsForge([thread])
+        self._run(_thread_result(_action("f_aaa", "declined")), forge, manifest=manifest)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+
+    def test_manifest_comment_without_body_is_not_trusted(self):
+        thread = _bot_thread("T1", "f_aaa", 1, _comment(2, HUMAN, "Hi."))
+        manifest = {"complete": True, "threads": [{"finding_id": "f_aaa", "comments": [{"id": 1}, {"id": 2}]}]}
+        forge = FakeThreadsForge([thread])
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge, manifest=manifest)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+
+    def test_human_reply_after_manifest_leaves_thread_untouched(self):
+        thread = _bot_thread("T1", "f_aaa", 1, _comment(2, HUMAN), _comment(3, HUMAN, "Wait, one more thing."))
+        manifest = _manifest("f_aaa", _bot_thread("T1", "f_aaa", 1, _comment(2, HUMAN)))
+        forge = FakeThreadsForge([thread])
+        rc, _ = self._run(_thread_result(_action("f_aaa", "fixed")), forge, manifest=manifest)
+        self.assertEqual(rc, 0)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        self.assertIn("human reply the fix agent did not read", self._attention(forge))
+
+    def test_human_reply_without_manifest_leaves_thread_untouched(self):
+        forge = FakeThreadsForge([_bot_thread("T1", "f_aaa", 1, _comment(2, HUMAN))])
+        self._run(_thread_result(_action("f_aaa", "declined")), forge)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+
+    def test_missing_thread_reported_with_pr_link(self):
+        forge = FakeThreadsForge([_bot_thread("T1", "f_other", 1)])
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        attention = self._attention(forge)
+        self.assertIn("`f_aaa` (fixed): no open review-bot thread carries this ID", attention)
+        self.assertIn("(https://github.com/org/repo/pull/42)", attention)
+
+    def test_ambiguous_match_left_open(self):
+        forge = FakeThreadsForge([_bot_thread("T1", "f_aaa", 1), _bot_thread("T2", "f_aaa", 2)])
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        self.assertIn("more than one review-bot thread", self._attention(forge))
+
+    def test_resolved_historical_match_does_not_block_open_thread(self):
+        forge = FakeThreadsForge([_bot_thread("T1", "f_aaa", 1, resolved=True), _bot_thread("T2", "f_aaa", 2)])
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual(forge.order, [("reply", "T2"), ("resolve", "T2")])
+
+    def test_two_open_matches_stay_ambiguous_despite_resolved_one(self):
+        forge = FakeThreadsForge([
+            _bot_thread("T1", "f_aaa", 1, resolved=True),
+            _bot_thread("T2", "f_aaa", 2),
+            _bot_thread("T3", "f_aaa", 3),
+        ])
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        self.assertIn("more than one review-bot thread", self._attention(forge))
+
+    def test_human_owned_thread_left_open(self):
+        # A human started the thread and pasted the stamp; a reply from the
+        # review bot in a human thread does not make it the finding's thread.
+        human_first = _thread("T1", [
+            _comment(1, HUMAN, "see <!-- finding:f_aaa -->"),
+            _comment(2, BOT, "<!-- finding:f_aaa -->"),
+        ])
+        untrusted_bot = _thread("T2", [_comment(3, {"__typename": "Bot", "login": "evil-review"}, "<!-- finding:f_aaa -->")])
+        forge = FakeThreadsForge([human_first, untrusted_bot])
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        self.assertIn("thread the review bot did not start", self._attention(forge))
+
+    def test_truncated_comments_left_open(self):
+        forge = FakeThreadsForge([_bot_thread("T1", "f_aaa", 1, more_comments=True)])
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        self.assertIn("could not be read completely", self._attention(forge))
+
+    def test_changed_head_left_open(self):
+        forge = FakeThreadsForge([_bot_thread("T1", "f_aaa", 1)], head="b" * 40)
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        self.assertIn("PR head changed", self._attention(forge))
+
+    # fullsend#9891 (issue #2195): the fix run started at RUN_START, published
+    # PUBLISHED, and GitHub still reported RUN_START as the PR head right after
+    # the push.
+    RUN_START = "0961ae914bfb3f19a98a677fa6ed89f3c5090f99"
+    PUBLISHED = "d0056943b792daa2ed2f9df76a370c3a4551a5b6"
+
+    def _published_run(self, heads):
+        targeted_outdated = _bot_thread("T3", "f_ccc", 3, outdated=True, c_outdated=True)
+        untargeted_outdated = _bot_thread("T4", "f_old", 4, outdated=True, c_outdated=True)
+        forge = FakeThreadsForge(
+            [_bot_thread("T1", "f_aaa", 1), _bot_thread("T2", "f_bbb", 2), targeted_outdated, untargeted_outdated],
+            heads=heads,
+        )
+        data = _thread_result(_action("f_aaa", "fixed"), _action("f_bbb", "declined"), _action("f_ccc", "fixed"))
+        env = {"FIX_PUBLISHED_HEAD_SHA": self.PUBLISHED, "FIX_PRE_PUSH_HEAD_SHA": self.RUN_START}
+        rc, _ = self._run(data, forge, env=env)
+        self.assertEqual(rc, 0)
+        return forge
+
+    def test_published_head_resolves_once_github_catches_up(self):
+        forge = self._published_run([self.RUN_START, self.RUN_START, self.PUBLISHED])
+        self.assertEqual(self.sleeps, list(mod.HEAD_SETTLE_DELAYS[:2]))
+        self.assertEqual(sorted(forge.resolved), ["T1", "T2", "T3", "T4"])
+        self.assertEqual(sorted(t for t, _ in forge.replies), ["T1", "T2", "T3"])
+        self.assertIn(f"head={self.PUBLISHED}", forge.replies[0][1])
+        self.assertIn(f"/commit/{self.PUBLISHED}", forge.replies[0][1])
+        self.assertIn("Resolved 1 outdated review-bot thread(s)", forge.summary)
+        self.assertEqual(self._attention(forge), "")
+
+    def test_published_head_already_live_needs_no_wait(self):
+        forge = self._published_run([self.PUBLISHED])
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(sorted(forge.resolved), ["T1", "T2", "T3", "T4"])
+
+    def test_later_head_after_published_leaves_threads_open(self):
+        later = "e" * 40
+        forge = self._published_run([later])
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        attention = self._attention(forge)
+        self.assertEqual(attention.count("the PR head changed after this run"), 3)
+        self.assertIn("discussion_r1", attention)
+        self.assertIn("**Next step:** check the thread against the latest commit", attention)
+        self.assertNotIn("outdated review-bot thread(s)", forge.summary)
+
+    def test_push_never_seen_leaves_threads_open_after_bounded_wait(self):
+        forge = self._published_run([self.RUN_START])
+        self.assertEqual(self.sleeps, list(mod.HEAD_SETTLE_DELAYS))
+        self.assertEqual(forge.reads, len(mod.HEAD_SETTLE_DELAYS) + 1)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        self.assertEqual(self._attention(forge).count("the PR head changed after this run"), 3)
+
+    def test_already_resolved_is_not_touched(self):
+        forge = FakeThreadsForge([_bot_thread("T1", "f_aaa", 1, resolved=True)])
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        self.assertIn("`f_aaa` (fixed): thread was already resolved", forge.summary)
+        self.assertEqual(self._attention(forge), "")
+
+    def test_rerun_does_not_duplicate_reply(self):
+        marker = f"<!-- fullsend:fix-reply finding=f_aaa disposition=fixed head={HEAD} -->"
+        prior = _comment(2, FIXER, f"{marker}\nFixed.", viewer=True)
+        forge = FakeThreadsForge([_bot_thread("T1", "f_aaa", 1, prior)])
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual(forge.replies, [])
+        self.assertEqual(forge.resolved, ["T1"])
+
+    def test_forged_marker_from_human_does_not_count(self):
+        marker = f"<!-- fullsend:fix-reply finding=f_aaa disposition=needs_human head={HEAD} -->"
+        forge = FakeThreadsForge([_bot_thread("T1", "f_aaa", 1, _comment(2, HUMAN, marker))])
+        self._run(_thread_result(_action("f_aaa", "needs_human")), forge)
+        self.assertEqual(len(forge.replies), 1)
+
+    def test_reply_failure_does_not_resolve(self):
+        forge = FakeThreadsForge([_bot_thread("T1", "f_aaa", 1), _bot_thread("T2", "f_bbb", 2)], fail_reply={"T1"})
+        rc, out = self._run(_thread_result(_action("f_aaa", "fixed"), _action("f_bbb", "fixed")), forge)
+        self.assertEqual(rc, 0)
+        self.assertEqual(forge.resolved, ["T2"])
+        self.assertIn("Could not reply to the thread for f_aaa", out)
+        attention = self._attention(forge)
+        self.assertIn("`f_aaa` (fixed): the explanation could not be posted", attention)
+        self.assertNotIn("f_bbb", attention)
+
+    def test_resolve_failure_reported(self):
+        forge = FakeThreadsForge([_bot_thread("T1", "f_aaa", 1)], fail_resolve={"T1"})
+        rc, _ = self._run(_thread_result(_action("f_aaa", "declined")), forge)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(forge.replies), 1)
+        self.assertIn("explanation was posted but the thread could not be resolved", self._attention(forge))
+
+    def test_viewer_cannot_resolve_still_attempts_resolve(self):
+        # viewerCanResolve is unreliable for bot tokens: the mutation decides.
+        forge = FakeThreadsForge([_bot_thread("T1", "f_aaa", 1, can_resolve=False)])
+        rc, out = self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual(rc, 0)
+        self.assertEqual(forge.order, [("reply", "T1"), ("resolve", "T1")])
+        self.assertIn("`f_aaa` (fixed): replied and resolved", forge.summary)
+        self.assertEqual(self._attention(forge), "")
+        self.assertNotIn("not permitted", out)
+
+    def test_viewer_cannot_resolve_and_resolve_fails_continues(self):
+        forge = FakeThreadsForge(
+            [_bot_thread("T1", "f_aaa", 1, can_resolve=False), _bot_thread("T2", "f_bbb", 2, can_resolve=False)],
+            fail_resolve={"T1"},
+        )
+        rc, out = self._run(_thread_result(_action("f_aaa", "declined"), _action("f_bbb", "fixed")), forge)
+        self.assertEqual(rc, 0)
+        self.assertEqual(forge.resolved, ["T2"])
+        self.assertIn("Could not resolve the thread for f_aaa", out)
+        attention = self._attention(forge)
+        self.assertIn("`f_aaa` (declined): the explanation was posted but the thread could not be resolved", attention)
+        self.assertIn("discussion_r1", attention)
+        self.assertIn("**Next step:** resolve the thread manually", attention)
+        self.assertNotIn("f_bbb", attention)
+
+    def _resolve_failure_case(self, resolve_failure, env=None):
+        """f_aaa's resolve fails as given, f_bbb's succeeds. Returns (out, attention)."""
+        forge = FakeThreadsForge(
+            [_bot_thread("T1", "f_aaa", 1), _bot_thread("T2", "f_bbb", 2)],
+            fail_resolve={"T1"},
+            resolve_failure=resolve_failure,
+        )
+        rc, out = self._run(_thread_result(_action("f_aaa", "fixed"), _action("f_bbb", "fixed")), forge, env=env)
+        self.assertEqual(rc, 0)
+        self.assertEqual(forge.resolved, ["T2"])
+        attention = self._attention(forge)
+        self.assertIn("`f_aaa` (fixed): the explanation was posted but the thread could not be resolved", attention)
+        self.assertIn("[thread](https://github.com/org/repo/pull/42#discussion_r1)", attention)
+        self.assertIn("**Next step:** resolve the thread manually", attention)
+        self.assertNotIn("f_bbb", attention)
+        self.assertIn("Could not resolve the thread for f_aaa (https://github.com/org/repo/pull/42#discussion_r1)", out)
+        return out, attention
+
+    def test_resolve_graphql_authorization_error_reason_reported(self):
+        # gh exits 1 on GraphQL errors, prints the response, and the message on stderr.
+        response = {
+            "data": {"resolveReviewThread": None},
+            "errors": [
+                {
+                    "type": "FORBIDDEN",
+                    "path": ["resolveReviewThread"],
+                    "message": "Resource not accessible by integration",
+                }
+            ],
+        }
+        out, attention = self._resolve_failure_case(
+            (json.dumps(response), "gh: Resource not accessible by integration\n", 1)
+        )
+        reason = "FORBIDDEN: Resource not accessible by integration"
+        self.assertIn(f"**Reason:** `{reason}`. **Next step:**", attention)
+        self.assertIn(reason, out)
+
+    def test_resolve_other_graphql_error_reason_reported(self):
+        response = {"errors": [{"type": "NOT_FOUND", "message": "Could not resolve to a node with the global id of `T1`"}]}
+        out, attention = self._resolve_failure_case((json.dumps(response), "", 0))
+        self.assertIn("**Reason:** `NOT_FOUND: Could not resolve to a node with the global id of 'T1'`.", attention)
+        self.assertIn("NOT_FOUND: Could not resolve to a node", out)
+
+    def test_resolve_transport_failure_reason_reported(self):
+        stderr = 'Post "https://api.github.com/graphql": dial tcp: lookup api.github.com: no such host\n'
+        out, attention = self._resolve_failure_case(("", stderr, 1))
+        reason = 'Post "https://api.github.com/graphql": dial tcp: lookup api.github.com: no such host'
+        self.assertIn(f"**Reason:** `{reason}`.", attention)
+        self.assertIn(reason, out)
+
+    def test_resolve_failure_reason_redacts_secrets(self):
+        app_token = "ghs_" + "A" * 36
+        literal = "literal-secret-value-123"
+        stderr = (
+            f"HTTP 401: Bad credentials\n"
+            f"Authorization: Bearer abc.def.ghi\n"
+            f"token={app_token} x-access-token:{literal}@github.com {literal}\n"
+        )
+        out, attention = self._resolve_failure_case(("", stderr, 1), env={"GH_TOKEN": literal})
+        for text in (out, attention):
+            self.assertNotIn(app_token, text)
+            self.assertNotIn(literal, text)
+            self.assertNotIn("abc.def.ghi", text)
+        self.assertIn("**Reason:** `HTTP 401: Bad credentials Authorization: Bearer [REDACTED]", attention)
+
+    def test_fetch_failure_does_not_fail_run(self):
+        forge = FakeThreadsForge([], fail_fetch=True)
+        rc, _ = self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual(rc, 0)
+        self.assertIn("could not be read; the thread was left open", self._attention(forge))
+
+    def test_duplicate_actions_for_one_id_left_open(self):
+        forge = FakeThreadsForge([_bot_thread("T1", "f_aaa", 1)])
+        self._run(_thread_result(_action("f_aaa", "fixed"), _action("f_aaa", "needs_human")), forge)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        self.assertEqual(self._attention(forge).count("more than one action"), 1)
+
+    def test_unscanned_result_posts_nothing(self):
+        forge = FakeThreadsForge([_bot_thread("T1", "f_aaa", 1)])
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge, env={"FIX_RESULT_SECRET_SCAN": "skipped"})
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        self.assertIn("not schema-validated and secret-scanned", self._attention(forge))
+
+    def test_paginated_threads_are_matched(self):
+        forge = FakeThreadsForge([[_bot_thread("T1", "f_other", 1)], [_bot_thread("T2", "f_aaa", 2)]])
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual(forge.resolved, ["T2"])
+
+    def test_outdated_sweep_resolves_only_all_bot_outdated_threads(self):
+        eligible = _bot_thread("T1", "f_old", 1, outdated=True, c_outdated=True)
+        mixed = _bot_thread("T2", "f_mix", 2, _comment(3, HUMAN, outdated=True), outdated=True, c_outdated=True)
+        current_comment = _bot_thread("T3", "f_cur", 4, outdated=True)  # comment not outdated
+        incomplete = _bot_thread("T4", "f_inc", 5, outdated=True, c_outdated=True, more_comments=True)
+        not_resolvable = _bot_thread("T5", "f_nr", 6, outdated=True, c_outdated=True, can_resolve=False)
+        forge = FakeThreadsForge([eligible, mixed, current_comment, incomplete, not_resolvable])
+        rc, _ = self._run(_thread_result(), forge)
+        self.assertEqual(rc, 0)
+        self.assertEqual(forge.resolved, ["T1"])
+        self.assertEqual(forge.replies, [])
+        self.assertIn("Resolved 1 outdated review-bot thread(s)", forge.summary)
+
+    def _outdated_bot_thread(self, tid="T1", fid="f_aaa", cid=1):
+        return _bot_thread(tid, fid, cid, outdated=True, c_outdated=True)
+
+    def test_outdated_sweep_skips_needs_human_thread(self):
+        forge = FakeThreadsForge([self._outdated_bot_thread()])
+        self._run(_thread_result(_action("f_aaa", "needs_human", "disagree")), forge)
+        self.assertEqual(forge.resolved, [])
+        self.assertIn("`f_aaa` (needs_human): replied; left open", self._attention(forge))
+        self.assertNotIn("outdated review-bot thread(s)", forge.summary)
+
+    def test_outdated_sweep_skips_thread_when_reply_fails(self):
+        forge = FakeThreadsForge([self._outdated_bot_thread()], fail_reply={"T1"})
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual(forge.resolved, [])
+        self.assertIn("the explanation could not be posted", self._attention(forge))
+
+    def test_outdated_sweep_skips_thread_when_head_changed(self):
+        forge = FakeThreadsForge([self._outdated_bot_thread()], head="b" * 40)
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        self.assertIn("the PR head changed", self._attention(forge))
+
+    def test_outdated_sweep_skips_other_threads_when_head_changed(self):
+        forge = FakeThreadsForge([self._outdated_bot_thread()], head="b" * 40)
+        self._run(_thread_result(), forge)
+        self.assertEqual(forge.resolved, [])
+
+    def test_outdated_sweep_skips_unposted_result(self):
+        forge = FakeThreadsForge([self._outdated_bot_thread(), self._outdated_bot_thread("T2", "f_bbb", 2)])
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge, env={"FIX_RESULT_SECRET_SCAN": ""})
+        self.assertEqual(forge.resolved, [])
+
+    def test_outdated_sweep_skips_duplicate_action_thread(self):
+        forge = FakeThreadsForge([self._outdated_bot_thread()])
+        self._run(_thread_result(_action("f_aaa", "fixed"), _action("f_aaa", "declined")), forge)
+        self.assertEqual(forge.resolved, [])
+
+    def test_outdated_sweep_failure_reported_per_thread(self):
+        eligible = _bot_thread("T1", "f_old", 1, outdated=True, c_outdated=True)
+        forge = FakeThreadsForge([eligible], fail_resolve={"T1"})
+        rc, _ = self._run(_thread_result(), forge)
+        self.assertEqual(rc, 0)
+        attention = self._attention(forge)
+        self.assertIn("`f_old`: outdated review-bot thread could not be resolved", attention)
+        self.assertIn("discussion_r1", attention)
+        self.assertIn("**Reason:** `HTTP 403`. **Next step:** resolve the thread manually", attention)
+
+    def test_no_published_head_makes_no_thread_calls(self):
+        forge = FakeThreadsForge([_bot_thread("T1", "f_aaa", 1)])
+        self._run(_thread_result(_action("f_aaa", "fixed")), forge, env={"FIX_PUBLISHED_HEAD_SHA": ""})
+        self.assertTrue(all(c[:3] == ["gh", "pr", "comment"] for c in forge.calls), forge.calls)
+        self.assertNotIn("Finding threads", forge.summary)
+
+    def test_gitlab_makes_no_thread_calls(self):
+        forge = FakeThreadsForge([_bot_thread("T1", "f_aaa", 1)])
+        with patch.object(mod, "_post_comment_gitlab"):
+            self._run(_thread_result(_action("f_aaa", "fixed")), forge, env={"FULLSEND_FORGE": "gitlab"})
+        self.assertEqual(forge.calls, [])
+
+    def test_summary_tags_actions_with_finding_id(self):
+        body = build_summary_body(_thread_result(_action("f_aaa", "needs_human")))
+        self.assertIn("[`f_aaa`, needs_human]", body)
+
+
+class TestFindingIdSchema(unittest.TestCase):
+    def _valid(self, action):
+        import jsonschema
+
+        with open(_SCHEMA_PATH) as f:
+            schema = json.load(f)
+        try:
+            jsonschema.validate(instance=_thread_result(action), schema=schema)
+            return True
+        except jsonschema.ValidationError:
+            return False
+
+    def test_dispositions_and_types(self):
+        self.assertTrue(self._valid(_action("f_abc123", "fixed")))
+        self.assertTrue(self._valid(_action("f_abc123", "declined")))
+        self.assertTrue(self._valid(_action("f_abc123", "needs_human", "fix")))
+        self.assertTrue(self._valid(_action("f_abc123", "needs_human", "disagree")))
+        self.assertFalse(self._valid(_action("f_abc123", "fixed", "disagree")))
+        self.assertFalse(self._valid(_action("f_abc123", "declined", "fix")))
+        self.assertFalse(self._valid({**_action("f_abc123", "fixed"), "disposition": "wontfix"}))
+
+    def test_id_and_disposition_go_together(self):
+        with_id = _action("f_abc123", "fixed")
+        self.assertFalse(self._valid({k: v for k, v in with_id.items() if k != "disposition"}))
+        self.assertFalse(self._valid({k: v for k, v in with_id.items() if k != "finding_id"}))
+        self.assertTrue(self._valid({"type": "fix", "finding": "human ask", "description": "Done."}))
+
+    def test_rejects_display_numbers_as_ids(self):
+        for bad in ("2", "#2", "finding 2", "F_abc", "f_", "f_ab-c"):
+            self.assertFalse(self._valid(_action("f_x", "fixed") | {"finding_id": bad}), bad)
 
 
 if __name__ == "__main__":

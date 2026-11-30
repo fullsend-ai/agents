@@ -87,7 +87,10 @@ fi
 # Resolve still-open GitHub review threads whose only comments are
 # outdated inline comments authored by the review agent. A later push
 # marks those threads isOutdated; leaving them unresolved keeps them
-# in the PR's unresolved-review state. Best-effort (GitLab no-op).
+# in the PR's unresolved-review state. Best-effort (GitLab no-op). A thread
+# that cannot be resolved is kept in OUTDATED_THREAD_FAILURES ({url, reason})
+# and listed in the PR notice once the review is published.
+OUTDATED_THREAD_FAILURES='[]'
 forge_resolve_outdated_review_threads
 
 # Find the agent result — prefer the validated iteration when set.
@@ -1700,6 +1703,30 @@ LEAKED_FINDING_IDS="$(jq -r --argjson known "${KNOWN_FINDING_IDS}" '
 if [[ -n "${LEAKED_FINDING_IDS}" ]]; then
   echo "::warning::Removed finding id(s) ${LEAKED_FINDING_IDS} from the posted review text; ids stay in the ledger only"
 fi
+
+# Work out the review threads of prior findings this review settled: an open
+# prior id whose effective status is resolved_by_change (rationale and
+# evidence given, and no current finding carries the id). open and
+# reclassified ids keep their threads open. Only when the projection is
+# written, so the ledger records the closure the thread reply explains.
+# The threads are NOT touched here: they are reconciled only after
+# forge_post_review succeeds (see below), so a failed or stale-head
+# publication never leaves threads closed while the published ledger
+# still lists the findings as open. The prior ids this review keeps open
+# (open or reclassified) are collected too: each review run posts an open
+# finding again, so their older duplicate threads are reconciled as well.
+FINDING_THREADS_SETTLED='[]'
+FINDING_THREADS_OPEN='[]'
+if [[ -n "${PRIOR_FINDINGS_PROJECTION}" ]]; then
+  FINDING_THREADS_SETTLED="$(jq -c --argjson effective "${LEDGER_EFFECTIVE}" '
+    (.dispositions // []) as $given
+    | [ $effective[] | select(.status == "resolved_by_change") | .id as $id
+        | ($given | map(select(type == "object" and .id == $id)) | last) as $d
+        | {id: $id, rationale: ($d.rationale // ""), evidence: ($d.evidence // "")} ]
+  ' "${RESULT_FILE}")"
+  FINDING_THREADS_OPEN="$(jq -c '[ .[] | select(.status | IN("open", "reclassified")) | .id ]' <<< "${LEDGER_EFFECTIVE}")"
+fi
+
 TMP_RESULT="$(mktemp)"
 CLEANUP_FILES+=("${TMP_RESULT}")
 jq --arg marker "${PROJECTION_MARKER}" --argjson known_ids "${KNOWN_FINDING_IDS}" '
@@ -1794,6 +1821,103 @@ ${REDISPATCH_MARKER}" || echo "::warning::Failed to post re-dispatch comment"
 elif [ "${POST_REVIEW_EXIT}" -ne 0 ]; then
   echo "::error::fullsend post-review failed with exit code ${POST_REVIEW_EXIT} (PR #${PR_NUMBER} in ${REPO})" >&2
   exit "${POST_REVIEW_EXIT}"
+fi
+
+# ---------------------------------------------------------------------------
+# Finding threads: resolve the threads of prior findings this review settled,
+# only now that the review carrying the matching ledger is published. A
+# failed or stale-head publication exits above, so it never leaves threads
+# closed while the published ledger still lists those findings as open; a
+# rerun settles them against that ledger. forge_reconcile_finding_threads
+# re-reads each thread, posts an explanation, then resolves it. When one
+# finding owns several open threads (each review run posts an open finding
+# again), the thread the latest run started is the current one: the older
+# copies are explained and resolved as superseded, and an open finding's
+# current thread stays open. When the threads' history does not single out
+# the current one, none is resolved. It leaves open human-owned matches,
+# those unclear duplicates, changed-head threads, and threads anyone else
+# commented in. Those are listed, each with a link and a next step and
+# without ids, in a separate comment. Forge errors never fail the review.
+# ---------------------------------------------------------------------------
+if jq -e 'length > 0' <<< "${FINDING_THREADS_SETTLED}" >/dev/null 2>&1 \
+    || jq -e 'length > 0' <<< "${FINDING_THREADS_OPEN}" >/dev/null 2>&1; then
+  FINDING_THREAD_ENTRIES="$(forge_reconcile_finding_threads "${FINDING_THREADS_SETTLED}" "$(jq -r '.head_sha // empty' "${RESULT_FILE}")" "${FINDING_THREADS_OPEN}")" \
+    || FINDING_THREAD_ENTRIES='[]'
+  jq -e 'type == "array"' <<< "${FINDING_THREAD_ENTRIES}" >/dev/null 2>&1 || FINDING_THREAD_ENTRIES='[]'
+  FINDING_THREADS_LOG="$(jq -r 'group_by(.status) | map("\(.[0].status) (\(length))") | join(", ")' <<< "${FINDING_THREAD_ENTRIES}")"
+  if [[ -n "${FINDING_THREADS_LOG}" ]]; then
+    echo "Finding threads of prior findings: ${FINDING_THREADS_LOG}"
+  fi
+  FINDING_THREADS_NOTICE="$(jq -r '
+    def what:
+      {
+        "fetch-failed": ["the review threads could not be read", "resolve the thread manually if the change fixed the finding"],
+        "incomplete": ["the thread could not be read completely", "check the thread and resolve it manually if the change fixed the finding"],
+        "human-owned": ["the thread was not started by the review bot", "resolve it manually if the change fixed the finding"],
+        "ambiguous": ["more than one open thread carries this finding, and their history does not show which one is current", "resolve the threads the change fixed manually"],
+        "ambiguous-open": ["more than one open thread carries this open finding, and their history does not show which one is current", "keep one thread open for the finding and resolve the other copies manually"],
+        "open-current-resolved": ["the newest thread of this open finding is already resolved, so this older open copy was left alone", "reopen the newest thread, or keep this one open and resolve the other copies manually"],
+        "open-current-unreadable": ["the newest thread of this open finding could not be re-read, so this older open copy was left alone", "confirm the newest thread is open before resolving this copy; if it is resolved, reopen it or keep this one open"],
+        "open-fetch-failed": ["the review threads could not be read, so older copies of this open finding could not be checked", "look for older copies of this finding, keep one thread open and resolve the other copies manually"],
+        "open-incomplete": ["the review threads could not be read completely, so older copies of this open finding could not be checked", "look for older copies of this finding, keep one thread open and resolve the other copies manually"],
+        "changed-head": ["the PR head moved after this review", "confirm the latest commit keeps the fix, then resolve the thread manually"],
+        "other-comment": ["someone other than the review bot commented in the thread", "answer the comment, then resolve the thread when settled"],
+        "not-resolvable": ["the review bot cannot resolve this thread", "resolve it manually"],
+        "reply-failed": ["the explanation could not be posted, so the thread was left open", "resolve it manually"],
+        "resolve-failed": ["the explanation was posted, but the thread could not be resolved", "resolve it manually"],
+        "stale-fetch-failed": ["this older copy of a finding thread could not be re-read", "resolve it manually; a newer thread carries the same finding"],
+        "stale-incomplete": ["this older copy of a finding thread could not be read completely", "check it, then resolve it manually; a newer thread carries the same finding"],
+        "stale-changed-head": ["this older copy of a finding thread was left open because the PR head moved after this review", "resolve it manually; a newer thread carries the same finding"],
+        "stale-other-comment": ["someone other than the review bot commented in this older copy of a finding thread", "answer the comment, then resolve the thread; a newer thread carries the same finding"],
+        "stale-not-resolvable": ["the review bot cannot resolve this older copy of a finding thread", "resolve it manually; a newer thread carries the same finding"],
+        "stale-reply-failed": ["the explanation could not be posted in this older copy of a finding thread, so it was left open", "resolve it manually; a newer thread carries the same finding"],
+        "stale-resolve-failed": ["the explanation was posted in this older copy of a finding thread, but it could not be resolved", "resolve it manually"]
+      }[.status];
+    ([ .[] | select(.status == "resolved") ]) as $done
+    | ([ .[] | select(.status == "superseded") ]) as $superseded
+    | ([ .[] | select(what != null) ]) as $open
+    | [ (if ($done | length) > 0 then
+           "**Finding threads:** resolved \($done | length) earlier finding thread(s) this change fixed: "
+           + ([ $done | to_entries[] | "[\(.key + 1)](\(.value.url))" ] | join(", ")) + "."
+         else empty end),
+        (if ($superseded | length) > 0 then
+           "**Duplicate finding threads:** resolved \($superseded | length) older copy(ies) of a finding that a newer thread carries: "
+           + ([ $superseded | to_entries[] | "[\(.key + 1)](\(.value.url))" ] | join(", ")) + "."
+         else empty end),
+        (if ($open | length) > 0 then
+           "**Finding threads left open (\($open | length)):**\n"
+           + ([ $open | to_entries[] | (.value | what) as $w
+                # A code span keeps the forge error text from rendering as Markdown or HTML.
+                | ((.value.reason // "") | gsub("`"; "\u0027")) as $reason
+                | "\(.key + 1). [Thread](\(.value.url)): \($w[0])."
+                  + (if $reason == "" then "" else " **Reason:** `\($reason)`." end)
+                  + " **Next step:** \($w[1])." ] | join("\n"))
+         else empty end) ]
+    | join("\n\n")
+  ' <<< "${FINDING_THREAD_ENTRIES}")"
+fi
+
+# Outdated threads the sweep above could not resolve. The finding threads
+# notice does not cover them, so list each one here with its link, the
+# sanitized reason and the manual next step.
+jq -e 'type == "array"' <<< "${OUTDATED_THREAD_FAILURES}" >/dev/null 2>&1 || OUTDATED_THREAD_FAILURES='[]'
+OUTDATED_THREADS_NOTICE="$(jq -r --arg pr_url "${PR_URL}" '
+  if length == 0 then empty else
+    "**Outdated review threads left open (\(length)):**\n"
+    + ([ to_entries[]
+         # A code span keeps the forge error text from rendering as Markdown or HTML.
+         | ((.value.reason // "") | gsub("`"; "\u0027")) as $reason
+         | "\(.key + 1). [Thread](\(if (.value.url // "") == "" then $pr_url else .value.url end)): the review bot could not resolve this outdated thread."
+           + (if $reason == "" then "" else " **Reason:** `\($reason)`." end)
+           + " **Next step:** resolve it manually." ] | join("\n"))
+  end
+' <<< "${OUTDATED_THREAD_FAILURES}")"
+if [[ -n "${OUTDATED_THREADS_NOTICE}" ]]; then
+  FINDING_THREADS_NOTICE="${FINDING_THREADS_NOTICE:+${FINDING_THREADS_NOTICE}$'\n\n'}${OUTDATED_THREADS_NOTICE}"
+fi
+if [[ -n "${FINDING_THREADS_NOTICE:-}" ]]; then
+  forge_post_comment "${FINDING_THREADS_NOTICE}" \
+    || echo "::warning::Failed to post the finding thread notice"
 fi
 
 # ---------------------------------------------------------------------------
