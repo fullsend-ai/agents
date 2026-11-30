@@ -472,7 +472,7 @@ def _expand_indent(line):
     return " " * col + line[i:]
 
 
-def _mask_block_code(text, mask_raw_html=False):
+def _mask_block_code(text, mask_raw_html=False, comment_fill=_MASK_CHAR):
     """Mask fenced and indented code blocks, line by line.
 
     Newlines are kept and line endings are normalized to "\\n", so line i of the
@@ -493,6 +493,8 @@ def _mask_block_code(text, mask_raw_html=False):
     end condition or the end of its container, and its content cannot open a
     fence, comment or list item. Its lines are masked only when mask_raw_html is
     set, so callers that must not trust the parse can still see their text.
+    HTML comments are masked with comment_fill, which lets a caller tell a
+    comment from code in the result.
     """
     lines = _normalize_newlines(text).split("\n")
     # Inline code spans can cross lines within a paragraph, so a "<!--" is
@@ -509,9 +511,9 @@ def _mask_block_code(text, mask_raw_html=False):
         if comment:
             # Comment text is raw HTML: a fence or list marker in it does not
             # change the block state, so only the closing "-->" is looked for.
-            out[i], comment = _mask_html_comments(line, shown[i], True)
+            out[i], comment = _mask_html_comments(line, shown[i], True, comment_fill)
             if not comment:
-                para = bool(out[i].replace(_MASK_CHAR, "").strip())
+                para = bool(out[i].replace(_MASK_CHAR, "").replace(comment_fill, "").strip())
             continue
         e = _expand_indent(line)
         if fence is not None:
@@ -623,7 +625,7 @@ def _mask_block_code(text, mask_raw_html=False):
         if kind == "code" or (kind == "raw" and mask_raw_html):
             out[i] = _MASK_CHAR * len(line)
         elif kind != "raw":
-            out[i], comment = _mask_html_comments(line, shown[i], False)
+            out[i], comment = _mask_html_comments(line, shown[i], False, comment_fill)
         para = kind == "text"
     return "\n".join(out)
 
@@ -831,7 +833,7 @@ def _mask_span_segment(text):
     return "".join(out)
 
 
-def _mask_html_comments(line, shown, in_comment):
+def _mask_html_comments(line, shown, in_comment, fill=_MASK_CHAR):
     """Mask the HTML comment text of one non-code line.
 
     shown is the same line with its inline code spans masked, including spans
@@ -843,7 +845,7 @@ def _mask_html_comments(line, shown, in_comment):
     masked = list(line)
 
     def mask(start, stop):
-        masked[start:stop] = _MASK_CHAR * (stop - start)
+        masked[start:stop] = fill * (stop - start)
 
     pos = 0
     while True:
@@ -865,14 +867,17 @@ def _mask_html_comments(line, shown, in_comment):
     return "".join(masked), in_comment
 
 
-def _mask_code(text, mask_raw_html=False):
+def _mask_code(text, mask_raw_html=False, comment_fill=_MASK_CHAR):
     """Replace fenced, indented and inline code with a placeholder character.
 
     Newlines are kept. The placeholder is not whitespace, so a keyword followed
     by masked code is not mistaken for a keyword followed by a target. Raw HTML
     blocks are masked as well when mask_raw_html is set (see _mask_block_code).
+    HTML comments are masked too, with comment_fill.
     """
-    return _mask_inline_code(_mask_block_code(text, mask_raw_html), _normalize_newlines(text))
+    return _mask_inline_code(
+        _mask_block_code(text, mask_raw_html, comment_fill), _normalize_newlines(text)
+    )
 
 
 def _strip_closing_keywords(text):
@@ -949,13 +954,51 @@ def _managed_parts(current):
     return refs, "\n".join(tail).strip()
 
 
+_COMMENT_FILL = "\x01"
+
+
+def _live_work_item_spans(text, pattern):
+    """Return the (start, end) spans of work-item comments in text that sit
+    outside Markdown code, found at each opener and matched with pattern; an
+    opener pattern cannot complete is a span of its own.
+
+    Code is found on a copy that keeps every offset (see _mask_code); an opener
+    is code when its "<" is masked as code rather than as a comment, so an
+    example in code is neither found nor removed. Raw HTML blocks stay visible:
+    a misparsed block must not shelter a comment. text must have normalized
+    newlines.
+    """
+    masked = _mask_code(text, comment_fill=_COMMENT_FILL)
+    spans = []
+    end = 0
+    for opener in _WORK_ITEM_OPENER_RE.finditer(text):
+        if opener.start() < end or masked[opener.start()] == _MASK_CHAR:
+            continue
+        m = pattern.match(text, opener.start())
+        span = m.span() if m else opener.span()
+        spans.append(span)
+        end = span[1]
+    return spans
+
+
+def _work_item_origins(text):
+    """Return the work-item comments in text outside Markdown code, as written.
+    An unclosed one counts, since it would hide what follows."""
+    text = _normalize_newlines(text)
+    return [text[a:b] for a, b in _live_work_item_spans(text, _WORK_ITEM_ORIGIN_RE)]
+
+
 def _strip_work_item_origin(text):
     """Remove every fullsend:work-item comment from text, repeating until
     stable. The record is post-script-owned, so an agent-written copy is
-    dropped; an unclosed opener, which would hide what follows, goes too."""
+    dropped; an unclosed opener, which would hide what follows, goes too.
+    A comment inside Markdown code is a literal example, not a record, and
+    stays."""
+    text = _normalize_newlines(text)
     while True:
-        stripped = _WORK_ITEM_COMMENT_RE.sub("", text)
-        stripped = _WORK_ITEM_OPENER_RE.sub("", stripped)
+        stripped = text
+        for a, b in reversed(_live_work_item_spans(text, _WORK_ITEM_COMMENT_RE)):
+            stripped = stripped[:a] + stripped[b:]
         if stripped == text:
             return text
         text = stripped
@@ -1031,11 +1074,10 @@ def managed_sections_exposed(merged, current):
     refs, tail_text = _managed_parts(current)
     # Never relocate a record from the description or an earlier heading.
     # If the selected footer cannot preserve every record, leave the body alone.
-    origins = _WORK_ITEM_ORIGIN_RE.findall(_normalize_newlines(current))
-    if (
-        _WORK_ITEM_ORIGIN_RE.findall(tail_text) != origins
-        or _WORK_ITEM_ORIGIN_RE.findall(_normalize_newlines(merged)) != origins
-    ):
+    # Only records outside Markdown code count: an example in a code span is
+    # literal text, not a record.
+    origins = _work_item_origins(current)
+    if _work_item_origins(tail_text) != origins or _work_item_origins(merged) != origins:
         return False
     if (refs or tail_text) and _has_unclosed_raw_html(_mask_live_text(merged)):
         return False

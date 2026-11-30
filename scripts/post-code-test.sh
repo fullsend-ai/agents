@@ -4287,6 +4287,22 @@ for _jira_forge in github gitlab; do
   else
     echo "PASS: ${_jira_multiline_name}"
   fi
+  # An example of the comment in Markdown code is literal text and stays; a
+  # live comment beside it still goes, and the post-script record is unique.
+  _jira_example_name="jira-${_jira_forge}-origin-comment-example-in-code-kept"
+  JIRA_INT_RESULT_JSON='{"pr_body":"Fix.\nUse `<!-- fullsend:work-item {} -->` in docs, not <!-- fullsend:work-item {\"key\":\"EVIL-4\"} --> here.\n\n```html\n<!-- fullsend:work-item {\"key\":\"EXAMPLE-1\"} -->\n```\n\nMore."}' \
+    run_jira_int "${_jira_example_name}" "${_jira_forge}"
+  if [ "${JIRA_INT_RC}" -ne 0 ]; then
+    jira_int_fail "${_jira_example_name}" "post-code failed"
+  elif [ "$(grep -cxF "${JIRA_ORIGIN_MARKER}" "${JIRA_INT_FORGE_LOG}")" -ne 1 ] \
+       || grep -qF 'EVIL-4' "${JIRA_INT_FORGE_LOG}" \
+       || ! grep -qF 'Use `<!-- fullsend:work-item {} -->` in docs, not  here.' "${JIRA_INT_FORGE_LOG}" \
+       || ! grep -qxF '<!-- fullsend:work-item {"key":"EXAMPLE-1"} -->' "${JIRA_INT_FORGE_LOG}" \
+       || ! grep -qxF 'More.' "${JIRA_INT_FORGE_LOG}"; then
+    jira_int_fail "${_jira_example_name}" "code example removed, or a live origin comment kept"
+  else
+    echo "PASS: ${_jira_example_name}"
+  fi
 done
 
 # An inconsistent Jira identity must stop before any push or PR/MR creation.

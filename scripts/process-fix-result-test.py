@@ -900,6 +900,14 @@ JIRA_ORIGIN_URL = "https://test.atlassian.net/browse/TESTPROJ-42"
 JIRA_ORIGIN_MARKER = (
     '<!-- fullsend:work-item {"source":"jira","key":"TESTPROJ-42",' f'"url":"{JIRA_ORIGIN_URL}"}} -->'
 )
+# Literal examples of the origin comment in Markdown code: not records.
+_ORIGIN_EXAMPLE = "<!-- fullsend:work-item {} -->"
+CODE_EXAMPLES = (
+    f"It looks like `{_ORIGIN_EXAMPLE}`.",
+    f"It looks like ``{_ORIGIN_EXAMPLE}``.",
+    f"Example:\n\n```html\n{_ORIGIN_EXAMPLE}\n```\n\nDone.",
+    f"Example:\n\n~~~\n{_ORIGIN_EXAMPLE}\n~~~\n\nDone.",
+)
 JIRA_LIVE_BODY = LIVE_BODY.replace("Closes #484", f"Related to {JIRA_ORIGIN_URL}").replace(
     "### Post-script verification", f"### Post-script verification\n{JIRA_ORIGIN_MARKER}"
 )
@@ -1223,6 +1231,21 @@ class TestPrMetadataGitHub(unittest.TestCase):
         self.assertEqual(stdin.count("fullsend:work-item"), 1)
         self.assertIn(JIRA_ORIGIN_MARKER, stdin)
 
+    def test_github_origin_example_in_code_kept_on_update(self):
+        for example in CODE_EXAMPLES:
+            for current in (JIRA_LIVE_BODY, JIRA_LIVE_BODY.replace("Adds docs", example)):
+                with self.subTest(example=example, current=current):
+                    forge = FakeForge(body=current)
+                    data = _metadata_result(
+                        pr_body=f"Fixed it. {example}\n\nMore.", pr_body_base_sha256=_sha(current)
+                    )
+                    self.assertEqual(self._run(data, forge)[0], 0)
+                    (cmd, stdin), = forge.edits()
+                    self.assertIn("--body-file", cmd)
+                    self.assertIn(example, stdin)
+                    self.assertEqual(stdin.count(JIRA_ORIGIN_MARKER), 1)
+                    self.assertIn("More.", stdin)
+
     def test_final_description_scan_blocks_body_not_title(self):
         for scan, reason in ((2, "a secret was detected"), (1, "the scan did not run")):
             with self.subTest(scan=scan):
@@ -1325,6 +1348,21 @@ class TestPrMetadataGitLab(unittest.TestCase):
         desc = next(a for a in cmd if a.startswith("description="))
         self.assertEqual(desc.count("fullsend:work-item"), 1)
         self.assertIn(JIRA_ORIGIN_MARKER, desc)
+
+    def test_gitlab_origin_example_in_code_kept_on_update(self):
+        for example in CODE_EXAMPLES:
+            for current in (JIRA_LIVE_BODY, JIRA_LIVE_BODY.replace("Adds docs", example)):
+                with self.subTest(example=example, current=current):
+                    forge = FakeForge(body=current)
+                    data = _metadata_result(
+                        pr_body=f"Fixed it. {example}\n\nMore.", pr_body_base_sha256=_sha(current)
+                    )
+                    self.assertEqual(self._run(data, forge)[0], 0)
+                    (cmd, stdin), = forge.edits()
+                    desc = next(a for a in cmd if a.startswith("description="))
+                    self.assertIn(example, desc)
+                    self.assertEqual(desc.count(JIRA_ORIGIN_MARKER), 1)
+                    self.assertIn("More.", desc)
 
     test_ambiguous_origin_skips_body_but_updates_title = (
         TestPrMetadataGitHub.test_ambiguous_origin_skips_body_but_updates_title
@@ -1545,6 +1583,38 @@ class TestBuildPrBody(unittest.TestCase):
     def test_origin_comment_outside_verification_heading_not_preserved(self):
         current = LIVE_BODY.replace("Adds docs", f"{JIRA_ORIGIN_MARKER}\nAdds docs")
         self.assertNotIn("fullsend:work-item", build_pr_body("New.", current))
+
+    def test_origin_example_in_code_kept_and_live_comment_dropped(self):
+        for example in CODE_EXAMPLES:
+            with self.subTest(example=example):
+                merged = build_pr_body(f"{example}\n\nAlso {_ORIGIN_COMMENT} here.", JIRA_LIVE_BODY)
+                self.assertIn(example, merged)
+                self.assertNotIn("EVIL-1", merged)
+                self.assertEqual(merged.count(JIRA_ORIGIN_MARKER), 1)
+                self.assertTrue(managed_sections_exposed(merged, JIRA_LIVE_BODY))
+
+    def test_origin_example_in_current_description_does_not_block_update(self):
+        for example in CODE_EXAMPLES:
+            with self.subTest(example=example):
+                current = JIRA_LIVE_BODY.replace("Adds docs", example)
+                merged = build_pr_body("New.", current)
+                self.assertTrue(managed_sections_exposed(merged, current))
+                self.assertEqual(merged.count(JIRA_ORIGIN_MARKER), 1)
+
+    def test_origin_comment_not_sheltered_by_code_lookalikes(self):
+        # Escaped backticks open no span, a comment may hold a backtick, and an
+        # unclosed fence is not a record: each live comment is still removed.
+        for body in (
+            f"\\`{_ORIGIN_COMMENT}\\`",
+            '<!-- fullsend:work-item {"k":"`"} --> and `x` and `y',
+            f"`a` {_ORIGIN_COMMENT} `b`",
+        ):
+            with self.subTest(body=body):
+                self.assertNotIn("fullsend:work-item", build_pr_body(body, LIVE_BODY))
+
+    def test_unclosed_fence_with_origin_example_blocks_update(self):
+        merged = build_pr_body(f"```\n{_ORIGIN_EXAMPLE}", JIRA_LIVE_BODY)
+        self.assertFalse(managed_sections_exposed(merged, JIRA_LIVE_BODY))
 
     def test_forged_sections_in_proposal_dropped(self):
         proposed = (

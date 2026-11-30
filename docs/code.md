@@ -363,7 +363,8 @@ vars. Key differences from single-forge setup:
   from the code run. The run stops before pushing the branch when the key,
   URL, and `JIRA_BASE_URL` disagree. Fix-agent description updates preserve
   this record, and `fullsend:work-item` comments in agent-written descriptions
-  are dropped. If an existing origin record falls outside the preserved footer,
+  are dropped, except literal examples inside Markdown code spans or closed
+  fenced blocks. If an existing origin record falls outside the preserved footer,
   the description update is skipped with a warning rather than moving the record.
   A Jira link in an otherwise forge-originated PR does not add the record;
   existing PRs are not backfilled by this creation path.

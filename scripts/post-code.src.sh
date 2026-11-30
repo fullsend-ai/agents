@@ -1391,9 +1391,23 @@ fi
 # wrote, repeating until stable so removal cannot assemble a new one. An
 # unclosed opener would hide the managed footer, so it is removed too. The
 # comment may span lines, so the pattern matches newlines explicitly.
+# Markdown code renders as literal text, so an example of the comment inside a
+# fenced block or an inline code span is kept: the jq pattern consumes code
+# first (scanning left to right, so the earliest construct wins as in
+# CommonMark) and removes only comments outside it. A backslash-escaped
+# backtick opens no span, and an unclosed fence is not treated as code, so
+# neither can shelter a comment. Indented code is not recognized, so a comment
+# there is removed.
+_WORK_ITEM_STRIP_JQ='gsub(
+  "(?<keep>"
+  + "\\\\[\\\\`]"
+  + "|(?<![^\\n]) {0,3}(?<bf>`{3,})[^\\n`]*\\n(?:[\\s\\S]*?\\n)? {0,3}\\k<bf>[`~]*[ \\t]*(?![^\\n])"
+  + "|(?<![^\\n]) {0,3}(?<tf>~{3,})[^\\n]*\\n(?:[\\s\\S]*?\\n)? {0,3}\\k<tf>[`~]*[ \\t]*(?![^\\n])"
+  + "|(?<!`)(?<t>`+)(?!`)[^\\n]*?(?<!`)\\k<t>(?!`)"
+  + ")|<!--\\s*fullsend:work-item\\b(?:[\\s\\S]*?-->)?"
+  ; (.keep // ""); "i")'
 while :; do
-  _commit_body_clean="$(printf '%s' "${COMMIT_BODY}" | jq -Rrs \
-    'gsub("<!--\\s*fullsend:work-item\\b[\\s\\S]*?-->"; ""; "i") | gsub("<!--\\s*fullsend:work-item\\b"; ""; "i")')"
+  _commit_body_clean="$(printf '%s' "${COMMIT_BODY}" | jq -Rrs "${_WORK_ITEM_STRIP_JQ}")"
   [ "${_commit_body_clean}" = "${COMMIT_BODY}" ] && break
   COMMIT_BODY="${_commit_body_clean}"
 done
