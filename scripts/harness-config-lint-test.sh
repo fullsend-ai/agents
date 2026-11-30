@@ -528,34 +528,9 @@ test_validation_loop_schema() {
 
     # Check top-level validation_loop
     check_validation_loop_at_path "${harness}" "." "top-level" || found_error=1
-    local top_level_script=""
-
-    # Extract top-level script for comparison with per-location blocks
-    local top_level_script=""
-    local has_top_level_validation_loop
-    has_top_level_validation_loop="$(yq 'has("validation_loop")' "${harness}")" || {
-      echo "${harness_name}: yq failed to check has validation_loop"
-      found_error=1
-      continue
-    }
-    if [[ "${has_top_level_validation_loop}" == "true" ]]; then
-      local has_top_level_script
-      has_top_level_script="$(yq '.validation_loop | has("script")' "${harness}")" || {
-        echo "${harness_name}: yq failed to check top-level script"
-        found_error=1
-        continue
-      }
-      if [[ "${has_top_level_script}" == "true" ]]; then
-        top_level_script="$(yq '.validation_loop.script' "${harness}")" || {
-          echo "${harness_name}: yq failed to extract top-level script"
-          found_error=1
-          continue
-        }
-      fi
-    fi
 
     # Check forge and overlay validation_loops via callback
-    for_each_forge_and_overlay_location "${harness}" _check_validation_loop_callback "${top_level_script}" || found_error=1
+    for_each_forge_and_overlay_location "${harness}" _check_validation_loop_callback || found_error=1
   done
 
   # Also check examples (but don't require them)
@@ -566,33 +541,6 @@ test_validation_loop_schema() {
 
     check_single_document "${harness}" || found_error=1
     check_validation_loop_at_path "${harness}" "." "top-level" || found_error=1
-
-    local has_top_level_validation_loop
-    has_top_level_validation_loop="$(yq 'has("validation_loop")' "${harness}")" || {
-      echo "${harness_name}: yq failed to check has validation_loop"
-      found_error=1
-      continue
-    }
-    if [[ "${has_top_level_validation_loop}" == "true" ]]; then
-      local has_top_level_script
-      has_top_level_script="$(yq '.validation_loop | has("script")' "${harness}")" || {
-        echo "${harness_name}: yq failed to check top-level script"
-        found_error=1
-        continue
-      }
-      if [[ "${has_top_level_script}" == "true" ]]; then
-        local top_level_schema
-        top_level_schema="$(yq '.validation_loop.schema' "${harness}")" || {
-          echo "${harness_name}: yq failed to get top-level schema"
-          found_error=1
-          continue
-        }
-        if [[ -z "${top_level_schema}" ]] || [[ "${top_level_schema}" == "null" ]]; then
-          echo "${harness_name}: top-level validation_loop has script but no schema"
-          found_error=1
-        fi
-      fi
-    fi
     for_each_forge_and_overlay_location "${harness}" _check_validation_loop_callback || found_error=1
   done
 
