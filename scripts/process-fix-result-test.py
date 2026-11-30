@@ -1271,6 +1271,23 @@ class TestSanitize(unittest.TestCase):
         self.assertEqual(_sanitize(text), "abred 100%25 %3A%3Aerror%3A%3Ax %250A")
 
 
+class TestFailureReason(unittest.TestCase):
+    def test_one_line_and_bounded(self):
+        err = subprocess.CalledProcessError(1, ["gh"], output="", stderr="gh: first\r\nsecond\x1b[31m " + "x" * 400)
+        reason = mod._failure_reason(err)
+        self.assertTrue(reason.startswith("first second "), reason)
+        self.assertEqual(len(reason), mod.FAILURE_REASON_MAX + 3)
+        self.assertTrue(reason.endswith("..."))
+
+    def test_exit_status_when_gh_prints_nothing(self):
+        self.assertEqual(mod._failure_reason(subprocess.CalledProcessError(2, ["gh"])), "gh exited with status 2")
+
+    def test_redacts_private_key(self):
+        # Split so the repo's private-key detector does not flag the fixture.
+        err = OSError("bad -----BEGIN RSA " + "PRIVATE KEY-----\nMIIabc\n-----END RSA " + "PRIVATE KEY-----")
+        self.assertEqual(mod._failure_reason(err), "bad [REDACTED PRIVATE KEY]")
+
+
 class TestBuildPrBody(unittest.TestCase):
     def test_preserves_closing_reference_and_verification(self):
         merged = build_pr_body("New description.", LIVE_BODY)
@@ -2189,7 +2206,9 @@ def _thread_result(*actions):
 class FakeThreadsForge:
     """Fake gh for review-thread GraphQL calls plus the summary comment."""
 
-    def __init__(self, pages, head=HEAD, fail_fetch=False, fail_reply=(), fail_resolve=(), heads=()):
+    def __init__(
+        self, pages, head=HEAD, fail_fetch=False, fail_reply=(), fail_resolve=(), heads=(), resolve_failure=None
+    ):
         self.pages = pages if pages and isinstance(pages[0], list) else [pages]
         self.head = head
         # PR heads reported by successive reads; the last one stays.
@@ -2198,6 +2217,8 @@ class FakeThreadsForge:
         self.fail_fetch = fail_fetch
         self.fail_reply = set(fail_reply)
         self.fail_resolve = set(fail_resolve)
+        # (stdout, stderr, exit code) gh gives for a resolve in fail_resolve.
+        self.resolve_failure = resolve_failure or ("", "HTTP 403", 1)
         self.calls = []
         self.replies = []
         self.resolved = []
@@ -2249,7 +2270,10 @@ class FakeThreadsForge:
             return subprocess.CompletedProcess(cmd, 0, stdout='{"data": {}}')
         if "resolveReviewThread" in query:
             if thread_id in self.fail_resolve:
-                raise subprocess.CalledProcessError(1, cmd, stderr="HTTP 403")
+                stdout, stderr, code = self.resolve_failure
+                if code == 0:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=stdout)
+                raise subprocess.CalledProcessError(code, cmd, output=stdout, stderr=stderr)
             self.resolved.append(thread_id)
             self.order.append(("resolve", thread_id))
             return subprocess.CompletedProcess(cmd, 0, stdout='{"data": {}}')
@@ -2562,6 +2586,71 @@ class TestFindingThreads(unittest.TestCase):
         self.assertIn("**Next step:** resolve the thread manually", attention)
         self.assertNotIn("f_bbb", attention)
 
+    def _resolve_failure_case(self, resolve_failure, env=None):
+        """f_aaa's resolve fails as given, f_bbb's succeeds. Returns (out, attention)."""
+        forge = FakeThreadsForge(
+            [_bot_thread("T1", "f_aaa", 1), _bot_thread("T2", "f_bbb", 2)],
+            fail_resolve={"T1"},
+            resolve_failure=resolve_failure,
+        )
+        rc, out = self._run(_thread_result(_action("f_aaa", "fixed"), _action("f_bbb", "fixed")), forge, env=env)
+        self.assertEqual(rc, 0)
+        self.assertEqual(forge.resolved, ["T2"])
+        attention = self._attention(forge)
+        self.assertIn("`f_aaa` (fixed): the explanation was posted but the thread could not be resolved", attention)
+        self.assertIn("[thread](https://github.com/org/repo/pull/42#discussion_r1)", attention)
+        self.assertIn("**Next step:** resolve the thread manually", attention)
+        self.assertNotIn("f_bbb", attention)
+        self.assertIn("Could not resolve the thread for f_aaa (https://github.com/org/repo/pull/42#discussion_r1)", out)
+        return out, attention
+
+    def test_resolve_graphql_authorization_error_reason_reported(self):
+        # gh exits 1 on GraphQL errors, prints the response, and the message on stderr.
+        response = {
+            "data": {"resolveReviewThread": None},
+            "errors": [
+                {
+                    "type": "FORBIDDEN",
+                    "path": ["resolveReviewThread"],
+                    "message": "Resource not accessible by integration",
+                }
+            ],
+        }
+        out, attention = self._resolve_failure_case(
+            (json.dumps(response), "gh: Resource not accessible by integration\n", 1)
+        )
+        reason = "FORBIDDEN: Resource not accessible by integration"
+        self.assertIn(f"**Reason:** `{reason}`. **Next step:**", attention)
+        self.assertIn(reason, out)
+
+    def test_resolve_other_graphql_error_reason_reported(self):
+        response = {"errors": [{"type": "NOT_FOUND", "message": "Could not resolve to a node with the global id of `T1`"}]}
+        out, attention = self._resolve_failure_case((json.dumps(response), "", 0))
+        self.assertIn("**Reason:** `NOT_FOUND: Could not resolve to a node with the global id of 'T1'`.", attention)
+        self.assertIn("NOT_FOUND: Could not resolve to a node", out)
+
+    def test_resolve_transport_failure_reason_reported(self):
+        stderr = 'Post "https://api.github.com/graphql": dial tcp: lookup api.github.com: no such host\n'
+        out, attention = self._resolve_failure_case(("", stderr, 1))
+        reason = 'Post "https://api.github.com/graphql": dial tcp: lookup api.github.com: no such host'
+        self.assertIn(f"**Reason:** `{reason}`.", attention)
+        self.assertIn(reason, out)
+
+    def test_resolve_failure_reason_redacts_secrets(self):
+        app_token = "ghs_" + "A" * 36
+        literal = "literal-secret-value-123"
+        stderr = (
+            f"HTTP 401: Bad credentials\n"
+            f"Authorization: Bearer abc.def.ghi\n"
+            f"token={app_token} x-access-token:{literal}@github.com {literal}\n"
+        )
+        out, attention = self._resolve_failure_case(("", stderr, 1), env={"GH_TOKEN": literal})
+        for text in (out, attention):
+            self.assertNotIn(app_token, text)
+            self.assertNotIn(literal, text)
+            self.assertNotIn("abc.def.ghi", text)
+        self.assertIn("**Reason:** `HTTP 401: Bad credentials Authorization: Bearer [REDACTED]", attention)
+
     def test_fetch_failure_does_not_fail_run(self):
         forge = FakeThreadsForge([], fail_fetch=True)
         rc, _ = self._run(_thread_result(_action("f_aaa", "fixed")), forge)
@@ -2643,6 +2732,7 @@ class TestFindingThreads(unittest.TestCase):
         attention = self._attention(forge)
         self.assertIn("`f_old`: outdated review-bot thread could not be resolved", attention)
         self.assertIn("discussion_r1", attention)
+        self.assertIn("**Reason:** `HTTP 403`. **Next step:** resolve the thread manually", attention)
 
     def test_no_published_head_makes_no_thread_calls(self):
         forge = FakeThreadsForge([_bot_thread("T1", "f_aaa", 1)])

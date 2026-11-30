@@ -338,9 +338,9 @@ _select_outdated_review_thread_ids() {
 # fetch or mutation failures log a warning and return success so they
 # cannot block posting the new review.
 forge_resolve_outdated_review_threads() {
-  local owner name query mutation
+  local owner name query
   local cursor has_next page response page_nodes nodes_json ids
-  local id resolved failed
+  local id url reason resolved failed
   local -a gh_args
 
   owner="${REPO%%/*}"
@@ -365,6 +365,7 @@ forge_resolve_outdated_review_threads() {
             comments(first: 100) {
               pageInfo { hasNextPage }
               nodes {
+                url
                 outdated
                 viewerDidAuthor
               }
@@ -372,12 +373,6 @@ forge_resolve_outdated_review_threads() {
           }
         }
       }
-    }
-  }'
-
-  mutation='mutation($threadId: ID!) {
-    resolveReviewThread(input: {threadId: $threadId}) {
-      thread { isResolved }
     }
   }'
 
@@ -431,13 +426,13 @@ forge_resolve_outdated_review_threads() {
 
   while IFS= read -r id; do
     [[ -z "${id}" ]] && continue
-    if GH_TOKEN="${REVIEW_TOKEN}" gh api graphql \
-      -f threadId="${id}" \
-      -f query="${mutation}" >/dev/null 2>&1; then
+    if reason="$(forge_resolve_finding_thread "${id}")"; then
       resolved=$((resolved + 1))
     else
       failed=$((failed + 1))
-      echo "::warning::Failed to resolve review thread $(_gha_sanitize "${id}")"
+      url=$(jq -r --arg id "${id}" 'first(.[] | select(.id == $id) | .comments.nodes[0].url // empty) // ""' \
+        <<< "${nodes_json}" 2>/dev/null) || url=""
+      echo "::warning::Failed to resolve review thread $(_gha_sanitize "${url:-${id}}")${reason:+: $(_gha_sanitize "${reason}")}"
     fi
   done <<< "${ids}"
 
@@ -588,16 +583,60 @@ forge_reply_finding_thread() {
   jq -e '(.errors | type == "array" and length > 0) | not' <<< "${response}" >/dev/null 2>&1
 }
 
+# Print a one-line, credential-free reason for a failed gh api graphql call.
+# gh exits non-zero on GraphQL errors and still prints the response, so its
+# errors ("TYPE: message", such as FORBIDDEN) come first; otherwise what gh
+# printed on stderr (an HTTP status or transport error). Prints nothing when
+# neither has any detail. $1 the response (stdout), $2 stderr.
+_github_graphql_failure_reason() {
+  local reason
+  reason="$(jq -r '[.errors[]? | select(type == "object" and (.message // "") != "")
+      | (if (.type | type) == "string" and .type != "" then .type + ": " else "" end)
+        + (.message | tostring)] | join("; ")' <<< "$1" 2>/dev/null)" || reason=""
+  [[ -n "${reason}" ]] || reason="$2"
+  # Control characters become spaces rather than being deleted: deleting one
+  # could join the halves of a token the redaction below would then miss.
+  reason="$(printf '%s' "${reason}" | LC_ALL=C tr '\000-\037\177' ' ' \
+    | sed -E -e 's/[[:space:]]+/ /g' -e 's/^ //' -e 's/ $//' -e 's/^gh: //' \
+      -e 's/-----BEGIN [A-Za-z ]*PRIVATE KEY( BLOCK)?-----.*/[REDACTED PRIVATE KEY]/I' \
+      -e 's/gh[pousr]_[A-Za-z0-9_]{20,}/[REDACTED]/g' \
+      -e 's/github_pat_[A-Za-z0-9_]+/[REDACTED]/g' \
+      -e 's/glpat-[A-Za-z0-9_-]{20,}/[REDACTED]/g' \
+      -e 's/(x-access-token|oauth2):[^@[:space:]]+/\1:[REDACTED]/g' \
+      -e 's/\b(Bearer|Basic)[[:space:]]+[^[:space:]]+/\1 [REDACTED]/gI' \
+      -e 's/\b(token)[[:space:]]+[A-Za-z0-9._-]{20,}/\1 [REDACTED]/gI')"
+  if [[ -n "${REVIEW_TOKEN:-}" ]]; then
+    reason="${reason//"${REVIEW_TOKEN}"/[REDACTED]}"
+  fi
+  if [[ -n "${GH_TOKEN:-}" ]]; then
+    reason="${reason//"${GH_TOKEN}"/[REDACTED]}"
+  fi
+  if [[ "${#reason}" -gt 300 ]]; then
+    reason="${reason:0:300}..."
+  fi
+  printf '%s' "${reason}"
+}
+
+# Resolve a review thread. The mutation response decides the outcome: on
+# failure, prints the reason (see _github_graphql_failure_reason) and fails.
 forge_resolve_finding_thread() {
-  local thread_id="$1" response
-  response=$(GH_TOKEN="${REVIEW_TOKEN}" gh api graphql \
-    -f threadId="${thread_id}" \
-    -f query='mutation($threadId: ID!) {
-      resolveReviewThread(input: {threadId: $threadId}) {
-        thread { isResolved }
-      }
-    }' 2>/dev/null) || return 1
-  jq -e '(.errors | type == "array" and length > 0) | not' <<< "${response}" >/dev/null 2>&1
+  local thread_id="$1" response="" err_file err=""
+  err_file="$(mktemp)" || return 1
+  if response=$(GH_TOKEN="${REVIEW_TOKEN}" gh api graphql \
+      -f threadId="${thread_id}" \
+      -f query='mutation($threadId: ID!) {
+        resolveReviewThread(input: {threadId: $threadId}) {
+          thread { isResolved }
+        }
+      }' 2>"${err_file}") \
+      && jq -e '(.errors | type == "array" and length > 0) | not' <<< "${response}" >/dev/null 2>&1; then
+    rm -f "${err_file}"
+    return 0
+  fi
+  err="$(cat "${err_file}")"
+  rm -f "${err_file}"
+  _github_graphql_failure_reason "${response}" "${err}"
+  return 1
 }
 
 # --- Human dismissals ---
@@ -1251,9 +1290,10 @@ _FINDING_THREAD_CLASSIFY='
 # thread a concurrent run already resolved counts as done.
 #
 # Prints the outcome: resolved, already-resolved, fetch-failed, reply-failed,
-# resolve-failed, or the re-read status that kept it open.
+# resolve-failed, or the re-read status that kept it open. resolve-failed is
+# followed by a tab and the forge's sanitized reason when it gave one.
 _finding_thread_settle() {
-  local id="$1" thread_id="$2" head="$3" marker="$4" body="$5" fresh verdict status
+  local id="$1" thread_id="$2" head="$3" marker="$4" body="$5" fresh verdict status url reason
 
   if ! fresh="$(forge_fetch_finding_thread "${thread_id}")" \
       || ! jq -e 'type == "object" and has("thread")' <<< "${fresh}" >/dev/null 2>&1; then
@@ -1269,6 +1309,7 @@ _finding_thread_settle() {
     echo "${status}"
     return 0
   fi
+  url="$(jq -r '.thread.url // ""' <<< "${fresh}")"
 
   if [[ "$(jq -r '.replied' <<< "${verdict}")" != "true" ]]; then
     if ! forge_reply_finding_thread "${thread_id}" "${body}"; then
@@ -1283,14 +1324,14 @@ _finding_thread_settle() {
     fi
   fi
 
-  if forge_resolve_finding_thread "${thread_id}"; then
+  if reason="$(forge_resolve_finding_thread "${thread_id}")"; then
     echo "resolved"
   elif fresh="$(forge_fetch_finding_thread "${thread_id}")" \
       && jq -e '.thread.resolved == true' <<< "${fresh}" >/dev/null 2>&1; then
     echo "resolved"
   else
-    echo "::warning::Could not resolve a finding review thread" >&2
-    echo "resolve-failed"
+    echo "::warning::Could not resolve finding review thread $(_gha_sanitize "${url:-${PR_URL}}")${reason:+: $(_gha_sanitize "${reason}")} — left open" >&2
+    printf 'resolve-failed\t%s\n' "${reason//$'\t'/ }"
   fi
 }
 
@@ -1323,17 +1364,25 @@ _finding_thread_settle() {
 # open-fetch-failed): duplicate copies could not be ruled out. An open id
 # with one readable thread is not listed: nothing about it needs a person.
 #
-# Prints a JSON array of {id, status, url}. A duplicate's status is
-# superseded once resolved, or stale-<outcome> when it stays open. Forge
-# errors are reported per thread and never fail the caller.
+# Prints a JSON array of {id, status, url}, plus reason when a resolve failed
+# and the forge said why. A duplicate's status is superseded once resolved, or
+# stale-<outcome> when it stays open. Forge errors are reported per thread and
+# never fail the caller.
 forge_reconcile_finding_threads() {
   local settled="$1" head="$2" still_open="${3:-[]}"
   local entries listing item id rationale evidence marker stale_marker verdict status url thread_id body
 
   entries='[]'
+  # $2 is a status, optionally followed by a tab and the failure reason.
   _finding_thread_entry() {
-    entries=$(jq -c --arg id "$1" --arg status "$2" --arg url "${3:-}" --arg pr_url "${PR_URL}" \
-      '. + [{id: $id, status: $status, url: (if $url == "" then $pr_url else $url end)}]' <<< "${entries}")
+    local entry_status="${2%%$'\t'*}" entry_reason=""
+    if [[ "$2" == *$'\t'* ]]; then
+      entry_reason="${2#*$'\t'}"
+    fi
+    entries=$(jq -c --arg id "$1" --arg status "${entry_status}" --arg url "${3:-}" --arg reason "${entry_reason}" \
+      --arg pr_url "${PR_URL}" '
+      . + [{id: $id, status: $status, url: (if $url == "" then $pr_url else $url end)}
+           + (if $reason == "" then {} else {reason: $reason} end)]' <<< "${entries}")
   }
   # List every open thread of an id whose current thread is unclear.
   _finding_thread_ambiguous() {
@@ -3325,7 +3374,11 @@ if jq -e 'length > 0' <<< "${FINDING_THREADS_SETTLED}" >/dev/null 2>&1 \
         (if ($open | length) > 0 then
            "**Finding threads left open (\($open | length)):**\n"
            + ([ $open | to_entries[] | (.value | what) as $w
-                | "\(.key + 1). [Thread](\(.value.url)): \($w[0]). **Next step:** \($w[1])." ] | join("\n"))
+                # A code span keeps the forge error text from rendering as Markdown or HTML.
+                | ((.value.reason // "") | gsub("`"; "\u0027")) as $reason
+                | "\(.key + 1). [Thread](\(.value.url)): \($w[0])."
+                  + (if $reason == "" then "" else " **Reason:** `\($reason)`." end)
+                  + " **Next step:** \($w[1])." ] | join("\n"))
          else empty end) ]
     | join("\n\n")
   ' <<< "${FINDING_THREAD_ENTRIES}")"

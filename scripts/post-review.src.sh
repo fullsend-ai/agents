@@ -1884,7 +1884,11 @@ if jq -e 'length > 0' <<< "${FINDING_THREADS_SETTLED}" >/dev/null 2>&1 \
         (if ($open | length) > 0 then
            "**Finding threads left open (\($open | length)):**\n"
            + ([ $open | to_entries[] | (.value | what) as $w
-                | "\(.key + 1). [Thread](\(.value.url)): \($w[0]). **Next step:** \($w[1])." ] | join("\n"))
+                # A code span keeps the forge error text from rendering as Markdown or HTML.
+                | ((.value.reason // "") | gsub("`"; "\u0027")) as $reason
+                | "\(.key + 1). [Thread](\(.value.url)): \($w[0])."
+                  + (if $reason == "" then "" else " **Reason:** `\($reason)`." end)
+                  + " **Next step:** \($w[1])." ] | join("\n"))
          else empty end) ]
     | join("\n\n")
   ' <<< "${FINDING_THREAD_ENTRIES}")"
