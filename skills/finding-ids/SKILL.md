@@ -27,9 +27,9 @@ recompute it.
   <!-- finding:f_3fa94c2e17b05d68 -->
   ```
 
-  The stamp binds that review thread to the finding. On GitHub, open
-  stamped threads reach the fix agent through the finding-thread manifest
-  (below).
+  The stamp binds that review thread (on GitLab, the merge-request
+  discussion) to the finding. Open stamped threads reach the fix agent
+  through the finding-thread manifest (below).
 - **Review ledger (JSON).** The prior-review projection the review agent
   reads (`prior-review.txt`) carries `id` on findings and `dispositions`.
 
@@ -48,7 +48,10 @@ thread.
 
 Only a stamp in a comment written by the review bot counts. On GitHub
 that bot is `<org>-review[bot]`, `fullsend-ai-review[bot]`, or the
-configured app set's `-review[bot]`. A thread is
+configured app set's `-review[bot]`. On GitLab the fix run cannot see
+the review bot's identity, so it trusts a GitLab bot user (an access-token
+bot or service account) with at least Developer access to the project;
+the manifest marks those comments `review_bot: true`. A thread is
 **review-bot-owned** when its first comment is from the review bot and
 carries exactly one stamp. A human reply that mentions or pastes an id
 does not create a stamp, does not move it, and does not make that thread
@@ -77,8 +80,8 @@ other than the review bot commented in it, or the PR head moved.
 
 ## Fix agent
 
-On GitHub, the pre-script writes the PR's open review-bot finding threads
-to `/sandbox/workspace/finding-threads.json`:
+The pre-script writes the PR's open review-bot finding threads (on
+GitLab, the MR's discussions) to `/sandbox/workspace/finding-threads.json`:
 
 ```json
 {
@@ -102,7 +105,9 @@ to `/sandbox/workspace/finding-threads.json`:
 }
 ```
 
-The file is absent on GitLab and outside GitHub Actions. `complete:
+GitLab entries have the same fields except `is_outdated`, and their
+`url` links the discussion's first note. The file is absent when the
+runner has no `RUNNER_TEMP`. `complete:
 false` means some threads could not be read. `ambiguous: true` means
 several open threads carry the same id, usually one per review run.
 Give that id one action. The post-script applies it to the newest

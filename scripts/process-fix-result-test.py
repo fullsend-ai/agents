@@ -3082,15 +3082,435 @@ class TestFindingThreads(unittest.TestCase):
         self.assertTrue(all(c[:3] == ["gh", "pr", "comment"] for c in forge.calls), forge.calls)
         self.assertNotIn("Finding threads", forge.summary)
 
-    def test_gitlab_makes_no_thread_calls(self):
-        forge = FakeThreadsForge([_bot_thread("T1", "f_aaa", 1)])
-        with patch.object(mod, "_post_comment_gitlab"):
-            self._run(_thread_result(_action("f_aaa", "fixed")), forge, env={"FULLSEND_FORGE": "gitlab"})
-        self.assertEqual(forge.calls, [])
-
     def test_summary_tags_actions_with_finding_id(self):
         body = build_summary_body(_thread_result(_action("f_aaa", "needs_human")))
         self.assertIn("[`f_aaa`, needs_human]", body)
+
+
+# ---------------------------------------------------------------------------
+# GitLab finding discussions (issue #1946)
+# ---------------------------------------------------------------------------
+
+GL_HOST = "gitlab.example.com"
+GL_MR_URL = f"https://{GL_HOST}/org/repo/-/merge_requests/42"
+GL_MR_PATH = "/projects/org%2Frepo/merge_requests/42"
+# GitLab users: id -> (username, bot, project access level or None when not a member).
+GL_REVIEW, GL_FIXER, GL_HUMAN, GL_OUTSIDE_BOT, GL_REPORTER_BOT = 10, 20, 30, 40, 50
+GL_USERS = {
+    GL_REVIEW: ("project_7_bot_review", True, 30),
+    GL_FIXER: ("project_7_bot_coder", True, 30),
+    GL_HUMAN: ("alice", False, 40),
+    GL_OUTSIDE_BOT: ("service_account_group_9_x", True, None),
+    GL_REPORTER_BOT: ("project_7_bot_other", True, 20),
+}
+GL_T_OLD = "2026-11-28T10:00:00.000Z"
+GL_T_NEW = "2026-11-30T10:00:00.000Z"
+_GL_404 = "curl: (22) The requested URL returned error: 404"
+
+
+def _gl_note(nid, uid, body="", created=GL_T_OLD, resolved=False, system=False):
+    return {
+        "id": nid,
+        "body": body,
+        "author": {"id": uid, "username": GL_USERS[uid][0]},
+        "created_at": created,
+        "system": system,
+        "resolvable": True,
+        "resolved": resolved,
+    }
+
+
+def _gl_discussion(did, notes):
+    return {"id": did, "notes": notes}
+
+
+def _gl_bot_discussion(did, finding_id, nid, *extra, created=GL_T_OLD, resolved=False, author=GL_REVIEW):
+    first = _gl_note(nid, author, f"Problem here.\n\n<!-- finding:{finding_id} -->", created, resolved)
+    return _gl_discussion(did, [first, *extra])
+
+
+class FakeGitLabForge:
+    """Fake curl for the GitLab REST calls the post-script makes."""
+
+    def __init__(
+        self,
+        pages,
+        head=HEAD,
+        sha=None,
+        heads=(),
+        fail_fetch=False,
+        fail_user=(),
+        fail_reply=(),
+        fail_resolve=(),
+        gone=(),
+    ):
+        self.pages = pages if pages and isinstance(pages[0], list) else [pages]
+        self.head = head
+        self.sha = sha
+        self.heads = list(heads)
+        self.mr_reads = 0
+        self.fail_fetch = fail_fetch
+        self.fail_user = set(fail_user)
+        self.fail_reply = set(fail_reply)
+        self.fail_resolve = set(fail_resolve)
+        self.gone = set(gone)
+        self.calls = []
+        self.replies = []
+        self.resolved = []
+        self.order = []
+        self.state_reads = []
+        self.summary = None
+
+    def _discussion(self, did):
+        return next((d for page in self.pages for d in page if d["id"] == did), None)
+
+    def __call__(self, cmd, **kwargs):
+        self.calls.append(cmd)
+        assert cmd[0] == "curl", cmd
+        assert "glpat-test" not in " ".join(cmd), "token must not be on the command line"
+        method = cmd[cmd.index("--request") + 1]
+        fields = dict(cmd[i + 1].split("=", 1) for i, a in enumerate(cmd) if a == "--data-urlencode")
+        path = cmd[-1].split("/api/v4", 1)[1]
+
+        def ok(payload):
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload))
+
+        def fail(stderr):
+            raise subprocess.CalledProcessError(22, cmd, output="", stderr=stderr)
+
+        if path == f"{GL_MR_PATH}/notes":
+            self.summary = fields["body"]
+            return ok({})
+        if path == GL_MR_PATH:
+            self.mr_reads += 1
+            if self.heads:
+                self.head = self.heads.pop(0)
+            sha = self.head if self.sha is None else self.sha
+            return ok({"sha": sha, "diff_refs": {"head_sha": self.head}})
+        if path.startswith(f"{GL_MR_PATH}/discussions?"):
+            if self.fail_fetch:
+                fail("curl: (22) The requested URL returned error: 502")
+            page = int(re.search(r"[?&]page=(\d+)", path).group(1))
+            return ok(self.pages[page - 1] if page <= len(self.pages) else [])
+        if path == "/user":
+            return ok({"id": GL_FIXER, "username": GL_USERS[GL_FIXER][0], "bot": True})
+        m = re.fullmatch(r"/users/(\d+)", path)
+        if m:
+            uid = int(m.group(1))
+            if uid in self.fail_user:
+                fail("curl: (22) The requested URL returned error: 500")
+            username, bot, _ = GL_USERS[uid]
+            return ok({"id": uid, "username": username, "bot": bot})
+        m = re.fullmatch(r"/projects/org%2Frepo/members/all/(\d+)", path)
+        if m:
+            level = GL_USERS[int(m.group(1))][2]
+            if level is None:
+                fail(_GL_404)
+            return ok({"id": int(m.group(1)), "access_level": level})
+        m = re.fullmatch(rf"{re.escape(GL_MR_PATH)}/discussions/([^/]+)(/notes)?", path)
+        assert m, f"unexpected GitLab call: {method} {path}"
+        did = m.group(1)
+        if m.group(2):
+            assert method == "POST"
+            if did in self.fail_reply:
+                fail("curl: (22) The requested URL returned error: 403")
+            self.replies.append((did, fields["body"]))
+            self.order.append(("reply", did))
+            return ok({})
+        if method == "PUT":
+            assert fields == {"resolved": "true"}
+            if did in self.fail_resolve:
+                fail("curl: (22) The requested URL returned error: 403")
+            self.resolved.append(did)
+            self.order.append(("resolve", did))
+            return ok({})
+        self.state_reads.append(did)
+        if did in self.gone:
+            fail(_GL_404)
+        listed = self._discussion(did)
+        resolved = listed["notes"][0]["resolved"] or did in self.resolved
+        return ok({**listed, "notes": [{**listed["notes"][0], "resolved": resolved}, *listed["notes"][1:]]})
+
+
+def _gl_manifest(finding_id, *discussions):
+    """A pre-fix manifest listing every note of the discussions with its body."""
+    return {"complete": True, "threads": [
+        {"finding_id": finding_id, "comments": [{"id": n["id"], "body": n["body"]} for n in d["notes"]]}
+        for d in discussions
+    ]}
+
+
+_GITLAB_THREADS_ENV = {
+    **_THREADS_ENV,
+    "FULLSEND_FORGE": "gitlab",
+    "CI_SERVER_HOST": GL_HOST,
+    "GITLAB_HOST": GL_HOST,
+    "GITLAB_TOKEN": "glpat-test",
+    "PR_URL": GL_MR_URL,
+}
+
+
+@patch.dict(os.environ, _GITLAB_THREADS_ENV)
+class TestGitLabFindingDiscussions(unittest.TestCase):
+    _run = TestFindingThreads._run
+
+    def _gl_run(self, data, forge, manifest=None, env=None):
+        rc, out = self._run(data, forge, manifest=manifest, env=env)
+        self.assertTrue(all(c[0] == "curl" for c in forge.calls), "GitLab runs must not call gh")
+        return rc, out
+
+    def _attention(self, forge):
+        body = forge.summary or ""
+        marker = "**Finding threads that need attention"
+        return body[body.index(marker):] if marker in body else ""
+
+    def test_fixed_replies_then_resolves(self):
+        forge = FakeGitLabForge([_gl_bot_discussion("D1", "f_aaa", 1)])
+        rc, _ = self._gl_run(_thread_result(_action("f_aaa", "fixed", description="Rejected empty input.")), forge)
+        self.assertEqual(rc, 0)
+        self.assertEqual(forge.order, [("reply", "D1"), ("resolve", "D1")])
+        (_, body), = forge.replies
+        self.assertIn(f"<!-- fullsend:fix-reply finding=f_aaa disposition=fixed head={HEAD} -->", body)
+        self.assertIn(f"https://{GL_HOST}/org/repo/-/commit/{HEAD}", body)
+        self.assertIn("Rejected empty input.", body)
+        self.assertIn(f"`f_aaa` (fixed): replied and resolved — [thread]({GL_MR_URL}#note_1)", forge.summary)
+        self.assertEqual(self._attention(forge), "")
+
+    def test_declined_replies_with_reason_then_resolves(self):
+        forge = FakeGitLabForge([_gl_bot_discussion("D1", "f_aaa", 1)])
+        self._gl_run(_thread_result(_action("f_aaa", "declined", reason="Duplicate of the input check.")), forge)
+        self.assertEqual(forge.order, [("reply", "D1"), ("resolve", "D1")])
+        self.assertIn("Declined by the fix agent:** Duplicate of the input check.", forge.replies[0][1])
+
+    def test_needs_human_replies_and_stays_open(self):
+        forge = FakeGitLabForge([_gl_bot_discussion("D1", "f_aaa", 1)])
+        self._gl_run(_thread_result(_action("f_aaa", "needs_human", "disagree", reason="Needs a product call.")), forge)
+        self.assertEqual(forge.resolved, [])
+        self.assertIn("Needs a human decision:** Needs a product call.", forge.replies[0][1])
+        attention = self._attention(forge)
+        self.assertIn("`f_aaa` (needs_human): replied; left open", attention)
+        self.assertIn(f"({GL_MR_URL}#note_1)", attention)
+        self.assertIn("**Next step:**", attention)
+
+    def test_reply_lines_cannot_run_quick_actions(self):
+        forge = FakeGitLabForge([_gl_bot_discussion("D1", "f_aaa", 1)])
+        self._gl_run(_thread_result(_action("f_aaa", "fixed", description="Done.\n/close\n  /label ~x")), forge)
+        body = forge.replies[0][1]
+        self.assertIn("\n\\/close\n", body)
+        self.assertIn("\n\\  /label ~x", body)
+        self.assertFalse(re.search(r"^[^\S\n]*/", body, re.MULTILINE), body)
+
+    def test_paginated_discussions_are_matched(self):
+        pages = [
+            [_gl_discussion("D8", [_gl_note(8, GL_HUMAN, "General comment.")]), _gl_bot_discussion("D9", "f_other", 9)],
+            [_gl_bot_discussion("D1", "f_aaa", 1)],
+        ]
+        forge = FakeGitLabForge(pages)
+        with patch.object(mod, "GITLAB_PAGE_SIZE", 2):
+            self._gl_run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual(forge.resolved, ["D1"])
+        self.assertTrue(any("page=2" in c[-1] for c in forge.calls))
+
+    def test_truncated_pagination_changes_nothing(self):
+        pages = [[_gl_bot_discussion("D1", "f_aaa", 1), _gl_bot_discussion("D2", "f_bbb", 2)], []]
+        forge = FakeGitLabForge(pages)
+        with patch.object(mod, "GITLAB_PAGE_SIZE", 2), patch.object(mod, "THREAD_PAGE_CAP", 1):
+            rc, _ = self._gl_run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual(rc, 0)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        attention = self._attention(forge)
+        self.assertIn("could not be read completely", attention)
+        self.assertIn(f"({GL_MR_URL}#note_1)", attention)
+
+    def test_only_trusted_bot_stamps_match(self):
+        # Exact id, but the discussion was started by a human, a bot that is
+        # not a project member, or a bot below Developer access.
+        for author in (GL_HUMAN, GL_OUTSIDE_BOT, GL_REPORTER_BOT):
+            with self.subTest(author=GL_USERS[author][0]):
+                forge = FakeGitLabForge([_gl_bot_discussion("D1", "f_aaa", 1, author=author)])
+                rc, _ = self._gl_run(_thread_result(_action("f_aaa", "fixed")), forge)
+                self.assertEqual(rc, 0)
+                self.assertEqual((forge.replies, forge.resolved), ([], []))
+                self.assertIn("thread the review bot did not start", self._attention(forge))
+
+    def test_lookalike_id_does_not_match(self):
+        forge = FakeGitLabForge([_gl_bot_discussion("D1", "f_aaab", 1), _gl_bot_discussion("D2", "F_aaa", 2)])
+        self._gl_run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        self.assertIn("`f_aaa` (fixed): no open review-bot thread carries this ID", self._attention(forge))
+        self.assertIn(f"({GL_MR_URL})", self._attention(forge))
+
+    def test_system_notes_are_not_comments(self):
+        system = _gl_note(2, GL_HUMAN, "changed this line in version 2", system=True)
+        forge = FakeGitLabForge([_gl_bot_discussion("D1", "f_aaa", 1, system)])
+        self._gl_run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual(forge.resolved, ["D1"])
+
+    def test_human_reply_seen_by_agent_allows_resolve(self):
+        discussion = _gl_bot_discussion("D1", "f_aaa", 1, _gl_note(2, GL_HUMAN, "Please also cover nulls."))
+        forge = FakeGitLabForge([discussion])
+        self._gl_run(_thread_result(_action("f_aaa", "fixed")), forge, manifest=_gl_manifest("f_aaa", discussion))
+        self.assertEqual(forge.resolved, ["D1"])
+
+    def test_unread_or_edited_human_reply_leaves_discussion_open(self):
+        read = _gl_bot_discussion("D1", "f_aaa", 1, _gl_note(2, GL_HUMAN, "Looks fine."))
+        for live in (
+            _gl_bot_discussion("D1", "f_aaa", 1, _gl_note(2, GL_HUMAN, "Actually, do not merge this.")),
+            _gl_bot_discussion("D1", "f_aaa", 1, _gl_note(2, GL_HUMAN, "Looks fine."), _gl_note(3, GL_HUMAN, "Wait.")),
+        ):
+            with self.subTest(notes=len(live["notes"])):
+                forge = FakeGitLabForge([live])
+                rc, _ = self._gl_run(_thread_result(_action("f_aaa", "fixed")), forge, manifest=_gl_manifest("f_aaa", read))
+                self.assertEqual(rc, 0)
+                self.assertEqual((forge.replies, forge.resolved), ([], []))
+                self.assertIn("human reply the fix agent did not read", self._attention(forge))
+
+    def test_rerun_does_not_duplicate_reply(self):
+        marker = f"<!-- fullsend:fix-reply finding=f_aaa disposition=fixed head={HEAD} -->"
+        prior = _gl_note(2, GL_FIXER, f"{marker}\nFixed.")
+        forge = FakeGitLabForge([_gl_bot_discussion("D1", "f_aaa", 1, prior)])
+        self._gl_run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual(forge.replies, [])
+        self.assertEqual(forge.resolved, ["D1"])
+
+    def test_forged_marker_from_human_does_not_count(self):
+        marker = f"<!-- fullsend:fix-reply finding=f_aaa disposition=needs_human head={HEAD} -->"
+        forge = FakeGitLabForge([_gl_bot_discussion("D1", "f_aaa", 1, _gl_note(2, GL_HUMAN, marker))])
+        self._gl_run(_thread_result(_action("f_aaa", "needs_human")), forge)
+        self.assertEqual(len(forge.replies), 1)
+
+    def test_already_resolved_is_not_touched(self):
+        forge = FakeGitLabForge([_gl_bot_discussion("D1", "f_aaa", 1, resolved=True)])
+        self._gl_run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        self.assertIn("`f_aaa` (fixed): thread was already resolved", forge.summary)
+
+    def test_duplicates_resolve_current_and_point_stale_copy(self):
+        old = _gl_bot_discussion("D1", "f_aaa", 1, created=GL_T_OLD)
+        new = _gl_bot_discussion("D2", "f_aaa", 2, created=GL_T_NEW)
+        forge = FakeGitLabForge([old, new])
+        self._gl_run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self.assertEqual(forge.order, [("reply", "D2"), ("resolve", "D2"), ("reply", "D1"), ("resolve", "D1")])
+        stale_body = forge.replies[1][1]
+        self.assertIn(f"<!-- fullsend:fix-stale finding=f_aaa disposition=fixed head={HEAD} current=D2 -->", stale_body)
+        self.assertIn(f"{GL_MR_URL}#note_2", stale_body)
+        self.assertIn("older copy of the thread; pointed to the newest thread and resolved", forge.summary)
+        self.assertEqual(self._attention(forge), "")
+
+    def test_duplicate_order_uses_utc_time(self):
+        # 11:00+02:00 is 09:00Z, so D2 is the older copy despite its later wall time.
+        old = _gl_bot_discussion("D2", "f_aaa", 2, created="2026-11-30T11:00:00.000+02:00")
+        new = _gl_bot_discussion("D1", "f_aaa", 1, created="2026-11-30T10:00:00.000Z")
+        forge = FakeGitLabForge([old, new])
+        self._gl_run(_thread_result(_action("f_aaa", "declined")), forge)
+        self.assertEqual(forge.order, [("reply", "D1"), ("resolve", "D1"), ("reply", "D2"), ("resolve", "D2")])
+
+    def test_needs_human_duplicates_keep_current_open(self):
+        old = _gl_bot_discussion("D1", "f_aaa", 1, created=GL_T_OLD)
+        new = _gl_bot_discussion("D2", "f_aaa", 2, created=GL_T_NEW)
+        forge = FakeGitLabForge([old, new])
+        self._gl_run(_thread_result(_action("f_aaa", "needs_human")), forge)
+        self.assertEqual(forge.order, [("reply", "D2"), ("reply", "D1"), ("resolve", "D1")])
+        self.assertEqual(forge.state_reads, ["D2"])
+
+    def test_needs_human_current_gone_leaves_stale_open(self):
+        old = _gl_bot_discussion("D1", "f_aaa", 1, created=GL_T_OLD)
+        new = _gl_bot_discussion("D2", "f_aaa", 2, created=GL_T_NEW)
+        forge = FakeGitLabForge([old, new], gone={"D2"})
+        self._gl_run(_thread_result(_action("f_aaa", "needs_human")), forge)
+        self.assertEqual(forge.order, [("reply", "D2")])
+        attention = self._attention(forge)
+        self.assertIn("newest thread is resolved or gone", attention)
+        self.assertIn(f"({GL_MR_URL}#note_1)", attention)
+
+    def test_inconclusive_history_leaves_every_copy_open(self):
+        for created in ((GL_T_NEW, GL_T_NEW), (GL_T_OLD, "yesterday"), (GL_T_OLD, "2026-11-30T10:00:00")):
+            with self.subTest(created=created):
+                forge = FakeGitLabForge([
+                    _gl_bot_discussion("D1", "f_aaa", 1, created=created[0]),
+                    _gl_bot_discussion("D2", "f_aaa", 2, created=created[1]),
+                ])
+                rc, _ = self._gl_run(_thread_result(_action("f_aaa", "fixed")), forge)
+                self.assertEqual(rc, 0)
+                self.assertEqual((forge.replies, forge.resolved), ([], []))
+                attention = self._attention(forge)
+                self.assertEqual(attention.count("history does not show which is newest"), 2)
+                self.assertIn(f"({GL_MR_URL}#note_1)", attention)
+                self.assertIn(f"({GL_MR_URL}#note_2)", attention)
+
+    def test_changed_or_unknown_head_leaves_discussion_open(self):
+        for kwargs in ({"head": "b" * 40}, {"sha": "c" * 40}, {"head": ""}):
+            with self.subTest(**kwargs):
+                forge = FakeGitLabForge([_gl_bot_discussion("D1", "f_aaa", 1)], **kwargs)
+                self._gl_run(_thread_result(_action("f_aaa", "fixed")), forge)
+                self.assertEqual((forge.replies, forge.resolved), ([], []))
+                self.assertIn("the PR head changed after this run", self._attention(forge))
+
+    def test_published_head_resolves_once_gitlab_catches_up(self):
+        pre_push = "9" * 40
+        forge = FakeGitLabForge([_gl_bot_discussion("D1", "f_aaa", 1)], heads=[pre_push, pre_push, HEAD])
+        self._gl_run(_thread_result(_action("f_aaa", "fixed")), forge, env={"FIX_PRE_PUSH_HEAD_SHA": pre_push})
+        self.assertEqual(self.sleeps, list(mod.HEAD_SETTLE_DELAYS[:2]))
+        self.assertEqual(forge.resolved, ["D1"])
+
+    def test_reply_failure_does_not_resolve(self):
+        forge = FakeGitLabForge(
+            [_gl_bot_discussion("D1", "f_aaa", 1), _gl_bot_discussion("D2", "f_bbb", 2)], fail_reply={"D1"}
+        )
+        rc, out = self._gl_run(_thread_result(_action("f_aaa", "fixed"), _action("f_bbb", "fixed")), forge)
+        self.assertEqual(rc, 0)
+        self.assertEqual(forge.resolved, ["D2"])
+        self.assertIn("Could not reply to the thread for f_aaa", out)
+        attention = self._attention(forge)
+        self.assertIn("`f_aaa` (fixed): the explanation could not be posted", attention)
+        self.assertIn(f"({GL_MR_URL}#note_1)", attention)
+        self.assertNotIn("f_bbb", attention)
+
+    def test_resolve_failure_reported_with_reason(self):
+        forge = FakeGitLabForge(
+            [_gl_bot_discussion("D1", "f_aaa", 1), _gl_bot_discussion("D2", "f_bbb", 2)], fail_resolve={"D1"}
+        )
+        rc, out = self._gl_run(_thread_result(_action("f_aaa", "declined"), _action("f_bbb", "fixed")), forge)
+        self.assertEqual(rc, 0)
+        self.assertEqual([t for t, _ in forge.replies], ["D1", "D2"])
+        self.assertEqual(forge.resolved, ["D2"])
+        attention = self._attention(forge)
+        self.assertIn(
+            f"`f_aaa` (declined): the explanation was posted but the thread could not be resolved — "
+            f"[thread]({GL_MR_URL}#note_1). **Reason:** `curl: (22) The requested URL returned error: 403`."
+            " **Next step:** resolve the thread manually.",
+            attention,
+        )
+        self.assertIn(f"Could not resolve the thread for f_aaa ({GL_MR_URL}#note_1)", out)
+
+    def test_discussion_read_failures_change_nothing(self):
+        for kwargs in ({"fail_fetch": True}, {"fail_user": {GL_REVIEW}}):
+            with self.subTest(**{k: str(v) for k, v in kwargs.items()}):
+                forge = FakeGitLabForge([_gl_bot_discussion("D1", "f_aaa", 1)], **kwargs)
+                rc, out = self._gl_run(_thread_result(_action("f_aaa", "fixed")), forge)
+                self.assertEqual(rc, 0)
+                self.assertEqual((forge.replies, forge.resolved), ([], []))
+                self.assertIn("Could not read merge request discussions", out)
+                self.assertIn("could not be read; the thread was left open", self._attention(forge))
+
+    def test_unscanned_result_posts_nothing(self):
+        forge = FakeGitLabForge([_gl_bot_discussion("D1", "f_aaa", 1)])
+        self._gl_run(_thread_result(_action("f_aaa", "fixed")), forge, env={"FIX_RESULT_SECRET_SCAN": "skipped"})
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        self.assertIn("not schema-validated and secret-scanned", self._attention(forge))
+
+    def test_no_outdated_sweep(self):
+        # An untargeted review-bot discussion is never resolved on GitLab.
+        forge = FakeGitLabForge([_gl_bot_discussion("D1", "f_old", 1)])
+        rc, _ = self._gl_run(_thread_result(), forge)
+        self.assertEqual(rc, 0)
+        self.assertEqual((forge.replies, forge.resolved), ([], []))
+        self.assertNotIn("outdated", forge.summary)
+
+    def test_no_published_head_makes_no_discussion_calls(self):
+        forge = FakeGitLabForge([_gl_bot_discussion("D1", "f_aaa", 1)])
+        self._gl_run(_thread_result(_action("f_aaa", "fixed")), forge, env={"FIX_PUBLISHED_HEAD_SHA": ""})
+        self.assertEqual([c[-1].split("/api/v4", 1)[1] for c in forge.calls], [f"{GL_MR_PATH}/notes"])
 
 
 class TestFindingIdSchema(unittest.TestCase):
