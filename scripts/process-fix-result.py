@@ -1223,13 +1223,17 @@ def apply_pr_metadata(data, repo, pr_number, schema_validated, secret_scan_passe
 #
 # Each review-bot inline finding comment carries a <!-- finding:f_... -->
 # stamp. A fix action with a finding_id and a disposition is applied to the
-# one open thread whose first comment is a trusted review-bot comment with
-# that stamp: an explanatory reply first, then resolve for fixed / declined;
-# needs_human gets the reply and stays open. Anything uncertain is left open
-# and listed in the PR summary. A disposition's reply and resolve are always
-# attempted: viewerCanResolve is an unreliable proxy for bot tokens, so the
-# mutation response decides the outcome. Outdated threads made only of outdated
-# review-bot comments are resolved with the same conditions post-review uses.
+# finding's current thread, the newest one whose first comment is a trusted
+# review-bot comment with that stamp: an explanatory reply first, then resolve
+# for fixed / declined; needs_human gets the reply and stays open. Each review
+# run posts an open finding again, so older open copies of the thread get a
+# reply pointing at the current one and are resolved (issue #2210). Anything
+# uncertain is left open and listed in the PR summary. A disposition's reply
+# and resolve are always attempted: viewerCanResolve is an unreliable proxy
+# for bot tokens, so the mutation response decides the outcome. Outdated
+# threads made only of outdated review-bot comments are resolved with the same
+# conditions post-review uses; that sweep attempts the resolve the same way,
+# without the viewerCanResolve lookup.
 # Forge failures never change the exit code.
 # ---------------------------------------------------------------------------
 
@@ -1250,16 +1254,21 @@ _THREADS_QUERY = """query($owner: String!, $name: String!, $number: Int!, $curso
           id
           isResolved
           isOutdated
-          viewerCanResolve
           comments(first: 100) {
             pageInfo { hasNextPage }
-            nodes { databaseId url body outdated viewerDidAuthor author { __typename login } }
+            nodes { databaseId url body outdated viewerDidAuthor createdAt author { __typename login } }
           }
         }
       }
     }
   }
 }"""
+
+_THREAD_STATE_QUERY = """query($threadId: ID!) {
+  node(id: $threadId) { ... on PullRequestReviewThread { isResolved } }
+}"""
+
+_ISO_UTC_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?Z$")
 
 _REPLY_MUTATION = """mutation($threadId: ID!, $body: String!) {
   addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $threadId, body: $body}) {
@@ -1286,8 +1295,9 @@ THREAD_STATUS = {
         "check whether the finding still applies; nothing was changed",
     ),
     "ambiguous": (
-        "more than one review-bot thread carries this ID; none was changed",
-        "resolve the matching thread manually",
+        "more than one open review-bot thread carries this ID and their history does not show which is newest;"
+        " none was changed",
+        f"resolve the duplicate threads manually or {_RERUN}",
     ),
     "human-owned": (
         "the ID only appears in a thread the review bot did not start; it was not changed",
@@ -1323,6 +1333,36 @@ THREAD_STATUS = {
     ),
     "resolve-failed": (
         "the explanation was posted but the thread could not be resolved",
+        "resolve the thread manually",
+    ),
+    "superseded": ("older copy of the thread; pointed to the newest thread and resolved", None),
+    "stale-kept": (
+        "older copy of the thread; left open because the newest thread was not settled",
+        f"settle the newest thread, then resolve this copy manually or {_RERUN}",
+    ),
+    "stale-current-resolved": (
+        "older copy of the thread; left open because the newest thread is resolved or gone"
+        " and the finding needs a human",
+        f"read the thread, then resolve it manually or {_RERUN}",
+    ),
+    "stale-current-unreadable": (
+        "older copy of the thread; left open because the newest thread could not be re-read",
+        f"resolve the thread manually or {_RERUN}",
+    ),
+    "stale-incomplete": (
+        "older copy of the thread could not be read completely; it was left open",
+        f"read the thread, then resolve it manually or {_RERUN}",
+    ),
+    "stale-new-reply": (
+        "older copy of the thread has a human reply the fix agent did not read; it was left open",
+        f"read the reply, then resolve the thread manually or {_RERUN}",
+    ),
+    "stale-reply-failed": (
+        "the pointer to the newest thread could not be posted in this older copy; it was left open",
+        f"resolve the thread manually or {_RERUN}",
+    ),
+    "stale-resolve-failed": (
+        "the pointer to the newest thread was posted but this older copy could not be resolved",
         "resolve the thread manually",
     ),
     "outdated-resolve-failed": (
@@ -1531,6 +1571,121 @@ def _reply_body(action, disposition, marker, commit_url):
     return f"{marker}\n{text}"
 
 
+def _stale_marker(finding_id, disposition, head_sha, current_id):
+    # current_id binds the marker to the thread the pointer links, so a newer
+    # current thread at the same head gets a fresh pointer instead of reusing one.
+    return (
+        f"<!-- fullsend:fix-stale finding={finding_id} disposition={disposition}"
+        f" head={head_sha} current={current_id} -->"
+    )
+
+
+def _stale_body(disposition, marker, current_url, commit_url):
+    """The pointer posted in an older copy of a finding's thread."""
+    where = f": {current_url}" if current_url else "."
+    if disposition == "needs_human":
+        outcome = "The finding still needs a human decision. Follow up in the newer thread."
+    elif disposition == "declined":
+        outcome = "The fix agent declined this finding."
+    else:
+        outcome = f"The fix agent marked this finding fixed in {commit_url}."
+    return (
+        f"{marker}\n**Superseded:** this is an older copy of a finding that a newer review thread"
+        f" also carries{where}\n\n{outcome}\n\n_Resolving this duplicate. Reply or {_RERUN} if you disagree._"
+    )
+
+
+def _started_at(thread):
+    """Sortable time of the thread's first comment, or None when it is unreadable."""
+    comments = _thread_comments(thread)
+    created = comments[0].get("createdAt") if comments else None
+    match = _ISO_UTC_RE.match(created) if isinstance(created, str) else None
+    return (match.group(1), float("0" + (match.group(2) or ""))) if match else None
+
+
+def _current_thread(owned):
+    """The owned thread the latest review run started, or None when unclear.
+
+    Same rule as the review post-script (_FINDING_THREAD_CLASSIFY in
+    scripts/lib/review-ops.lib.sh): the current thread is the one, resolved or
+    not, whose first comment is strictly newer than every other owned thread's.
+    A missing or unreadable time, or a tie, singles out none.
+    """
+    times = [_started_at(t) for t in owned]
+    if not times or None in times:
+        return None
+    newest = max(times)
+    if times.count(newest) != 1:
+        return None
+    return owned[times.index(newest)]
+
+
+def _unread_replies(comments, trusted, known):
+    """Comments by anyone but the review bot or this bot that the agent did not read.
+
+    known maps comment id -> body from the manifest, or is None when unknown.
+    """
+    return [
+        c
+        for c in comments
+        if not _is_review_bot(c, trusted)
+        and not _is_own_bot_comment(c)
+        and (
+            known is None
+            or c.get("databaseId") not in known
+            or known[c.get("databaseId")] != (c.get("body") or "")
+        )
+    ]
+
+
+def _reply_and_resolve(thread, marker, body, resolve, what, dry_run, pr_url=""):
+    """Post body unless a reply with marker exists, then resolve when asked.
+
+    Returns (None, "") when done, or ("reply-failed" / "resolve-failed", reason);
+    the reason is non-empty only for a failed resolve.
+    """
+    comments = _thread_comments(thread)
+    replied = any(c.get("viewerDidAuthor") and marker in (c.get("body") or "") for c in comments)
+    if not replied:
+        if dry_run:
+            print(f"  [dry-run] Would reply to {what}")
+        else:
+            try:
+                _gh_graphql(_REPLY_MUTATION, threadId=thread.get("id"), body=body)
+            except (subprocess.CalledProcessError, ValueError, OSError) as e:
+                detail = _sanitize(getattr(e, "stderr", None) or e)
+                print(f"::warning::Could not reply to {what}: {detail}", file=sys.stderr)
+                return "reply-failed", ""
+    if not resolve:
+        return None, ""
+    if dry_run:
+        print(f"  [dry-run] Would resolve {what}")
+        return None, ""
+    try:
+        _gh_graphql(_RESOLVE_MUTATION, threadId=thread.get("id"))
+    except (subprocess.CalledProcessError, ValueError, OSError) as e:
+        reason = _failure_reason(e)
+        print(
+            f"::warning::Could not resolve {what} ({_sanitize(_thread_url(thread) or pr_url)}): {_sanitize(reason)}",
+            file=sys.stderr,
+        )
+        return "resolve-failed", reason
+    return None, ""
+
+
+def _current_left_open(thread):
+    """None while the thread is still open; otherwise why its older copies stay open."""
+    try:
+        node = _gh_graphql(_THREAD_STATE_QUERY, threadId=thread.get("id")).get("node")
+    except (subprocess.CalledProcessError, ValueError, OSError) as e:
+        detail = _sanitize(getattr(e, "stderr", None) or e)
+        print(f"::warning::Could not re-read a finding thread: {detail}", file=sys.stderr)
+        return "stale-current-unreadable"
+    if not isinstance(node, dict) or node.get("isResolved") is not False:
+        return "stale-current-resolved"
+    return None
+
+
 def reconcile_finding_threads(
     data, repo, pr_number, head_sha, can_post, manifest_path=None, dry_run=False, pre_push_head=""
 ):
@@ -1615,7 +1770,10 @@ def reconcile_finding_threads(
         candidates = [t for t in threads if fid in _stamped_ids(t)]
         owned = [t for t in candidates if _owned_finding_id(t, trusted) == fid]
         if not complete:
-            entry("incomplete", owned[0] if len(owned) == 1 else None)
+            # Other copies of the thread may be unread: list each one seen.
+            listed = [t for t in owned if not t.get("isResolved")]
+            for t in listed or [owned[0] if len(owned) == 1 else None]:
+                entry("incomplete", t)
             continue
         if not candidates:
             entry("missing")
@@ -1623,72 +1781,82 @@ def reconcile_finding_threads(
         if not owned:
             entry("human-owned", candidates[0])
             continue
-        # Ambiguity is judged among unresolved threads only: resolved historical
-        # threads reusing the id must not block reconciling the open one.
         unresolved = [t for t in owned if not t.get("isResolved")]
         if not unresolved:
             entry("already-resolved", owned[0])
             continue
-        if len(unresolved) > 1:
-            entry("ambiguous", unresolved[0])
+        # Each review run posts an open finding again, so one id can own one
+        # thread per run. The newest is the current thread; the other open
+        # ones are stale copies. Resolved historical threads count towards
+        # the history but are never acted on.
+        thread = _current_thread(owned)
+        if thread is None and len(unresolved) > 1:
+            for t in unresolved:
+                entry("ambiguous", t)
             continue
-        thread = unresolved[0]
-        if not _thread_comments_complete(thread):
-            entry("incomplete", thread)
-            continue
-        if not head_sha or live_head != head_sha:
-            entry("changed-head", thread)
-            continue
-        comments = _thread_comments(thread)
-        if disposition in ("fixed", "declined"):
-            known = None if seen is None else seen.get(fid, {})
-            unread = [
-                c
-                for c in comments
-                if not _is_review_bot(c, trusted)
-                and not _is_own_bot_comment(c)
-                and (
-                    known is None
-                    or c.get("databaseId") not in known
-                    or known[c.get("databaseId")] != (c.get("body") or "")
-                )
-            ]
-            if unread:
-                entry("new-reply", thread)
-                continue
+        thread = thread or unresolved[0]
+        stale = [t for t in unresolved if t is not thread]
+        head_ok = bool(head_sha) and live_head == head_sha
+        known = None if seen is None else seen.get(fid, {})
+        reason = ""
 
-        marker = _reply_marker(fid, disposition, head_sha)
-        replied = any(c.get("viewerDidAuthor") and marker in (c.get("body") or "") for c in comments)
-        if not replied:
-            body = _reply_body(action, disposition, marker, commit_url)
-            if dry_run:
-                print(f"  [dry-run] Would reply to the thread for {fid} ({disposition})")
-            else:
-                try:
-                    _gh_graphql(_REPLY_MUTATION, threadId=thread.get("id"), body=body)
-                except (subprocess.CalledProcessError, ValueError, OSError) as e:
-                    detail = _sanitize(getattr(e, "stderr", None) or e)
-                    print(f"::warning::Could not reply to the thread for {fid}: {detail}", file=sys.stderr)
-                    entry("reply-failed", thread)
-                    continue
-        if disposition == "needs_human":
-            entry("replied", thread)
-            continue
-        if dry_run:
-            print(f"  [dry-run] Would resolve the thread for {fid}")
+        if thread.get("isResolved"):
+            current = "already-resolved"
+        elif not _thread_comments_complete(thread):
+            current = "incomplete"
+        elif not head_ok:
+            current = "changed-head"
+        elif disposition in ("fixed", "declined") and _unread_replies(_thread_comments(thread), trusted, known):
+            current = "new-reply"
         else:
-            try:
-                _gh_graphql(_RESOLVE_MUTATION, threadId=thread.get("id"))
-            except (subprocess.CalledProcessError, ValueError, OSError) as e:
-                reason = _failure_reason(e)
-                print(
-                    f"::warning::Could not resolve the thread for {fid}"
-                    f" ({_sanitize(_thread_url(thread) or pr_url)}): {_sanitize(reason)}",
-                    file=sys.stderr,
-                )
-                entry("resolve-failed", thread, reason)
+            marker = _reply_marker(fid, disposition, head_sha)
+            failed, reason = _reply_and_resolve(
+                thread,
+                marker,
+                _reply_body(action, disposition, marker, commit_url),
+                disposition != "needs_human",
+                f"the thread for {fid}",
+                dry_run,
+                pr_url,
+            )
+            current = failed or ("replied" if disposition == "needs_human" else "resolved")
+        entry(current, thread, reason)
+
+        # A stale copy is resolved only once the current thread is settled as
+        # the disposition asks. For needs_human the current thread must also
+        # still be open just before each copy is resolved, so the finding
+        # always keeps an open thread.
+        settled = ("replied",) if disposition == "needs_human" else ("resolved", "already-resolved")
+        keep = None
+        for t in stale:
+            if not head_ok:
+                entry("changed-head", t)
                 continue
-        entry("resolved", thread)
+            if current not in settled:
+                entry("stale-current-resolved" if current == "already-resolved" else "stale-kept", t)
+                continue
+            if disposition == "needs_human" and keep is None:
+                keep = _current_left_open(thread)
+            if keep:
+                entry(keep, t)
+                continue
+            if not _thread_comments_complete(t):
+                entry("stale-incomplete", t)
+                continue
+            if _unread_replies(_thread_comments(t), trusted, known):
+                entry("stale-new-reply", t)
+                continue
+            marker = _stale_marker(fid, disposition, head_sha, thread.get("id"))
+            failed, reason = _reply_and_resolve(
+                t,
+                marker,
+                _stale_body(disposition, marker, _thread_url(thread), commit_url),
+                True,
+                f"an older thread for {fid}",
+                dry_run,
+                pr_url,
+            )
+            entry(f"stale-{failed}" if failed else "superseded", t, reason)
 
     # The sweep is bound by the same global gates as the dispositions: it acts
     # only on a validated result, a complete read, and an unchanged head.
@@ -1700,7 +1868,6 @@ def reconcile_finding_threads(
             thread.get("id") is None
             or thread.get("id") in targeted
             or thread.get("isResolved") is not False
-            or thread.get("viewerCanResolve") is not True
             or thread.get("isOutdated") is not True
             or not _thread_comments_complete(thread)
             or not comments
