@@ -117,8 +117,23 @@ check_validation_loop_at_path() {
     }
   fi
 
+  # A per-location block with no script key of its own still has an *effective* script
+  # whenever top-level declares one (mergeValidationLoop inherits unset keys from top-level).
+  # Only skip validation entirely when neither this location nor top-level has an active script.
   if [[ "${has_script}" != "true" ]]; then
-    return 0
+    if [[ "${path}" == "." ]]; then
+      return 0
+    fi
+    local top_level_has_script
+    top_level_has_script="$(yq '.validation_loop | has("script")' "${harness}")" || {
+      echo "${harness_name}: yq failed to check top-level script"
+      return 1
+    }
+    if [[ "${top_level_has_script}" != "true" ]]; then
+      return 0
+    fi
+    # Fall through: an effective script is inherited from top-level, so this location's
+    # schema (explicit override or inherited) must still be usable.
   fi
 
   # For per-location blocks, allow inheritance only when applicable inherited schema exists
@@ -710,6 +725,7 @@ test_negative_fixtures() {
     "schema-escaped-path.yaml:test_schema_files_exist_and_valid:schema-escaped-path\.yaml.*schema path contains.*\\..*traversal.*not allowed"
     "schema-traversal-to-sibling.yaml:test_schema_files_exist_and_valid:schema-traversal-to-sibling\.yaml.*schema path contains.*\\..*traversal.*not allowed"
     "forge-script-no-inherited-schema.yaml:test_validation_loop_schema:forge-script-no-inherited-schema\.yaml.*validation_loop has script but no schema.*no top-level schema"
+    "forge-inherited-script-no-top-level-schema.yaml:test_validation_loop_schema:forge-inherited-script-no-top-level-schema\.yaml.*forge\.github validation_loop has script but no schema.*no top-level schema"
     "overlay-script-no-inherited-schema.yaml:test_validation_loop_schema:overlay-script-no-inherited-schema\.yaml.*validation_loop has script but no schema.*no top-level schema"
     "forge-null-inherited-schema.yaml:test_validation_loop_schema:forge-null-inherited-schema\.yaml.*validation_loop has script but schema is null"
     "overlay-empty-inherited-schema.yaml:test_validation_loop_schema:overlay-empty-inherited-schema\.yaml.*validation_loop has script but schema is null"
@@ -1070,6 +1086,47 @@ test_positive_fixtures() {
   fi
 }
 
+# Test 6: Empty HARNESS_DIR must be rejected, not pass vacuously
+# Guards against the harness_count checks in test_validation_loop_schema,
+# test_no_hardcoded_schema, and test_schema_files_exist_and_valid silently
+# succeeding when there are zero harness files to inspect.
+test_empty_harness_dir_rejected() {
+  setup_fixture_cleanup
+  local found_error=0
+
+  FIXTURE_COUNTER=$((FIXTURE_COUNTER + 1))
+  local empty_dir="${FIXTURE_ROOT_TEMP}/empty-harness-dir-${FIXTURE_COUNTER}"
+  mkdir -p "${empty_dir}" || {
+    echo "Failed to create empty temporary directory for empty-HARNESS_DIR test"
+    return 1
+  }
+
+  local checks=(
+    "test_validation_loop_schema"
+    "test_no_hardcoded_schema"
+    "test_schema_files_exist_and_valid"
+  )
+  for check in "${checks[@]}"; do
+    local output
+    local exit_code=0
+    output="$(HARNESS_DIR="${empty_dir}" REPO_ROOT="${empty_dir}" "${check}" 2>&1)" || exit_code=$?
+    if [[ ${exit_code} -eq 0 ]]; then
+      echo "${check}: passed vacuously on an empty HARNESS_DIR (expected failure)"
+      found_error=1
+      continue
+    fi
+    if ! echo "${output}" | grep -qE "no harness files found"; then
+      echo "${check}: failed on empty HARNESS_DIR but with unexpected message: ${output}"
+      found_error=1
+    fi
+  done
+
+  if [[ ${found_error} -eq 0 ]]; then
+    return 0
+  else
+    return 1
+  fi
+}
 
 # Only run tests if this script is executed directly, not sourced
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
@@ -1078,6 +1135,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   run_test "schema-files-exist-and-valid" test_schema_files_exist_and_valid
   run_test "negative-fixtures-fail" test_negative_fixtures
   run_test "positive-fixtures-pass" test_positive_fixtures
+  run_test "empty-harness-dir-rejected" test_empty_harness_dir_rejected
 
   if [[ ${FAILURES} -eq 0 ]]; then
     echo
