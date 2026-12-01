@@ -13,9 +13,11 @@
 #   REVIEW_SKIP_AUTHORS — comma-separated author list to skip
 #   PRIOR_REVIEW_FILE   — prior sticky review body; rewritten to validated JSON
 #   PRIOR_REVIEW_PROVENANCE — authenticated provenance for the prior review
+#   PRIOR_REVIEW_SHA    — head SHA the prior review evaluated
 #
-# A closed/merged PR or a REVIEW_SKIP_AUTHORS author writes skipped=true via
-# the pre-script output protocol, so fullsend run stops before the sandbox.
+# A closed/merged PR, a REVIEW_SKIP_AUTHORS author, or a push re-review of a
+# cleanly approved PR with an unchanged file set writes skipped=true via the
+# pre-script output protocol, so fullsend run stops before the sandbox.
 set -euo pipefail
 
 : "${PR_URL:?PR_URL must be set}"
@@ -177,6 +179,40 @@ forge_get_pr_files() {
     return 1
   fi
   [[ -n "${files}" ]] && printf '%s\n' "${files}"
+}
+
+# Succeed only when this run was dispatched by a push to the PR head: a
+# pull_request or pull_request_target "synchronize" event, the trigger
+# fullsend's unchanged-diff dedup also gates on. A /fs-review comment, a
+# label, opened or ready events, and an unreadable payload all fail.
+forge_is_push_trigger() {
+  case "${GITHUB_EVENT_NAME:-}" in
+    pull_request|pull_request_target) ;;
+    *) return 1 ;;
+  esac
+  [[ -n "${GITHUB_EVENT_PATH:-}" && -r "${GITHUB_EVENT_PATH}" ]] || return 1
+  [[ "$(jq -r '.action // empty' "${GITHUB_EVENT_PATH}" 2>/dev/null)" == "synchronize" ]]
+}
+
+forge_get_pr_head_sha() {
+  GH_TOKEN="${REVIEW_TOKEN}" gh pr view "${PR_NUMBER}" \
+    --repo "${REPO}" --json headRefOid --jq '.headRefOid' 2>/dev/null
+}
+
+# Print the sorted, unique paths (a rename's old path included) that commit
+# $1 changes relative to its merge base with the PR's base branch. Fails
+# when the comparison cannot be read or may be truncated: the compare
+# endpoint lists at most 300 files, so a partial set is never returned.
+forge_get_changed_paths_at() {
+  local sha="$1" base response
+  base="$(GH_TOKEN="${REVIEW_TOKEN}" gh pr view "${PR_NUMBER}" \
+    --repo "${REPO}" --json baseRefOid --jq '.baseRefOid' 2>/dev/null)" || return 1
+  [[ "${base}" =~ ^[0-9a-f]{40,64}$ ]] || return 1
+  response="$(GH_TOKEN="${REVIEW_TOKEN}" gh api \
+    "repos/${REPO}/compare/${base}...${sha}" 2>/dev/null)" || return 1
+  jq -e '(.files | type == "array") and (.files | length) < 300' \
+    <<< "${response}" > /dev/null 2>&1 || return 1
+  jq -r '.files[] | .filename, (.previous_filename // empty)' <<< "${response}" | sort -u
 }
 
 # --- PR mutations ---
@@ -904,6 +940,13 @@ forge_get_pr_files() {
     return 1
   fi
   echo "${response}" | jq -r '.changes[]?.new_path // empty' | sort -u
+}
+
+# GitLab dispatch reviews an MR when it opens and on /fs-review notes, not
+# on pushes, so no run is push-triggered and the clean-approval re-review
+# skip in pre-review.sh never applies.
+forge_is_push_trigger() {
+  return 1
 }
 
 # --- PR mutations ---
@@ -1817,6 +1860,40 @@ if [[ -n "${REVIEW_SKIP_AUTHORS:-}" ]]; then
       fi
     done
   fi
+fi
+
+# ---------------------------------------------------------------------------
+# Skip a push re-review of a cleanly approved PR whose file set is unchanged.
+# Bot rebases (digest/dependency bumps) dispatch a full review on every push.
+# Skip only when ALL hold:
+#   - a push to the PR head triggered this run (never /fs-review or labels);
+#   - a verified prior review on this PR exists (never the first review) and
+#     its validated projection approved with no findings;
+#   - the changed file paths at the prior review's head SHA equal those at
+#     the current head (an added or removed path still gets a review).
+# Any lookup failure proceeds with the review.
+# ---------------------------------------------------------------------------
+prior_clean_approval_same_files() {
+  local head_sha prior_paths head_paths
+  forge_is_push_trigger || return 1
+  # Non-empty only after validate_prior_review_projection accepted a
+  # verified prior review; it is emptied otherwise.
+  [[ -n "${PRIOR_REVIEW_FILE:-}" && -s "${PRIOR_REVIEW_FILE}" ]] || return 1
+  jq -e '.action == "approve" and (.findings | length) == 0' \
+    "${PRIOR_REVIEW_FILE}" > /dev/null 2>&1 || return 1
+  [[ "${PRIOR_REVIEW_SHA:-}" =~ ^[0-9a-f]{7,64}$ ]] || return 1
+  head_sha="$(forge_get_pr_head_sha)" || return 1
+  [[ "${head_sha}" =~ ^[0-9a-f]{40,64}$ ]] || return 1
+  prior_paths="$(forge_get_changed_paths_at "${PRIOR_REVIEW_SHA}")" || return 1
+  head_paths="$(forge_get_changed_paths_at "${head_sha}")" || return 1
+  [[ -n "${prior_paths}" && "${prior_paths}" == "${head_paths}" ]]
+}
+
+if prior_clean_approval_same_files; then
+  echo "::notice::PR #${PR_NUMBER} push re-review skipped — prior review of ${PRIOR_REVIEW_SHA} approved with no findings and the changed file set is unchanged"
+  prescript_output "skipped" "true"
+  prescript_output "reason" "prior review approved with no findings and the changed file set is unchanged"
+  exit 0
 fi
 
 # ---------------------------------------------------------------------------

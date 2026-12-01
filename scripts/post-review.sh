@@ -170,6 +170,40 @@ forge_get_pr_files() {
   [[ -n "${files}" ]] && printf '%s\n' "${files}"
 }
 
+# Succeed only when this run was dispatched by a push to the PR head: a
+# pull_request or pull_request_target "synchronize" event, the trigger
+# fullsend's unchanged-diff dedup also gates on. A /fs-review comment, a
+# label, opened or ready events, and an unreadable payload all fail.
+forge_is_push_trigger() {
+  case "${GITHUB_EVENT_NAME:-}" in
+    pull_request|pull_request_target) ;;
+    *) return 1 ;;
+  esac
+  [[ -n "${GITHUB_EVENT_PATH:-}" && -r "${GITHUB_EVENT_PATH}" ]] || return 1
+  [[ "$(jq -r '.action // empty' "${GITHUB_EVENT_PATH}" 2>/dev/null)" == "synchronize" ]]
+}
+
+forge_get_pr_head_sha() {
+  GH_TOKEN="${REVIEW_TOKEN}" gh pr view "${PR_NUMBER}" \
+    --repo "${REPO}" --json headRefOid --jq '.headRefOid' 2>/dev/null
+}
+
+# Print the sorted, unique paths (a rename's old path included) that commit
+# $1 changes relative to its merge base with the PR's base branch. Fails
+# when the comparison cannot be read or may be truncated: the compare
+# endpoint lists at most 300 files, so a partial set is never returned.
+forge_get_changed_paths_at() {
+  local sha="$1" base response
+  base="$(GH_TOKEN="${REVIEW_TOKEN}" gh pr view "${PR_NUMBER}" \
+    --repo "${REPO}" --json baseRefOid --jq '.baseRefOid' 2>/dev/null)" || return 1
+  [[ "${base}" =~ ^[0-9a-f]{40,64}$ ]] || return 1
+  response="$(GH_TOKEN="${REVIEW_TOKEN}" gh api \
+    "repos/${REPO}/compare/${base}...${sha}" 2>/dev/null)" || return 1
+  jq -e '(.files | type == "array") and (.files | length) < 300' \
+    <<< "${response}" > /dev/null 2>&1 || return 1
+  jq -r '.files[] | .filename, (.previous_filename // empty)' <<< "${response}" | sort -u
+}
+
 # --- PR mutations ---
 
 forge_post_review() {
@@ -895,6 +929,13 @@ forge_get_pr_files() {
     return 1
   fi
   echo "${response}" | jq -r '.changes[]?.new_path // empty' | sort -u
+}
+
+# GitLab dispatch reviews an MR when it opens and on /fs-review notes, not
+# on pushes, so no run is push-triggered and the clean-approval re-review
+# skip in pre-review.sh never applies.
+forge_is_push_trigger() {
+  return 1
 }
 
 # --- PR mutations ---

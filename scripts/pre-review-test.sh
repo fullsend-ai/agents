@@ -63,6 +63,12 @@ if [[ "$1" == "pr" && "$2" == "view" ]]; then
     author)
       RESPONSE="{\"author\":{\"login\":\"${PR_AUTHOR}\"}}"
       ;;
+    headRefOid)
+      RESPONSE="{\"headRefOid\":\"${MOCK_HEAD_SHA:-}\"}"
+      ;;
+    baseRefOid)
+      RESPONSE="{\"baseRefOid\":\"${MOCK_BASE_SHA:-}\"}"
+      ;;
     labels)
       [[ -n "${MOCK_PR_LABELS_FAIL:-}" ]] && exit 1
       # MOCK_PR_LABELS: comma-separated label names on the PR.
@@ -82,6 +88,14 @@ if [[ "$1" == "pr" && "$2" == "view" ]]; then
   exit 0
 elif [[ "$1" == "issue" && "$2" == "comment" ]]; then
   cat > /dev/null
+  exit 0
+elif [[ "$1" == "api" && "$2" == */compare/*...* ]]; then
+  [[ -n "${MOCK_COMPARE_FAIL:-}" ]] && exit 1
+  # MOCK_HEAD_FILES / MOCK_PRIOR_FILES: comma-separated paths changed at the
+  # current head / at any other compared SHA.
+  FILES="${MOCK_PRIOR_FILES:-}"
+  [[ "${2##*...}" == "${MOCK_HEAD_SHA:-}" ]] && FILES="${MOCK_HEAD_FILES:-}"
+  jq -cn --arg f "${FILES}" '{files: [$f | split(",")[] | select(. != "") | {filename: .}]}'
   exit 0
 elif [[ "$1" == "api" && " $* " == *" -X DELETE "* && -n "${MOCK_LABEL_DELETE_ERR:-}" ]]; then
   echo "${MOCK_LABEL_DELETE_ERR}" >&2
@@ -933,6 +947,135 @@ for unset_case in "closed-pr|CLOSED|some-human|" "skip-author|OPEN|app/renovate|
     echo "PASS: ${unset_name}"
   fi
 done
+
+# --- Push re-review skip after a clean approval (#2102) ---
+# A push-triggered re-review is skipped only when the verified prior review
+# approved with no findings and the changed file set is unchanged.
+
+RR_PRIOR_SHA="1111111111111111111111111111111111111111"
+RR_HEAD_SHA="2222222222222222222222222222222222222222"
+RR_BASE_SHA="3333333333333333333333333333333333333333"
+RR_PUSH_EVENT="${TMPDIR}/event-synchronize.json"
+RR_OPENED_EVENT="${TMPDIR}/event-opened.json"
+printf '%s\n' '{"action":"synchronize"}' > "${RR_PUSH_EVENT}"
+printf '%s\n' '{"action":"opened"}' > "${RR_OPENED_EVENT}"
+RR_APPROVED='{"version":2,"action":"approve","findings":[]}'
+RR_SKIP_OUT="skipped=true${NL}reason=prior review approved with no findings and the changed file set is unchanged${NL}"
+
+# Args: name, prior projection ("" = no prior review), prior files, head
+# files, expected protocol output, extra env lines (override defaults).
+run_rereview_skip_test() {
+  local test_name="$1"
+  local projection="$2"
+  local prior_files="$3"
+  local head_files="$4"
+  local expected="$5"
+  local extra_env="${6:-}"
+  local prior_file="${TMPDIR}/rereview-${test_name}.txt"
+  local provenance="app-verified"
+  local prior_sha="${RR_PRIOR_SHA}"
+
+  if [[ -n "${projection}" ]]; then
+    projection_marker "${projection}" > "${prior_file}"
+  else
+    : > "${prior_file}"
+    provenance="none"
+    prior_sha=""
+  fi
+
+  run_test_prescript_output "${test_name}" "OPEN" "app/renovate" "${expected}" 0 \
+    "GITHUB_EVENT_NAME=pull_request_target
+GITHUB_EVENT_PATH=${RR_PUSH_EVENT}
+PRIOR_REVIEW_FILE=${prior_file}
+PRIOR_REVIEW_PROVENANCE=${provenance}
+PRIOR_REVIEW_SHA=${prior_sha}
+MOCK_HEAD_SHA=${RR_HEAD_SHA}
+MOCK_BASE_SHA=${RR_BASE_SHA}
+MOCK_PRIOR_FILES=${prior_files}
+MOCK_HEAD_FILES=${head_files}
+${extra_env}"
+}
+
+run_rereview_skip_test "rereview-skip-same-file-set" \
+  "${RR_APPROVED}" "Dockerfile,go.mod" "go.mod,Dockerfile" "${RR_SKIP_OUT}"
+
+run_rereview_skip_test "rereview-skip-pull-request-event" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "${RR_SKIP_OUT}" \
+  "GITHUB_EVENT_NAME=pull_request"
+
+run_rereview_skip_test "rereview-added-file-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile,new.go" ""
+
+run_rereview_skip_test "rereview-removed-file-reviews" \
+  "${RR_APPROVED}" "Dockerfile,go.mod" "Dockerfile" ""
+
+run_rereview_skip_test "rereview-different-file-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Containerfile" ""
+
+run_rereview_skip_test "rereview-prior-findings-reviews" \
+  '{"version":2,"action":"approve","findings":[{"severity":"low","category":"logic-error","file":"Dockerfile","line":3}]}' \
+  "Dockerfile" "Dockerfile" ""
+
+run_rereview_skip_test "rereview-prior-comment-reviews" \
+  '{"version":2,"action":"comment","findings":[]}' "Dockerfile" "Dockerfile" ""
+
+run_rereview_skip_test "rereview-prior-without-action-reviews" \
+  '{"version":2,"findings":[]}' "Dockerfile" "Dockerfile" ""
+
+run_rereview_skip_test "rereview-no-prior-review-reviews" \
+  "" "Dockerfile" "Dockerfile" ""
+
+run_rereview_skip_test "rereview-unverified-prior-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "" \
+  "PRIOR_REVIEW_PROVENANCE=unverifiable-no-app"
+
+run_rereview_skip_test "rereview-missing-prior-sha-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "" \
+  "PRIOR_REVIEW_SHA="
+
+run_rereview_skip_test "rereview-fs-review-comment-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "" \
+  "GITHUB_EVENT_NAME=issue_comment"
+
+run_rereview_skip_test "rereview-opened-event-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "" \
+  "GITHUB_EVENT_PATH=${RR_OPENED_EVENT}"
+
+run_rereview_skip_test "rereview-compare-failure-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "" \
+  "MOCK_COMPARE_FAIL=1"
+
+run_rereview_skip_test "rereview-empty-file-set-reviews" \
+  "${RR_APPROVED}" "" "" ""
+
+RR_MANY_FILES="$(seq -f 'f%g.txt' 1 300 | paste -sd, -)"
+run_rereview_skip_test "rereview-truncated-file-list-reviews" \
+  "${RR_APPROVED}" "${RR_MANY_FILES}" "${RR_MANY_FILES}" ""
+
+# A skipped push re-review still clears a stale ready-for-merge first.
+rr_label_prior="${TMPDIR}/rereview-label.txt"
+projection_marker "${RR_APPROVED}" > "${rr_label_prior}"
+run_test_gh_call "rereview-skip-still-removes-ready-for-merge" \
+  "OPEN" "app/renovate" \
+  "gh api repos/test-org/test-repo/issues/42/labels/ready-for-merge -X DELETE" \
+  0 \
+  "MOCK_PR_LABELS=ready-for-merge
+GITHUB_EVENT_NAME=pull_request_target
+GITHUB_EVENT_PATH=${RR_PUSH_EVENT}
+PRIOR_REVIEW_FILE=${rr_label_prior}
+PRIOR_REVIEW_PROVENANCE=app-verified
+PRIOR_REVIEW_SHA=${RR_PRIOR_SHA}
+MOCK_HEAD_SHA=${RR_HEAD_SHA}
+MOCK_BASE_SHA=${RR_BASE_SHA}
+MOCK_PRIOR_FILES=Dockerfile
+MOCK_HEAD_FILES=Dockerfile"
+if grep -qF -- "push re-review skipped" "${TMPDIR}/stdout.log"; then
+  echo "PASS: rereview-skip-logs-reason"
+else
+  echo "FAIL: rereview-skip-logs-reason — skip notice not found"
+  cat "${TMPDIR}/stdout.log"
+  FAILURES=$((FAILURES + 1))
+fi
 
 # ---------------------------------------------------------------------------
 # GitLab forge pre-review tests
