@@ -104,8 +104,10 @@ to `/sandbox/workspace/finding-threads.json`:
 
 The file is absent on GitLab and outside GitHub Actions. `complete:
 false` means some threads could not be read. `ambiguous: true` means
-several threads carry the same id, and the post-script will not touch
-any of them.
+several open threads carry the same id, usually one per review run.
+Give that id one action. The post-script applies it to the newest
+thread and resolves the older copies with a link to the newest one. If
+it cannot tell which thread is newest, it changes none of them.
 
 Read every thread in the manifest, including human replies
 (`review_bot: false`). A human reply can narrow the finding, add a
@@ -135,7 +137,10 @@ for a valid concern you just did not get to: use `needs_human`.
 After you finish, the post-script re-reads the live threads. It replies
 in the thread with your `description` (fixed) or `reason` (declined),
 then resolves the thread. For `needs_human` it replies and leaves the
-thread open. Write the text so it reads well as that reply. The
+thread open. When the id has several threads, this happens on the
+newest one, and each older open copy gets a reply that links the newest
+thread and is then resolved. For `needs_human`, the newest thread stays
+open. Write the text so it reads well as that reply. The
 post-script leaves the thread untouched when the match is missing,
 ambiguous, not owned by the review bot, or not completely readable, when
 the PR head moved, or when a human replied after the manifest was built.
