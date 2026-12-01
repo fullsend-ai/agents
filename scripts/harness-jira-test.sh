@@ -270,6 +270,25 @@ else
   assert_pass "code-no-issue-context-file-env"
 fi
 
+# The code agent reads the Jira parent with the jira-forge Parent Issue
+# recipe (#1954), so the Jira overlay must load that skill.
+code_jira_skills="$(jira_overlay_field "${CODE_HARNESS}" "(.skills // []) | .[]")"
+if grep -qxF "skills/jira-forge" <<< "${code_jira_skills}"; then
+  assert_pass "code-jira-forge-skill"
+else
+  assert_fail "code-jira-forge-skill" "skills/jira-forge not in the code Jira overlay"
+fi
+
+# code-implementation reads only the immediate Jira parent (#1954).
+CODE_SKILL="${REPO_ROOT}/skills/code-implementation/SKILL.md"
+if grep -qF '**Parent Issue**' "${CODE_SKILL}" \
+  && grep -qF 'Do not fetch' "${CODE_SKILL}" \
+  && grep -qF '(`next_parent`)' "${CODE_SKILL}"; then
+  assert_pass "code-skill-jira-parent-one-level"
+else
+  assert_fail "code-skill-jira-parent-one-level" "code-implementation lacks the one-level Jira parent read"
+fi
+
 # ---------------------------------------------------------------------------
 # Prioritize harness tests (forge.jira map, not overlays — dark / opt-in)
 # ---------------------------------------------------------------------------
