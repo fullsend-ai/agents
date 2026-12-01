@@ -2,7 +2,7 @@
 # shellcheck disable=SC2317  # test functions are reachable via run_test
 # harness-config-lint-test.sh — Test harness config structural invariants.
 #
-# Validates that all harness/*.yaml files follow consistent patterns:
+# Validates that all harness/*.{yaml,yml} files follow consistent patterns:
 # - Top-level validation_loop with a script key must have a schema key
 # - Per-location (forge/overlay) validation_loop: absent/null/empty schema inherits from top-level
 # - No env.runner block contains FULLSEND_OUTPUT_SCHEMA
@@ -550,7 +550,7 @@ test_validation_loop_schema() {
   local found_error=0
   local harness_count=0
   local allow_examples_only="${ALLOW_EXAMPLES_ONLY:-0}"
-  for harness in "${HARNESS_DIR}"/*.yaml; do
+  for harness in "${HARNESS_DIR}"/*.yaml "${HARNESS_DIR}"/*.yml; do
     [[ -f "${harness}" ]] || continue
     harness_count=$((harness_count + 1))
     local harness_name
@@ -567,7 +567,7 @@ test_validation_loop_schema() {
   done
 
   # Also check examples (but don't require them)
-  for harness in "${REPO_ROOT}"/examples/*/harness/*.yaml; do
+  for harness in "${REPO_ROOT}"/examples/*/harness/*.yaml "${REPO_ROOT}"/examples/*/harness/*.yml; do
     [[ -f "${harness}" ]] || continue
     local harness_name
     harness_name="$(basename "${harness}")"
@@ -596,7 +596,7 @@ test_no_hardcoded_schema() {
   local found_hardcoded=0
   local harness_count=0
   local allow_examples_only="${ALLOW_EXAMPLES_ONLY:-0}"
-  for harness in "${HARNESS_DIR}"/*.yaml; do
+  for harness in "${HARNESS_DIR}"/*.yaml "${HARNESS_DIR}"/*.yml; do
     [[ -f "${harness}" ]] || continue
     harness_count=$((harness_count + 1))
 
@@ -610,7 +610,7 @@ test_no_hardcoded_schema() {
   done
 
   # Also check examples (but don't require them)
-  for harness in "${REPO_ROOT}"/examples/*/harness/*.yaml; do
+  for harness in "${REPO_ROOT}"/examples/*/harness/*.yaml "${REPO_ROOT}"/examples/*/harness/*.yml; do
     [[ -f "${harness}" ]] || continue
 
     check_single_document "${harness}" || found_hardcoded=1
@@ -643,7 +643,7 @@ test_schema_files_exist_and_valid() {
 
   # Process harness/ with REPO_ROOT as resolve root
   # Apply stricter validateBaseRelPath rules (is_harness_dir=true)
-  for harness in "${HARNESS_DIR}"/*.yaml; do
+  for harness in "${HARNESS_DIR}"/*.yaml "${HARNESS_DIR}"/*.yml; do
     [[ -f "${harness}" ]] || continue
     harness_count=$((harness_count + 1))
     local harness_name
@@ -661,7 +661,7 @@ test_schema_files_exist_and_valid() {
 
   # Process examples/*/harness/ with dirname(dirname(harness)) as resolve root
   # Use looser ResolveRelativeTo rules (is_harness_dir=false)
-  for harness in "${REPO_ROOT}"/examples/*/harness/*.yaml; do
+  for harness in "${REPO_ROOT}"/examples/*/harness/*.yaml "${REPO_ROOT}"/examples/*/harness/*.yml; do
     [[ -f "${harness}" ]] || continue
     local harness_name
     harness_name="$(basename "${harness}")"
@@ -705,6 +705,7 @@ test_negative_fixtures() {
 
   local expected_failures=(
     "script-no-schema.yaml:test_validation_loop_schema:script-no-schema\.yaml.*top-level validation_loop has script but no schema"
+    "script-no-schema-yml-ext.yml:test_validation_loop_schema:script-no-schema-yml-ext\.yml.*top-level validation_loop has script but no schema"
     "schema-path-explicit-empty.yaml:test_validation_loop_schema:schema-path-explicit-empty\.yaml.*top-level validation_loop\.schema is empty"
     "schema-escaped-path.yaml:test_schema_files_exist_and_valid:schema-escaped-path\.yaml.*schema path contains.*\\..*traversal.*not allowed"
     "schema-traversal-to-sibling.yaml:test_schema_files_exist_and_valid:schema-traversal-to-sibling\.yaml.*schema path contains.*\\..*traversal.*not allowed"
