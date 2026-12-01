@@ -92,10 +92,11 @@ elif [[ "$1" == "issue" && "$2" == "comment" ]]; then
 elif [[ "$1" == "api" && "$2" == */compare/*...* ]]; then
   [[ -n "${MOCK_COMPARE_FAIL:-}" ]] && exit 1
   # MOCK_HEAD_FILES / MOCK_PRIOR_FILES: comma-separated paths changed at the
-  # current head / at any other compared SHA.
+  # current head / at any other compared SHA. A literal \n in a path is a
+  # newline, so a test can model a filename containing one.
   FILES="${MOCK_PRIOR_FILES:-}"
   [[ "${2##*...}" == "${MOCK_HEAD_SHA:-}" ]] && FILES="${MOCK_HEAD_FILES:-}"
-  jq -cn --arg f "${FILES}" '{files: [$f | split(",")[] | select(. != "") | {filename: .}]}'
+  jq -cn --arg f "${FILES}" '{files: [$f | split(",")[] | select(. != "") | {filename: gsub("\\\\n"; "\n")}]}'
   exit 0
 elif [[ "$1" == "api" && " $* " == *" -X DELETE "* && -n "${MOCK_LABEL_DELETE_ERR:-}" ]]; then
   echo "${MOCK_LABEL_DELETE_ERR}" >&2
@@ -1009,6 +1010,10 @@ run_rereview_skip_test "rereview-added-file-reviews" \
 run_rereview_skip_test "rereview-removed-file-reviews" \
   "${RR_APPROVED}" "Dockerfile,go.mod" "Dockerfile" ""
 
+# A prior path "a\nb" must not equal the two current paths "a" and "b".
+run_rereview_skip_test "rereview-newline-path-reviews" \
+  "${RR_APPROVED}" 'a\nb' "a,b" ""
+
 run_rereview_skip_test "rereview-different-file-reviews" \
   "${RR_APPROVED}" "Dockerfile" "Containerfile" ""
 
@@ -1051,6 +1056,13 @@ run_rereview_skip_test "rereview-empty-file-set-reviews" \
 RR_MANY_FILES="$(seq -f 'f%g.txt' 1 300 | paste -sd, -)"
 run_rereview_skip_test "rereview-truncated-file-list-reviews" \
   "${RR_APPROVED}" "${RR_MANY_FILES}" "${RR_MANY_FILES}" ""
+
+# A failed ready-for-merge removal must not skip: the review path's
+# post-review backstop clears the stale label.
+run_rereview_skip_test "rereview-label-removal-failure-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "" \
+  "MOCK_PR_LABELS=ready-for-merge
+MOCK_LABEL_DELETE_ERR=HTTP 500"
 
 # A skipped push re-review still clears a stale ready-for-merge first.
 rr_label_prior="${TMPDIR}/rereview-label.txt"

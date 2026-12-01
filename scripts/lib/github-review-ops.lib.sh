@@ -94,8 +94,10 @@ forge_get_pr_head_sha() {
     --repo "${REPO}" --json headRefOid --jq '.headRefOid' 2>/dev/null
 }
 
-# Print the sorted, unique paths (a rename's old path included) that commit
-# $1 changes relative to its merge base with the PR's base branch. Fails
+# Print the paths (a rename's old path included) that commit $1 changes
+# relative to its merge base with the PR's base branch, as one sorted,
+# deduplicated JSON array so a path containing a newline stays one element
+# and two sets compare equal only when they hold exactly the same paths. Fails
 # when the comparison cannot be read or may be truncated: the compare
 # endpoint lists at most 300 files, so a partial set is never returned.
 forge_get_changed_paths_at() {
@@ -107,7 +109,7 @@ forge_get_changed_paths_at() {
     "repos/${REPO}/compare/${base}...${sha}" 2>/dev/null)" || return 1
   jq -e '(.files | type == "array") and (.files | length) < 300' \
     <<< "${response}" > /dev/null 2>&1 || return 1
-  jq -r '.files[] | .filename, (.previous_filename // empty)' <<< "${response}" | sort -u
+  jq -c '[.files[] | .filename, (.previous_filename // empty)] | unique' <<< "${response}"
 }
 
 # --- PR mutations ---

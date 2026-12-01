@@ -199,8 +199,10 @@ forge_get_pr_head_sha() {
     --repo "${REPO}" --json headRefOid --jq '.headRefOid' 2>/dev/null
 }
 
-# Print the sorted, unique paths (a rename's old path included) that commit
-# $1 changes relative to its merge base with the PR's base branch. Fails
+# Print the paths (a rename's old path included) that commit $1 changes
+# relative to its merge base with the PR's base branch, as one sorted,
+# deduplicated JSON array so a path containing a newline stays one element
+# and two sets compare equal only when they hold exactly the same paths. Fails
 # when the comparison cannot be read or may be truncated: the compare
 # endpoint lists at most 300 files, so a partial set is never returned.
 forge_get_changed_paths_at() {
@@ -212,7 +214,7 @@ forge_get_changed_paths_at() {
     "repos/${REPO}/compare/${base}...${sha}" 2>/dev/null)" || return 1
   jq -e '(.files | type == "array") and (.files | length) < 300' \
     <<< "${response}" > /dev/null 2>&1 || return 1
-  jq -r '.files[] | .filename, (.previous_filename // empty)' <<< "${response}" | sort -u
+  jq -c '[.files[] | .filename, (.previous_filename // empty)] | unique' <<< "${response}"
 }
 
 # --- PR mutations ---
@@ -1822,6 +1824,7 @@ fi
 
 # ADR 0002 block 12: clear a stale ready-for-merge at review start, before the
 # skip-author exit. post-review re-adds it only when this run approves.
+READY_FOR_MERGE_CLEARED="true"
 if ! PR_LABELS="$(forge_get_pr_labels)"; then
   echo "::warning::Could not read PR labels — removing ready-for-merge unchecked"
   PR_LABELS="ready-for-merge"
@@ -1831,6 +1834,7 @@ if grep -qxF "ready-for-merge" <<< "${PR_LABELS}"; then
     echo "::notice::Removed ready-for-merge from PR #${PR_NUMBER} at review start"
   else
     echo "::warning::Failed to remove ready-for-merge from PR #${PR_NUMBER}"
+    READY_FOR_MERGE_CLEARED="false"
   fi
 fi
 
@@ -1869,6 +1873,8 @@ fi
 #   - a push to the PR head triggered this run (never /fs-review or labels);
 #   - a verified prior review on this PR exists (never the first review) and
 #     its validated projection approved with no findings;
+#   - ready-for-merge was cleared or never present (the normal review path's
+#     post-review backstop does not run on a skip);
 #   - the changed file paths at the prior review's head SHA equal those at
 #     the current head (an added or removed path still gets a review).
 # Any lookup failure proceeds with the review.
@@ -1876,6 +1882,7 @@ fi
 prior_clean_approval_same_files() {
   local head_sha prior_paths head_paths
   forge_is_push_trigger || return 1
+  [[ "${READY_FOR_MERGE_CLEARED}" == "true" ]] || return 1
   # Non-empty only after validate_prior_review_projection accepted a
   # verified prior review; it is emptied otherwise.
   [[ -n "${PRIOR_REVIEW_FILE:-}" && -s "${PRIOR_REVIEW_FILE}" ]] || return 1
@@ -1886,7 +1893,7 @@ prior_clean_approval_same_files() {
   [[ "${head_sha}" =~ ^[0-9a-f]{40,64}$ ]] || return 1
   prior_paths="$(forge_get_changed_paths_at "${PRIOR_REVIEW_SHA}")" || return 1
   head_paths="$(forge_get_changed_paths_at "${head_sha}")" || return 1
-  [[ -n "${prior_paths}" && "${prior_paths}" == "${head_paths}" ]]
+  [[ "${prior_paths}" != "[]" && "${prior_paths}" == "${head_paths}" ]]
 }
 
 if prior_clean_approval_same_files; then
