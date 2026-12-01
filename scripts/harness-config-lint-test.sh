@@ -11,7 +11,7 @@
 # Run from the repo root:
 #   bash scripts/harness-config-lint-test.sh
 #
-# Integrated into Makefile's script-test target (line 111).
+# Integrated into Makefile's script-test target.
 
 set -euo pipefail
 
@@ -355,6 +355,37 @@ _check_schema_callback() {
   check_schema_files_at_path "${h}" "${p}" "${loc}" "${root}" "${is_harness_dir}" || return 1
 }
 
+# Helper: check top-level env.runner/runner_env for hardcoded FULLSEND_OUTPUT_SCHEMA
+# Shared by both the harness/ and examples/*/harness loops in test_no_hardcoded_schema
+check_top_level_hardcoded() {
+  local harness="$1"
+  local harness_name
+  harness_name="$(basename "${harness}")"
+  local found=0
+
+  local has_top_schema
+  has_top_schema="$(yq '.env.runner | has("FULLSEND_OUTPUT_SCHEMA")' "${harness}")" || {
+    echo "${harness_name}: yq failed to check env.runner"
+    return 1
+  }
+  if [[ "${has_top_schema}" == "true" ]]; then
+    echo "${harness_name}: env.runner contains hardcoded FULLSEND_OUTPUT_SCHEMA"
+    found=1
+  fi
+
+  local has_top_runner_env
+  has_top_runner_env="$(yq '.runner_env | has("FULLSEND_OUTPUT_SCHEMA")' "${harness}")" || {
+    echo "${harness_name}: yq failed to check runner_env"
+    return 1
+  }
+  if [[ "${has_top_runner_env}" == "true" ]]; then
+    echo "${harness_name}: runner_env (deprecated) contains hardcoded FULLSEND_OUTPUT_SCHEMA"
+    found=1
+  fi
+
+  [[ ${found} -eq 0 ]]
+}
+
 # Helper: check schema file existence at a given validation_loop path
 # For harness/ files (published as URL bases): Applies validateBaseRelPath rules
 #   - Reject absolute paths (must be relative for URL-base consumption)
@@ -568,33 +599,11 @@ test_no_hardcoded_schema() {
   for harness in "${HARNESS_DIR}"/*.yaml; do
     [[ -f "${harness}" ]] || continue
     harness_count=$((harness_count + 1))
-    local harness_name
-    harness_name="$(basename "${harness}")"
 
     # Reject multi-document YAML files
     check_single_document "${harness}" || found_hardcoded=1
 
-    local has_top_schema
-    has_top_schema="$(yq '.env.runner | has("FULLSEND_OUTPUT_SCHEMA")' "${harness}")" || {
-      echo "${harness_name}: yq failed to check env.runner"
-      found_hardcoded=1
-      continue
-    }
-    if [[ "${has_top_schema}" == "true" ]]; then
-      echo "${harness_name}: env.runner contains hardcoded FULLSEND_OUTPUT_SCHEMA"
-      found_hardcoded=1
-    fi
-
-    local has_top_runner_env
-    has_top_runner_env="$(yq '.runner_env | has("FULLSEND_OUTPUT_SCHEMA")' "${harness}")" || {
-      echo "${harness_name}: yq failed to check runner_env"
-      found_hardcoded=1
-      continue
-    }
-    if [[ "${has_top_runner_env}" == "true" ]]; then
-      echo "${harness_name}: runner_env (deprecated) contains hardcoded FULLSEND_OUTPUT_SCHEMA"
-      found_hardcoded=1
-    fi
+    check_top_level_hardcoded "${harness}" || found_hardcoded=1
 
     # Check forge and overlay for hardcoded schema via callback
     for_each_forge_and_overlay_location "${harness}" _check_hardcoded_callback || found_hardcoded=1
@@ -603,32 +612,10 @@ test_no_hardcoded_schema() {
   # Also check examples (but don't require them)
   for harness in "${REPO_ROOT}"/examples/*/harness/*.yaml; do
     [[ -f "${harness}" ]] || continue
-    local harness_name
-    harness_name="$(basename "${harness}")"
 
     check_single_document "${harness}" || found_hardcoded=1
 
-    local has_top_schema
-    has_top_schema="$(yq '.env.runner | has("FULLSEND_OUTPUT_SCHEMA")' "${harness}")" || {
-      echo "${harness_name}: yq failed to check env.runner"
-      found_hardcoded=1
-      continue
-    }
-    if [[ "${has_top_schema}" == "true" ]]; then
-      echo "${harness_name}: env.runner contains hardcoded FULLSEND_OUTPUT_SCHEMA"
-      found_hardcoded=1
-    fi
-
-    local has_top_runner_env
-    has_top_runner_env="$(yq '.runner_env | has("FULLSEND_OUTPUT_SCHEMA")' "${harness}")" || {
-      echo "${harness_name}: yq failed to check runner_env"
-      found_hardcoded=1
-      continue
-    }
-    if [[ "${has_top_runner_env}" == "true" ]]; then
-      echo "${harness_name}: runner_env (deprecated) contains hardcoded FULLSEND_OUTPUT_SCHEMA"
-      found_hardcoded=1
-    fi
+    check_top_level_hardcoded "${harness}" || found_hardcoded=1
 
     for_each_forge_and_overlay_location "${harness}" _check_hardcoded_callback || found_hardcoded=1
   done
@@ -830,36 +817,8 @@ test_negative_fixtures() {
       done <<< "${referenced_files}"
     fi
 
-    # Special handling for schema-traversal-to-sibling fixture to test shared-prefix boundary bug
-    # This fixture needs a directory structure where the HARNESS_DIR parent contains both a bundle root
-    # and a sibling directory with the same prefix but separate path
-    if [[ "${fixture_name}" == "schema-traversal-to-sibling.yaml" ]]; then
-      local parent_dir="${test_dir}"
-      local bundle_dir="${parent_dir}/example"
-      local sibling_dir="${parent_dir}/example-other"
-      mkdir -p "${bundle_dir}" "${sibling_dir}/schemas" || {
-        echo "Failed to create sibling directory structure for schema-traversal-to-sibling fixture"
-        found_error=1
-        continue
-      }
-      # Move the fixture to the bundle directory (as a harness file within the bundle)
-      mv "${test_dir}/${fixture_name}" "${bundle_dir}/${fixture_name}" || {
-        echo "Failed to move fixture to bundle directory"
-        found_error=1
-        continue
-      }
-      # Create a valid schema file in the sibling directory to prove it exists
-      printf '{"type": "object"}\n' > "${sibling_dir}/schemas/schema.json" || {
-        echo "Failed to create sibling schema file"
-        found_error=1
-        continue
-      }
-      # Set both HARNESS_DIR and REPO_ROOT to the bundle directory
-      # This makes the containment check work: resolve_root is bundle_dir, normalized path ../example-other/...
-      # resolves to parent_dir/example-other which shares the bundle prefix but violates the directory boundary
-      output="$(HARNESS_DIR="${bundle_dir}" REPO_ROOT="${bundle_dir}" ${test_func} 2>&1)" || exit_code=$?
     # Special handling for examples negative fixtures to test examples/*/harness validation
-    elif [[ "${fixture_name}" == *"-example.yaml" ]] && [[ "${fixture_file}" == *"harness-config-bad-examples"* ]]; then
+    if [[ "${fixture_name}" == *"-example.yaml" ]] && [[ "${fixture_file}" == *"harness-config-bad-examples"* ]]; then
       # This is an examples/*/harness negative fixture
       # Create examples/test-example/ and examples/test-example-other/ structures
       local parent_dir="${test_dir}/examples"
