@@ -27,6 +27,8 @@ All automatic triggers require the actor to have write-level repository permissi
 
 It can also be triggered manually with the `/fs-review` command.
 
+**Skipped push re-reviews (GitHub):** When commits are pushed to a PR that the review bot already approved with no findings, the review agent skips re-review if the list of changed file paths is unchanged. New code edits in those same files are not reviewed automatically. To keep that from leaving an approval on unreviewed content, the skip dismisses the bot's earlier approval, so the PR has no active bot approval until a review runs. Adding, removing, or renaming files, a push that is not the latest head, an approval that was already dismissed, and any lookup or dismissal error trigger a normal review. A `/fs-review` comment is never skipped. The run logs the skip reason. Because the push also removes `ready-for-merge`, run `/fs-review` to review the new head and restore the label.
+
 The harness also declares a CEL `trigger:` for fullsend's harness dispatch that selects the same events on GitHub (on GitLab, MR opened and `/fs-review` only). Dispatch does not evaluate it for the built-in review agent yet, so the routing above is what runs today.
 
 ## Commands
@@ -54,14 +56,8 @@ Each review run on an open PR removes `ready-for-merge` before the review
 starts, including runs skipped by `REVIEW_SKIP_AUTHORS`. The label comes back
 only when that run approves the current head.
 
-On GitHub, the pre-script skips a review triggered by a push to the PR (a
-`synchronize` event) when all of these hold: the verified prior review on the
-PR approved with no findings, and the PR changes the same set of file paths at
-the new head as at the head that review evaluated. A first review, a prior
-review with findings, an added, removed, or renamed path, and any lookup
-failure all run the review. A `/fs-review` comment is never skipped. The run
-logs the skip reason. Like other skipped runs, it still removes
-`ready-for-merge`, so run `/fs-review` to have the new head approved.
+A push re-review that the pre-script skips (see [Triggers](#triggers)) still
+removes `ready-for-merge`, so run `/fs-review` to have the new head approved.
 
 When the review agent requests changes (without rejecting), no outcome label is
 applied — the `pull_request_review` event triggers the [fix agent](fix.md) directly.
@@ -371,7 +367,7 @@ fails closed when `CI_SERVER_HOST` is not set.
 
 The review agent follows the same pre-script / sandbox / post-script pipeline as the other agents.
 
-1. **Pre-script** validates inputs and fetches PR metadata. It skips a push re-review of a cleanly approved PR whose changed file set is unchanged (see [Control labels](#control-labels)). On a re-review, it also fetches current review-thread state, applies verified human dismissals to the prior-finding ledger, and discards the raw thread content before sandbox creation.
+1. **Pre-script** validates inputs and fetches PR metadata. It skips a push re-review of a cleanly approved PR whose changed file set is unchanged (see [Triggers](#triggers)). On a re-review, it also fetches current review-thread state, applies verified human dismissals to the prior-finding ledger, and discards the raw thread content before sandbox creation.
 2. **Sandbox** — the agent runs the `pr-review` orchestrator skill. The orchestrator runs a security-triage pre-pass for large PRs, then dispatches the specialized dimension sub-agents in parallel (plus the risk-assessment sub-agent when enabled), each covering a distinct review dimension (correctness, security, intent & coherence, style & conventions, docs currency, user experience, and optionally cross-repo contracts — whichever personas are staged; see [Add, replace or disable a review persona](#add-replace-or-disable-a-review-persona)). Sub-agents run concurrently and return structured findings; on codex, at most four run at once, and the orchestrator starts the next as each one ends. The orchestrator collects, deduplicates, and synthesizes findings across dimensions, runs PR-level checks (scope authorization, protected paths), and produces a structured JSON review result. The agent cannot push files, edit code, or push — it is strictly read-only.
 3. **Validation loop** — the output is checked against a schema. The review harness runs a single iteration (see [Time budget](#time-budget)), so a failed validation is not retried and the review is lost. Contract change: `finding.category` in `schemas/review-result.schema.json` is a closed enum (the dimension categories in `pr-review` `references/re-review.md` plus `protected-path`, `provenance-warning`, `scope-authorization-implicit`, `sub-agent-failure`), no longer any non-empty string. Anything that produces review results must emit only these categories. The `pr-review` orchestrator remaps stray dimensional categories in step 6b to limit this risk.
 4. **Post-script** posts the review on the PR. On GitHub, it also resolves still-open review threads whose only comments are outdated inline comments authored by the review agent, so stale comments do not remain in the PR's unresolved-review state.

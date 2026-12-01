@@ -98,6 +98,18 @@ elif [[ "$1" == "api" && "$2" == */compare/*...* ]]; then
   [[ "${2##*...}" == "${MOCK_HEAD_SHA:-}" ]] && FILES="${MOCK_HEAD_FILES:-}"
   jq -cn --arg f "${FILES}" '{files: [$f | split(",")[] | select(. != "") | {filename: gsub("\\\\n"; "\n")}]}'
   exit 0
+elif [[ "$1" == "api" && " $* " == *" --slurp "* && "$*" == */pulls/*/reviews* ]]; then
+  # MOCK_APPROVAL_SHA / MOCK_APPROVAL_STATE: commit and state of the review
+  # bot's one formal review (a human APPROVED review precedes it).
+  jq -cn --arg sha "${MOCK_APPROVAL_SHA:-}" --arg state "${MOCK_APPROVAL_STATE:-APPROVED}" '
+    [[ {id: 700, user: {login: "alice"}, state: "APPROVED", commit_id: $sha,
+        submitted_at: "2026-01-01T00:00:00Z"},
+       {id: 777, user: {login: "test-org-review[bot]"}, state: $state, commit_id: $sha,
+        submitted_at: "2026-01-02T00:00:00Z"} ]]'
+  exit 0
+elif [[ "$1" == "api" && "$*" == *"-X PUT"* && "$*" == */reviews/*/dismissals* ]]; then
+  [[ -n "${MOCK_DISMISS_FAIL:-}" ]] && exit 1
+  exit 0
 elif [[ "$1" == "api" && " $* " == *" -X DELETE "* && -n "${MOCK_LABEL_DELETE_ERR:-}" ]]; then
   echo "${MOCK_LABEL_DELETE_ERR}" >&2
   exit 1
@@ -958,8 +970,11 @@ RR_HEAD_SHA="2222222222222222222222222222222222222222"
 RR_BASE_SHA="3333333333333333333333333333333333333333"
 RR_PUSH_EVENT="${TMPDIR}/event-synchronize.json"
 RR_OPENED_EVENT="${TMPDIR}/event-opened.json"
-printf '%s\n' '{"action":"synchronize"}' > "${RR_PUSH_EVENT}"
+RR_STALE_EVENT="${TMPDIR}/event-stale-synchronize.json"
+printf '%s\n' "{\"action\":\"synchronize\",\"pull_request\":{\"head\":{\"sha\":\"${RR_HEAD_SHA}\"}}}" > "${RR_PUSH_EVENT}"
 printf '%s\n' '{"action":"opened"}' > "${RR_OPENED_EVENT}"
+# A run dispatched for an older push than the live PR head.
+printf '%s\n' "{\"action\":\"synchronize\",\"pull_request\":{\"head\":{\"sha\":\"${RR_PRIOR_SHA}\"}}}" > "${RR_STALE_EVENT}"
 RR_APPROVED='{"version":2,"action":"approve","findings":[]}'
 RR_SKIP_OUT="skipped=true${NL}reason=prior review approved with no findings and the changed file set is unchanged${NL}"
 
@@ -990,6 +1005,7 @@ GITHUB_EVENT_PATH=${RR_PUSH_EVENT}
 PRIOR_REVIEW_FILE=${prior_file}
 PRIOR_REVIEW_PROVENANCE=${provenance}
 PRIOR_REVIEW_SHA=${prior_sha}
+MOCK_APPROVAL_SHA=${prior_sha}
 MOCK_HEAD_SHA=${RR_HEAD_SHA}
 MOCK_BASE_SHA=${RR_BASE_SHA}
 MOCK_PRIOR_FILES=${prior_files}
@@ -1053,6 +1069,38 @@ run_rereview_skip_test "rereview-compare-failure-reviews" \
 run_rereview_skip_test "rereview-empty-file-set-reviews" \
   "${RR_APPROVED}" "" "" ""
 
+# A run dispatched for an older push than the live head never skips on the
+# newer head's behalf.
+run_rereview_skip_test "rereview-stale-event-head-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "" \
+  "GITHUB_EVENT_PATH=${RR_STALE_EVENT}"
+
+run_rereview_skip_test "rereview-missing-event-head-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "" \
+  "GITHUB_EVENT_PATH=${RR_OPENED_EVENT}
+GITHUB_EVENT_NAME=pull_request_target"
+
+# The baseline must be a full SHA, not an abbreviated prefix.
+run_rereview_skip_test "rereview-short-prior-sha-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "" \
+  "PRIOR_REVIEW_SHA=1111111
+MOCK_APPROVAL_SHA=1111111"
+
+# The bot's latest formal review must still be an APPROVED review at the
+# prior SHA: a dismissed approval or one on another commit is no baseline.
+run_rereview_skip_test "rereview-dismissed-approval-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "" \
+  "MOCK_APPROVAL_STATE=DISMISSED"
+
+run_rereview_skip_test "rereview-approval-on-other-commit-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "" \
+  "MOCK_APPROVAL_SHA=${RR_BASE_SHA}"
+
+# A failed dismissal must not skip: the review path dismisses stale approvals.
+run_rereview_skip_test "rereview-dismiss-failure-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "" \
+  "MOCK_DISMISS_FAIL=1"
+
 RR_MANY_FILES="$(seq -f 'f%g.txt' 1 300 | paste -sd, -)"
 run_rereview_skip_test "rereview-truncated-file-list-reviews" \
   "${RR_APPROVED}" "${RR_MANY_FILES}" "${RR_MANY_FILES}" ""
@@ -1077,6 +1125,7 @@ GITHUB_EVENT_PATH=${RR_PUSH_EVENT}
 PRIOR_REVIEW_FILE=${rr_label_prior}
 PRIOR_REVIEW_PROVENANCE=app-verified
 PRIOR_REVIEW_SHA=${RR_PRIOR_SHA}
+MOCK_APPROVAL_SHA=${RR_PRIOR_SHA}
 MOCK_HEAD_SHA=${RR_HEAD_SHA}
 MOCK_BASE_SHA=${RR_BASE_SHA}
 MOCK_PRIOR_FILES=Dockerfile
@@ -1088,6 +1137,24 @@ else
   cat "${TMPDIR}/stdout.log"
   FAILURES=$((FAILURES + 1))
 fi
+
+# A skip leaves no active bot approval: it dismisses the one it relied on.
+rr_dismiss_prior="${TMPDIR}/rereview-dismiss.txt"
+projection_marker "${RR_APPROVED}" > "${rr_dismiss_prior}"
+run_test_gh_call "rereview-skip-dismisses-bot-approval" \
+  "OPEN" "app/renovate" \
+  "gh api -X PUT repos/test-org/test-repo/pulls/42/reviews/777/dismissals" \
+  0 \
+  "GITHUB_EVENT_NAME=pull_request_target
+GITHUB_EVENT_PATH=${RR_PUSH_EVENT}
+PRIOR_REVIEW_FILE=${rr_dismiss_prior}
+PRIOR_REVIEW_PROVENANCE=app-verified
+PRIOR_REVIEW_SHA=${RR_PRIOR_SHA}
+MOCK_APPROVAL_SHA=${RR_PRIOR_SHA}
+MOCK_HEAD_SHA=${RR_HEAD_SHA}
+MOCK_BASE_SHA=${RR_BASE_SHA}
+MOCK_PRIOR_FILES=Dockerfile
+MOCK_HEAD_FILES=Dockerfile"
 
 # ---------------------------------------------------------------------------
 # GitLab forge pre-review tests
