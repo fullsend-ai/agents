@@ -551,8 +551,8 @@ check_schema_files_at_path() {
     return 1
   fi
 
-  if ! jq -s -e 'length == 1' "${full_schema_path}" >/dev/null; then
-    echo "${harness_name}: ${location} schema file is not valid JSON: ${schema_path}"
+  if ! jq -s -e 'length == 1 and (.[0] | type == "object" or type == "boolean")' "${full_schema_path}" >/dev/null; then
+    echo "${harness_name}: ${location} schema file is not valid JSON (must be a JSON object or boolean): ${schema_path}"
     return 1
   fi
 
@@ -743,6 +743,7 @@ test_negative_fixtures() {
     "script-with-null-schema.yaml:test_validation_loop_schema:script-with-null-schema\.yaml.*top-level validation_loop\.schema is null"
     "missing-schema-file.yaml:test_schema_files_exist_and_valid:missing-schema-file\.yaml.*schema file not found"
     "bad-json-schema.yaml:test_schema_files_exist_and_valid:bad-json-schema\.yaml.*schema file is not valid JSON"
+    "non-object-json-schema.yaml:test_schema_files_exist_and_valid:non-object-json-schema\.yaml.*schema file is not valid JSON.*must be a JSON object or boolean"
     "invalid-yaml.invalid.yaml:test_validation_loop_schema:invalid-yaml\.invalid\.yaml.*yq failed to count documents"
     "empty-json-schema.yaml:test_schema_files_exist_and_valid:empty-json-schema\.yaml.*schema file is not valid JSON"
     "multiple-json-values.yaml:test_schema_files_exist_and_valid:multiple-json-values\.yaml.*schema file is not valid JSON"
