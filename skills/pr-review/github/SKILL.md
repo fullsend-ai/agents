@@ -15,13 +15,17 @@ fetching to these commands when `FULLSEND_FORGE=github`.
 ## PR data fetching
 
 ```bash
-# PR metadata: title, body, author, labels, draft status, head SHA
-PR_DATA=$(gh api "repos/$REPO_FULL_NAME/pulls/$PR_NUMBER")
-HEAD_SHA=$(printf '%s' "$PR_DATA" | jq -r '.head.sha')
-IS_DRAFT=$(printf '%s' "$PR_DATA" | jq -r '.draft')
+# PR metadata: title, body, author, labels, draft status, head SHA.
+# The metadata JSON and body are saved to disk — shell variables do not
+# survive between Bash tool calls; files do. Step 6e reads them for
+# metadata verification and the raw description.
+gh api "repos/$REPO_FULL_NAME/pulls/$PR_NUMBER" > /sandbox/workspace/pr-data.json
+test -s /sandbox/workspace/pr-data.json || { echo "EMPTY PR metadata — produce a failure result (reason tool-failure)"; exit 1; }
+jq -r '.body // ""' /sandbox/workspace/pr-data.json > /sandbox/workspace/pr-body.txt
+HEAD_SHA=$(jq -r '.head.sha' /sandbox/workspace/pr-data.json)
 # Total commit count, used by "Commit messages" below to detect the
 # commits endpoint's 250-commit fetch cap.
-PR_COMMIT_COUNT=$(printf '%s' "$PR_DATA" | jq -r '.commits')
+PR_COMMIT_COUNT=$(jq -r '.commits' /sandbox/workspace/pr-data.json)
 PR_COMMIT_COUNT_FILE=/sandbox/workspace/pr-commit-count
 if printf '%s' "$PR_COMMIT_COUNT" | grep -Eqxz '[0-9]+'; then
   printf '%s\n' "$PR_COMMIT_COUNT" > "$PR_COMMIT_COUNT_FILE"
