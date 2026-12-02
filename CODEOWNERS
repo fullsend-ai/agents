@@ -1,2 +1,11 @@
-# These users have approval access to all resources (wildcard)
-* @fullsend-ai/maintainers
+# Maintainers and Writers can approve changes to any file (wildcard).
+# The roles are defined in
+# https://github.com/fullsend-ai/fullsend/blob/main/LADDER.md
+* @fullsend-ai/maintainers @fullsend-ai/fullsend-writers
+
+# Only maintainers approve changes to the code owners. GitHub reads the
+# first CODEOWNERS file it finds in .github/, the root, then docs/, so
+# all three locations are reserved.
+/CODEOWNERS @fullsend-ai/maintainers
+/.github/CODEOWNERS @fullsend-ai/maintainers
+/docs/CODEOWNERS @fullsend-ai/maintainers
