@@ -41,15 +41,16 @@ if [[ -n "${_FIX_JIRA_FD:-}" ]]; then
     IFS= read -r -d '' _fix_jira_client_id || true; IFS= read -r -d '' _fix_jira_client_secret || true; } <&"${_fix_jira_fd}"
   exec {_fix_jira_fd}<&-
   unset _fix_jira_fd
-elif [[ -n "${JIRA_TOKEN+x}${JIRA_USER_EMAIL+x}${FULLSEND_JIRA_TOKEN+x}${FULLSEND_JIRA_EMAIL+x}${FULLSEND_JIRA_CLIENT_ID+x}${FULLSEND_JIRA_CLIENT_SECRET+x}" ]]; then
+elif [[ -n "${JIRA_API_TOKEN+x}${JIRA_API_EMAIL+x}${JIRA_API_CLIENT_ID+x}${JIRA_API_CLIENT_SECRET+x}${JIRA_TOKEN+x}${JIRA_USER_EMAIL+x}${FULLSEND_JIRA_TOKEN+x}${FULLSEND_JIRA_EMAIL+x}${FULLSEND_JIRA_CLIENT_ID+x}${FULLSEND_JIRA_CLIENT_SECRET+x}" ]]; then
   _fix_jira_file="$(mktemp)"
-  printf '%s\0%s\0%s\0%s\0' "${FULLSEND_JIRA_TOKEN-}" "${FULLSEND_JIRA_EMAIL-}" \
-    "${FULLSEND_JIRA_CLIENT_ID-}" "${FULLSEND_JIRA_CLIENT_SECRET-}" > "${_fix_jira_file}"
+  printf '%s\0%s\0%s\0%s\0' "${JIRA_API_TOKEN-${FULLSEND_JIRA_TOKEN-}}" "${JIRA_API_EMAIL-${FULLSEND_JIRA_EMAIL-}}" \
+    "${JIRA_API_CLIENT_ID-${FULLSEND_JIRA_CLIENT_ID-}}" "${JIRA_API_CLIENT_SECRET-${FULLSEND_JIRA_CLIENT_SECRET-}}" > "${_fix_jira_file}"
   exec {_fix_jira_fd}<"${_fix_jira_file}"
   rm -f "${_fix_jira_file}"
   _fix_jira_flags=()
   (( _fix_jira_trace )) && _fix_jira_flags+=(-x)
-  exec env -u JIRA_TOKEN -u JIRA_USER_EMAIL -u FULLSEND_JIRA_TOKEN -u FULLSEND_JIRA_EMAIL \
+  exec env -u JIRA_API_TOKEN -u JIRA_API_EMAIL -u JIRA_API_CLIENT_ID -u JIRA_API_CLIENT_SECRET \
+    -u JIRA_TOKEN -u JIRA_USER_EMAIL -u FULLSEND_JIRA_TOKEN -u FULLSEND_JIRA_EMAIL \
     -u FULLSEND_JIRA_CLIENT_ID -u FULLSEND_JIRA_CLIENT_SECRET \
     _FIX_JIRA_FD="${_fix_jira_fd}" "${BASH}" "${_fix_jira_flags[@]}" "${BASH_SOURCE[0]}" "$@"
 fi

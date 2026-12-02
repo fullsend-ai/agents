@@ -1191,11 +1191,16 @@ func TestFixJiraCredentialOverlay(t *testing.T) {
 	}
 	when := ""
 	for _, overlay := range h.Overlays {
-		if overlay.Env.Runner["FULLSEND_JIRA_TOKEN"] != "" {
+		if overlay.Env.Runner["FULLSEND_DIR"] != "" {
 			when = overlay.When
 		}
+		for key := range overlay.Env.Runner {
+			if strings.HasPrefix(key, "FULLSEND_JIRA_") || strings.HasPrefix(key, "JIRA_API_") {
+				t.Fatalf("built-in harness requires Jira credential %s", key)
+			}
+		}
 		for key := range overlay.Env.Sandbox {
-			if strings.HasPrefix(key, "FULLSEND_JIRA_") || key == "JIRA_TOKEN" {
+			if strings.HasPrefix(key, "FULLSEND_JIRA_") || strings.HasPrefix(key, "JIRA_API_") || key == "JIRA_TOKEN" {
 				t.Fatalf("Jira credential %s enters sandbox", key)
 			}
 		}

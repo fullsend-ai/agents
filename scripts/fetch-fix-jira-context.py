@@ -52,7 +52,7 @@ def run_json(args, **kwargs):
     ).stdout)
 
 
-def configured_site(directory):
+def configured_jira(directory):
     # Match fullsend's whole-object tracker merge: an overlay tracker
     # replaces the base tracker; null inherits it.
     for name in ("config.yaml", "config.base.yaml"):
@@ -60,8 +60,8 @@ def configured_site(directory):
         if path.is_file():
             tracker = run_json(["yq", "-o=json", ".tracker", str(path)])
             if tracker is not None:
-                return tracker.get("jira", {}).get("base_url", "").rstrip("/")
-    return ""
+                return tracker.get("jira", {})
+    return {}
 
 
 def fetch_context(proposal):
@@ -80,18 +80,38 @@ def fetch_context(proposal):
     try:
         # Never route to a tenant taken from PR prose. The installed CLI
         # reads its connection settings from the trusted runner config.
-        if configured_site(directory) != origin["url"].split("/browse/")[0]:
+        jira = configured_jira(directory)
+        if jira.get("base_url", "").rstrip("/") != origin["url"].split("/browse/")[0]:
             return {**result, "status": "tenant_mismatch"}
         project, number = origin["key"].rsplit("-", 1)
-        issue = run_json([
+        if jira.get("project") != project:
+            return {**result, "status": "project_mismatch"}
+        field = os.environ.get("FIX_JIRA_ACCEPTANCE_CRITERIA_FIELD", "")
+        field_valid = bool(re.fullmatch(r"customfield_[0-9]+", field))
+        args = [
             "fullsend", "issues", "get", "--tracker", "jira",
             "--fullsend-dir", directory, "--project", project, "--number", number,
-        ])
+        ]
+        if field_valid:
+            args.extend(["--fields", field])
+        issue = run_json(args)
         if issue.get("url") != origin["url"] or str(issue.get("number")) != number:
             return {**result, "status": "identity_mismatch"}
         if not isinstance(issue.get("body"), str) or not isinstance(issue.get("comments"), list):
             return result
+        criteria = {"status": "not_configured" if not field else "invalid_field"}
+        if field_valid:
+            fields = issue.get("custom_fields")
+            value = fields.get(field) if isinstance(fields, dict) else None
+            criteria = {"status": "available" if value is not None else "unavailable",
+                        "field": field}
+            if value is not None:
+                criteria["value"] = value
+        # Stage only the fields the fix procedure consumes, rather than an
+        # arbitrary CLI response. This is not a content-injection filter.
+        issue = {key: issue.get(key) for key in ("number", "url", "title", "body", "comments")}
         return {**result, "status": "available", "issue": issue,
+                "acceptance_criteria": criteria,
                 "history_status": "not_available"}
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError):
         # Do not expose CLI stderr: it may contain authentication details.

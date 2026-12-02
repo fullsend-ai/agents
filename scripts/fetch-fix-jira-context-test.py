@@ -45,7 +45,7 @@ class ContextTests(unittest.TestCase):
 
     @patch.dict(os.environ, {"FULLSEND_DIR": "/trusted/.fullsend"})
     def test_fetches_each_run_with_only_read_command(self):
-        with patch.object(context, "configured_site", return_value="https://test.atlassian.net"), \
+        with patch.object(context, "configured_jira", return_value={"base_url": "https://test.atlassian.net", "project": "TEST"}), \
                 patch.object(context, "run_json", side_effect=[ISSUE, {**ISSUE, "body": "Latest requirement"}]) as run:
             for expected_body in ("Updated requirement", "Latest requirement"):
                 result = context.fetch_context({"body": BODY, "created_at": "2026-11-01T00:00:00Z"})
@@ -59,14 +59,14 @@ class ContextTests(unittest.TestCase):
 
     @patch.dict(os.environ, {"FULLSEND_DIR": "/trusted/.fullsend"})
     def test_mismatched_tenant_never_fetches(self):
-        with patch.object(context, "configured_site", return_value="https://other.atlassian.net"), \
+        with patch.object(context, "configured_jira", return_value={"base_url": "https://other.atlassian.net", "project": "TEST"}), \
                 patch.object(context, "run_json") as run:
             self.assertEqual(context.fetch_context({"body": BODY})["status"], "tenant_mismatch")
             run.assert_not_called()
 
     @patch.dict(os.environ, {"FULLSEND_DIR": "/trusted/.fullsend"})
     def test_missing_tools_failed_auth_and_malformed_responses_are_nonfatal(self):
-        with patch.object(context, "configured_site", return_value="https://test.atlassian.net"):
+        with patch.object(context, "configured_jira", return_value={"base_url": "https://test.atlassian.net", "project": "TEST"}):
             for error in (FileNotFoundError(), subprocess.TimeoutExpired("fullsend", 90),
                           subprocess.CalledProcessError(1, "fullsend", stderr="secret"), ValueError()):
                 with self.subTest(error=error), patch.object(context, "run_json", side_effect=error):
@@ -86,14 +86,51 @@ class ContextTests(unittest.TestCase):
             self.assertEqual(context.fetch_context({"body": BODY})["status"], "unavailable")
             run.assert_not_called()
 
+    @patch.dict(os.environ, {"FULLSEND_DIR": "/trusted/.fullsend"})
+    def test_project_must_match_trusted_configuration(self):
+        for project in (None, "OTHER"):
+            with patch.object(context, "configured_jira", return_value={
+                    "base_url": "https://test.atlassian.net", "project": project}), \
+                    patch.object(context, "run_json") as run:
+                self.assertEqual(context.fetch_context({"body": BODY})["status"], "project_mismatch")
+                run.assert_not_called()
+
+    @patch.dict(os.environ, {"FULLSEND_DIR": "/trusted/.fullsend"})
+    def test_acceptance_criteria_refetched_and_preserves_rich_text(self):
+        rich = {"type": "doc", "content": [{"type": "text", "text": "Updated criteria"}]}
+        with patch.object(context, "configured_jira", return_value={
+                "base_url": "https://test.atlassian.net", "project": "TEST"}):
+            for field, value, status in (("", None, "not_configured"),
+                                         ("--help", None, "invalid_field"),
+                                         ("customfield_10718", None, "unavailable"),
+                                         ("customfield_10718", "", "available"),
+                                         ("customfield_10718", "First criteria", "available"),
+                                         ("customfield_10718", rich, "available")):
+                with self.subTest(value=value), patch.dict(os.environ, {
+                        "FIX_JIRA_ACCEPTANCE_CRITERIA_FIELD": field}), \
+                        patch.object(context, "run_json", return_value={
+                            **ISSUE, "custom_fields": {field: value}, "unexpected": "omit"}) as run:
+                    result = context.fetch_context({"body": BODY})
+                    self.assertEqual(result["status"], "available")
+                    self.assertEqual(result["acceptance_criteria"]["status"], status)
+                    self.assertEqual(result["issue"]["body"], ISSUE["body"])
+                    self.assertNotIn("unexpected", result["issue"])
+                    if status == "available":
+                        self.assertEqual(result["acceptance_criteria"]["value"], value)
+                    args = run.call_args.args[0]
+                    self.assertEqual("--fields" in args, field.startswith("customfield_"))
+                    if "--fields" in args:
+                        self.assertEqual(args[-2:], ["--fields", field])
+
     def test_tracker_overlay_replaces_whole_base(self):
         with tempfile.TemporaryDirectory() as directory:
             for name in ("config.yaml", "config.base.yaml"):
                 (Path(directory) / name).touch()
-            for trackers, expected in (([None, {"jira": {"base_url": "https://test.atlassian.net/"}}], "https://test.atlassian.net"),
-                                       ([{"github": {}}], "")):
+            for trackers, expected in (([None, {"jira": {"base_url": "https://test.atlassian.net/", "project": "TEST"}}],
+                                        {"base_url": "https://test.atlassian.net/", "project": "TEST"}),
+                                       ([{"github": {}}], {})):
                 with patch.object(context, "run_json", side_effect=trackers):
-                    self.assertEqual(context.configured_site(directory), expected)
+                    self.assertEqual(context.configured_jira(directory), expected)
 
 
 if __name__ == "__main__":
