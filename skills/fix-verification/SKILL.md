@@ -29,11 +29,13 @@ At steps 7a, 7b, 7c, and 8: `echo "::notice::STEP <N>: <title>"`
 
 ## Time budget
 
-If `TIMEOUT_SECONDS` is set, capture `AGENT_START=$(date +%s)` at the
-very beginning of the fix run (the `fix-review` skill's step 1 is the
-usual place) — these time checks depend on it. Then check remaining
-time before 7b, before 7b's direct-execution fallback, before each 7c
-retry, and before 8 — skip the check when `TIMEOUT_SECONDS` is unset.
+Write the start marker (`date +%s > /sandbox/workspace/agent-start`)
+at the very beginning of the fix run (the `fix-review` skill's step 1
+is the usual place) — these time checks fall back on it when
+`FULLSEND_ITERATION_DEADLINE` is unset. A shell variable does not
+survive between Bash tool calls, so do not capture the start time in
+one. Then check remaining time before 7b, before 7b's direct-execution
+fallback, before each 7c retry, and before 8.
 Exact commands and the per-step thresholds (10% before 7b, a flat 300s
 floor before the 7b fallback, 20% before a 7c retry, 8% before 8): see
 [references/timing.md](references/timing.md).

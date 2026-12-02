@@ -38,6 +38,7 @@ FAILURES=0
 # KNOWN_GAPS instead.
 # ---------------------------------------------------------------------------
 SANDBOX_RUNTIME_VARS=(
+  FULLSEND_ITERATION_DEADLINE
   FULLSEND_OUTPUT_DIR
   FULLSEND_OUTPUT_SCHEMA
   FULLSEND_PERSONAS_FILE

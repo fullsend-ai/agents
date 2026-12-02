@@ -27,10 +27,12 @@ and 8.
 
 ## Time budget
 
-If `TIMEOUT_SECONDS` is set, capture `AGENT_START=$(date +%s)` at the
-very beginning — the `fix-verification` skill's time checks in steps 7
-and 8 depend on it. See that skill for the exact commands and
-per-step thresholds.
+At the very beginning, write the start marker with
+`date +%s > /sandbox/workspace/agent-start` — the `fix-verification`
+skill's time checks in steps 7 and 8 fall back on it when
+`FULLSEND_ITERATION_DEADLINE` is unset. A shell variable does not
+survive between Bash tool calls, so do not capture the start time in
+one. See that skill for the exact commands and per-step thresholds.
 
 ## Process
 
