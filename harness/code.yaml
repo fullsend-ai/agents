@@ -180,6 +180,9 @@ overlays:
   - when: 'has(event.source) && event.source.system == "jira"'
     providers:
       - jira
+    # Parent Issue recipe for code-implementation's Jira parent read.
+    skills:
+      - skills/jira-forge
     pre_script: scripts/pre-code-jira.sh
     # JIRA_API_URL and JIRA_USER_EMAIL reach the sandbox through an
     # expanded host file, not env.sandbox: a ${VAR} in env.sandbox fails the
