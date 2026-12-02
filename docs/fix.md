@@ -149,15 +149,29 @@ do not have to find and close them yourself.
    uncertain concern the agent did not settle). Actions for a standalone
    `/fs-fix` instruction have no id.
 3. **Post-script.** After the push, `process-fix-result.py` reads the live
-   threads again and acts only on the one unresolved thread that the review bot
-   started with that exact stamp. It first posts a reply explaining the
-   outcome. A `fixed` reply links the pushed commit. It then resolves the thread
-   for `fixed` and `declined`. A `needs_human` thread gets the reply and stays
-   open. A hidden marker in the reply keeps a rerun from posting it twice.
+   threads again. It acts only on threads that the review bot started with that
+   exact stamp. On the finding's current thread, it first posts a reply
+   explaining the outcome. A `fixed` reply links the pushed commit. It then
+   resolves the thread for `fixed` and `declined`. A `needs_human` thread gets
+   the reply and stays open. A hidden marker in the reply keeps a rerun from
+   posting it twice.
+4. **Duplicate threads.** Each review run posts an open finding again, so one
+   id can have a thread from each run. The current thread is the one whose
+   first comment is strictly newer than every other thread with that id,
+   resolved or not. This is the same rule the review post-script uses. Each
+   older open copy gets a reply that links the current thread (also with a
+   hidden marker), and then it is resolved. Copies are handled only after the
+   current thread is settled: replied and resolved (or already resolved) for
+   `fixed` and `declined`, or replied for `needs_human`. For `needs_human` the
+   post-script re-reads the current thread before each copy and stops when it
+   is no longer open, so the finding always keeps an open thread. When the
+   first-comment times do not show a single newest thread (a tie or a missing
+   time), no thread is changed and each open one is listed.
 
 The post-script leaves a thread open and changes nothing in it when:
 
-- no open review-bot thread carries the id, or several do;
+- no open review-bot thread carries the id, or several do and the newest
+  cannot be told apart;
 - the stamp is only in a thread a human started;
 - the threads or the thread's comments could not be read completely;
 - the PR head is no longer the commit this run pushed. GitHub moves the PR
@@ -168,11 +182,13 @@ The post-script leaves a thread open and changes nothing in it when:
   after it (the live text no longer matches the manifest), so the agent never
   saw that text;
 - the result gave the id more than one action, or the result was not
-  schema-validated and secret-scanned.
+  schema-validated and secret-scanned;
+- it is an older copy and the current thread was not settled, or (for
+  `needs_human`) the current thread is resolved, gone, or cannot be re-read.
 
 The post-script also resolves outdated review-bot threads under the same
-conditions as the review post-script: the thread is unresolved, resolvable,
-and outdated, and every one of its comments is fully read, outdated, and from
+conditions as the review post-script: the thread is unresolved and
+outdated, and every one of its comments is fully read, outdated, and from
 the review bot. The sweep never touches a thread a finding action names,
 whatever its outcome, and runs only when the result was schema-validated and
 secret-scanned, the threads were read completely, and the PR head is still the
