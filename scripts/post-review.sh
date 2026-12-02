@@ -170,6 +170,81 @@ forge_get_pr_files() {
   [[ -n "${files}" ]] && printf '%s\n' "${files}"
 }
 
+# Succeed only when this run was dispatched by a push to the PR head: a
+# pull_request or pull_request_target "synchronize" event, the trigger
+# fullsend's unchanged-diff dedup also gates on. A /fs-review comment, a
+# label, opened or ready events, and an unreadable payload all fail.
+forge_is_push_trigger() {
+  case "${GITHUB_EVENT_NAME:-}" in
+    pull_request|pull_request_target) ;;
+    *) return 1 ;;
+  esac
+  [[ -n "${GITHUB_EVENT_PATH:-}" && -r "${GITHUB_EVENT_PATH}" ]] || return 1
+  [[ "$(jq -r '.action // empty' "${GITHUB_EVENT_PATH}" 2>/dev/null)" == "synchronize" ]]
+}
+
+forge_get_pr_head_sha() {
+  GH_TOKEN="${REVIEW_TOKEN}" gh pr view "${PR_NUMBER}" \
+    --repo "${REPO}" --json headRefOid --jq '.headRefOid' 2>/dev/null
+}
+
+# Print the PR head SHA the dispatching event carried (the commit this run was
+# dispatched for), which can differ from the live head after a newer push.
+forge_get_event_head_sha() {
+  [[ -n "${GITHUB_EVENT_PATH:-}" && -r "${GITHUB_EVENT_PATH}" ]] || return 1
+  jq -er '.pull_request.head.sha // empty' "${GITHUB_EVENT_PATH}" 2>/dev/null
+}
+
+# Print the id of the review bot's latest formal review when it is still an
+# APPROVED review posted on commit $1. Fails when the latest bot review is
+# anything else (dismissed, a comment, or posted on another commit) or the
+# reviews cannot be read. The bot logins match the trusted reviewers of
+# forge_get_human_dismissals.
+forge_get_active_approval_id() {
+  local sha="$1" org app_set response
+  org="${REPO%%/*}"
+  app_set="${FULLSEND_APP_SET:-}"
+  response="$(GH_TOKEN="${REVIEW_TOKEN}" gh api --paginate --slurp \
+    "repos/${REPO}/pulls/${PR_NUMBER}/reviews" 2>/dev/null)" || return 1
+  jq -er --arg sha "${sha}" --arg org "${org}" --arg app_set "${app_set}" '
+    [ $org + "-review[bot]", "fullsend-ai-review[bot]",
+      (if $app_set == "" then empty else $app_set + "-review[bot]" end) ] as $bots
+    | [ (add // [])[] | (.user.login // "") as $login
+        | select($bots | index($login) != null)
+        | select(.state != "PENDING") ]
+    | sort_by(.submitted_at) | last
+    | select(.state == "APPROVED" and .commit_id == $sha) | .id
+  ' <<< "${response}" 2>/dev/null
+}
+
+# Dismiss review $1 so a skipped re-review does not leave the bot's approval
+# standing on content nobody reviewed. The normal review path dismisses stale
+# approvals when it posts a new review; a skip posts nothing.
+forge_dismiss_review() {
+  GH_TOKEN="${REVIEW_TOKEN}" gh api -X PUT \
+    "repos/${REPO}/pulls/${PR_NUMBER}/reviews/$1/dismissals" \
+    -f message="Dismissed: a push re-review was skipped, so this approval no longer covers the PR head. Comment /fs-review to review the new head." \
+    > /dev/null 2>&1
+}
+
+# Print the paths (a rename's old path included) that commit $1 changes
+# relative to its merge base with the PR's base branch, as one sorted,
+# deduplicated JSON array so a path containing a newline stays one element
+# and two sets compare equal only when they hold exactly the same paths. Fails
+# when the comparison cannot be read or may be truncated: the compare
+# endpoint lists at most 300 files, so a partial set is never returned.
+forge_get_changed_paths_at() {
+  local sha="$1" base response
+  base="$(GH_TOKEN="${REVIEW_TOKEN}" gh pr view "${PR_NUMBER}" \
+    --repo "${REPO}" --json baseRefOid --jq '.baseRefOid' 2>/dev/null)" || return 1
+  [[ "${base}" =~ ^[0-9a-f]{40,64}$ ]] || return 1
+  response="$(GH_TOKEN="${REVIEW_TOKEN}" gh api \
+    "repos/${REPO}/compare/${base}...${sha}" 2>/dev/null)" || return 1
+  jq -e '(.files | type == "array") and (.files | length) < 300' \
+    <<< "${response}" > /dev/null 2>&1 || return 1
+  jq -c '[.files[] | .filename, (.previous_filename // empty)] | unique' <<< "${response}"
+}
+
 # --- PR mutations ---
 
 forge_post_review() {
@@ -895,6 +970,13 @@ forge_get_pr_files() {
     return 1
   fi
   echo "${response}" | jq -r '.changes[]?.new_path // empty' | sort -u
+}
+
+# GitLab dispatch reviews an MR when it opens and on /fs-review notes, not
+# on pushes, so no run is push-triggered and the clean-approval re-review
+# skip in pre-review.sh never applies.
+forge_is_push_trigger() {
+  return 1
 }
 
 # --- PR mutations ---

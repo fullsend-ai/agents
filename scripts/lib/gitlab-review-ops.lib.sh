@@ -129,6 +129,13 @@ forge_get_pr_files() {
   echo "${response}" | jq -r '.changes[]?.new_path // empty' | sort -u
 }
 
+# GitLab dispatch reviews an MR when it opens and on /fs-review notes, not
+# on pushes, so no run is push-triggered and the clean-approval re-review
+# skip in pre-review.sh never applies.
+forge_is_push_trigger() {
+  return 1
+}
+
 # --- PR mutations ---
 
 forge_post_review() {
