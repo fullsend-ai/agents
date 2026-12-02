@@ -1162,3 +1162,76 @@ func hasTrigger(t *testing.T, harnessFile string) bool {
 	}
 	return strings.TrimSpace(h.Trigger) != ""
 }
+
+func TestFixJiraCredentialOverlay(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "fix.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h struct {
+		Env struct {
+			Runner  map[string]string `yaml:"runner"`
+			Sandbox map[string]string `yaml:"sandbox"`
+		} `yaml:"env"`
+		Overlays []struct {
+			When string `yaml:"when"`
+			Env  struct {
+				Runner  map[string]string `yaml:"runner"`
+				Sandbox map[string]string `yaml:"sandbox"`
+			} `yaml:"env"`
+		} `yaml:"overlays"`
+	}
+	if err := yaml.Unmarshal(data, &h); err != nil {
+		t.Fatal(err)
+	}
+	for key := range h.Env.Runner {
+		if strings.HasPrefix(key, "FULLSEND_JIRA_") {
+			t.Fatalf("Jira credential %s required on non-Jira repositories", key)
+		}
+	}
+	when := ""
+	for _, overlay := range h.Overlays {
+		if overlay.Env.Runner["FULLSEND_JIRA_TOKEN"] != "" {
+			when = overlay.When
+		}
+		for key := range overlay.Env.Sandbox {
+			if strings.HasPrefix(key, "FULLSEND_JIRA_") || key == "JIRA_TOKEN" {
+				t.Fatalf("Jira credential %s enters sandbox", key)
+			}
+		}
+	}
+	if when == "" {
+		t.Fatal("no Jira credential overlay")
+	}
+	env, err := cel.NewEnv(cel.Variable("config", cel.DynType))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ast, issues := env.Compile(when)
+	if issues != nil && issues.Err() != nil {
+		t.Fatal(issues.Err())
+	}
+	prg, err := env.Program(ast)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		config map[string]any
+		want   bool
+	}{
+		{"no tracker", map[string]any{}, false},
+		{"GitHub tracker", map[string]any{"tracker": map[string]any{"github": map[string]any{}}}, false},
+		{"Jira tracker on a forge fix run", map[string]any{"tracker": map[string]any{"jira": map[string]any{}}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, _, err := prg.Eval(map[string]any{"config": tc.config})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := out.Value().(bool); got != tc.want {
+				t.Errorf("Jira overlay = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

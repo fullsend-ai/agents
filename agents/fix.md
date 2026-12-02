@@ -193,6 +193,15 @@ workflows. Fix `pr-related` failures only within authorized scope; a narrow
 instruction such as `rebase` does not authorize extra CI-driven edits.
 Record `ci_inspections` either way.
 
+## Current Jira requirements
+
+On every run, read the runner-provided `/sandbox/workspace/jira-context.json`
+when present, following `fix-review` step 2e. Applicable requirements from
+that issue are in scope alongside review feedback. Human instructions and
+review feedback take precedence; report conflicts and request clarification
+instead of silently choosing. Narrow human instructions still constrain
+scope. Jira access is runner-only and read-only; never write back to Jira.
+
 ## Reconcile forge-reported merge conflicts
 
 Before applying review fixes, inspect the change request's forge-specific

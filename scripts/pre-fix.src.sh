@@ -153,6 +153,18 @@ if [[ "${ITERATION}" -gt "${CAP}" ]]; then
   exit 1
 fi
 
+# Fetch current Jira context before repository-controlled tool installation.
+# The sidecar is mounted as data; Jira credentials stay on the runner.
+if [ -n "${REVIEW_BODY_FILE:-}" ]; then
+  _jira_context="${REVIEW_BODY_FILE}.jira-context.json"
+  rm -f "${_jira_context}"
+  if ! forge_get_pr_context "${PR_NUMBER}" \
+    | python3 "${SCRIPT_DIR}/fetch-fix-jira-context.py" > "${_jira_context}"; then
+    printf '%s\n' '{"status":"proposal_unavailable"}' > "${_jira_context}"
+    gha_echo warning "Could not read Jira origin context — continuing with PR feedback"
+  fi
+fi
+
 # ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------

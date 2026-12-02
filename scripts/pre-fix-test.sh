@@ -65,6 +65,10 @@ while [[ $# -gt 0 ]]; do
     *) shift ;;
   esac
 done
+if [[ "${field}" == "body,createdAt" ]]; then
+  [[ -f "${DATA}/pr-context.json" ]] && cat "${DATA}/pr-context.json"
+  exit 0
+fi
 [[ -n "${field}" ]] || exit 0
 [[ -f "${DATA}/${field}.fail" ]] && exit 1
 [[ -f "${DATA}/${field}.txt" ]] || exit 0
@@ -703,6 +707,38 @@ grep -qxF '        dest: /sandbox/workspace/finding-threads.json' "${FIX_HARNESS
   || fail "harness/fix.yaml must mount the manifest at /sandbox/workspace/finding-threads.json"
 grep -qxF '  - skills/finding-ids' "${FIX_HARNESS}" || fail "harness/fix.yaml must load skills/finding-ids"
 grep -qxF '  - skills/finding-ids' "${SCRIPT_DIR}/../harness/review.yaml" || fail "harness/review.yaml must load skills/finding-ids"
+finish
+
+# Jira context sidecar: both forges use the same runner read command.
+JIRA_REVIEW_FILE="${TMPDIR}/review-body.txt"
+JIRA_SIDECAR="${JIRA_REVIEW_FILE}.jira-context.json"
+JIRA_CONFIG="${TMPDIR}/fullsend-config"
+mkdir -p "${JIRA_CONFIG}"
+printf '%s\n' 'tracker: {jira: {base_url: "https://test.atlassian.net"}}' > "${JIRA_CONFIG}/config.yaml"
+printf '#!/usr/bin/env bash\nprintf %q\n' \
+  '{"number":42,"url":"https://test.atlassian.net/browse/TEST-42","body":"new requirement","comments":[]}' \
+  > "${MOCK_BIN}/fullsend"
+chmod +x "${MOCK_BIN}/fullsend"
+JIRA_BODY=$'Description\n\n### Post-script verification\n<!-- fullsend:work-item {"source":"jira","key":"TEST-42","url":"https://test.atlassian.net/browse/TEST-42"} -->'
+reset_data
+jq -n --arg body "${JIRA_BODY}" '{body: $body, created_at: "2026-11-01T00:00:00Z"}' > "${DATA}/pr-context.json"
+run_pre_fix "github-jira-current-context" 0 REVIEW_BODY_FILE="${JIRA_REVIEW_FILE}" FULLSEND_DIR="${JIRA_CONFIG}"
+jq -e '.status == "available" and .issue.body == "new requirement"' "${JIRA_SIDECAR}" >/dev/null \
+  || fail "GitHub fix did not receive current Jira requirements"
+finish
+
+reset_data
+jq -n --arg body "${JIRA_BODY}" '{description: $body, created_at: "2026-11-01T00:00:00Z", detailed_merge_status: "mergeable"}' > "${DATA}/mr.json"
+run_pre_fix "gitlab-jira-current-context" 0 "${GL_ENV[@]}" REVIEW_BODY_FILE="${JIRA_REVIEW_FILE}" FULLSEND_DIR="${JIRA_CONFIG}"
+jq -e '.status == "available" and .issue.body == "new requirement"' "${JIRA_SIDECAR}" >/dev/null \
+  || fail "GitLab fix did not receive current Jira requirements"
+finish
+
+reset_data
+printf '%s\n' '{"body":"https://test.atlassian.net/browse/TEST-42"}' > "${DATA}/pr-context.json"
+run_pre_fix "jira-context-does-not-reuse-stale-sidecar" 0 REVIEW_BODY_FILE="${JIRA_REVIEW_FILE}" FULLSEND_DIR="${JIRA_CONFIG}"
+jq -e '.status == "no_origin" and (has("issue") | not)' "${JIRA_SIDECAR}" >/dev/null \
+  || fail "Stale Jira content survived a run with no origin record"
 finish
 
 # --- Summary ---

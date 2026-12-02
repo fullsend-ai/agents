@@ -560,6 +560,13 @@ forge_parse_pr_url() {
   PR_NUMBER=$(basename "${url}")
 }
 
+# Runner-only metadata for Jira context discovery.
+forge_get_pr_context() {
+  GH_TOKEN="${PUSH_TOKEN:-${GH_TOKEN:-}}" gh pr view "$1" \
+    --repo "${REPO_FULL_NAME}" --json body,createdAt \
+    --jq '{body: .body, created_at: .createdAt}' 2>/dev/null
+}
+
 forge_get_pr_head_ref() {
   local pr_number="$1"
   GH_TOKEN="${PUSH_TOKEN:-${GH_TOKEN:-}}" gh pr view "${pr_number}" \
@@ -976,6 +983,12 @@ forge_parse_pr_url() {
   REPO_ENCODED=$(printf '%s' "${REPO_FULL_NAME}" | jq -sRr @uri)
   # shellcheck disable=SC2034
   PR_NUMBER=$(basename "${url}")
+}
+
+# Runner-only metadata for Jira context discovery.
+forge_get_pr_context() {
+  _gitlab_api GET "/projects/${REPO_ENCODED}/merge_requests/$1" \
+    | jq '{body: (.description // ""), created_at}'
 }
 
 forge_get_pr_head_ref() {

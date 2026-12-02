@@ -477,6 +477,13 @@ forge_parse_pr_url() {
   PR_NUMBER=$(basename "${url}")
 }
 
+# Runner-only metadata for Jira context discovery.
+forge_get_pr_context() {
+  GH_TOKEN="${PUSH_TOKEN:-${GH_TOKEN:-}}" gh pr view "$1" \
+    --repo "${REPO_FULL_NAME}" --json body,createdAt \
+    --jq '{body: .body, created_at: .createdAt}' 2>/dev/null
+}
+
 forge_get_pr_head_ref() {
   local pr_number="$1"
   GH_TOKEN="${PUSH_TOKEN:-${GH_TOKEN:-}}" gh pr view "${pr_number}" \
@@ -893,6 +900,12 @@ forge_parse_pr_url() {
   REPO_ENCODED=$(printf '%s' "${REPO_FULL_NAME}" | jq -sRr @uri)
   # shellcheck disable=SC2034
   PR_NUMBER=$(basename "${url}")
+}
+
+# Runner-only metadata for Jira context discovery.
+forge_get_pr_context() {
+  _gitlab_api GET "/projects/${REPO_ENCODED}/merge_requests/$1" \
+    | jq '{body: (.description // ""), created_at}'
 }
 
 forge_get_pr_head_ref() {
@@ -1330,6 +1343,18 @@ if [[ "${ITERATION}" -gt "${CAP}" ]]; then
     gha_echo error "The /fs-fix loop has run ${ITERATION} times. Further attempts are blocked."
   fi
   exit 1
+fi
+
+# Fetch current Jira context before repository-controlled tool installation.
+# The sidecar is mounted as data; Jira credentials stay on the runner.
+if [ -n "${REVIEW_BODY_FILE:-}" ]; then
+  _jira_context="${REVIEW_BODY_FILE}.jira-context.json"
+  rm -f "${_jira_context}"
+  if ! forge_get_pr_context "${PR_NUMBER}" \
+    | python3 "${SCRIPT_DIR}/fetch-fix-jira-context.py" > "${_jira_context}"; then
+    printf '%s\n' '{"status":"proposal_unavailable"}' > "${_jira_context}"
+    gha_echo warning "Could not read Jira origin context — continuing with PR feedback"
+  fi
 fi
 
 # ---------------------------------------------------------------------------

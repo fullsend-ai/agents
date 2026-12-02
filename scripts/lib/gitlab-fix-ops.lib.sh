@@ -74,6 +74,12 @@ forge_parse_pr_url() {
   PR_NUMBER=$(basename "${url}")
 }
 
+# Runner-only metadata for Jira context discovery.
+forge_get_pr_context() {
+  _gitlab_api GET "/projects/${REPO_ENCODED}/merge_requests/$1" \
+    | jq '{body: (.description // ""), created_at}'
+}
+
 forge_get_pr_head_ref() {
   local pr_number="$1"
   (

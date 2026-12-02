@@ -6,7 +6,9 @@ Review-feedback specialist that reads review comments on open PRs, implements ta
 
 ## Setup
 
-No additional setup is required beyond the standard fullsend configuration.
+No additional setup is required beyond the standard fullsend configuration
+for review fixes. Reading [current Jira context](#current-jira-context)
+requires the Jira tracker configuration and credentials described below.
 
 ## How it helps
 
@@ -22,7 +24,7 @@ The fix agent runs automatically when the [review agent](review.md) submits a
 
 It can also be triggered manually with the `/fs-fix` command.
 
-The harness also declares a CEL `trigger:` for fullsend's harness dispatch, on GitHub and GitLab only: `/fs-fix` from a human on a same-repo PR/MR, or a "changes requested" review from a `*-review[bot]` reviewer on a same-repo PR that is bot-authored or labeled `fullsend-fix` and is not labeled `fullsend-no-fix`. It has no Jira path. Dispatch does not evaluate it for the built-in fix agent yet, so the routing above is what runs today.
+The harness also declares a CEL `trigger:` for fullsend's harness dispatch, on GitHub and GitLab only: `/fs-fix` from a human on a same-repo PR/MR, or a "changes requested" review from a `*-review[bot]` reviewer on a same-repo PR that is bot-authored or labeled `fullsend-fix` and is not labeled `fullsend-no-fix`. Jira issues do not trigger the fix agent directly. Dispatch does not evaluate it for the built-in fix agent yet, so the routing above is what runs today.
 
 ## Commands
 
@@ -54,6 +56,39 @@ command. The text gives you direct control over what to fix:
 `/fs-fix-stop` adds the `fullsend-no-fix` label to the PR, preventing any
 further automatic fix runs. Manual `/fs-fix` commands still work.
 Remove the label or use `/fs-fix` to re-engage.
+
+## Current Jira context
+
+For a PR/MR carrying the Jira origin record created by the code agent,
+the pre-script reads the current issue description and comments on every
+fix run through `fullsend issues get --tracker jira`. No special wording
+in `/fs-fix` is needed. The fix agent considers applicable requirements
+alongside review feedback; a narrow instruction such as `rebase` still
+limits its scope. Conflicts are reported for human clarification.
+
+The runner needs `fullsend`, `yq`, a `FULLSEND_DIR` configuration with
+`tracker.jira.base_url`, and the existing Jira repository credentials
+(`FULLSEND_JIRA_TOKEN` plus optional `FULLSEND_JIRA_EMAIL`, or the OAuth
+client ID and secret). Credential mappings activate when the repository config selects a Jira
+tracker. These credentials must reach GitHub/GitLab fix jobs as well as
+Jira-originated code jobs. On current fullsend versions, a Jira-enabled
+configuration also needs the token variable defined (it may be empty),
+unless OAuth client credentials are set; otherwise harness validation can
+fail before the pre-script runs. The site in the origin record
+must match the configured site. Jira credentials stay on the runner; only
+the fetched context is mounted into the sandbox, and the integration uses
+only the read command. It adds no Jira sandbox provider.
+
+Missing, malformed, multiple or misplaced origin records, a site mismatch,
+or unavailable Jira access are reported while the normal fix flow continues.
+Existing PRs without origin metadata are not backfilled. An incidental Jira
+URL in prose or a branch name does not cause Jira access.
+
+This integration supplies current content, not a historical diff. The agent
+reports differences from the implementation and explicitly states that it
+cannot verify what changed since PR creation. Acceptance criteria embedded
+in the description or comments are included; separate custom fields and
+historical comparison remain follow-up work for AISDLC-835.
 
 ## Control labels
 
