@@ -107,7 +107,6 @@ skills:
 
 env:
   runner:
-    FULLSEND_DIR: "${FULLSEND_DIR}"
     TARGET_BRANCH: "${TARGET_BRANCH}"
     TARGET_REPO_DIR: "${TARGET_REPO_DIR}"
     TRIGGER_SOURCE: "${TRIGGER_SOURCE}"
@@ -204,6 +203,7 @@ overlays:
   - when: 'has(config.tracker) && has(config.tracker.jira)'
     env:
       runner:
+        FULLSEND_DIR: "${FULLSEND_DIR}"
         FULLSEND_JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"
         FULLSEND_JIRA_EMAIL: "${FULLSEND_JIRA_EMAIL}"
         FULLSEND_JIRA_CLIENT_ID: "${FULLSEND_JIRA_CLIENT_ID}"

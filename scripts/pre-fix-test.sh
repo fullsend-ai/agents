@@ -43,6 +43,9 @@ mkdir -p "${MOCK_BIN}" "${DATA}" "${HOME_DIR}"
 # ${DATA}/<field>.fail exists.
 printf '#!/usr/bin/env bash\nLOG=%q\nDATA=%q\n' "${GH_LOG}" "${DATA}" > "${MOCK_BIN}/gh"
 cat >> "${MOCK_BIN}/gh" <<'MOCKEOF'
+for name in FULLSEND_JIRA_TOKEN FULLSEND_JIRA_EMAIL FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET JIRA_TOKEN JIRA_USER_EMAIL; do
+  if [[ -v "${name}" ]]; then echo "JIRA-CREDENTIAL-LEAK" >> "${LOG}"; exit 88; fi
+done
 echo "gh $*" >> "${LOG}"
 # `gh api graphql` (review threads): page N+1 is ${DATA}/graphql-<N+1>.json,
 # chosen by the cursor argument (page 1 has none); exits 1 when
@@ -715,14 +718,16 @@ JIRA_SIDECAR="${JIRA_REVIEW_FILE}.jira-context.json"
 JIRA_CONFIG="${TMPDIR}/fullsend-config"
 mkdir -p "${JIRA_CONFIG}"
 printf '%s\n' 'tracker: {jira: {base_url: "https://test.atlassian.net"}}' > "${JIRA_CONFIG}/config.yaml"
-printf '#!/usr/bin/env bash\nprintf %q\n' \
+printf '#!/usr/bin/env bash\n[[ -z "${EXPECT_FIX_JIRA_TOKEN:-}" || "${FULLSEND_JIRA_TOKEN:-}" == jira-fixture-token ]] || exit 88\nprintf %q\n' \
   '{"number":42,"url":"https://test.atlassian.net/browse/TEST-42","body":"new requirement","comments":[]}' \
   > "${MOCK_BIN}/fullsend"
 chmod +x "${MOCK_BIN}/fullsend"
 JIRA_BODY=$'Description\n\n### Post-script verification\n<!-- fullsend:work-item {"source":"jira","key":"TEST-42","url":"https://test.atlassian.net/browse/TEST-42"} -->'
 reset_data
 jq -n --arg body "${JIRA_BODY}" '{body: $body, created_at: "2026-11-01T00:00:00Z"}' > "${DATA}/pr-context.json"
-run_pre_fix "github-jira-current-context" 0 REVIEW_BODY_FILE="${JIRA_REVIEW_FILE}" FULLSEND_DIR="${JIRA_CONFIG}"
+run_pre_fix "github-jira-current-context" 0 REVIEW_BODY_FILE="${JIRA_REVIEW_FILE}" FULLSEND_DIR="${JIRA_CONFIG}" \
+  FULLSEND_JIRA_TOKEN="jira-fixture-token" FULLSEND_JIRA_EMAIL="fixture@example.com" EXPECT_FIX_JIRA_TOKEN=1
+expect_no_log "${GH_LOG}" "JIRA-CREDENTIAL-LEAK"
 jq -e '.status == "available" and .issue.body == "new requirement"' "${JIRA_SIDECAR}" >/dev/null \
   || fail "GitHub fix did not receive current Jira requirements"
 finish
