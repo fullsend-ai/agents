@@ -1,0 +1,1838 @@
+#!/usr/bin/env bash
+# GENERATED from pre-cve.src.sh — DO NOT EDIT. Run: make script-build
+# pre-cve.sh — The cve agent's checks that need no model, and input staging.
+#
+# Runs on the runner before the sandbox exists:
+#   1. Reads the work item and takes the CVE identifier from its title or,
+#      when the title has none, from its description. Nothing else from the
+#      work item's text is used.
+#   2. Reads the public advisory for that CVE and looks the affected npm
+#      packages up in the checkout's lockfiles (scripts/cve/stage_inputs.py).
+#   3. When no affected version is locked, or the checks cannot read the
+#      case, posts that on the work item and skips the run through the
+#      pre-script output protocol: no sandbox and no model start.
+#   4. Otherwise stages the inputs of the CVE evidence tool for the sandbox.
+#
+# Required env vars:
+#   ISSUE_URL        — HTML URL of the work item
+#   FULLSEND_TRACKER — "github", "gitlab", or "jira" (falls back to FULLSEND_FORGE)
+#   TARGET_REPO_DIR  — the checkout to assess
+#   REPO_FULL_NAME   — owner/name of that checkout
+#   RUNNER_TEMP or RUNNER_TEMP_PROJECT_DIR — a job-scoped temporary directory;
+#     the staged inputs go to <that>/fullsend-cve, where the harness's
+#     host_files entries pick them up
+#
+# Optional env vars:
+#   CVE_ADVISORY_FILE — read the advisory from this file (the JSON the public
+#     GitHub advisory database returns for the CVE) instead of the network
+#   POST_CVE_DRY_RUN / FULLSEND_DRY_RUN — 1 prints a comment instead of posting it
+
+# The tracker library is shared with the triage scripts. This script calls
+# its address and comment functions only, so the label and issue functions it
+# also defines are never reached here.
+# shellcheck disable=SC2317
+
+set -euo pipefail
+export LC_ALL="${LC_ALL:-C.UTF-8}"
+
+# shellcheck disable=SC2034 # SCRIPT_DIR used by source in .src.sh; unused in bundled .sh
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/prescript-output.lib.sh
+# BEGIN bundled: lib/prescript-output.lib.sh
+# prescript-output.lib.sh — Write pre-script output protocol lines.
+#
+# The pre-script output protocol (fullsend docs/normative/prescript-output/v1,
+# fullsend-ai/fullsend#4718) is the contract between `fullsend run` and a
+# harness pre-script: the CLI exports FULLSEND_PRESCRIPT_OUTPUT naming a
+# file, and the script appends key=value lines to it — `skipped=true` (plus
+# an optional `reason`) stops the run before sandbox creation. Under a CLI
+# that predates the protocol the variable is unset and writes are skipped,
+# so the run proceeds — the protocol's version-skew contract.
+#
+# Source from a pre-script .src.sh:
+#   source "${SCRIPT_DIR}/lib/prescript-output.lib.sh"
+
+# shellcheck shell=bash
+
+[[ -n "${PRESCRIPT_OUTPUT_SH_LOADED:-}" ]] && return 0
+PRESCRIPT_OUTPUT_SH_LOADED=1
+
+# prescript_output KEY VALUE — append a protocol line, if the CLI
+# supports the protocol. Values must be single-line (protocol grammar).
+prescript_output() {
+  if [[ -n "${FULLSEND_PRESCRIPT_OUTPUT:-}" ]]; then
+    printf '%s=%s\n' "$1" "$2" >> "${FULLSEND_PRESCRIPT_OUTPUT}"
+  fi
+}
+# END bundled: lib/prescript-output.lib.sh
+# shellcheck source=lib/cve-ops.lib.sh
+# BEGIN bundled: lib/cve-ops.lib.sh
+# shellcheck shell=bash
+# cve-ops.lib.sh — Shared steps of the cve agent's pre- and post-script.
+#
+# Both scripts end the same way: one comment on the work item that carries the
+# verdict. The pre-script posts it when the checks settle the case with no
+# model run; the post-script posts it from the assessment the evidence tool
+# recorded. This file holds what they share: reading the work item, the
+# verdict vocabulary, the comment layout and the posting step. Bundled inline
+# by bundle-sh.sh at build time.
+#
+# Needs the tracker operations of lib/triage-ops.lib.sh to be sourced first.
+
+[[ -n "${CVE_OPS_SH_LOADED:-}" ]] && return 0
+CVE_OPS_SH_LOADED=1
+
+# One marker for both scripts, so a later run replaces the earlier comment
+# instead of stacking a second one.
+CVE_COMMENT_MARKER="<!-- fullsend:cve-agent -->"
+# shellcheck disable=SC2034 # read by post-cve.src.sh after it sources this file
+CVE_MAX_COMMENT_CHARS=16384
+
+# cve_route_jira_source — a run started from a Jira work item reports to that
+# work item. Refuse when an explicit tracker or ISSUE_URL points elsewhere, so
+# a verdict never lands on a different work item.
+cve_route_jira_source() {
+  if [[ "${FULLSEND_WORK_ITEM_SOURCE:-}" != "jira" ]]; then
+    return 0
+  fi
+  if [[ -n "${FULLSEND_TRACKER:-}" && "${FULLSEND_TRACKER}" != "jira" ]]; then
+    echo "ERROR: FULLSEND_WORK_ITEM_SOURCE is jira but FULLSEND_TRACKER selects a different tracker" >&2
+    return 1
+  fi
+  FULLSEND_TRACKER="jira"
+  if [[ -z "${FULLSEND_WORK_ITEM_URL:-}" ]]; then
+    echo "ERROR: FULLSEND_WORK_ITEM_URL is required for a Jira-sourced run" >&2
+    return 1
+  fi
+  if [[ -n "${ISSUE_URL:-}" && "${ISSUE_URL}" != "${FULLSEND_WORK_ITEM_URL}" ]]; then
+    echo "ERROR: ISSUE_URL does not match FULLSEND_WORK_ITEM_URL for a Jira-sourced run" >&2
+    return 1
+  fi
+  ISSUE_URL="${FULLSEND_WORK_ITEM_URL}"
+}
+
+# cve_is_id VALUE — true for a CVE identifier and nothing else.
+cve_is_id() {
+  [[ "$1" =~ ^CVE-[0-9]{4}-[0-9]{4,7}$ ]]
+}
+
+# cve_first_id — print the first CVE identifier found on stdin, or nothing.
+# The identifier is the only thing the scripts take from the work item's
+# text: a fixed pattern, so no free text reaches a command or a file name.
+cve_first_id() {
+  grep -oE 'CVE-[0-9]{4}-[0-9]{4,7}' | head -n 1 || true
+}
+
+# cve_work_item_json — print the work item as JSON ({title, body, labels, …})
+# through the fullsend CLI, which reads all three trackers. Call after
+# tracker_parse_issue_url.
+cve_work_item_json() {
+  case "${FULLSEND_TRACKER}" in
+    github)
+      fullsend issues get --tracker github --project "${REPO}" \
+        --number "${ISSUE_NUMBER}" --token "${GH_TOKEN:-}"
+      ;;
+    gitlab)
+      fullsend issues get --tracker gitlab --project "${REPO}" \
+        --number "${ISSUE_NUMBER}" --token "${GITLAB_TOKEN:-}"
+      ;;
+    jira)
+      if [[ -z "${FULLSEND_DIR:-}" ]]; then
+        echo "ERROR: FULLSEND_DIR is not set; the fullsend CLI needs it for the tracker.jira settings" >&2
+        return 1
+      fi
+      jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
+        issues get --tracker jira --fullsend-dir "${FULLSEND_DIR}" \
+        --project "${REPO}" --number "${JIRA_ISSUE_NUM}"
+      ;;
+    *)
+      echo "ERROR: invalid FULLSEND_TRACKER: '${FULLSEND_TRACKER:-}'" >&2
+      return 1
+      ;;
+  esac
+}
+
+# cve_admitted_id — print the CVE the work item is about: the first
+# identifier in its title or, when the title has none, in its description.
+# Comments are never read, so a later comment cannot change which CVE a run
+# is about. Prints nothing when the work item names none. Call after
+# tracker_parse_issue_url.
+cve_admitted_id() {
+  local item id
+  item="$(cve_work_item_json)" || return 1
+  id="$(jq -r '.title // ""' <<< "${item}" | cve_first_id)"
+  if [[ -z "${id}" ]]; then
+    id="$(jq -r '.body // ""' <<< "${item}" | cve_first_id)"
+  fi
+  printf '%s' "${id}"
+}
+
+# cve_verdict_label VERDICT — the words shown for a verdict. Returns 1 for a
+# value outside the vocabulary, so model output never reaches the heading raw.
+cve_verdict_label() {
+  case "$1" in
+    affected) printf 'Affected' ;;
+    not_affected) printf 'Not affected' ;;
+    uncertain) printf 'Not settled' ;;
+    error) printf 'Could not assess' ;;
+    *) return 1 ;;
+  esac
+}
+
+# cve_render_comment CVE VERDICT SUMMARY BODY DECIDED_BY — print the comment.
+# DECIDED_BY is "checks" (no model ran) or "agent". Only this function builds
+# the heading: CVE and VERDICT are checked against fixed patterns first.
+cve_render_comment() {
+  local cve="$1" verdict="$2" summary="$3" body="$4" decided_by="$5"
+  local label how
+  cve_is_id "${cve}" || { echo "ERROR: not a CVE identifier" >&2; return 1; }
+  label="$(cve_verdict_label "${verdict}")" || { echo "ERROR: verdict outside the vocabulary" >&2; return 1; }
+  case "${decided_by}" in
+    checks) how="From the lockfile checks. No model ran." ;;
+    agent) how="The lockfile facts are checked by code. The assessment is a model's reading of the evidence and has not been verified." ;;
+    *) echo "ERROR: decided_by must be checks or agent" >&2; return 1 ;;
+  esac
+  printf '### %s: %s\n\n**%s**\n\n%s\n\n_%s_\n' "${cve}" "${label}" "${summary}" "${body}" "${how}"
+}
+
+# cve_plain_line TEXT [MAX] — model-written or file-derived text made safe for
+# one table cell or list item: one line, no pipe, no code fence, no control
+# characters, capped (default 400 characters).
+cve_plain_line() {
+  local text="$1" max="${2:-400}"
+  text="$(printf '%s' "${text}" | tr '\r\n\t' '   ' | tr -d '\000-\037\177')"
+  text="${text//|/\\|}"
+  text="${text//\`\`\`/}"
+  if (( ${#text} > max )); then
+    text="${text:0:$(( max - 1 ))}…"
+  fi
+  printf '%s' "${text}"
+}
+
+# cve_stage_dir — print the directory the pre-script staged into, or nothing.
+cve_stage_dir() {
+  local root="${RUNNER_TEMP:-${RUNNER_TEMP_PROJECT_DIR:-}}"
+  if [[ -n "${root}" && -d "${root%/}/fullsend-cve" ]]; then
+    printf '%s' "${root%/}/fullsend-cve"
+  fi
+}
+
+# cve_post_comment BODY — post or replace the verdict comment. With
+# POST_CVE_DRY_RUN=1 (or FULLSEND_DRY_RUN=1 when that is unset or empty) the
+# comment is printed instead. Call after tracker_parse_issue_url.
+cve_post_comment() {
+  local body="$1"
+  local dry_run="${POST_CVE_DRY_RUN:-${FULLSEND_DRY_RUN:-}}"
+  if [[ "${dry_run}" == "1" ]]; then
+    # The preview prints model output. Under GitHub Actions a line starting
+    # with "::" is a workflow command, so wrap the preview in a stop-commands
+    # block whose token the model cannot guess.
+    local stop_token
+    stop_token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    [[ ${#stop_token} -eq 32 ]] || { echo "ERROR: could not generate a stop-commands token" >&2; return 1; }
+    printf '::stop-commands::%s\n' "${stop_token}"
+    printf '%s\n' "${body}"
+    printf '::%s::\n' "${stop_token}"
+    echo "cve: dry run, nothing posted" >&2
+    return 0
+  fi
+  tracker_post_sticky_comment "${body}" "${CVE_COMMENT_MARKER}"
+}
+# END bundled: lib/cve-ops.lib.sh
+
+cve_route_jira_source
+
+: "${ISSUE_URL:?ISSUE_URL must be set}"
+FULLSEND_TRACKER="${FULLSEND_TRACKER:-${FULLSEND_FORGE:-}}"
+: "${FULLSEND_TRACKER:?FULLSEND_TRACKER must be set}"
+: "${TARGET_REPO_DIR:?TARGET_REPO_DIR must be set}"
+: "${REPO_FULL_NAME:?REPO_FULL_NAME must be set}"
+
+# shellcheck source=lib/triage-ops.lib.sh
+# BEGIN bundled: lib/triage-ops.lib.sh
+# shellcheck shell=bash
+# triage-ops.lib.sh — Tracker-dispatch wrapper for triage operations.
+#
+# Sources the correct tracker-specific ops based on FULLSEND_TRACKER
+# (falling back to FULLSEND_FORGE if FULLSEND_TRACKER is unset).
+# Bundled inline by bundle-sh.sh at build time.
+
+[[ -n "${TRIAGE_OPS_SH_LOADED:-}" ]] && return 0
+TRIAGE_OPS_SH_LOADED=1
+
+_gha_sanitize() { printf '%s' "$1" | tr -d '\n\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g; s/%/%25/g; s/::/%3A%3A/g'; }
+
+FULLSEND_TRACKER="${FULLSEND_TRACKER:-${FULLSEND_FORGE:-}}"
+
+case "${FULLSEND_TRACKER:-}" in
+  github)
+# BEGIN bundled: lib/github-triage-ops.lib.sh
+# shellcheck shell=bash
+# github-triage-ops.lib.sh — GitHub forge operations for triage scripts.
+#
+# Bundled into pre-triage.sh and post-triage.sh via triage-ops.lib.sh.
+# All functions use the gh CLI and the GitHub REST API.
+#
+# Expected globals (set by tracker_parse_issue_url):
+#   REPO         — owner/repo (e.g., "org/repo")
+#   ISSUE_NUMBER — issue number
+#
+# Expected env vars:
+#   ISSUE_URL    — HTML URL of the issue
+#   GH_TOKEN     — GitHub token with issues read/write scope
+
+[[ -n "${GITHUB_TRIAGE_OPS_SH_LOADED:-}" ]] && return 0
+GITHUB_TRIAGE_OPS_SH_LOADED=1
+
+# --- URL handling ---
+
+# Prints the GitHub web origin the run executes against, without a trailing
+# slash: GITHUB_SERVER_URL (set by GitHub Actions) or https://github.com.
+_github_triage_server_url() {
+  local server="${GITHUB_SERVER_URL:-https://github.com}"
+  printf '%s\n' "${server%/}"
+}
+
+tracker_validate_issue_url() {
+  local server
+  server=$(_github_triage_server_url)
+  if [[ ! "${server}" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?$ ]]; then
+    echo "ERROR: GITHUB_SERVER_URL is not an HTTPS origin (https://host[:port]): ${server}" >&2
+    return 1
+  fi
+  # Literal prefix match (including the trailing slash) so look-alike hosts
+  # that merely start with the configured host are rejected.
+  local path="${ISSUE_URL#"${server}/"}"
+  if [[ "${path}" == "${ISSUE_URL}" ]] \
+      || [[ ! "${path}" =~ ^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+/issues/[0-9]+$ ]]; then
+    echo "ERROR: ISSUE_URL does not match expected pattern: ${ISSUE_URL}" >&2
+    return 1
+  fi
+}
+
+tracker_parse_issue_url() {
+  local server path
+  server=$(_github_triage_server_url)
+  path="${ISSUE_URL#"${server}/"}"
+  REPO="${path%%/issues/*}"
+  ISSUE_NUMBER=$(basename "${ISSUE_URL}")
+}
+
+# --- Labels ---
+
+tracker_add_label() {
+  local label="$1"
+  local endpoint="repos/${REPO}/issues/${ISSUE_NUMBER}/labels"
+  local err_output
+  if ! err_output=$(gh api "${endpoint}" -f "labels[]=${label}" --silent 2>&1); then
+    echo "ERROR: failed to add label '${label}' to issue #${ISSUE_NUMBER} (POST ${endpoint})" >&2
+    [[ -n "${err_output}" ]] && echo "ERROR: ${err_output}" >&2
+    return 1
+  fi
+}
+
+tracker_remove_label() {
+  local label="$1"
+  local encoded
+  encoded=$(printf '%s' "${label}" | jq -sRr @uri)
+  gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/labels/${encoded}" -X DELETE --silent 2>/dev/null || true
+}
+
+tracker_strip_labels() {
+  local labels=("$@")
+  for label in "${labels[@]}"; do
+    local encoded
+    encoded=$(printf '%s' "${label}" | jq -sRr @uri)
+    gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/labels/${encoded}" -X DELETE --silent 2>/dev/null || true
+  done
+}
+
+tracker_verify_labels_stripped() {
+  local labels=("$@")
+  local labels_json
+  labels_json=$(printf '%s\n' "${labels[@]}" | jq -R . | jq -s .)
+
+  local remaining
+  remaining=$(gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/labels" 2>/dev/null \
+    | jq -r --argjson check "${labels_json}" \
+        '[.[] | select(.name as $n | $check | index($n)) | .name] | join(", ")' \
+    || echo "VERIFY_FAILED")
+
+  if [[ "${remaining}" == "VERIFY_FAILED" ]]; then
+    echo "ERROR: cannot verify label state — API call failed" >&2
+    return 1
+  fi
+  if [[ -n "${remaining}" ]]; then
+    echo "ERROR: triage labels still present after reset: ${remaining}" >&2
+    return 1
+  fi
+}
+
+# Print the issue's labels, one per line. Fails when they cannot be read.
+tracker_list_issue_labels() {
+  gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/labels" --paginate --jq '.[].name'
+}
+
+tracker_list_repo_labels() {
+  gh api "repos/${REPO}/labels" --paginate --jq '.[].name' 2>/dev/null || true
+}
+
+tracker_create_label() {
+  local name="$1"
+  local description="$2"
+  local color="$3"
+  gh label create "${name}" --repo "${REPO}" \
+    --description "${description}" --color "${color}" \
+    --force 2>/dev/null || true
+}
+
+# Alias used by labels.lib.sh (forge_ensure_label delegates to forge_create_label).
+forge_create_label() {
+  tracker_create_label "$@"
+}
+
+# --- Comments ---
+
+tracker_post_comment() {
+  local body="$1"
+  printf '%s' "${body}" | gh issue comment "${ISSUE_NUMBER}" --repo "${REPO}" --body-file -
+}
+
+tracker_post_sticky_comment() {
+  local body="$1"
+  local marker="$2"
+  printf '%s' "${body}" | fullsend post-comment --repo "${REPO}" --number "${ISSUE_NUMBER}" --marker "${marker}" --token "${GH_TOKEN}" --result -
+}
+
+# --- Issues ---
+
+tracker_close_issue() {
+  local reason="$1"
+  gh issue close "${ISSUE_NUMBER}" --repo "${REPO}" --reason "${reason}"
+}
+
+tracker_create_issue() {
+  local target_repo="$1"
+  local title="$2"
+  local body="$3"
+  local err_file
+  err_file=$(mktemp)
+  local url
+  if ! url=$(gh issue create --repo "${target_repo}" --title "${title}" --body "${body}" 2>"${err_file}"); then
+    local err_msg
+    err_msg=$(cat "${err_file}")
+    rm -f "${err_file}"
+    echo "GitHub API error: failed to create issue in ${target_repo}: ${err_msg}" >&2
+    return 1
+  fi
+  rm -f "${err_file}"
+  echo "${url}"
+}
+
+# Apply ready-for-triage to a newly created issue so the dispatch shim
+# picks it up. issues.opened from a workflow-driven create may not start
+# a new run; issues.labeled does. Failures are non-fatal for the caller.
+#
+# target_repo must be the same already-allowlisted repo (checked via
+# is_target_allowed) that created_url's issue was created in. Mutating
+# against target_repo directly — rather than re-deriving the repo by
+# parsing created_url — avoids trusting an unvalidated/unanchored parse
+# of forge-returned text to pick which repo gets a label mutation.
+tracker_dispatch_triage() {
+  local created_url="$1"
+  local target_repo="$2"
+  local saved_repo="${REPO}"
+  local saved_number="${ISSUE_NUMBER}"
+  REPO="${target_repo}"
+  ISSUE_NUMBER=$(basename "${created_url}")
+  # Ensure the label exists in the target repo (needed for cross-repo splits).
+  tracker_create_label "ready-for-triage" "Triggers triage agent dispatch" "0E8A16"
+  local rc=0
+  if ! tracker_add_label "ready-for-triage"; then
+    echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
+    rc=1
+  fi
+  REPO="${saved_repo}"
+  ISSUE_NUMBER="${saved_number}"
+  return "${rc}"
+}
+# END bundled: lib/github-triage-ops.lib.sh
+    ;;
+  gitlab)
+# BEGIN bundled: lib/gitlab-triage-ops.lib.sh
+# shellcheck shell=bash
+# gitlab-triage-ops.lib.sh — GitLab forge operations for triage scripts.
+#
+# Bundled into pre-triage.sh and post-triage.sh via triage-ops.lib.sh.
+# All functions use curl against the GitLab REST API.
+#
+# Expected globals (set by tracker_parse_issue_url):
+#   REPO           — plain project path (e.g., "group/project")
+#   REPO_ENCODED   — URL-encoded project path (e.g., "group%2Fproject")
+#   ISSUE_NUMBER   — issue IID
+#   GITLAB_HOST    — API host (e.g., "gitlab.com")
+#
+# Expected env vars:
+#   ISSUE_URL      — HTML URL of the issue
+#   GITLAB_TOKEN   — GitLab personal/project access token
+#   CI_SERVER_HOST — GitLab CI predefined variable (set by runner)
+#   CI_SERVER_URL  — GitLab CI predefined variable; API origin, including
+#                    any non-default port (falls back to
+#                    https://${CI_SERVER_HOST} when unset)
+#
+# Token scopes: GITLAB_TOKEN requires minimum scopes:
+#   - api (read/write issues, labels, notes, merge requests)
+#   Prefer project access tokens scoped to the target project over
+#   personal access tokens with broader access.
+#
+# Token identity: GITLAB_TOKEN must resolve to an identity the fullsend
+# GitLab dispatcher's bot detection recognizes (project access token or
+# configured bot user). Label writes use PUT /issues/:iid which bumps
+# updated_at; the dispatcher's isBotEvent filter prevents re-triggering
+# triage only if the token owner is recognized as a bot.
+
+[[ -n "${GITLAB_TRIAGE_OPS_SH_LOADED:-}" ]] && return 0
+GITLAB_TRIAGE_OPS_SH_LOADED=1
+
+# shellcheck source=gitlab-host-validation.lib.sh
+# BEGIN bundled: lib/gitlab-host-validation.lib.sh
+# shellcheck shell=bash
+# gitlab-host-validation.lib.sh — Shared host validation for GitLab ops.
+#
+# Validates a hostname against CI_SERVER_HOST, a GitLab CI predefined
+# variable set automatically by the runner.
+#
+# Fails closed: rejects when CI_SERVER_HOST is not set.
+#
+# Also derives the trusted origin (scheme, host, and optional port) from
+# CI_SERVER_URL so self-managed instances on non-default HTTPS ports work.
+#
+# Sourced by all gitlab-*-ops.lib.sh files and inlined by the bundler.
+
+[[ -n "${GITLAB_HOST_VALIDATION_SH_LOADED:-}" ]] && return 0
+GITLAB_HOST_VALIDATION_SH_LOADED=1
+
+if ! declare -F _gha_sanitize >/dev/null 2>&1; then
+  _gha_sanitize() {
+    printf '%s' "$1" | tr -d '\n\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g; s/%/%25/g; s/::/%3A%3A/g'
+  }
+fi
+
+_validate_gitlab_host() {
+  local host="$1"
+  if [[ -z "${CI_SERVER_HOST:-}" ]]; then
+    echo "ERROR: CI_SERVER_HOST is not set (set by GitLab CI runner)" >&2
+    return 1
+  fi
+  if [[ ! "${CI_SERVER_HOST}" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+    echo "ERROR: CI_SERVER_HOST contains invalid characters" >&2
+    return 1
+  fi
+  if [[ "${host,,}" != "${CI_SERVER_HOST,,}" ]]; then
+    echo "ERROR: GitLab host '$(_gha_sanitize "${host}")' does not match CI_SERVER_HOST" >&2
+    return 1
+  fi
+}
+
+# Prints the trusted GitLab origin (https://host[:port]) for API requests
+# and generated links. Derived from CI_SERVER_URL, a GitLab CI predefined
+# variable that carries any non-default port; falls back to
+# https://${CI_SERVER_HOST} when CI_SERVER_URL is unset. Fails closed when
+# the origin is not HTTPS or its host does not match CI_SERVER_HOST.
+_gitlab_trusted_origin() {
+  _validate_gitlab_host "${CI_SERVER_HOST:-}" || return 1
+  local origin="${CI_SERVER_URL:-https://${CI_SERVER_HOST}}"
+  if [[ ! "${origin}" =~ ^https://([a-zA-Z0-9._-]+)(:[0-9]+)?$ ]]; then
+    echo "ERROR: CI_SERVER_URL is not an HTTPS origin (https://host[:port]): $(_gha_sanitize "${origin}")" >&2
+    return 1
+  fi
+  local host="${BASH_REMATCH[1]}"
+  _validate_gitlab_host "${host}" || return 1
+  printf '%s\n' "${origin}"
+}
+
+# Validates an origin (https://host[:port]) parsed from an untrusted URL
+# against the trusted CI server origin. Scheme, host, and port must all
+# match: a URL without a port only matches a trusted origin without one.
+_validate_gitlab_origin() {
+  local origin="$1" trusted
+  trusted=$(_gitlab_trusted_origin) || return 1
+  if [[ "${origin,,}" != "${trusted,,}" ]]; then
+    echo "ERROR: GitLab origin '$(_gha_sanitize "${origin}")' does not match CI server origin '$(_gha_sanitize "${trusted}")'" >&2
+    return 1
+  fi
+}
+# END bundled: lib/gitlab-host-validation.lib.sh
+
+_gitlab_api() {
+  local method="$1"
+  shift
+  local endpoint="$1"
+  shift
+  if [[ -z "${GITLAB_HOST:-}" ]]; then
+    echo "ERROR: GITLAB_HOST is not set — call tracker_parse_issue_url first" >&2
+    return 1
+  fi
+  _validate_gitlab_host "${GITLAB_HOST}" || return 1
+  local origin
+  origin=$(_gitlab_trusted_origin) || return 1
+  curl --fail --silent --show-error \
+    --connect-timeout 10 --max-time 30 \
+    --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
+    --request "${method}" \
+    "${origin}/api/v4${endpoint}" \
+    "$@"
+}
+
+_gitlab_api_with_status() {
+  local method="$1"
+  shift
+  local endpoint="$1"
+  shift
+  if [[ -z "${GITLAB_HOST:-}" ]]; then
+    echo "ERROR: GITLAB_HOST is not set — call tracker_parse_issue_url first" >&2
+    return 1
+  fi
+  _validate_gitlab_host "${GITLAB_HOST}" || return 1
+  local origin
+  origin=$(_gitlab_trusted_origin) || return 1
+  local err_file
+  err_file=$(mktemp)
+  local raw
+  raw=$(curl --silent --show-error \
+    --connect-timeout 10 --max-time 30 \
+    --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
+    --request "${method}" \
+    --write-out '\n%{http_code}' \
+    "${origin}/api/v4${endpoint}" \
+    "$@" 2>"${err_file}") || {
+    echo "GitLab API error: curl failed — $(cat "${err_file}")" >&2
+    rm -f "${err_file}"
+    return 1
+  }
+  rm -f "${err_file}"
+  local http_code
+  http_code=$(echo "${raw}" | tail -1)
+  local body
+  body=$(echo "${raw}" | sed '$d')
+  if [[ "${http_code}" -lt 200 || "${http_code}" -ge 300 ]]; then
+    echo "GitLab API error (HTTP ${http_code}): ${body}" >&2
+    return 1
+  fi
+  echo "${body}"
+}
+
+# --- URL handling ---
+
+tracker_validate_issue_url() {
+  if [[ ! "${ISSUE_URL}" =~ ^(https://[a-zA-Z0-9._-]+(:[0-9]+)?)(/[a-zA-Z0-9._-]+)+/-/issues/[0-9]+$ ]]; then
+    echo "ERROR: ISSUE_URL does not match expected GitLab pattern: $(_gha_sanitize "${ISSUE_URL}")" >&2
+    return 1
+  fi
+  local origin="${BASH_REMATCH[1]}"
+  _validate_gitlab_origin "${origin}" || return 1
+}
+
+tracker_parse_issue_url() {
+  # Extract host, project path, and issue IID from URL.
+  # e.g., https://gitlab.com/group/subgroup/project/-/issues/42
+  # The port, if any, is checked by tracker_validate_issue_url; GITLAB_HOST
+  # holds the hostname only and API requests use the trusted CI origin.
+  GITLAB_HOST=$(echo "${ISSUE_URL}" | sed -E 's|^https://([^/:]+)(:[0-9]+)?/.*|\1|')
+  REPO=$(echo "${ISSUE_URL}" | sed -E 's|^https://[^/]+/(.+)/-/issues/[0-9]+$|\1|')
+  REPO_ENCODED=$(printf '%s' "${REPO}" | jq -sRr @uri)
+  ISSUE_NUMBER=$(basename "${ISSUE_URL}")
+}
+
+# --- Labels ---
+
+tracker_add_label() {
+  local label="$1"
+  if ! _gitlab_api PUT "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}" \
+    --data-urlencode "add_labels=${label}" > /dev/null; then
+    echo "ERROR: failed to add label '${label}' to issue #${ISSUE_NUMBER} via PUT /projects/${REPO}/issues/${ISSUE_NUMBER}" >&2
+    return 1
+  fi
+}
+
+tracker_remove_label() {
+  local label="$1"
+  _gitlab_api PUT "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}" \
+    --data-urlencode "remove_labels=${label}" > /dev/null 2>/dev/null || true
+}
+
+tracker_strip_labels() {
+  local labels=("$@")
+  for label in "${labels[@]}"; do
+    _gitlab_api PUT "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}" \
+      --data-urlencode "remove_labels=${label}" > /dev/null 2>/dev/null || true
+  done
+}
+
+tracker_verify_labels_stripped() {
+  local labels=("$@")
+  local current_labels
+  current_labels=$(_gitlab_api GET "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}" 2>/dev/null | jq -r '[.labels[]] | join(",")' 2>/dev/null || echo "VERIFY_FAILED")
+
+  if [[ "${current_labels}" == "VERIFY_FAILED" ]]; then
+    echo "ERROR: cannot verify label state — API call failed" >&2
+    return 1
+  fi
+
+  local remaining=""
+  IFS=',' read -ra current_array <<< "${current_labels}"
+  for current in "${current_array[@]}"; do
+    for check in "${labels[@]}"; do
+      if [[ "${current}" == "${check}" ]]; then
+        if [[ -n "${remaining}" ]]; then
+          remaining="${remaining}, ${current}"
+        else
+          remaining="${current}"
+        fi
+      fi
+    done
+  done
+
+  if [[ -n "${remaining}" ]]; then
+    echo "ERROR: triage labels still present after reset: ${remaining}" >&2
+    return 1
+  fi
+}
+
+# Print the issue's labels, one per line. Fails when they cannot be read.
+tracker_list_issue_labels() {
+  local issue
+  issue=$(_gitlab_api GET "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}") || return 1
+  printf '%s' "${issue}" | jq -r '.labels[]'
+}
+
+tracker_list_repo_labels() {
+  local page=1 max_pages=50
+  while [[ "${page}" -le "${max_pages}" ]]; do
+    local batch
+    batch=$(_gitlab_api GET "/projects/${REPO_ENCODED}/labels?per_page=100&page=${page}" 2>/dev/null) || break
+    local count
+    count=$(echo "${batch}" | jq 'length') || break
+    [[ "${count}" -eq 0 ]] && break
+    echo "${batch}" | jq -r '.[].name'
+    page=$((page + 1))
+  done
+}
+
+tracker_create_label() {
+  local name="$1"
+  local description="$2"
+  local color="$3"
+  _gitlab_api POST "/projects/${REPO_ENCODED}/labels" \
+    --data-urlencode "name=${name}" \
+    --data-urlencode "description=${description}" \
+    --data-urlencode "color=#${color}" > /dev/null 2>/dev/null || true
+}
+
+# Alias used by labels.lib.sh (forge_ensure_label delegates to forge_create_label).
+forge_create_label() {
+  tracker_create_label "$@"
+}
+
+# --- Bot identity (for sticky-comment author filtering) ---
+
+_GITLAB_BOT_USERNAME=""
+
+_gitlab_bot_username() {
+  if [[ -z "${_GITLAB_BOT_USERNAME}" ]]; then
+    _GITLAB_BOT_USERNAME=$(_gitlab_api GET "/user" 2>/dev/null | jq -r '.username // empty')
+    if [[ -z "${_GITLAB_BOT_USERNAME}" ]]; then
+      echo "ERROR: failed to determine GitLab token owner via GET /user" >&2
+      return 1
+    fi
+  fi
+  echo "${_GITLAB_BOT_USERNAME}"
+}
+
+# --- Comments (notes in GitLab) ---
+
+tracker_post_comment() {
+  local body="$1"
+  _gitlab_api POST "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}/notes" \
+    --data-urlencode "body=${body}" > /dev/null
+}
+
+tracker_post_sticky_comment() {
+  local body="$1"
+  local marker="$2"
+  local marked_body="${marker}
+${body}"
+
+  local bot_user
+  bot_user=$(_gitlab_bot_username) || {
+    _gitlab_api POST "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}/notes" \
+      --data-urlencode "body=${marked_body}" > /dev/null
+    return
+  }
+
+  local notes="[]"
+  local page=1 max_pages=50
+  while [[ "${page}" -le "${max_pages}" ]]; do
+    local batch
+    batch=$(_gitlab_api GET "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}/notes?per_page=100&sort=asc&page=${page}" 2>/dev/null) || break
+    local count
+    count=$(echo "${batch}" | jq 'length') || break
+    [[ "${count}" -eq 0 ]] && break
+    notes=$(echo "${notes}" "${batch}" | jq -s 'add')
+    page=$((page + 1))
+  done
+
+  local match
+  match=$(echo "${notes}" | jq --arg marker "${marker}" --arg user "${bot_user}" \
+    '[.[] | select(.author.username == $user and (.body | startswith($marker)))][0] // empty')
+
+  local note_id
+  note_id=$(echo "${match}" | jq -r '.id // empty')
+
+  if [[ -n "${note_id}" ]]; then
+    local old_body
+    old_body=$(echo "${match}" | jq -r '.body // empty')
+    local stripped_old
+    local escaped_marker
+    escaped_marker=$(printf '%s' "${marker}" | sed 's/[].[*^$()+?{|\\]/\\&/g; s|/|\\/|g')
+    stripped_old=$(echo "${old_body}" | sed "1{/^${escaped_marker}$/d;}")
+    if [[ -n "${stripped_old}" ]]; then
+      local history
+      history=$(printf '\n\n<details>\n<summary>Previous run</summary>\n\n%s\n\n</details>' "${stripped_old}")
+      local max_len=60000
+      if [[ ${#history} -gt ${max_len} ]]; then
+        history="${history:0:${max_len}}
+...(truncated)"
+      fi
+      marked_body="${marked_body}${history}"
+    fi
+    _gitlab_api PUT "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}/notes/${note_id}" \
+      --data-urlencode "body=${marked_body}" > /dev/null
+  else
+    _gitlab_api POST "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}/notes" \
+      --data-urlencode "body=${marked_body}" > /dev/null
+  fi
+}
+
+# --- Issues ---
+
+tracker_close_issue() {
+  local _reason="$1"  # GitLab has no close-reason API; accepted for interface parity
+  if ! _gitlab_api PUT "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}" \
+    --data-urlencode "state_event=close" > /dev/null; then
+    echo "ERROR: failed to close issue #${ISSUE_NUMBER} in ${REPO}" >&2
+    return 1
+  fi
+}
+
+tracker_create_issue() {
+  local target_repo="$1"
+  local title="$2"
+  local body="$3"
+  local encoded_target
+  encoded_target=$(printf '%s' "${target_repo}" | jq -sRr @uri)
+  local response
+  response=$(_gitlab_api_with_status POST "/projects/${encoded_target}/issues" \
+    --data-urlencode "title=${title}" \
+    --data-urlencode "description=${body}") || {
+    echo "GitLab API error: failed to create issue in ${target_repo}" >&2
+    return 1
+  }
+  echo "${response}" | jq -r '.web_url'
+}
+
+# Apply ready-for-triage to a newly created issue so GitLab dispatch
+# picks it up. Uses _gitlab_api (host-allowlisted) against target_repo —
+# the same already-allowlisted project (checked via is_target_allowed)
+# that created_url's issue was created in — rather than re-deriving the
+# project by parsing created_url, which would trust an unvalidated parse
+# of forge-returned text to pick which project gets a label mutation.
+tracker_dispatch_triage() {
+  local created_url="$1"
+  local target_repo="$2"
+  local saved_repo="${REPO}"
+  local saved_encoded="${REPO_ENCODED}"
+  local saved_number="${ISSUE_NUMBER}"
+  REPO="${target_repo}"
+  REPO_ENCODED=$(printf '%s' "${REPO}" | jq -sRr @uri)
+  ISSUE_NUMBER=$(basename "${created_url}")
+  local rc=0
+  if ! tracker_add_label "ready-for-triage"; then
+    echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
+    rc=1
+  fi
+  REPO="${saved_repo}"
+  REPO_ENCODED="${saved_encoded}"
+  ISSUE_NUMBER="${saved_number}"
+  return "${rc}"
+}
+# END bundled: lib/gitlab-triage-ops.lib.sh
+    ;;
+  jira)
+# BEGIN bundled: lib/jira-triage-ops.lib.sh
+# shellcheck shell=bash
+# jira-triage-ops.lib.sh — Jira Cloud tracker operations for triage scripts.
+#
+# Bundled into pre-triage.sh and post-triage.sh via triage-ops.lib.sh.
+# Labels, transitions, and cross-project issue creation use curl against
+# the Jira Cloud REST API v3. Comment posting shells out to
+# `fullsend issues post-comment --tracker jira`, which handles Jira's
+# markdown-to-ADF conversion and marker-based find-and-update semantics
+# that raw REST calls would otherwise have to reimplement.
+#
+# Jira Cloud only (v1): the issue host must match *.atlassian.net. Jira
+# Server/Data Center is not supported.
+#
+# Expected globals (set by tracker_parse_issue_url):
+#   REPO           — Jira project key (e.g., "PROJ")
+#   ISSUE_NUMBER   — full Jira issue key (e.g., "PROJ-123")
+#   JIRA_ISSUE_NUM — numeric issue suffix (e.g., "123"), for the
+#                    `fullsend issues` CLI's --number flag
+#   JIRA_BASE_URL  — Jira instance base URL (e.g., "https://myteam.atlassian.net")
+#
+# Expected env vars:
+#   ISSUE_URL       — HTML URL of the issue (https://<host>.atlassian.net/browse/PROJ-123)
+#   JIRA_TOKEN      — Jira API token (the triage harness maps
+#                     FULLSEND_JIRA_TOKEN to it). Or, instead of it:
+#   FULLSEND_JIRA_CLIENT_ID, FULLSEND_JIRA_CLIENT_SECRET
+#                   — service-account OAuth 2.0 client credentials. REST
+#                     calls then use an access token minted on the runner
+#                     and need JIRA_API_URL. Setting both modes fails.
+#   JIRA_USER_EMAIL — (optional) bot-user email (the triage harness maps
+#                     FULLSEND_JIRA_EMAIL to it). When set, requests use
+#                     Basic auth with email and token; when unset or
+#                     empty, Bearer auth with a service-account token.
+#                     See lib/jira-auth.lib.sh.
+#   FULLSEND_DIR    — .fullsend directory whose config.yaml holds
+#                     tracker.jira, for the `fullsend issues` shell-outs
+#   JIRA_API_URL    — (optional) where REST calls go, e.g. the Atlassian
+#                     API gateway https://api.atlassian.com/ex/jira/<cloudId>
+#                     that `fullsend run` resolves and exports. Falls back
+#                     to JIRA_BASE_URL when unset (older fullsend releases),
+#                     except with client credentials, which require it.
+#                     Browse links always use JIRA_BASE_URL.
+#
+# The `fullsend issues` CLI reads its credentials from FULLSEND_JIRA_TOKEN
+# and, for a bot user, FULLSEND_JIRA_EMAIL, and its Jira site and API
+# gateway from tracker.jira in --fullsend-dir. jira_auth_fullsend passes
+# the same token and email to it, or the client credentials, so one set of
+# credentials covers both the raw REST calls in this file and the
+# `fullsend` shell-outs below.
+#
+# Optional env vars:
+#   JIRA_DUPLICATE_TRANSITION   — transition name for the "duplicate" action
+#   JIRA_NOT_PLANNED_TRANSITION — transition name for the "not planned" action
+#   JIRA_SPLIT_TRANSITION       — transition name for the "split" and
+#                                 "completed" actions (both close with
+#                                 GitHub reason "completed")
+#   JIRA_CREATE_ISSUE_TYPE      — issue type name for cross-project issue
+#                                 creation (default: "Task")
+
+[[ -n "${JIRA_TRIAGE_OPS_SH_LOADED:-}" ]] && return 0
+JIRA_TRIAGE_OPS_SH_LOADED=1
+
+# Validate credentials at source time — fails once, early, on unredirected
+# stderr, before any call site can swallow the diagnostic with 2>/dev/null.
+# Matches the idiom pre-triage.src.sh / post-triage.src.sh already use for
+# ISSUE_URL and FULLSEND_TRACKER.
+# JIRA_USER_EMAIL is optional: without it, requests use Bearer auth.
+# shellcheck source=jira-auth.lib.sh
+# BEGIN bundled: lib/jira-auth.lib.sh
+# shellcheck shell=bash
+# jira-auth.lib.sh — Jira credential-mode selection for host-side scripts.
+#
+# Shared by the Jira triage and scribe ops libraries and post-code.sh, and
+# bundled into each script that sources it. Three credential modes
+# (fullsend#9007, agents#1926):
+#
+#   token + email      — bot user: Basic auth with email:token
+#   token only         — service account: Bearer auth with the token
+#   client credentials — service account OAuth 2.0 client credentials
+#                        (FULLSEND_JIRA_CLIENT_ID and
+#                        FULLSEND_JIRA_CLIENT_SECRET): REST calls use a
+#                        Bearer access token minted on the runner, and the
+#                        fullsend CLI gets the client credentials and mints
+#                        for itself
+#
+# An email that is empty or only whitespace counts as absent. A harness
+# that maps an unset FULLSEND_JIRA_EMAIL to JIRA_USER_EMAIL yields an empty
+# string, and that must select Bearer, never an empty-user Basic header.
+#
+# Every helper takes the token and email as arguments, so callers that
+# withhold the credentials from their environment can pass saved copies.
+# jira_auth_select chooses the mode once; until it is called, the helpers
+# use the token and email they are given (the token modes).
+#
+# The client secret is kept in shell variables only. It never reaches a
+# command line, a file, the output, or an xtrace line: jira_auth_select
+# takes the names of the client ID and secret variables and reads them
+# with xtrace off, jq builds the token request body from its environment
+# and sends it to curl on stdin, and a failed request reports its HTTP
+# status, never the response body.
+
+[[ -n "${JIRA_AUTH_SH_LOADED:-}" ]] && return 0
+JIRA_AUTH_SH_LOADED=1
+
+# Emit a GitHub Actions masking command for a secret. Defined here rather
+# than in a caller's library so every bundle that sources Jira auth can mask
+# a minted token, whatever the agent. Percent signs, CR and LF are escaped
+# because an unescaped line break would end the workflow command.
+_jira_auth_gha_mask() {
+  local value="$1"
+  value="${value//%/%25}"
+  value="${value//$'\r'/%0D}"
+  value="${value//$'\n'/%0A}"
+  printf '::add-mask::%s\n' "${value}"
+}
+
+# Selected mode: "token", "client", or "none". Empty until jira_auth_select.
+JIRA_AUTH_MODE=""
+_JIRA_AUTH_CLIENT_ID=""
+_JIRA_AUTH_CLIENT_SECRET=""
+_JIRA_AUTH_ACCESS_TOKEN=""
+_JIRA_AUTH_EXPIRES_AT=0
+
+# Print the argument with surrounding whitespace removed.
+_jira_auth_trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "${s}"
+}
+
+# Print the email with surrounding whitespace removed. Empty output means
+# no email, which selects Bearer auth.
+#
+# Usage: jira_auth_email <email>
+jira_auth_email() {
+  local email="$1"
+  email="${email#"${email%%[![:space:]]*}"}"
+  email="${email%"${email##*[![:space:]]}"}"
+  printf '%s' "${email}"
+}
+
+# Select the credential mode and set JIRA_AUTH_MODE:
+#   token  — a token is set (the email decides Basic or Bearer per call)
+#   client — the client ID and secret are both set and no token is
+#   none   — nothing is set
+# The client ID and secret are passed as variable names, never values, so
+# a traced call line shows only the names; they are read with xtrace off.
+# Fails, naming the variables but never their values, when a token and
+# client credentials are both set, only one client variable is, or a name
+# is not a shell identifier. Values are trimmed, so one that is only
+# whitespace counts as unset.
+#
+# Usage: jira_auth_select <token> <client-id-var> <client-secret-var>
+jira_auth_select() {
+  local _jas_xtrace=0 _jas_rc=0
+  if [[ $- == *x* ]]; then
+    _jas_xtrace=1
+    set +x
+  fi
+  _jira_auth_select_now "$@" || _jas_rc=$?
+  if [[ "${_jas_xtrace}" -eq 1 ]]; then
+    set -x
+  fi
+  return "${_jas_rc}"
+}
+
+# Locals use a _jas_ prefix, and such names are refused, so the indirect
+# reads see the caller's variables, not these.
+_jira_auth_select_now() {
+  local _jas_name
+  for _jas_name in "$2" "$3"; do
+    if [[ ! "${_jas_name}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ || "${_jas_name}" == _jas_* ]]; then
+      echo "ERROR: jira_auth_select needs the names of the client ID and secret variables" >&2
+      return 1
+    fi
+  done
+  local _jas_token _jas_id _jas_secret
+  _jas_token="$(_jira_auth_trim "$1")"
+  _jas_id="$(_jira_auth_trim "${!2:-}")"
+  _jas_secret="$(_jira_auth_trim "${!3:-}")"
+  if [[ -n "${_jas_token}" && ( -n "${_jas_id}" || -n "${_jas_secret}" ) ]]; then
+    echo "ERROR: set either FULLSEND_JIRA_TOKEN (JIRA_TOKEN) or FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET, not both" >&2
+    return 1
+  fi
+  if [[ -n "${_jas_id}" && -z "${_jas_secret}" ]] || [[ -z "${_jas_id}" && -n "${_jas_secret}" ]]; then
+    echo "ERROR: FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET must be set together" >&2
+    return 1
+  fi
+  _JIRA_AUTH_ACCESS_TOKEN=""
+  _JIRA_AUTH_EXPIRES_AT=0
+  if [[ -n "${_jas_token}" ]]; then
+    JIRA_AUTH_MODE="token"
+  elif [[ -n "${_jas_id}" ]]; then
+    JIRA_AUTH_MODE="client"
+    _JIRA_AUTH_CLIENT_ID="${_jas_id}"
+    _JIRA_AUTH_CLIENT_SECRET="${_jas_secret}"
+  else
+    JIRA_AUTH_MODE="none"
+  fi
+}
+
+# In client-credentials mode, fail unless JIRA_API_URL is set. A minted
+# access token works only through the Atlassian API gateway
+# (https://api.atlassian.com/ex/jira/<cloudId>); the site URL in
+# JIRA_BASE_URL rejects it, so there is no fallback.
+#
+# Usage: jira_auth_require_api_url
+jira_auth_require_api_url() {
+  if [[ "${JIRA_AUTH_MODE}" == "client" && -z "${JIRA_API_URL:-}" ]]; then
+    echo "ERROR: JIRA_API_URL (the Atlassian API gateway URL) must be set when FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET are used; JIRA_BASE_URL does not accept their access tokens" >&2
+    return 1
+  fi
+}
+
+# In client-credentials mode, make sure a usable access token is held:
+# mint one when there is none or it expires within 5 minutes. A no-op in
+# the other modes. The token is kept in a shell variable only and masked
+# before anything else is printed. Mint once in the script's own shell,
+# with stdout not redirected, so the mask line reaches the log and later
+# calls, including those in command substitutions, reuse the token.
+#
+# Usage: jira_auth_mint
+jira_auth_mint() {
+  [[ "${JIRA_AUTH_MODE}" == "client" ]] || return 0
+  local now
+  now="$(date +%s)"
+  if [[ -n "${_JIRA_AUTH_ACCESS_TOKEN}" ]] && (( now < _JIRA_AUTH_EXPIRES_AT - 300 )); then
+    return 0
+  fi
+  local xtrace=0 rc=0
+  if [[ $- == *x* ]]; then
+    xtrace=1
+    set +x
+  fi
+  _jira_auth_mint_now "${now}" || rc=$?
+  if [[ "${xtrace}" -eq 1 ]]; then
+    set -x
+  fi
+  return "${rc}"
+}
+
+# Request an access token the way fullsend does
+# (internal/forge/jira/oauth.go). Called by jira_auth_mint with xtrace off.
+# jq builds the body from the trimmed ID and secret in its environment and
+# curl reads it on stdin; curl -q ignores curl config files.
+_jira_auth_mint_now() {
+  local now="$1"
+  local raw rc=0
+  raw="$(_JIRA_AUTH_ID="${_JIRA_AUTH_CLIENT_ID}" \
+    _JIRA_AUTH_SECRET="${_JIRA_AUTH_CLIENT_SECRET}" \
+    jq -cn '{grant_type: "client_credentials", client_id: env._JIRA_AUTH_ID, client_secret: env._JIRA_AUTH_SECRET}' \
+    | curl -q --proto =https --silent --connect-timeout 10 --max-time 30 \
+      --header "Content-Type: application/json" \
+      --data @- \
+      --write-out '\n%{http_code}' \
+      "https://auth.atlassian.com/oauth/token" 2>/dev/null)" || rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    echo "ERROR: Jira OAuth token request failed (curl exit ${rc})" >&2
+    return 1
+  fi
+  local http_code="${raw##*$'\n'}"
+  local body="${raw%$'\n'*}"
+  [[ "${http_code}" =~ ^[0-9]{3}$ ]] || http_code="unknown"
+  if [[ "${http_code}" != 2?? ]]; then
+    echo "ERROR: Jira OAuth token request failed (HTTP ${http_code})" >&2
+    return 1
+  fi
+  local token expires_in
+  token="$(printf '%s' "${body}" | jq -r '.access_token // empty' 2>/dev/null)" || token=""
+  expires_in="$(printf '%s' "${body}" | jq -r '.expires_in // empty' 2>/dev/null)" || expires_in=""
+  # Atlassian access tokens are JWTs. Anything outside this charset could
+  # break or inject into the workflow command, so it is refused unprinted.
+  if [[ ! "${token}" =~ ^[A-Za-z0-9._~+/=-]+$ ]]; then
+    echo "ERROR: Jira OAuth token response has no usable access_token" >&2
+    return 1
+  fi
+  # ::add-mask:: is a GitHub Actions workflow command. On any other runner
+  # the line is ordinary log output and would print the token, so the mask
+  # is emitted only when GITHUB_ACTIONS is "true".
+  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    # In the script's own shell the mask goes to stdout. In a subshell, such
+    # as a command substitution, stdout may be captured, so it goes to the
+    # main shell's current stdout through /proc when that is a pipe or a
+    # terminal (the runner log), else to stderr. A file or /dev/null there
+    # means the caller redirected stdout around the call.
+    local main_out="/proc/$$/fd/1"
+    if (( BASH_SUBSHELL == 0 )); then
+      _jira_auth_gha_mask "${token}"
+    elif [[ -w "${main_out}" ]] && [[ -p "${main_out}" || -c "${main_out}" ]] \
+      && ! [[ "${main_out}" -ef /dev/null ]]; then
+      _jira_auth_gha_mask "${token}" >> "${main_out}"
+    else
+      _jira_auth_gha_mask "${token}" >&2
+    fi
+  fi
+  [[ "${expires_in}" =~ ^[0-9]+$ ]] || expires_in=3600
+  _JIRA_AUTH_ACCESS_TOKEN="${token}"
+  _JIRA_AUTH_EXPIRES_AT=$((now + expires_in))
+}
+
+# Run curl with the Authorization for the selected mode, followed by the
+# caller's arguments. In client-credentials mode the token and email
+# arguments are ignored and the minted access token is sent as Bearer.
+# Otherwise fails without calling curl when the token is empty.
+#
+# Usage: jira_auth_curl <token> <email> [curl args...]
+jira_auth_curl() {
+  local token="$1"
+  local email
+  email="$(jira_auth_email "$2")"
+  shift 2
+  if [[ "${JIRA_AUTH_MODE}" == "client" ]]; then
+    jira_auth_mint || return 1
+    curl --oauth2-bearer "${_JIRA_AUTH_ACCESS_TOKEN}" "$@"
+    return
+  fi
+  if [[ -z "${token}" ]]; then
+    echo "ERROR: Jira token is empty" >&2
+    return 1
+  fi
+  if [[ -n "${email}" ]]; then
+    curl --user "${email}:${token}" "$@"
+  else
+    curl --oauth2-bearer "${token}" "$@"
+  fi
+}
+
+# Run the fullsend CLI with the Jira credentials it reads from its
+# environment: FULLSEND_JIRA_TOKEN always, FULLSEND_JIRA_EMAIL only for a
+# bot user. In Bearer mode an inherited FULLSEND_JIRA_EMAIL is removed, so
+# the CLI cannot pick Basic auth. In client-credentials mode the CLI gets
+# FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET, with
+# FULLSEND_JIRA_TOKEN and FULLSEND_JIRA_EMAIL removed, and mints for
+# itself, with xtrace off. The values go through the environment, never
+# the command line.
+#
+# Usage: jira_auth_fullsend <fullsend-bin> <token> <email> [cli args...]
+jira_auth_fullsend() {
+  local bin="$1"
+  local token="$2"
+  local email
+  email="$(jira_auth_email "$3")"
+  shift 3
+  if [[ "${JIRA_AUTH_MODE}" == "client" ]]; then
+    local xtrace=0 rc=0
+    if [[ $- == *x* ]]; then
+      xtrace=1
+      set +x
+    fi
+    (
+      unset FULLSEND_JIRA_TOKEN FULLSEND_JIRA_EMAIL
+      FULLSEND_JIRA_CLIENT_ID="${_JIRA_AUTH_CLIENT_ID}" \
+        FULLSEND_JIRA_CLIENT_SECRET="${_JIRA_AUTH_CLIENT_SECRET}" "${bin}" "$@"
+    ) || rc=$?
+    if [[ "${xtrace}" -eq 1 ]]; then
+      set -x
+    fi
+    return "${rc}"
+  fi
+  if [[ -z "${token}" ]]; then
+    echo "ERROR: Jira token is empty" >&2
+    return 1
+  fi
+  if [[ -n "${email}" ]]; then
+    FULLSEND_JIRA_TOKEN="${token}" FULLSEND_JIRA_EMAIL="${email}" "${bin}" "$@"
+  else
+    (
+      unset FULLSEND_JIRA_EMAIL
+      FULLSEND_JIRA_TOKEN="${token}" "${bin}" "$@"
+    )
+  fi
+}
+# END bundled: lib/jira-auth.lib.sh
+jira_auth_select "${JIRA_TOKEN:-}" FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET || exit 1
+if [[ "${JIRA_AUTH_MODE}" == "none" ]]; then
+  echo "ERROR: JIRA_TOKEN must be set, or FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET" >&2
+  exit 1
+fi
+# JIRA_API_URL is optional, but the credentials are sent to it, so refuse
+# anything that is not https.
+if [[ -n "${JIRA_API_URL:-}" && "${JIRA_API_URL}" != https://* ]]; then
+  echo "ERROR: JIRA_API_URL must start with https://" >&2
+  exit 1
+fi
+jira_auth_require_api_url || exit 1
+# Client credentials: mint the access token here, in the script's own
+# shell, so later REST calls reuse it. A failure is reported here and each
+# REST call then fails on its own, keeping the caller's fail-open or
+# fail-closed handling.
+jira_auth_mint || true
+
+# JIRA_BASE_URL is derived at runtime by tracker_parse_issue_url, so it
+# cannot be validated at source time — keep a per-call guard for it.
+_jira_require_vars() {
+  if [[ -z "${JIRA_BASE_URL:-}" ]]; then echo "ERROR: JIRA_BASE_URL is not set" >&2; return 1; fi
+}
+
+# Print the base URL for REST calls: JIRA_API_URL when set, else
+# JIRA_BASE_URL, with trailing slash(es) stripped.
+_jira_api_base() {
+  local base="${JIRA_API_URL:-${JIRA_BASE_URL}}"
+  while [[ "${base}" == */ ]]; do
+    base="${base%/}"
+  done
+  printf '%s\n' "${base}"
+}
+
+_jira_api() {
+  local method="$1"
+  shift
+  local endpoint="$1"
+  shift
+
+  _jira_require_vars || return 1
+  local api_base
+  api_base=$(_jira_api_base) || return 1
+
+  jira_auth_curl "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
+    --fail --silent --show-error \
+    --connect-timeout 10 --max-time 30 \
+    --header "Content-Type: application/json" \
+    --request "${method}" \
+    "${api_base}/rest/api/3${endpoint}" \
+    "$@"
+}
+
+_jira_api_with_status() {
+  local method="$1"
+  shift
+  local endpoint="$1"
+  shift
+
+  _jira_require_vars || return 1
+  local api_base
+  api_base=$(_jira_api_base) || return 1
+
+  local err_file
+  err_file=$(mktemp)
+  local raw
+  raw=$(jira_auth_curl "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
+    --silent --show-error \
+    --connect-timeout 10 --max-time 30 \
+    --header "Content-Type: application/json" \
+    --request "${method}" \
+    --write-out '\n%{http_code}' \
+    "${api_base}/rest/api/3${endpoint}" \
+    "$@" 2>"${err_file}") || {
+    echo "Jira API error: curl failed — $(grep -v '^::add-mask::' "${err_file}")" >&2
+    rm -f "${err_file}"
+    return 1
+  }
+  rm -f "${err_file}"
+  local http_code
+  http_code=$(echo "${raw}" | tail -1)
+  local body
+  body=$(echo "${raw}" | sed '$d')
+  if [[ "${http_code}" -lt 200 || "${http_code}" -ge 300 ]]; then
+    echo "Jira API error (HTTP ${http_code}): ${body}" >&2
+    return 1
+  fi
+  echo "${body}"
+}
+
+# --- URL handling ---
+
+tracker_validate_issue_url() {
+  if [[ ! "${ISSUE_URL}" =~ ^https://[a-zA-Z0-9.-]+/browse/[A-Z][A-Z0-9]*-[0-9]+$ ]]; then
+    echo "ERROR: ISSUE_URL does not match expected Jira pattern: ${ISSUE_URL}" >&2
+    return 1
+  fi
+  local host
+  host=$(echo "${ISSUE_URL}" | sed -E 's|^https://([^/]+)/.*|\1|')
+  case "${host}" in
+    *.atlassian.net) ;;
+    *) echo "ERROR: Jira host '${host}' is not in the allowed host list" >&2; return 1 ;;
+  esac
+}
+
+tracker_parse_issue_url() {
+  local host
+  host=$(echo "${ISSUE_URL}" | sed -E 's|^https://([^/]+)/.*|\1|')
+  local parsed_base_url="https://${host}"
+  # Strip trailing slash(es) from JIRA_BASE_URL so that a copy-pasted
+  # "https://acme.atlassian.net/" matches the parsed "https://acme.atlassian.net".
+  # Loop rather than a single ${VAR%/} so that "…net//" normalises too.
+  while [[ -n "${JIRA_BASE_URL:-}" && "${JIRA_BASE_URL}" == */ ]]; do
+    JIRA_BASE_URL="${JIRA_BASE_URL%/}"
+  done
+  if [[ -n "${JIRA_BASE_URL:-}" ]] && [[ "${JIRA_BASE_URL}" != "${parsed_base_url}" ]]; then
+    echo "ERROR: JIRA_BASE_URL ('${JIRA_BASE_URL}') does not match ISSUE_URL host ('${parsed_base_url}') — refusing to redirect API calls to a different tenant" >&2
+    return 1
+  fi
+  JIRA_BASE_URL="${parsed_base_url}"
+  ISSUE_NUMBER=$(echo "${ISSUE_URL}" | sed -E 's|.*/browse/||')
+  REPO="${ISSUE_NUMBER%-*}"
+  JIRA_ISSUE_NUM="${ISSUE_NUMBER##*-}"
+}
+
+# --- Labels ---
+
+tracker_add_label() {
+  local label="$1"
+  if ! _jira_api PUT "/issue/${ISSUE_NUMBER}" \
+    --data "$(jq -cn --arg l "${label}" '{update:{labels:[{add:$l}]}}')" > /dev/null; then
+    echo "ERROR: failed to add label '${label}' to issue ${ISSUE_NUMBER} via PUT /issue/${ISSUE_NUMBER}" >&2
+    return 1
+  fi
+}
+
+tracker_remove_label() {
+  local label="$1"
+  # Jira treats removing an absent label as a no-op, so an error here is a
+  # real write failure. Fail the step instead of reporting success.
+  if ! _jira_api PUT "/issue/${ISSUE_NUMBER}" \
+    --data "$(jq -cn --arg l "${label}" '{update:{labels:[{remove:$l}]}}')" > /dev/null; then
+    echo "ERROR: failed to remove label '${label}' from issue ${ISSUE_NUMBER} via PUT /issue/${ISSUE_NUMBER}" >&2
+    return 1
+  fi
+}
+
+tracker_strip_labels() {
+  local labels=("$@")
+  for label in "${labels[@]}"; do
+    _jira_api PUT "/issue/${ISSUE_NUMBER}" \
+      --data "$(jq -cn --arg l "${label}" '{update:{labels:[{remove:$l}]}}')" > /dev/null 2>/dev/null || true
+  done
+}
+
+tracker_verify_labels_stripped() {
+  local labels=("$@")
+  local raw_labels
+  raw_labels=$(_jira_api GET "/issue/${ISSUE_NUMBER}?fields=labels" 2>/dev/null) || {
+    echo "ERROR: cannot verify label state — API call failed" >&2
+    return 1
+  }
+
+  # An unparseable body must not read as "no labels remaining" — parse it up
+  # front so a bad shape fails loudly, matching the GitHub/GitLab sentinel.
+  local current_labels
+  current_labels=$(echo "${raw_labels}" | jq -r '[.fields.labels[]] | join("\n")' 2>/dev/null) \
+    || current_labels="VERIFY_FAILED"
+  if [[ "${current_labels}" == "VERIFY_FAILED" ]]; then
+    echo "ERROR: cannot verify label state — unexpected response shape" >&2
+    return 1
+  fi
+
+  local remaining=""
+  local current
+  while IFS= read -r current; do
+    [[ -z "${current}" ]] && continue
+    for check in "${labels[@]}"; do
+      if [[ "${current}" == "${check}" ]]; then
+        if [[ -n "${remaining}" ]]; then
+          remaining="${remaining}, ${current}"
+        else
+          remaining="${current}"
+        fi
+      fi
+    done
+  done <<< "${current_labels}"
+
+  if [[ -n "${remaining}" ]]; then
+    echo "ERROR: triage labels still present after reset: ${remaining}" >&2
+    return 1
+  fi
+}
+
+# Print the issue's labels, one per line. Fails when they cannot be read.
+tracker_list_issue_labels() {
+  local issue
+  issue=$(_jira_api GET "/issue/${ISSUE_NUMBER}?fields=labels") || return 1
+  printf '%s' "${issue}" | jq -r '.fields.labels[]'
+}
+
+# Jira has no per-project label registry like GitHub/GitLab — any string is
+# a valid label with no creation step. As the closest analog to "labels the
+# maintainers already established" (which the "will not auto-create" guard
+# in post-triage.src.sh relies on), this lists labels already used anywhere
+# in the Jira site via the global label-suggestion endpoint.
+tracker_list_repo_labels() {
+  local start_at=0 max_pages=50
+  for _ in $(seq 1 "${max_pages}"); do
+    local batch
+    batch=$(_jira_api GET "/label?startAt=${start_at}&maxResults=200" 2>/dev/null) || break
+    local count
+    count=$(echo "${batch}" | jq '.values | length') || break
+    [[ "${count}" -eq 0 ]] && break
+    echo "${batch}" | jq -r '.values[]'
+    if [[ "$(echo "${batch}" | jq -r '.isLast')" == "true" ]]; then
+      break
+    fi
+    start_at=$((start_at + count))
+  done
+}
+
+# Jira has no label-creation step (see tracker_list_repo_labels) — adding an
+# unused label to an issue works without registering it first.
+tracker_create_label() {
+  :
+}
+
+# Alias used by labels.lib.sh (forge_ensure_label delegates to forge_create_label).
+forge_create_label() {
+  tracker_create_label "$@"
+}
+
+# --- Components ---
+
+# Set components on a Jira issue. Accepts a JSON array of component objects
+# (e.g., [{"name":"backend"},{"name":"frontend"}]) and replaces the issue's
+# component list with that set.
+tracker_set_components() {
+  local components_json="$1"
+  if ! _jira_api PUT "/issue/${ISSUE_NUMBER}" \
+    --data "$(jq -cn --argjson c "${components_json}" '{fields:{components:$c}}')" > /dev/null; then
+    echo "ERROR: failed to set components on issue ${ISSUE_NUMBER} via PUT /issue/${ISSUE_NUMBER}" >&2
+    return 1
+  fi
+}
+
+# Get current components on a Jira issue. Returns a JSON array of component
+# name strings (e.g., ["backend","frontend"]).
+tracker_get_components() {
+  local response
+  response=$(_jira_api GET "/issue/${ISSUE_NUMBER}?fields=components" 2>/dev/null) || {
+    echo "ERROR: failed to get components for issue ${ISSUE_NUMBER}" >&2
+    return 1
+  }
+  echo "${response}" | jq -r '[(.fields.components // [])[].name]'
+}
+
+# --- Comments ---
+
+tracker_post_comment() {
+  local body="$1"
+  _jira_require_vars || return 1
+  # `fullsend issues post-comment` always does marker-based find-and-update;
+  # there is no "always create new" mode. Each triage run gets a new comment,
+  # matching tracker_post_comment's always-new contract on GitHub/GitLab.
+  # The marker is scoped to the CI run (GITHUB_RUN_ID survives a workflow
+  # re-run, CI_PIPELINE_ID a GitLab job retry), so a retried run edits its
+  # own earlier comment instead of posting a duplicate.
+  local marker stamp
+  local run_id="${GITHUB_RUN_ID:-${CI_PIPELINE_ID:-}}"
+  if [[ "${run_id}" =~ ^[0-9]+$ ]]; then
+    marker="<!-- fullsend:triage-run-${run_id} -->"
+  else
+    # No CI run ID: a marker unique to this invocation guarantees no prior
+    # comment matches it.
+    stamp=$(date +%s%N)
+    # BSD date without %N support leaves the literal "N" in place, which would
+    # make the marker identical for every invocation within the same second and
+    # break the always-create-new contract. Fall back to a random suffix.
+    if [[ "${stamp}" == *N* ]]; then
+      stamp="$(date +%s)${RANDOM}${RANDOM}"
+    fi
+    marker="<!-- fullsend:triage-${stamp} -->"
+  fi
+  _jira_post_comment "${body}" "${marker}"
+}
+
+tracker_post_sticky_comment() {
+  local body="$1"
+  local marker="$2"
+  _jira_require_vars || return 1
+  _jira_post_comment "${body}" "${marker}"
+}
+
+# Post or update the comment carrying <marker> through the fullsend CLI,
+# which takes the Jira site and API gateway from tracker.jira in
+# FULLSEND_DIR's config.yaml and the credentials from its environment.
+_jira_post_comment() {
+  local body="$1"
+  local marker="$2"
+  if [[ -z "${FULLSEND_DIR:-}" ]]; then
+    echo "ERROR: FULLSEND_DIR is not set; the fullsend CLI needs it for the tracker.jira settings" >&2
+    return 1
+  fi
+  printf '%s' "${body}" | jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
+    issues post-comment --tracker jira --fullsend-dir "${FULLSEND_DIR}" \
+    --project "${REPO}" --number "${JIRA_ISSUE_NUM}" \
+    --marker "${marker}" --result -
+}
+
+# --- Issues ---
+
+tracker_close_issue() {
+  local reason="$1"
+  local transition_var
+  case "${reason}" in
+    duplicate) transition_var="JIRA_DUPLICATE_TRANSITION" ;;
+    "not planned") transition_var="JIRA_NOT_PLANNED_TRANSITION" ;;
+    completed) transition_var="JIRA_SPLIT_TRANSITION" ;;
+    *)
+      echo "ERROR: unknown close reason '${reason}' — no Jira transition mapping" >&2
+      return 1
+      ;;
+  esac
+
+  local transition_name="${!transition_var:-}"
+  if [[ -z "${transition_name}" ]]; then
+    echo "ERROR: ${transition_var} is not set — cannot close issue ${ISSUE_NUMBER} via Jira transition for reason '${reason}'" >&2
+    return 1
+  fi
+
+  local transitions
+  transitions=$(_jira_api GET "/issue/${ISSUE_NUMBER}/transitions" 2>/dev/null) || {
+    echo "ERROR: failed to list transitions for issue ${ISSUE_NUMBER}" >&2
+    return 1
+  }
+  local transition_id
+  transition_id=$(echo "${transitions}" | jq -r --arg name "${transition_name}" \
+    '[.transitions[] | select(.name == $name)][0].id // empty')
+  if [[ -z "${transition_id}" ]]; then
+    echo "ERROR: transition '${transition_name}' (from ${transition_var}) is not available on issue ${ISSUE_NUMBER}" >&2
+    return 1
+  fi
+
+  if ! _jira_api POST "/issue/${ISSUE_NUMBER}/transitions" \
+    --data "$(jq -cn --arg id "${transition_id}" '{transition:{id:$id}}')" > /dev/null; then
+    echo "ERROR: failed to transition issue ${ISSUE_NUMBER} via '${transition_name}'" >&2
+    return 1
+  fi
+}
+
+_text_to_adf() {
+  # Convert plain text to Atlassian Document Format (ADF) JSON.
+  # Splits on blank lines into separate paragraphs; within a paragraph,
+  # single newlines become hardBreak nodes.
+  local text="$1"
+  jq -cn --arg text "${text}" '
+    # Split into paragraphs on blank lines (two or more consecutive newlines).
+    ($text | split("\n\n")) as $paragraphs |
+    {
+      type: "doc",
+      version: 1,
+      content: [
+        $paragraphs[] |
+        select(length > 0) |
+        # Split each paragraph on single newlines and interleave hardBreak nodes.
+        (split("\n") | map(select(length > 0))) as $lines |
+        select(($lines | length) > 0) |
+        {
+          type: "paragraph",
+          content: (
+            reduce $lines[] as $line (
+              {idx: 0, nodes: []};
+              if .idx > 0 then
+                .nodes += [{type: "hardBreak"}, {type: "text", text: $line}]
+              else
+                .nodes += [{type: "text", text: $line}]
+              end | .idx += 1
+            ) | .nodes
+          )
+        }
+      ]
+    }
+  '
+}
+
+tracker_create_issue() {
+  local target_repo="$1"
+  local title="$2"
+  local body="$3"
+  local issue_type="${JIRA_CREATE_ISSUE_TYPE:-Task}"
+  # Jira Cloud REST v3 requires the description as Atlassian Document
+  # Format, not plain text/markdown. Multi-line bodies are split into
+  # ADF paragraphs (on blank lines) with hardBreak nodes for single
+  # newlines within a paragraph.
+  local description_adf
+  description_adf=$(_text_to_adf "${body}")
+  local response
+  response=$(_jira_api_with_status POST "/issue" \
+    --data "$(jq -cn --arg proj "${target_repo}" --arg title "${title}" \
+      --arg itype "${issue_type}" --argjson desc "${description_adf}" \
+      '{fields:{project:{key:$proj},summary:$title,description:$desc,issuetype:{name:$itype}}}')") || {
+    echo "Jira API error: failed to create issue in ${target_repo}" >&2
+    return 1
+  }
+  local key
+  key=$(echo "${response}" | jq -r '.key // empty' 2>/dev/null)
+  if [[ -z "${key}" ]]; then
+    echo "ERROR: Jira create-issue response for ${target_repo} contained no issue key" >&2
+    return 1
+  fi
+  echo "${JIRA_BASE_URL}/browse/${key}"
+}
+
+# Apply ready-for-triage to a newly created issue so Jira dispatch can
+# pick it up. Failures are non-fatal for the caller.
+#
+# target_project must be the same already-allowlisted project key (checked
+# via is_target_allowed) that created_url's issue was created in. Unlike
+# GitHub/GitLab, the issue key used to address the label PUT (not just a
+# REPO global) has to be derived from created_url, so this validates the
+# URL against the same anchored pattern tracker_validate_issue_url uses and
+# then rebuilds the issue key from target_project plus only the numeric
+# suffix of created_url — rather than trusting the project name parsed out
+# of created_url — before mutating.
+tracker_dispatch_triage() {
+  local created_url="$1"
+  local target_project="$2"
+  local saved_number="${ISSUE_NUMBER}"
+  if [[ ! "${created_url}" =~ ^https://[a-zA-Z0-9.-]+/browse/[A-Z][A-Z0-9]*-[0-9]+$ ]]; then
+    echo "ERROR: created_url does not match expected Jira pattern: $(_gha_sanitize "${created_url}")" >&2
+    return 1
+  fi
+  local parsed_key="${created_url##*/browse/}"
+  if [[ -n "${target_project}" ]]; then
+    # Rebuild the issue key from the already-allowlisted target project
+    # plus only the numeric suffix from created_url, rather than trusting
+    # the project name parsed out of created_url.
+    ISSUE_NUMBER="${target_project}-${parsed_key##*-}"
+  else
+    ISSUE_NUMBER="${parsed_key}"
+  fi
+  local rc=0
+  if ! tracker_add_label "ready-for-triage"; then
+    echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
+    rc=1
+  fi
+  ISSUE_NUMBER="${saved_number}"
+  return "${rc}"
+}
+# END bundled: lib/jira-triage-ops.lib.sh
+    ;;
+  *)
+    echo "ERROR: invalid FULLSEND_TRACKER: '${FULLSEND_TRACKER:-}' — pass --tracker <github|gitlab|jira> or set FULLSEND_TRACKER" >&2
+    exit 1
+    ;;
+esac
+
+# triage_find_skip_label — print the first skip label on the issue (#2076).
+# A skip label keeps an issue with a planning process: the built-in
+# skip-triage, plus each label in the comma-separated TRIAGE_SKIP_LABELS.
+# Returns 0 when the issue carries one, 1 when it carries none, and 2 when
+# its labels cannot be read. Call after tracker_parse_issue_url.
+triage_find_skip_label() {
+  local issue_labels
+  issue_labels=$(tracker_list_issue_labels) || return 2
+
+  local skip_labels=("skip-triage") extra_labels label
+  IFS=',' read -ra extra_labels <<< "${TRIAGE_SKIP_LABELS:-}"
+  for label in "${extra_labels[@]}"; do
+    label="${label#"${label%%[![:space:]]*}"}"
+    label="${label%"${label##*[![:space:]]}"}"
+    [[ -n "${label}" ]] && skip_labels+=("${label}")
+  done
+
+  local current
+  while IFS= read -r current; do
+    for label in "${skip_labels[@]}"; do
+      if [[ -n "${current}" && "${current}" == "${label}" ]]; then
+        printf '%s\n' "${current}"
+        return 0
+      fi
+    done
+  done <<< "${issue_labels}"
+  return 1
+}
+# END bundled: lib/triage-ops.lib.sh
+
+tracker_validate_issue_url
+tracker_parse_issue_url
+
+# skip_with VERDICT SUMMARY — post the checks' result and end the run before
+# the sandbox. CVE_ID and CHECKS_MD are set by the time this is called.
+skip_with() {
+  local verdict="$1" summary="$2" body
+  body="$(cve_render_comment "${CVE_ID}" "${verdict}" "${summary}" "${CHECKS_MD}" checks)"
+  cve_post_comment "${body}"
+  prescript_output "skipped" "true"
+  prescript_output "reason" "${CVE_ID}: ${summary}"
+  echo "pre-cve: ${CVE_ID} ${verdict}, no model run"
+  exit 0
+}
+
+CVE_ID="$(cve_admitted_id)" || { echo "::error::pre-cve: could not read the work item" >&2; exit 1; }
+if [[ -z "${CVE_ID}" ]]; then
+  # No identifier, so no heading to post under: say so once and skip.
+  tracker_post_sticky_comment "The cve agent found no CVE identifier in this work item's title or description, so it did not run. Put the identifier, for example \`CVE-2099-12345\`, in the title and comment \`/fs-cve\` again." "${CVE_COMMENT_MARKER}"
+  prescript_output "skipped" "true"
+  prescript_output "reason" "the work item names no CVE"
+  echo "pre-cve: the work item names no CVE"
+  exit 0
+fi
+echo "pre-cve: assessing ${CVE_ID}"
+
+STAGE_ROOT="${RUNNER_TEMP:-${RUNNER_TEMP_PROJECT_DIR:-}}"
+if [[ -z "${STAGE_ROOT}" || ! -d "${STAGE_ROOT}" ]]; then
+  echo "::error::pre-cve: no job temporary directory (RUNNER_TEMP or RUNNER_TEMP_PROJECT_DIR)" >&2
+  exit 1
+fi
+STAGE_DIR="${STAGE_ROOT%/}/fullsend-cve"
+rm -rf -- "${STAGE_DIR}"
+mkdir -p "${STAGE_DIR}"
+chmod 700 "${STAGE_DIR}"
+
+REPO_DIR="$(cd "${TARGET_REPO_DIR}" && pwd -P)"
+BRANCH="$(git -C "${REPO_DIR}" symbolic-ref --short -q HEAD || true)"
+if [[ -z "${BRANCH}" ]]; then
+  # A detached checkout: use the branch the remote calls its default.
+  BRANCH="$(git -C "${REPO_DIR}" symbolic-ref --short -q refs/remotes/origin/HEAD || true)"
+  BRANCH="${BRANCH#origin/}"
+fi
+if [[ -z "${BRANCH}" ]]; then
+  echo "::error::pre-cve: could not tell which branch the checkout is on" >&2
+  exit 1
+fi
+
+# The sandbox holds the checkout under its own directory name.
+SANDBOX_REPO_ROOT="/sandbox/workspace/$(basename "${REPO_DIR}")"
+
+stage_args=(
+  --cve "${CVE_ID}"
+  --repo "${REPO_DIR}"
+  --repository "${REPO_FULL_NAME}"
+  --branch "${BRANCH}"
+  --sandbox-repo-root "${SANDBOX_REPO_ROOT}"
+  --out "${STAGE_DIR}"
+)
+# A runner with no route to the public advisory database can supply the
+# advisory as a file instead.
+if [[ -n "${CVE_ADVISORY_FILE:-}" ]]; then
+  stage_args+=(--advisory-file "${CVE_ADVISORY_FILE}")
+fi
+stage_rc=0
+python3 "${SCRIPT_DIR}/cve/stage_inputs.py" "${stage_args[@]}" || stage_rc=$?
+if [[ "${stage_rc}" -ne 0 ]]; then
+  echo "::error::pre-cve: the dependency checks could not run for ${CVE_ID}" >&2
+  exit 1
+fi
+
+OUTCOME="$(jq -r 'if (.outcome | type) == "string" then .outcome else empty end' "${STAGE_DIR}/checks.json")"
+REASON="$(jq -r 'if (.reason | type) == "string" then .reason else empty end' "${STAGE_DIR}/checks.json")"
+STAGED="$(jq -r 'if .staged == null then "no" else "yes" end' "${STAGE_DIR}/checks.json")"
+CHECKS_MD="$(cat "${STAGE_DIR}/checks.md")"
+
+case "${OUTCOME}" in
+  not_present | outside_range)
+    skip_with not_affected "${REASON}"
+    ;;
+  unsupported)
+    skip_with error "${REASON}"
+    ;;
+  undetermined)
+    skip_with uncertain "${REASON}"
+    ;;
+  in_range)
+    if [[ "${STAGED}" != "yes" ]]; then
+      skip_with uncertain "${REASON}"
+    fi
+    ;;
+  *)
+    echo "::error::pre-cve: the dependency checks returned no outcome" >&2
+    exit 1
+    ;;
+esac
+
+for staged_file in operator.json payload.json; do
+  if [[ ! -s "${STAGE_DIR}/${staged_file}" ]]; then
+    echo "::error::pre-cve: staging left no ${staged_file}" >&2
+    exit 1
+  fi
+done
+echo "pre-cve: ${CVE_ID} is locked inside the vulnerable range; inputs staged for the assessment"

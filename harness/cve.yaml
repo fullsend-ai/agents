@@ -1,0 +1,127 @@
+---
+# harness/cve.yaml — DRAFT. One agent for one CVE named by a work item.
+#
+# Flow: pre_script → sandbox (agent) → post_script
+#   pre_script  : takes the CVE identifier from the work item, reads the
+#                 public advisory and checks the checkout's lockfiles. When no
+#                 affected version is locked it posts that and skips the run:
+#                 no sandbox and no model start. Otherwise it stages the
+#                 inputs of the CVE evidence tool.
+#   agent       : one tool, `cve`, registered by the Pi extension in
+#                 plugins/cve-assessment. No shell, no edits, no other reads.
+#   post_script : reads the assessment the tool recorded and posts it on the
+#                 work item.
+#
+# Pi only. The tool is a Pi extension, and a harness cannot choose its
+# runtime, so register this agent with `runtime: pi` (docs/cve.md). On
+# another runtime the extension is skipped and the agent has no tool.
+agent: agents/cve.md
+doc: docs/cve.md
+description: Assess one CVE named by a work item against this repository
+model: opus
+effort: high
+image: ghcr.io/fullsend-ai/fullsend-sandbox@sha256:0cf64e79147c6c75f56ae7593f96d416e8c8f1b8bbe2aaa58a056ffb78dcf41b
+policy: policies/base.yaml
+providers:
+  - vertex-ai
+  - openai
+
+role: triage
+slug: fullsend-ai-triage
+
+# The agent reads the checkout and never changes it.
+readonly_repo: true
+
+# A person's /fs-cve comment on a work item, on any of the three trackers.
+# Not a pull request or merge request, not a bot, and no label starts it.
+# Authorization stays with the platform gate and its per-harness threshold.
+# harness/triggertest/cve_trigger_test.go evaluates this against the
+# NormalizedEvent fixtures.
+trigger: >
+  event.entity.kind == "work_item"
+    && !has(event.entity.linked_change_proposal)
+    && event.source.system in ["github", "gitlab", "jira"]
+    && event.transition.kind == "comment_added"
+    && has(event.transition.comment.command)
+    && event.transition.comment.command == "/fs-cve"
+    && event.actor.kind == "human"
+
+# The evidence tool and the helper that unpacks its staged inputs. Both are
+# Pi extensions (fullsend docs/runtimes/pi.md, "Plugins"). cve-init has no
+# tool: it writes the staged files to /sandbox/workspace/cve-inputs and
+# creates the empty case directory under the run's output.
+plugins:
+  - plugins/cve-init
+  - path: plugins/cve-assessment
+    pi:
+      args: ["--cve-config", "/sandbox/workspace/cve-operator.json"]
+
+host_files:
+  - src: env/gcp-vertex.env
+    dest: /sandbox/workspace/.env.d/gcp-vertex.env
+    expand: true
+  - src: ${GOOGLE_APPLICATION_CREDENTIALS}
+    dest: /tmp/.gcp-credentials.json
+    optional: true
+  - src: ${GCP_OIDC_TOKEN_FILE}
+    dest: /sandbox/workspace/.gcp-oidc-token
+    optional: true
+
+pre_script: scripts/pre-cve.sh
+post_script: scripts/post-cve.sh
+
+timeout_minutes: 20
+
+env:
+  runner:
+    # The work item, whichever tracker it lives on.
+    ISSUE_URL: "${FULLSEND_WORK_ITEM_URL}"
+    TARGET_REPO_DIR: "${TARGET_REPO_DIR}"
+    REPO_FULL_NAME: "${REPO_FULL_NAME}"
+
+overlays:
+  # Where the job runs decides where the pre-script leaves the staged inputs:
+  # a job-scoped temporary directory of that forge's runner. The src is
+  # ${VAR}-expanded because fullsend refuses a literal absolute path in a
+  # harness loaded from a URL. The pre-script writes both files whenever the
+  # run goes on to the sandbox.
+  - when: 'runtime.forge == "github"'
+    host_files:
+      - src: ${RUNNER_TEMP}/fullsend-cve/operator.json
+        dest: /sandbox/workspace/cve-operator.json
+      - src: ${RUNNER_TEMP}/fullsend-cve/payload.json
+        dest: /sandbox/workspace/cve-input-payload.json
+  - when: 'runtime.forge == "gitlab"'
+    host_files:
+      - src: ${RUNNER_TEMP_PROJECT_DIR}/fullsend-cve/operator.json
+        dest: /sandbox/workspace/cve-operator.json
+      - src: ${RUNNER_TEMP_PROJECT_DIR}/fullsend-cve/payload.json
+        dest: /sandbox/workspace/cve-input-payload.json
+  # Which tracker the work item lives on decides how the scripts read it
+  # and where they post. The sandbox gets no tracker credential and no
+  # tracker access: the agent's only input is what the pre-script staged.
+  - when: '(has(event.source) && event.source.system == "github") || (!has(event.source) && runtime.forge == "github")'
+    env:
+      runner:
+        GH_TOKEN: ${GH_TOKEN}
+        FULLSEND_TRACKER: github
+  - when: '(has(event.source) && event.source.system == "gitlab") || (!has(event.source) && runtime.forge == "gitlab")'
+    env:
+      runner:
+        GITLAB_TOKEN: ${GITLAB_TOKEN}
+        FULLSEND_TRACKER: gitlab
+  - when: 'has(event.source) && event.source.system == "jira"'
+    env:
+      runner:
+        # Host-side Jira credentials from the FULLSEND_JIRA_TOKEN and
+        # optional FULLSEND_JIRA_EMAIL repository secrets. An absent email
+        # expands empty, and the scripts then use service-account Bearer
+        # auth. Runner only, never the sandbox.
+        JIRA_TOKEN: ${FULLSEND_JIRA_TOKEN}
+        JIRA_USER_EMAIL: ${FULLSEND_JIRA_EMAIL}
+        FULLSEND_JIRA_CLIENT_ID: ${FULLSEND_JIRA_CLIENT_ID}
+        FULLSEND_JIRA_CLIENT_SECRET: ${FULLSEND_JIRA_CLIENT_SECRET}
+        # `fullsend issues` reads tracker.jira from this directory's config.
+        FULLSEND_DIR: ${FULLSEND_DIR}
+        JIRA_BASE_URL: ${JIRA_BASE_URL}
+        FULLSEND_TRACKER: jira
