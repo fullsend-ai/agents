@@ -5073,6 +5073,10 @@ run_close_on_reject_test() {
     export MOCK_PR_FILES="README.md"
     if [ "${close_value}" != "UNSET" ]; then
       export REVIEW_CLOSE_ON_REJECT="${close_value}"
+    else
+      # Explicitly unset: an inherited value from the caller's environment
+      # would otherwise silently change what the default case tests.
+      unset REVIEW_CLOSE_ON_REJECT
     fi
     bash "${POST_SCRIPT}"
   ) > "${TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
@@ -5087,6 +5091,17 @@ run_close_on_reject_test() {
   if ! grep -qF "Reject disposition" "${TMPDIR}/stdout-${test_name}.log"; then
     echo "FAIL: ${test_name} — expected reject disposition not reached"
     cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  # The rejected label applies in both dispositions — verify it was
+  # actually requested, not just logged about. Anchor to end of line:
+  # the label is the final argument, so "--add-label rejected" must not
+  # match a longer label like "rejected-by-bot".
+  if ! grep -qE -- ' --add-label rejected$' "${GH_LOG}"; then
+    echo "FAIL: ${test_name} — expected rejected label application, none found"
+    cat "${GH_LOG}"
     FAILURES=$((FAILURES + 1))
     return
   fi
