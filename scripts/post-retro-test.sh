@@ -1844,6 +1844,27 @@ run_test_no_gh_call "connections-wrong-kind-fails-closed" \
   "gh issue create" \
   "::warning::connections.github is invalid: kind must be github"
 
+# A non-mapping connections or entity_sources value in any layer is invalid:
+# it must not be coerced to empty and let the base grant through.
+layered_workspace "conn-malformed-list" "${CONN_BACKEND}" 'version: "1"
+connections: []'
+run_test_no_gh_call "connections-malformed-list-fails-closed" \
+  "${FIXTURE_BACKEND_TARGET}" \
+  "gh issue create" \
+  "::warning::connections.github is invalid: connections and entity_sources must be mappings in every layer"
+layered_workspace "conn-malformed-false" "${CONN_BACKEND}" 'version: "1"
+connections: false'
+run_test_no_gh_call "connections-malformed-false-fails-closed" \
+  "${FIXTURE_BACKEND_TARGET}" \
+  "gh issue create" \
+  "::warning::connections.github is invalid: connections and entity_sources must be mappings in every layer"
+layered_workspace "conn-malformed-sources" "${CONN_BACKEND}" 'version: "1"
+entity_sources: []'
+run_test_no_gh_call "connections-malformed-entity-sources-fails-closed" \
+  "${FIXTURE_BACKEND_TARGET}" \
+  "gh issue create" \
+  "::warning::connections.github is invalid: connections and entity_sources must be mappings in every layer"
+
 # shellcheck disable=SC2031 # GITHUB_WORKSPACE exported for subshell test run
 export GITHUB_WORKSPACE="${WORKSPACE}"
 

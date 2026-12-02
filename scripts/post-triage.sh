@@ -1613,7 +1613,8 @@ CONNECTION_TARGETS_SH_LOADED=1
 #   of fullsend's legacy tracker translation), so callers apply one policy.
 # - fullsend rejects a configuration that combines tracker with entity
 #   connections or entity_sources, even across layers, and rejects a
-#   malformed provider connection. Both grant no cross-repo targets.
+#   malformed provider connection or a non-mapping connections or
+#   entity_sources value in any layer. All grant no cross-repo targets.
 # shellcheck disable=SC2034 # ALLOW_TARGETS_KEY is read by the calling post-script
 resolve_connection_targets() {
   local provider="$1" resolution status detail
@@ -1622,6 +1623,10 @@ resolve_connection_targets() {
     def kind($name):
       (if type == "object" then (.kind // "") else "" end) as $k
       | if $k == "" and ($name | IN("github", "gitlab", "forgejo")) then $name else $k end;
+    def malformed: any(.[]; any(.connections, .entity_sources; type | IN("null", "object") | not));
+    if malformed then
+      {status: "invalid", detail: "connections and entity_sources must be mappings in every layer"}
+    else
     merged("connections") as $conns
     | merged("entity_sources") as $sources
     | ([$conns | to_entries[] | .key as $n
@@ -1656,6 +1661,7 @@ resolve_connection_targets() {
           end
       elif ($entity | length) > 0 then {status: "entity"}
       else {status: "none"} end
+    end
   ' <<<"${ENTITY_LAYERS}" 2>/dev/null) || resolution='{"status":"error"}'
   status=$(jq -r '.status' <<<"${resolution}")
   detail=$(jq -r '.detail // ""' <<<"${resolution}")

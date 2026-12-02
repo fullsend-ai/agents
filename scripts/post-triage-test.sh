@@ -1978,6 +1978,26 @@ connections:
 run_test_stdout "connections-wrong-field-fails-closed" \
   "${PREREQ_BACKEND_TARGET}" \
   "::warning::connections.github is invalid: allowed_targets accepts only lists of orgs and repos"
+# A non-mapping connections or entity_sources value in any layer is invalid:
+# it must not be coerced to empty and let the base grant through.
+layered_workspace "conn-malformed-list" "${CONN_BACKEND}" 'version: "1"
+connections: []'
+run_test_stdout "connections-malformed-list-warns" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "::warning::connections.github is invalid: connections and entity_sources must be mappings in every layer"
+run_test_stdout "connections-malformed-list-fails-closed" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "::warning::Skipping issue creation in 'example/backend'"
+layered_workspace "conn-malformed-false" "${CONN_BACKEND}" 'version: "1"
+connections: false'
+run_test_stdout "connections-malformed-false-fails-closed" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "::warning::connections.github is invalid: connections and entity_sources must be mappings in every layer"
+layered_workspace "conn-malformed-sources" "${CONN_BACKEND}" 'version: "1"
+entity_sources: []'
+run_test_stdout "connections-malformed-entity-sources-fails-closed" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "::warning::connections.github is invalid: connections and entity_sources must be mappings in every layer"
 
 export GITHUB_WORKSPACE="${WORKSPACE}"
 
