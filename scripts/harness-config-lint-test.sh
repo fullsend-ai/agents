@@ -403,6 +403,9 @@ check_top_level_hardcoded() {
 
 # Helper: check schema file existence at a given validation_loop path
 # For harness/ files (published as URL bases): Applies validateBaseRelPath rules
+# (internal/harness/compose.go), except NUL-byte rejection (unrepresentable in bash):
+#   - Reject query (?) or fragment (#) markers
+#   - Reject URLs (must be relative, not a URL)
 #   - Reject absolute paths (must be relative for URL-base consumption)
 #   - Reject any .. segment (no path traversal, even internal normalization)
 #   - Accept relative paths without .. (simple relative paths only)
@@ -488,19 +491,31 @@ check_schema_files_at_path() {
     return 0
   fi
 
-  # For harness/ files (published as URL bases): Apply stricter validateBaseRelPath rules
+  # For harness/ files (published as URL bases): Apply validateBaseRelPath rules
+  # (internal/harness/compose.go). NUL-byte rejection is not replicated: bash strings
+  # cannot hold a NUL byte (C-string semantics), so yq's output could never carry one here.
   if [[ "${is_harness_dir}" == "true" ]]; then
     # Reject ${VAR} schema paths in published harness/ files (consumers fetch literal ${...} URL)
     if [[ "${schema_path}" == *\$\{* ]]; then
       echo "${harness_name}: ${location} schema path cannot contain \${VAR} (not allowed in published harness/): ${schema_path}"
       return 1
     fi
-    # Rule 1: Reject absolute paths (must be relative for URL-base consumption)
+    # Rule 1: Reject query or fragment markers (consumers would fetch a literal ?/# URL)
+    if [[ "${schema_path}" == *[\?#]* ]]; then
+      echo "${harness_name}: ${location} schema path must not contain query or fragment markers (not allowed): ${schema_path}"
+      return 1
+    fi
+    # Rule 2: Reject URLs (must be a relative path, not a URL)
+    if [[ "${schema_path}" =~ ^https://[A-Za-z0-9] ]]; then
+      echo "${harness_name}: ${location} schema path must be a relative path, not a URL (not allowed): ${schema_path}"
+      return 1
+    fi
+    # Rule 3: Reject absolute paths (must be relative for URL-base consumption)
     if [[ "${schema_path}" == /* ]]; then
       echo "${harness_name}: ${location} schema path must be relative (not absolute): ${schema_path}"
       return 1
     fi
-    # Rule 2: Reject any .. segment (no path traversal, enforces flat structure)
+    # Rule 4: Reject any .. segment (no path traversal, enforces flat structure)
     if [[ "${schema_path}" =~ (^|/)\.\.(/|$) ]]; then
       echo "${harness_name}: ${location} schema path contains .. traversal (not allowed): ${schema_path}"
       return 1
@@ -750,6 +765,8 @@ test_negative_fixtures() {
     "forge-missing-schema-file.yaml:test_schema_files_exist_and_valid:forge-missing-schema-file\.yaml.*schema file not found"
     "overlay-bad-json-schema.yaml:test_schema_files_exist_and_valid:overlay-bad-json-schema\.yaml.*schema file is not valid JSON"
     "absolute-schema-path.yaml:test_schema_files_exist_and_valid:absolute-schema-path\.yaml.*schema path must be relative.*not absolute"
+    "schema-path-query-marker.yaml:test_schema_files_exist_and_valid:schema-path-query-marker\.yaml.*schema path must not contain query or fragment markers"
+    "schema-path-is-url.yaml:test_schema_files_exist_and_valid:schema-path-is-url\.yaml.*schema path must be a relative path, not a URL"
     "schema-internal-dotdot-path.yaml:test_schema_files_exist_and_valid:schema-internal-dotdot-path\.yaml.*schema path contains.*\\..*traversal.*not allowed"
     "forge-literal-null-schema.yaml:test_schema_files_exist_and_valid:forge-literal-null-schema\.yaml.*schema file not found"
     "schema-traversal-to-sibling-example.yaml:test_schema_files_exist_and_valid:schema-traversal-to-sibling-example\.yaml.*schema path escapes bundle root via"
