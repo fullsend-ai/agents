@@ -59,7 +59,11 @@ else
     SAFE_SKIP_LABEL="$(_gha_sanitize "${SKIP_LABEL}")"
     echo "::notice::Issue carries skip label '${SAFE_SKIP_LABEL}' — skipping triage"
     prescript_output "skipped" "true"
-    prescript_output "reason" "issue carries skip label '${SAFE_SKIP_LABEL}'; comment /fs-triage to triage it anyway"
+    SKIP_HINT="comment /fs-triage to triage it anyway"
+    if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+      SKIP_HINT="to triage it, remove that label (and ready-for-triage if present), then add ready-for-triage"
+    fi
+    prescript_output "reason" "issue carries skip label '${SAFE_SKIP_LABEL}'; ${SKIP_HINT}"
     exit 0
   elif [[ "${skip_rc}" -ne 1 ]]; then
     echo "::error::Cannot read the issue labels to check for skip labels" >&2

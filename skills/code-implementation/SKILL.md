@@ -247,8 +247,9 @@ derive it from `ISSUE_URL`; do not assume a target-forge issue
 number exists.
 
 If the issue does not have a `ready-to-code` label (or equivalent signal
-that triage is complete), follow "Stopping without a commit" in `agents/code.md`
-to initialize output, set `no_pr_reason`, validate, and stop.
+that triage is complete, like env `CODE_STARTED_BY_LABEL=true`), follow
+"Stopping without a commit" in `agents/code.md` to initialize output, set
+`no_pr_reason`, validate, and stop.
 
 ### 2. Gather context
 

@@ -229,3 +229,16 @@ overlays:
         ISSUE_NUMBER: ""
         ISSUE_URL: "${FULLSEND_WORK_ITEM_URL}"
         JIRA_BASE_URL: "${JIRA_BASE_URL}"
+  # A label added on Jira started this run. fullsend removes that label as
+  # the run starts (fullsend ADR 0096), so the code-implementation skill
+  # must not stop for the missing ready-to-code label. The condition is the
+  # one fullsend removes the label under; a /fs-code comment never sets it.
+  # Kept after the Jira overlay: scripts/harness-jira-test.sh reads every
+  # overlay whose when names jira and expects the Jira overlay first.
+  - when: >-
+      has(event.source) && event.source.system == "jira"
+      && has(event.transition) && event.transition.kind == "label_changed"
+      && has(event.transition.label) && event.transition.label.action == "added"
+    env:
+      sandbox:
+        CODE_STARTED_BY_LABEL: "true"
