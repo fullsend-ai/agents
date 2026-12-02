@@ -464,6 +464,23 @@ check_schema_files_at_path() {
     schema_selector="${path}.validation_loop.schema"
   fi
 
+  # For harness/ files: detect NUL bytes before anything captures this value into a bash
+  # variable. Every check below reads schema_path, which is captured via $(yq ...) further
+  # down - command substitution silently drops embedded NUL bytes (with a warning), so a
+  # NUL inside a URL scheme/separator (e.g. "https:/\0/x") or a lone NUL would otherwise
+  # reach the empty-string skip or the URL short-circuit below already sanitized, and
+  # never reach a NUL-specific check at all. Detect it here instead via a byte-count
+  # comparison on yq's raw output piped directly (pipes, unlike $(...), preserve NUL bytes).
+  if [[ "${is_harness_dir}" == "true" ]]; then
+    local raw_byte_count stripped_byte_count
+    raw_byte_count="$(yq "${schema_selector}" "${harness}" | wc -c)"
+    stripped_byte_count="$(yq "${schema_selector}" "${harness}" | tr -d '\000' | wc -c)"
+    if [[ "${raw_byte_count}" != "${stripped_byte_count}" ]]; then
+      echo "${harness_name}: ${location} schema path must not contain null bytes (not allowed)"
+      return 1
+    fi
+  fi
+
   local schema_path
   schema_path="$(yq "${schema_selector}" "${harness}")" || {
     echo "${harness_name}: yq failed to extract schema path at ${location}"
@@ -505,32 +522,22 @@ check_schema_files_at_path() {
     fi
     # compose.go only calls validateBaseRelPath on a non-URL schema (guarded by !IsURL at the
     # call site, not inside validateBaseRelPath itself); a URL schema is accepted as-is.
+    # (NUL bytes were already rejected above, before schema_path could be sanitized by
+    # command substitution, so a NUL-laden "https://..." string cannot reach this far.)
     if [[ "${schema_path}" =~ ^https://[A-Za-z0-9] ]]; then
       return 0
     fi
-    # Rule 1: Reject NUL bytes. schema_path above already went through a bash command
-    # substitution, which silently drops embedded NUL bytes (with a warning) rather than
-    # preserving them - checking schema_path here would miss them. Detect them instead via
-    # a byte-count comparison on yq's raw output piped directly (pipes, unlike $(...),
-    # preserve NUL bytes), before that output is ever captured into a bash variable.
-    local raw_byte_count stripped_byte_count
-    raw_byte_count="$(yq "${schema_selector}" "${harness}" | wc -c)"
-    stripped_byte_count="$(yq "${schema_selector}" "${harness}" | tr -d '\000' | wc -c)"
-    if [[ "${raw_byte_count}" != "${stripped_byte_count}" ]]; then
-      echo "${harness_name}: ${location} schema path must not contain null bytes (not allowed)"
-      return 1
-    fi
-    # Rule 2: Reject query or fragment markers (consumers would fetch a literal ?/# URL)
+    # Rule 1: Reject query or fragment markers (consumers would fetch a literal ?/# URL)
     if [[ "${schema_path}" == *[\?#]* ]]; then
       echo "${harness_name}: ${location} schema path must not contain query or fragment markers (not allowed): ${schema_path}"
       return 1
     fi
-    # Rule 3: Reject absolute paths (must be relative for URL-base consumption)
+    # Rule 2: Reject absolute paths (must be relative for URL-base consumption)
     if [[ "${schema_path}" == /* ]]; then
       echo "${harness_name}: ${location} schema path must be relative (not absolute): ${schema_path}"
       return 1
     fi
-    # Rule 4: Reject any .. segment (no path traversal, enforces flat structure)
+    # Rule 3: Reject any .. segment (no path traversal, enforces flat structure)
     if [[ "${schema_path}" =~ (^|/)\.\.(/|$) ]]; then
       echo "${harness_name}: ${location} schema path contains .. traversal (not allowed): ${schema_path}"
       return 1
@@ -781,6 +788,7 @@ test_negative_fixtures() {
     "overlay-bad-json-schema.yaml:test_schema_files_exist_and_valid:overlay-bad-json-schema\.yaml.*schema file is not valid JSON"
     "absolute-schema-path.yaml:test_schema_files_exist_and_valid:absolute-schema-path\.yaml.*schema path must be relative.*not absolute"
     "schema-path-null-byte.yaml:test_schema_files_exist_and_valid:schema-path-null-byte\.yaml.*schema path must not contain null bytes"
+    "schema-path-null-byte-in-url.yaml:test_schema_files_exist_and_valid:schema-path-null-byte-in-url\.yaml.*schema path must not contain null bytes"
     "schema-path-query-marker.yaml:test_schema_files_exist_and_valid:schema-path-query-marker\.yaml.*schema path must not contain query or fragment markers"
     "schema-internal-dotdot-path.yaml:test_schema_files_exist_and_valid:schema-internal-dotdot-path\.yaml.*schema path contains.*\\..*traversal.*not allowed"
     "forge-literal-null-schema.yaml:test_schema_files_exist_and_valid:forge-literal-null-schema\.yaml.*schema file not found"
