@@ -2517,6 +2517,19 @@ run_jira_test_stdout "jira-ready-for-triage-refused" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady.","label_actions":{"reason":"Re-run triage.","actions":[{"action":"add","label":"ready-for-triage"}]}}' \
   "::warning::Refused to add control label 'ready-for-triage' -- control labels are managed by the triage pipeline"
 
+# Jira: the sufficient footer points at the ready-to-code label instead of
+# slash commands, which Jira users may not be able to post (#2205).
+run_jira_test "jira-sufficient-footer-uses-label" \
+  '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
+  'Add the `ready-to-code` label'
+if grep -qF -- "/fs-code" "${GH_LOG}"; then
+  echo "FAIL: jira-sufficient-footer-omits-slash-commands — /fs-code found in Jira comment"
+  cat "${GH_LOG}"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: jira-sufficient-footer-omits-slash-commands"
+fi
+
 # Jira split: triage dispatch adds ready-for-triage label to created sub-issues (#1123).
 run_jira_test "jira-split-dispatches-triage" \
   '{"action":"split","reasoning":"bundles two independent features","sub_issues":[{"title":"Feature A","body":"Do A"},{"title":"Feature B","body":"Do B"}],"comment":"Splitting into two sub-issues."}' \
