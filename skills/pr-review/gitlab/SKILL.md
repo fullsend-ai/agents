@@ -62,7 +62,7 @@ curl --fail --silent --show-error \
   -K /tmp/gitlab-api.curlrc \
   "https://<GITLAB_HOST>/api/v4/projects/<REPO_ENCODED>/merge_requests/<MR_IID>" \
   > /sandbox/workspace/mr-data.json
-test -s /sandbox/workspace/mr-data.json || { echo "EMPTY MR metadata — produce a failure result (reason tool-failure)"; exit 1; }
+test -s /sandbox/workspace/mr-data.json || { : > /tmp/gitlab-api.curlrc; echo "EMPTY MR metadata — produce a failure result (reason tool-failure)"; exit 1; }
 jq -r '.description // ""' /sandbox/workspace/mr-data.json > /sandbox/workspace/mr-body.txt
 HEAD_SHA=$(jq -r '.sha' /sandbox/workspace/mr-data.json)
 
