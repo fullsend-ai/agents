@@ -1,12 +1,14 @@
 ---
-# Endpoints mirror fullsend-gitlab-ro.yaml except for one rule: POST to
-# */*.git/git-upload-pack, which git smart HTTP needs for clone/fetch
-# (e.g. deepening a shallow clone). Do not copy that rule into
-# fullsend-gitlab-ro.yaml. OpenShell does not allow `access:` and `rules:`
-# on the same endpoint, so the read-only preset (GET, HEAD, OPTIONS on
-# **) is spelled out. Push (git-receive-pack), LFS uploads and all API
-# POSTs stay denied; /api/** is denied explicitly because the API shares
-# the host and a file path could otherwise match the upload-pack glob.
+# Endpoints mirror fullsend-gitlab-ro.yaml except for the git fetch rules:
+# POST /**/*.git/git-upload-pack, which git smart HTTP needs for
+# clone/fetch (e.g. deepening a shallow clone), and the POST denies that
+# go with it. Do not copy them into fullsend-gitlab-ro.yaml. OpenShell does
+# not allow `access:` and `rules:` on the same endpoint, so the read-only
+# preset (GET, HEAD, OPTIONS on **) is spelled out. Push
+# (git-receive-pack) and LFS uploads match no allow rule. The API and the
+# web UI share the host, so POST is also denied under /api/, under any
+# /-/ web route, and on any segment still percent-encoded after
+# OpenShell's path normalization; no valid git path has either.
 # Binaries also differ (adds git, pre-commit for repo operations).
 id: fullsend-gitlab-code
 display_name: Fullsend GitLab (code agents)
@@ -30,6 +32,8 @@ endpoints:
       - allow: { method: POST, path: "/**/*.git/git-upload-pack" }
     deny_rules:
       - { method: POST, path: "/api/**" }
+      - { method: POST, path: "/**/-/**" }
+      - { method: POST, path: "/**/*%*/**" }
   # Red Hat internal GitLab — supported deployment target for enrolled repos
   - host: gitlab.cee.redhat.com
     port: 443
@@ -43,6 +47,8 @@ endpoints:
       - allow: { method: POST, path: "/**/*.git/git-upload-pack" }
     deny_rules:
       - { method: POST, path: "/api/**" }
+      - { method: POST, path: "/**/-/**" }
+      - { method: POST, path: "/**/*%*/**" }
 binaries:
   - "**/curl"
   - "**/git"

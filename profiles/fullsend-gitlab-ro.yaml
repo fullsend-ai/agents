@@ -1,7 +1,7 @@
 ---
 # Endpoints mirror fullsend-gitlab-code.yaml — keep both in sync, except
-# for the code profile's POST */*.git/git-upload-pack rule, which must not
-# be added here. This profile omits git/pre-commit binaries (API-only agents).
+# for the code profile's git fetch rules (POST /**/*.git/git-upload-pack
+# and its POST denies), which must not be added here. This profile omits git/pre-commit binaries (API-only agents).
 id: fullsend-gitlab-ro
 display_name: Fullsend GitLab (read-only)
 description: Read-only GitLab API access for fullsend agents
