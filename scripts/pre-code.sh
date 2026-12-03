@@ -1873,6 +1873,10 @@ triage_stage_issue_images() {
 # ${RUNNER_TEMP}/fullsend-code-images; keep the names and the limit in sync
 # with it.
 CODE_IMAGES_MAX=10
+# At most this many downloads are tried in total, kept or failed, so an
+# issue author cannot make the runner download any number of files that fail
+# the type check.
+CODE_IMAGES_MAX_ATTEMPTS=20
 
 # _code_image_type FILE — print the image type found from FILE's leading
 # bytes and succeed for PNG, JPEG, GIF and WebP only. Neither the server's
@@ -1907,7 +1911,8 @@ _code_image_type() {
 # link in the issue. not_authorized counts images left out because of who
 # posted them (or a failed role lookup), failed counts downloads that failed
 # or files that are not PNG, JPEG, GIF or WebP, and over_limit counts
-# authorized images beyond the first CODE_IMAGES_MAX kept. Signed URLs are
+# authorized images beyond the first CODE_IMAGES_MAX kept or after
+# CODE_IMAGES_MAX_ATTEMPTS downloads were tried. Signed URLs are
 # never written to the manifest or the log.
 code_stage_issue_images() {
   if [[ -z "${RUNNER_TEMP:-}" ]]; then
@@ -1938,7 +1943,7 @@ code_stage_issue_images() {
 
   local url_re='^https://(private-)?user-images\.githubusercontent\.com/[A-Za-z0-9._~%&;=?/:+-]+$'
   local allowed_logins=$'\n' denied_logins=$'\n'
-  local not_authorized=0 failed=0 over_limit=0 staged=0
+  local not_authorized=0 failed=0 over_limit=0 staged=0 attempted=0
   local poster source url path out type
   while IFS=$'\t' read -r poster source url; do
     [[ "${url}" =~ ${url_re} ]] || continue
@@ -1948,11 +1953,13 @@ code_stage_issue_images() {
       not_authorized=$((not_authorized + 1))
       continue
     fi
-    if [[ "${staged}" -ge "${CODE_IMAGES_MAX}" ]]; then
+    if [[ "${staged}" -ge "${CODE_IMAGES_MAX}" \
+        || "${attempted}" -ge "${CODE_IMAGES_MAX_ATTEMPTS}" ]]; then
       over_limit=$((over_limit + 1))
       continue
     fi
 
+    attempted=$((attempted + 1))
     out="${dir}/image-$((staged + 1))"
     if _triage_image_download "${url}" "${out}" > /dev/null \
         && type=$(_code_image_type "${out}"); then

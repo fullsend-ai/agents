@@ -1347,6 +1347,25 @@ if run_image_test "github-images-failures-keep-slots"; then
   check "github-images-failures-counted" manifest_is '.failed' '2'
 fi
 
+# Downloads are capped at 20 attempts in total, kept or failed: after that,
+# each image from an allowed poster is counted as over_limit and not
+# downloaded, so failing files cannot make the runner download without end.
+fail_names=()
+for n in $(seq 1 22); do fail_names+=("n${n}fail.png"); done
+jq -n --arg h "$(img_html "${fail_names[@]}" zlast.png)" \
+  '{user: {login: "alice"}, body_html: $h}' > "${IMG_ISSUE}"
+img_comment 301 carol c8.png | jq -s '.' > "${IMG_COMMENTS}"
+if run_image_test "github-images-attempt-limit"; then
+  check "github-images-attempt-limit-twenty-downloads" test "$(grep -c '^curl ' "${IMG_LOG}")" -eq 20
+  check "github-images-attempt-limit-failed-counted" manifest_is '.failed' '20'
+  check "github-images-attempt-limit-over-limit-counted" manifest_is '.over_limit' '3'
+  check "github-images-attempt-limit-not-authorized-counted" manifest_is '.not_authorized' '1'
+  check "github-images-attempt-limit-nothing-staged" manifest_is '.images | length' '0'
+  check "github-images-attempt-limit-good-image-not-downloaded" \
+    bash -c "! grep -qF 'zlast.png' '${IMG_LOG}'"
+fi
+echo '[]' > "${IMG_COMMENTS}"
+
 # No images: an empty manifest, so the agent knows staging ran.
 jq -n '{user: {login: "alice"}, body_html: "<p>text only</p>"}' > "${IMG_ISSUE}"
 if run_image_test "github-images-none"; then

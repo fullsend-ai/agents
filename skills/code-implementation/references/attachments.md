@@ -25,7 +25,7 @@ The manifest looks like this:
       "source": "issue body",
       "posted_by": "alice",
       "type": "image/png",
-      "attachment_id": "0a1b2c3d-..."
+      "attachment_id": "123456789-0a1b2c3d-1111-2222-3333-444455556666.png"
     }
   ],
   "not_authorized": 0,
@@ -40,14 +40,15 @@ The manifest looks like this:
   image. `posted_by` is who posted it.
 - `type` was found from the file's leading bytes by the pre-script. Only
   PNG, JPEG, GIF and WebP are staged.
-- `attachment_id` is the last part of the image's URL path. It maps the
-  file back to its link in the issue, so you can tell which image in the
-  issue text each file is.
+- `attachment_id` is the id at the end of the image's
+  `user-attachments/assets/` link. It maps the file back to its link in
+  the issue, so you can tell which image in the issue text each file is.
 - `not_authorized` counts images left out because of who posted them
   (only the issue author and users with the admin, maintain or write role
   are staged, and an image is also left out when that lookup fails),
   `failed` counts images that failed the download or the type check, and
-  `over_limit` counts images beyond the 10 that are staged.
+  `over_limit` counts images beyond the 10 that are staged, or beyond the
+  20 downloads the pre-script tries in total, kept or failed.
 
 If `manifest.json` does not exist, staging did not run or failed and no
 images are available. Carry on without images. If the issue refers to an

@@ -521,7 +521,11 @@ the repository is `admin`, `maintain` or `write`. An image is left out
 when its poster lacks the role or the lookup fails. It downloads up to 10
 kept images without a token and checks each file's leading bytes, not the
 type the server reports or the file extension: only PNG, JPEG, GIF and
-WebP are kept, so an SVG, or HTML named `.png`, is left out. The files
+WebP are kept, so an SVG, or HTML named `.png`, is left out. A file that
+fails the download or the type check does not use one of the 10 slots,
+but it does count toward a cap of 20 download attempts in total, kept or
+failed. After that, each image from an allowed poster is counted as over
+the limit and not downloaded. The files
 and a `manifest.json` are written under
 `${RUNNER_TEMP}/fullsend-code-images`, and the GitHub overlay in
 `harness/code.yaml` copies them to `/tmp/issue-attachments/` with an
@@ -543,6 +547,18 @@ each committed image with its source and the number of images left out.
 When the change needs an SVG or another file that was not staged, the PR
 description says so and leaves it for a person.
 Non-image file attachments (`user-attachments/files/`) are not covered.
+
+A Jira work item uses `scripts/pre-code-jira.sh` instead of
+`scripts/pre-code.sh`, so it stages no images. On a GitHub target it
+removes `${RUNNER_TEMP}/fullsend-code-images`, because the GitHub overlay
+in `harness/code.yaml` still copies the image slots, and a runner that
+reuses `RUNNER_TEMP` could otherwise pass an earlier issue's images to
+the sandbox.
+
+**Migration.** The `providers/github-attachments.yaml` provider and the
+`profiles/fullsend-github-attachments.yaml` profile are removed. A custom
+harness that still lists them must drop them. Anything that read
+`sources.tsv` must read `/tmp/issue-attachments/manifest.json` now.
 
 ## Custom network policy
 
