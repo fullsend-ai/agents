@@ -294,10 +294,10 @@ fi
 # fullsend removes the label that started a Jira run (fullsend ADR 0096), so
 # the skill's stop rule must check the overlay's CODE_STARTED_BY_LABEL before
 # the label rule, and keep the label rule's triage-complete qualifier for
-# /fs-code runs (TestCodeStartedByLabelOverlay checks the overlay).
-if grep -qF 'If the sandbox env var `CODE_STARTED_BY_LABEL` is `true`, triage is already' "${CODE_SKILL}" \
-  && grep -qF 'Otherwise, if the issue does not have a' "${CODE_SKILL}" \
-  && grep -qF '(or equivalent signal that triage is complete)' "${CODE_SKILL}"; then
+# /fs-code runs (TestCodeStartedByLabelOverlay checks the overlay). Line
+# breaks are folded, so any wrapping passes and any reordering fails.
+code_skill_flat="$(tr -s '[:space:]' ' ' < "${CODE_SKILL}")"
+if [[ "${code_skill_flat}" == *'If the sandbox env var `CODE_STARTED_BY_LABEL` is `true`, triage is already complete; go on to step 2. Otherwise, if the issue does not have a `ready-to-code` label (or equivalent signal that triage is complete), follow'* ]]; then
   assert_pass "code-skill-started-by-label-signal"
 else
   assert_fail "code-skill-started-by-label-signal" "code-implementation stop rule must check CODE_STARTED_BY_LABEL before the label rule and keep its triage-complete qualifier"
