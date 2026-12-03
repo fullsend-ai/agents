@@ -32,7 +32,8 @@ if test -n "${list}"; then
   printf '%s\n' "${list}" | while IFS=$'\t' read -r src url; do
     n=$((n + 1)); name="${url%%\?*}"; name="${name##*/}"
     curl --fail --silent --show-error --max-filesize 20000000 \
-      --output "${attach_dir}/${n}-${name}" "${url}" || continue
+      --output "${attach_dir}/${n}-${name}" "${url}" \
+      || { rm -f "${attach_dir}/${n}-${name}"; continue; }
     printf '%s\t%s\n' "${n}-${name}" "${src}" >> "${attach_dir}/sources.tsv"
   done
 fi
