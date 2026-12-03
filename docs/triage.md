@@ -22,11 +22,11 @@ The triage agent runs automatically when:
 - An existing issue is edited
 - The `ready-for-triage` label is added to an issue
 
-It can also be triggered manually with the `/fs-triage` command.
+It can also be triggered manually with the `/fs-triage` command. On a Jira issue, comments do not start agents ([fullsend ADR 0096](https://github.com/fullsend-ai/fullsend/blob/main/docs/ADRs/0096-request-agents-on-jira-by-label-only.md)), so add the `ready-for-triage` label instead, removing it first if it is still on the issue. GitHub and GitLab issues accept both.
 
 An issue that carries a [skip label](#skip-labels) is not triaged automatically.
 
-The harness also declares a CEL `trigger:` for fullsend's harness dispatch: an issue opened or edited by a human, the `ready-for-triage` label added to an issue (both unless the issue carries `skip-triage`), or `/fs-triage` from a human on an issue, a PR or an MR. Dispatch does not evaluate it for the built-in triage agent yet, so the routing above is what runs today.
+The harness also declares a CEL `trigger:` for fullsend's harness dispatch: an issue opened or edited by a human, the `ready-for-triage` label added to an issue (both unless the issue carries `skip-triage`), or `/fs-triage` from a human on an issue, a PR or an MR. fullsend drops Jira comments before matching (ADR 0096), so `/fs-triage` never matches on Jira. Dispatch does not evaluate it for the built-in triage agent on GitHub or GitLab yet, so the routing above is what runs there today.
 
 ## Commands
 
@@ -35,7 +35,8 @@ The harness also declares a CEL `trigger:` for fullsend's harness dispatch: an i
 | `/fs-triage` | Issue comment | Runs triage on the issue |
 
 The `/fs-triage` command does not accept arguments — it re-evaluates the issue
-using current content, comments, and any prior triage analysis.
+using current content, comments, and any prior triage analysis. It does not
+work on Jira issues (see [Triggers](#triggers)).
 
 ## Control labels
 
@@ -54,7 +55,7 @@ These labels are managed by the triage agent based on its assessment of the issu
 | `documentation` | The issue concerns documentation improvements or additions. Applied alongside `ready-to-code` or `triaged` (see the `ready-to-code` exceptions above) to categorize the issue. |
 | `not-planned` | The issue is out of scope, invalid, or spam. The issue is closed with reason "not planned". |
 | `completed` | The work described in the issue is done (all child issues closed, addressing PRs/MRs merged, acceptance criteria met). The issue is closed with reason "completed". Distinct from `not-planned` (rejected) and from `in-progress` (open PR/MR still in flight). |
-| `pr-open` | An open PR or merge request already addresses this issue. Applied either by the triage agent's `in-progress` action — used when a PR/MR *fixes* the issue, as opposed to `prerequisites`/`blocked` when a PR/MR must merely land first — or by the code agent's pre-check when it finds a human PR before dispatching. No automation clears this label when the linked PR/MR is closed without merging: nothing re-triages on PR/MR close, so the issue keeps `pr-open` — and the in-progress comment stays on the issue — until triage runs again, via an issue edit or a manual `/fs-triage`. |
+| `pr-open` | An open PR or merge request already addresses this issue. Applied either by the triage agent's `in-progress` action — used when a PR/MR *fixes* the issue, as opposed to `prerequisites`/`blocked` when a PR/MR must merely land first — or by the code agent's pre-check when it finds a human PR before dispatching. No automation clears this label when the linked PR/MR is closed without merging: nothing re-triages on PR/MR close, so the issue keeps `pr-open` — and the in-progress comment stays on the issue — until triage runs again, via an issue edit or a manual `/fs-triage` (on Jira, the `ready-for-triage` label). |
 
 The `split` action decomposes an issue that bundles multiple independent concerns into separate sub-issues. The agent creates one sub-issue per independent item (in the source repo by default, or in a cross-repo target if allowed by `tracker.<provider>.allowed_targets` in config.yaml), posts a comment listing the new sub-issues, cleans up stale labels (`blocked`, `needs-info`, `ready-to-code`, `pr-open`), and closes the original issue with reason "completed". Each sub-issue is then triaged independently.
 
@@ -189,8 +190,8 @@ and `env.sandbox` values, referenced from `.fullsend/config.yaml`.
   `TRIAGE_AUTO_CODE_CATEGORIES`. This is the default. `on` is the supported
   alias for `always`.
 - `off` / `never` — never auto-apply `ready-to-code`; always apply `triaged`.
-  A human must run `/fs-code` or apply the label. `off` is the supported
-  alias for `never`.
+  A human must run `/fs-code` or apply the label (on Jira, only the label).
+  `off` is the supported alias for `never`.
 - `discretionary` — the triage agent decides per issue. On a `sufficient`
   result it sets `triage_summary.promote_to_ready_to_code` to `true` (promote)
   or `false` (leave `triaged` for human prioritization). The post-script
@@ -220,11 +221,13 @@ While an issue carries a skip label:
 - A human `/fs-triage` comment still runs triage on purpose. The harness
   detects that comment from the run's normalized event. If a run has no
   normalized event, the skip holds, and you must remove the label to
-  triage the issue.
+  triage the issue. Jira has no such override, because comments do not
+  start agents there: remove every skip label, then add `ready-for-triage`,
+  removing it first if it is still on the issue.
 - Triage never promotes the issue to `ready-to-code`, even when a human
   `/fs-triage` runs it. It applies `triaged` instead, so the code agent is
   not dispatched automatically. A human can still run `/fs-code` or apply
-  `ready-to-code`.
+  `ready-to-code` (on Jira, only the label).
 
 Apply the label when the issue is created: adding it later does not stop a
 triage run that has already started. Planning skills should apply
