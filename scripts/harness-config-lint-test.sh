@@ -403,11 +403,14 @@ check_top_level_hardcoded() {
 
 # Helper: check schema file existence at a given validation_loop path
 # For harness/ files (published as URL bases): fullsend-ai/fullsend
-# internal/harness/compose.go only calls validateBaseRelPath on validation_loop.schema
-# when it is non-empty, not already a fullsend-cache path, and !IsURL(schema) (compose.go
-# lines 914, 973, 1037) - an https schema URL is accepted as-is and never relpath-checked
-# or fetched. This lint mirrors that: a URL schema is accepted without the rules below.
-# For a non-URL schema, validateBaseRelPath (compose.go) is applied:
+# internal/harness/compose.go skips validateBaseRelPath for a URL validation_loop.schema
+# (guarded by !IsURL at the call site, compose.go lines 914, 973, 1037), but that only
+# means composition doesn't relpath-check or fetch it - it is not the last word. After
+# composition, Harness.ValidateResourceTypes (harness.go, called from Validate()) and
+# validateValidationLoop (forge.go, used for forge/overlay) both unconditionally reject
+# any validation_loop.schema where IsURL(schema) is true, with "must be a local path,
+# not a URL". So a URL schema always fails to load, regardless of the compose.go guard.
+#   - Reject URLs (validation_loop.schema must be a local path, not a URL)
 #   - Reject NUL bytes
 #   - Reject query (?) or fragment (#) markers
 #   - Reject absolute paths (must be relative for URL-base consumption)
@@ -513,19 +516,21 @@ check_schema_files_at_path() {
   fi
 
   # For harness/ files (published as URL bases): see the header comment above for which
-  # fullsend-ai/fullsend compose.go rules apply here and why URL schemas are accepted.
+  # fullsend-ai/fullsend rules apply here and why a URL schema is always invalid.
   if [[ "${is_harness_dir}" == "true" ]]; then
     # Reject ${VAR} schema paths in published harness/ files (consumers fetch literal ${...} URL)
     if [[ "${schema_path}" == *\$\{* ]]; then
       echo "${harness_name}: ${location} schema path cannot contain \${VAR} (not allowed in published harness/): ${schema_path}"
       return 1
     fi
-    # compose.go only calls validateBaseRelPath on a non-URL schema (guarded by !IsURL at the
-    # call site, not inside validateBaseRelPath itself); a URL schema is accepted as-is.
-    # (NUL bytes were already rejected above, before schema_path could be sanitized by
-    # command substitution, so a NUL-laden "https://..." string cannot reach this far.)
+    # ValidateResourceTypes (harness.go) and validateValidationLoop (forge.go) reject any
+    # URL schema unconditionally, regardless of compose.go's unrelated !IsURL guard on
+    # validateBaseRelPath. (NUL bytes were already rejected above, before schema_path could
+    # be sanitized by command substitution, so a NUL-laden "https://..." string cannot
+    # reach this far and be misread as a clean URL.)
     if [[ "${schema_path}" =~ ^https://[A-Za-z0-9] ]]; then
-      return 0
+      echo "${harness_name}: ${location} schema path must be a local path, not a URL (not allowed): ${schema_path}"
+      return 1
     fi
     # Rule 1: Reject query or fragment markers (consumers would fetch a literal ?/# URL)
     if [[ "${schema_path}" == *[\?#]* ]]; then
@@ -787,6 +792,7 @@ test_negative_fixtures() {
     "forge-missing-schema-file.yaml:test_schema_files_exist_and_valid:forge-missing-schema-file\.yaml.*schema file not found"
     "overlay-bad-json-schema.yaml:test_schema_files_exist_and_valid:overlay-bad-json-schema\.yaml.*schema file is not valid JSON"
     "absolute-schema-path.yaml:test_schema_files_exist_and_valid:absolute-schema-path\.yaml.*schema path must be relative.*not absolute"
+    "schema-path-is-url.yaml:test_schema_files_exist_and_valid:schema-path-is-url\.yaml.*schema path must be a local path, not a URL"
     "schema-path-null-byte.yaml:test_schema_files_exist_and_valid:schema-path-null-byte\.yaml.*schema path must not contain null bytes"
     "schema-path-null-byte-in-url.yaml:test_schema_files_exist_and_valid:schema-path-null-byte-in-url\.yaml.*schema path must not contain null bytes"
     "schema-path-query-marker.yaml:test_schema_files_exist_and_valid:schema-path-query-marker\.yaml.*schema path must not contain query or fragment markers"
@@ -942,7 +948,6 @@ test_positive_fixtures() {
     "forge-empty-schema-inherits-top-level.yaml"
     "overlay-schema-only-empty-with-inherited-script.yaml"
     "schema-with-consecutive-dots.yaml"
-    "schema-path-is-url.yaml"
   )
 
   # Test positive examples/*/harness fixtures from test-fixtures with looser validation rules
