@@ -2187,6 +2187,11 @@ if [ "${FULLSEND_FORGE}" = "github" ]; then
   if [[ -n "${GH_TOKEN:-}" ]]; then
     REPO="${REPO_FULL_NAME}" code_stage_issue_images
   else
+    # A runner that reuses its host could keep an earlier run's images, and
+    # the harness copies whatever is there into the sandbox.
+    if [[ -n "${RUNNER_TEMP:-}" ]]; then
+      rm -rf "${RUNNER_TEMP}/fullsend-code-images"
+    fi
     echo "No github token set — no issue images staged for the code agent"
   fi
 fi

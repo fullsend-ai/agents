@@ -1262,7 +1262,7 @@ run_image_test() {
     REPO_FULL_NAME="test-org/test-repo" \
     ISSUE_URL="https://github.com/test-org/test-repo/issues/42" \
     FULLSEND_FORGE="github" \
-    GH_TOKEN="fake-gh-token" \
+    GH_TOKEN="${IMG_GH_TOKEN-fake-gh-token}" \
     CODE_FORCE="true" \
     RUNNER_TEMP="${IMG_RUNNER_TEMP}" \
     bash "${PRE_SCRIPT}" > "${TMPDIR}/img-stdout.log" 2>&1 || exit_code=$?
@@ -1353,6 +1353,19 @@ if run_image_test "github-images-none"; then
   check "github-images-none-empty-manifest" manifest_is '.' \
     '{"images":[],"not_authorized":0,"failed":0,"over_limit":0}'
   check "github-images-stale-files-removed" test ! -e "${IMG_DIR}/image-1"
+fi
+
+# No token on a reused RUNNER_TEMP: staging is skipped and the earlier run's
+# manifest and images are removed, so the harness copies nothing stale.
+jq -n --arg h "$(img_html a1.png)" '{user: {login: "alice"}, body_html: $h}' > "${IMG_ISSUE}"
+echo '[]' > "${IMG_COMMENTS}"
+if run_image_test "github-images-before-no-token"; then
+  check "github-images-before-no-token-staged" test -f "${IMG_DIR}/manifest.json" -a -f "${IMG_DIR}/image-1"
+fi
+if IMG_GH_TOKEN="" run_image_test "github-images-no-token"; then
+  check "github-images-no-token-skips-staging" grep -qF "No github token set" "${TMPDIR}/img-stdout.log"
+  check "github-images-no-token-stale-manifest-removed" test ! -e "${IMG_DIR}/manifest.json"
+  check "github-images-no-token-stale-files-removed" test ! -e "${IMG_DIR}/image-1"
 fi
 
 # The images cannot be listed: the run goes on, with no manifest.
