@@ -694,6 +694,49 @@ run_pre_fix "gitlab-no-finding-thread-manifest" 0 "${GL_ENV[@]}" RUNNER_TEMP="${
 [[ -e "${MANIFEST}" ]] && fail "GitLab runs must not write a finding-thread manifest"
 finish
 
+# --- Human instruction file (GitHub, issue #2264) ---
+
+INSTRUCTION_FILE="${RUNNER_TEMP_DIR}/fullsend-fix-human-instruction.txt"
+EXPECTED_INSTRUCTION="${TMPDIR}/expected-instruction.txt"
+multi_line_instruction=$'Please make these changes:\n\n1. Rename the helper.\n\n2. Do not change .skillsaw-baseline.json.\n\n3. Add a test.\n'
+printf '%s' "${multi_line_instruction}" > "${EXPECTED_INSTRUCTION}"
+
+reset_data
+echo stale > "${INSTRUCTION_FILE}"
+run_pre_fix "github-human-instruction-file" 0 RUNNER_TEMP="${RUNNER_TEMP_DIR}" \
+  TRIGGER_SOURCE=alice HUMAN_INSTRUCTION="${multi_line_instruction}"
+expect_out "Wrote human instruction file: $(wc -c < "${EXPECTED_INSTRUCTION}" | tr -d ' ') bytes"
+cmp -s "${EXPECTED_INSTRUCTION}" "${INSTRUCTION_FILE}" \
+  || fail "instruction file must be byte-identical to HUMAN_INSTRUCTION: $(cat "${INSTRUCTION_FILE}" 2>/dev/null)"
+finish
+
+reset_data
+echo stale > "${INSTRUCTION_FILE}"
+run_pre_fix "github-empty-instruction-no-file" 0 RUNNER_TEMP="${RUNNER_TEMP_DIR}" TRIGGER_SOURCE=alice
+[[ -e "${INSTRUCTION_FILE}" ]] && fail "an empty instruction must not leave an instruction file"
+finish
+
+reset_data
+echo stale > "${INSTRUCTION_FILE}"
+run_pre_fix "github-bot-trigger-no-instruction-file" 0 RUNNER_TEMP="${RUNNER_TEMP_DIR}" \
+  HUMAN_INSTRUCTION="${multi_line_instruction}"
+[[ -e "${INSTRUCTION_FILE}" ]] && fail "a bot trigger must not leave an instruction file"
+finish
+
+reset_data
+echo stale > "${INSTRUCTION_FILE}"
+run_pre_fix "github-no-runner-temp-no-instruction-file" 0 \
+  TRIGGER_SOURCE=alice HUMAN_INSTRUCTION="${multi_line_instruction}"
+expect_no_out "Wrote human instruction file"
+finish
+
+reset_data
+rm -f "${INSTRUCTION_FILE}"
+run_pre_fix "gitlab-no-instruction-file" 0 "${GL_ENV[@]}" RUNNER_TEMP="${RUNNER_TEMP_DIR}" \
+  TRIGGER_SOURCE=alice HUMAN_INSTRUCTION="${multi_line_instruction}"
+[[ -e "${INSTRUCTION_FILE}" ]] && fail "GitLab runs must not write an instruction file"
+finish
+
 FIX_HARNESS="${SCRIPT_DIR}/../harness/fix.yaml"
 CASE="harness-mounts-finding-thread-manifest"
 CASE_FAILED=0
@@ -701,6 +744,12 @@ grep -qxF '      - src: ${RUNNER_TEMP}/fullsend-fix-finding-threads.json' "${FIX
   || fail "harness/fix.yaml must mount the manifest from RUNNER_TEMP"
 grep -qxF '        dest: /sandbox/workspace/finding-threads.json' "${FIX_HARNESS}" \
   || fail "harness/fix.yaml must mount the manifest at /sandbox/workspace/finding-threads.json"
+grep -qxF '      - src: ${RUNNER_TEMP}/fullsend-fix-human-instruction.txt' "${FIX_HARNESS}" \
+  || fail "harness/fix.yaml must mount the human instruction file from RUNNER_TEMP"
+grep -qxF '        dest: /sandbox/workspace/human-instruction.txt' "${FIX_HARNESS}" \
+  || fail "harness/fix.yaml must mount the human instruction file at /sandbox/workspace/human-instruction.txt"
+grep -qF '/sandbox/workspace/human-instruction.txt' "${SCRIPT_DIR}/../skills/fix-review/SKILL.md" \
+  || fail "skills/fix-review/SKILL.md must name the human instruction file"
 grep -qxF '  - skills/finding-ids' "${FIX_HARNESS}" || fail "harness/fix.yaml must load skills/finding-ids"
 grep -qxF '  - skills/finding-ids' "${SCRIPT_DIR}/../harness/review.yaml" || fail "harness/review.yaml must load skills/finding-ids"
 finish

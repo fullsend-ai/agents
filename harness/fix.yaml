@@ -161,6 +161,14 @@ overlays:
       - src: ${RUNNER_TEMP}/fullsend-fix-finding-threads.json
         dest: /sandbox/workspace/finding-threads.json
         optional: true
+      # The whole /fs-fix instruction (issue #2264). Written by pre-fix for
+      # a human trigger with an instruction; skills/fix-review reads it
+      # because a line-oriented read of the HUMAN_INSTRUCTION env var (such
+      # as `env | grep`) shows only the first line. Without RUNNER_TEMP or
+      # an instruction no file exists and the slot is skipped.
+      - src: ${RUNNER_TEMP}/fullsend-fix-human-instruction.txt
+        dest: /sandbox/workspace/human-instruction.txt
+        optional: true
     env:
       runner:
         PR_NUMBER: "${PR_NUMBER}"
