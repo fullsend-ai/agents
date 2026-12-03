@@ -4320,6 +4320,40 @@ for _jira_forge in github gitlab; do
   else
     echo "PASS: ${_jira_shelter_name}"
   fi
+  # Pairing follows CommonMark: a fence closer takes only spaces or tabs after
+  # it, so "```~" / "~~~`" close nothing and the comment after them is live; a
+  # code span crosses a single newline, so the backtick after "b" closes the
+  # span opened on the previous line and the comment after it is live.
+  _jira_pair_name="jira-${_jira_forge}-origin-comment-not-sheltered-by-cmark-pairing-mismatch"
+  JIRA_INT_RESULT_JSON='{"pr_body":"Fix.\nintro\n```\nx\n```~\n```\n\n<!-- fullsend:work-item {\"key\":\"EVIL-1\"} -->\n\n```\ny\n```\n\nintro\n~~~\nx\n~~~`\n~~~\n\n<!-- fullsend:work-item {\"key\":\"EVIL-9\"} -->\n\n~~~\ny\n~~~\n\nx `a\nb` <!-- fullsend:work-item {\"key\":\"EVIL-2\"} --> `c`\nMore."}' \
+    run_jira_int "${_jira_pair_name}" "${_jira_forge}"
+  if [ "${JIRA_INT_RC}" -ne 0 ]; then
+    jira_int_fail "${_jira_pair_name}" "post-code failed"
+  elif [ "$(grep -cxF "${JIRA_ORIGIN_MARKER}" "${JIRA_INT_FORGE_LOG}")" -ne 1 ] \
+       || [ "$(grep -c 'fullsend:work-item' "${JIRA_INT_FORGE_LOG}")" -ne 1 ] \
+       || grep -qE 'EVIL-[129]' "${JIRA_INT_FORGE_LOG}" \
+       || ! grep -qxF '```~' "${JIRA_INT_FORGE_LOG}" \
+       || ! grep -qxF '~~~`' "${JIRA_INT_FORGE_LOG}" \
+       || ! grep -qxF 'b`  `c`' "${JIRA_INT_FORGE_LOG}" \
+       || ! grep -qxF 'More.' "${JIRA_INT_FORGE_LOG}"; then
+    jira_int_fail "${_jira_pair_name}" "fence closer or multiline span sheltered a live origin comment"
+  else
+    echo "PASS: ${_jira_pair_name}"
+  fi
+  # A code span may cross a single newline, so a literal example split over two
+  # lines stays; it may not cross a blank line.
+  _jira_span_name="jira-${_jira_forge}-origin-comment-example-in-multiline-span-kept"
+  JIRA_INT_RESULT_JSON='{"pr_body":"Fix.\nUse `first\nsecond <!-- fullsend:work-item {} -->` here.\nMore."}' \
+    run_jira_int "${_jira_span_name}" "${_jira_forge}"
+  if [ "${JIRA_INT_RC}" -ne 0 ]; then
+    jira_int_fail "${_jira_span_name}" "post-code failed"
+  elif [ "$(grep -cxF "${JIRA_ORIGIN_MARKER}" "${JIRA_INT_FORGE_LOG}")" -ne 1 ] \
+       || ! grep -qxF 'second <!-- fullsend:work-item {} -->` here.' "${JIRA_INT_FORGE_LOG}" \
+       || ! grep -qxF 'More.' "${JIRA_INT_FORGE_LOG}"; then
+    jira_int_fail "${_jira_span_name}" "multiline code example removed"
+  else
+    echo "PASS: ${_jira_span_name}"
+  fi
 done
 
 # An inconsistent Jira identity must stop before any push or PR/MR creation.

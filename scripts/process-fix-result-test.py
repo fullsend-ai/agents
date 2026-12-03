@@ -1705,6 +1705,22 @@ class TestBuildPrBody(unittest.TestCase):
                 self.assertNotIn("EVIL-7", merged)
                 self.assertFalse(managed_sections_exposed(merged, current))
 
+    def test_origin_comment_not_sheltered_by_cmark_pairing_mismatch(self):
+        # A fence closer takes only spaces or tabs after it, and a code span
+        # crosses a single newline but not a blank line, so these comments are
+        # live text in CommonMark and must go.
+        for body in (
+            f'intro\n```\nx\n```~\n```\n\n{_ORIGIN_COMMENT}\n\n```\ny\n```',
+            f'intro\n~~~\nx\n~~~`\n~~~\n\n{_ORIGIN_COMMENT}\n\n~~~\ny\n~~~',
+            f'x `a\nb` {_ORIGIN_COMMENT} `c`',
+        ):
+            with self.subTest(body=body):
+                self.assertNotIn("fullsend:work-item", build_pr_body(body, LIVE_BODY))
+
+    def test_origin_example_in_multiline_code_span_kept(self):
+        body = f"Use `first\nsecond {_ORIGIN_EXAMPLE}` here."
+        self.assertIn(body, build_pr_body(body, LIVE_BODY))
+
     def test_origin_example_after_markup_backtick_kept(self):
         # The backtick follows the tag, so the span is real code.
         for body in (
