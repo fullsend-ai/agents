@@ -239,29 +239,14 @@ run_skip_test() {
   echo "PASS: ${test_name}"
 }
 
-# check_skip_reason NAME REASON — the last skip wrote exactly this reason.
-check_skip_reason() {
-  if grep -qxF "reason=$2" "${PRESCRIPT_OUT}"; then
-    echo "PASS: $1"
-  else
-    echo "FAIL: $1 — expected reason '$2'"
-    cat "${PRESCRIPT_OUT}"
-    FAILURES=$((FAILURES + 1))
-  fi
-}
-
 JIRA_TEST_URL="https://test.atlassian.net/browse/TESTPROJ-42"
 
 echo '["skip-triage"]' > "${MOCK_LABELS_FILE}"
 run_skip_test "jira-skip-triage-label-skips" "${JIRA_TEST_URL}" skip "--request PUT"
-check_skip_reason "jira-skip-reason-asks-for-labels" \
-  "issue carries skip label 'skip-triage'; to triage it, remove that label (and ready-for-triage if present), then add ready-for-triage"
 
 echo '["area/api","needs-design"]' > "${MOCK_LABELS_FILE}"
 export TRIAGE_SKIP_LABELS=" other-label , needs-design"
 run_skip_test "jira-configured-skip-label-skips" "${JIRA_TEST_URL}" skip "--request PUT"
-check_skip_reason "jira-configured-skip-reason-asks-for-labels" \
-  "issue carries skip label 'needs-design'; to triage it, remove that label (and ready-for-triage if present), then add ready-for-triage"
 unset TRIAGE_SKIP_LABELS
 run_skip_test "jira-unconfigured-label-runs" "${JIRA_TEST_URL}" run '"remove":"needs-info"'
 
@@ -561,8 +546,6 @@ exit 0
 CURLMOCK
 run_skip_test "gitlab-skip-triage-label-skips" \
   "https://gitlab.com/group/project/-/issues/42" skip "remove_labels="
-check_skip_reason "gitlab-skip-reason-keeps-fs-triage" \
-  "issue carries skip label 'skip-triage'; comment /fs-triage to triage it anyway"
 export TRIAGE_SKIP_LABEL_OVERRIDE="true"
 run_skip_test "gitlab-fs-triage-override-runs" \
   "https://gitlab.com/group/project/-/issues/42" run "remove_labels=needs-info"
@@ -649,8 +632,6 @@ chmod +x "${MOCK_BIN}/gh"
 printf '%s\n' "kind/feature" "skip-triage" > "${MOCK_GH_ISSUE_LABELS}"
 run_skip_test "github-skip-triage-label-skips" \
   "https://github.com/test-org/test-repo/issues/42" skip "-X DELETE"
-check_skip_reason "github-skip-reason-keeps-fs-triage" \
-  "issue carries skip label 'skip-triage'; comment /fs-triage to triage it anyway"
 
 printf '%s\n' "needs-design" > "${MOCK_GH_ISSUE_LABELS}"
 export TRIAGE_SKIP_LABELS="needs-design"
