@@ -103,15 +103,29 @@ ledger — automatic re-review promotion stays withheld — until a human
 acts.
 
 **Fix-agent interaction.** A reject is published as a request-changes
-review, so on eligible PRs (bot-authored, or labeled `fullsend-fix` and not
-`fullsend-no-fix`) it triggers the [fix agent](fix.md) as a request-changes
-verdict does. With the close enabled the loop does not continue: the review
+review, and that post can trigger the [fix agent](fix.md) as a
+request-changes verdict does. Eligibility differs by forge:
+
+- On GitHub, the automatic trigger requires a bot-authored PR or the
+  `fullsend-fix` label, and respects `fullsend-no-fix`.
+- On GitLab, a bot-posted changes-requested note on a same-repo MR
+  triggers fix with only `fullsend-no-fix` as the gate — the
+  `fullsend-fix` opt-in half is not yet implemented there (see the
+  [GitLab scope note](https://github.com/fullsend-ai/fullsend/blob/main/docs/agents/fix.md)
+  in the fullsend repo) — so a rejected human-authored MR can also
+  start a fix run.
+
+With the close enabled the loop does not continue: the review
 pre-script skips closed PRs, so a fix push cannot start another review
-round. With the PR left open, the fix agent can iterate on the rejected
-approach until the iteration cap. Use `/fs-fix-stop` to prevent fix runs on
-a rejected-but-open PR. On GitHub the routing event is
-`pull_request_review`; on GitLab, the review posts as a note on the MR and
-the MR-note event routes instead. The toggle itself applies to both forges.
+round. With the PR left open, the fix agent can iterate on the
+rejected approach until the iteration cap. Add the `fullsend-no-fix`
+label to prevent fix runs on a rejected-but-open PR; on GitHub,
+`/fs-fix-stop` applies it for you. On GitLab — where every rejected
+same-repo MR is fix-eligible by default — applying the label
+proactively is recommended when running with `false`. On GitHub the
+routing event is `pull_request_review`; on GitLab, the review posts as
+a note on the MR and the MR-note event routes instead. The close
+toggle itself applies to both forges.
 
 Fail-closed: a value other than `true` or `false` (including an explicitly
 empty value) aborts the post-script before a review is posted. The variable
