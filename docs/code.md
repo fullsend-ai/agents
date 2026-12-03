@@ -515,6 +515,10 @@ and `user-images.githubusercontent.com` and forwards no forge token. The
 agent takes the short-lived signed URLs from the issue's rendered HTML
 (`gh api` with `application/vnd.github.html+json`) and downloads them to
 `/tmp`; see `skills/code-implementation/references/attachments.md`.
+Only PNG, JPEG, GIF and WebP files, checked by their leading bytes, are
+kept; SVGs and anything else are deleted and left for a human to add.
+The PR description names the source (issue body or comment, and author)
+of each committed attachment.
 Non-image file attachments (`user-attachments/files/`) are not covered.
 
 ## Custom network policy
