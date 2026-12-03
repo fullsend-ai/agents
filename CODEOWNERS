@@ -1,4 +1,4 @@
-# Maintainers and Writers can approve changes to any file (wildcard).
+# Maintainers and writers can approve changes to any file (wildcard).
 # The roles are defined in
 # https://github.com/fullsend-ai/fullsend/blob/main/LADDER.md
 * @fullsend-ai/maintainers @fullsend-ai/fullsend-writers
