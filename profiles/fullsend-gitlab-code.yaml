@@ -1,6 +1,13 @@
 ---
-# Endpoints mirror fullsend-gitlab-ro.yaml — keep both in sync.
-# Differs only in binaries (adds git, pre-commit for repo operations).
+# Endpoints mirror fullsend-gitlab-ro.yaml except for one rule: POST to
+# */*.git/git-upload-pack, which git smart HTTP needs for clone/fetch
+# (e.g. deepening a shallow clone). Do not copy that rule into
+# fullsend-gitlab-ro.yaml. OpenShell does not allow `access:` and `rules:`
+# on the same endpoint, so the read-only preset (GET, HEAD, OPTIONS on
+# **) is spelled out. Push (git-receive-pack), LFS uploads and all API
+# POSTs stay denied; /api/** is denied explicitly because the API shares
+# the host and a file path could otherwise match the upload-pack glob.
+# Binaries also differ (adds git, pre-commit for repo operations).
 id: fullsend-gitlab-code
 display_name: Fullsend GitLab (code agents)
 description: Read-only GitLab API and Git operations for code and fix agents
@@ -14,16 +21,28 @@ endpoints:
   - host: gitlab.com
     port: 443
     protocol: rest
-    access: read-only
     enforcement: enforce
     allow_encoded_slash: true
+    rules:
+      - allow: { method: GET, path: "**" }
+      - allow: { method: HEAD, path: "**" }
+      - allow: { method: OPTIONS, path: "**" }
+      - allow: { method: POST, path: "/**/*.git/git-upload-pack" }
+    deny_rules:
+      - { method: POST, path: "/api/**" }
   # Red Hat internal GitLab — supported deployment target for enrolled repos
   - host: gitlab.cee.redhat.com
     port: 443
     protocol: rest
-    access: read-only
     enforcement: enforce
     allow_encoded_slash: true
+    rules:
+      - allow: { method: GET, path: "**" }
+      - allow: { method: HEAD, path: "**" }
+      - allow: { method: OPTIONS, path: "**" }
+      - allow: { method: POST, path: "/**/*.git/git-upload-pack" }
+    deny_rules:
+      - { method: POST, path: "/api/**" }
 binaries:
   - "**/curl"
   - "**/git"
