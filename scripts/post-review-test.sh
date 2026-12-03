@@ -5106,6 +5106,146 @@ run_risk_invalid_threshold_test() {
 }
 run_risk_invalid_threshold_test
 
+# --- REVIEW_CLOSE_ON_REJECT: reject disposition close behavior ---
+# Runs the full post-review.sh with a reject result and asserts whether
+# the mock gh received a `pr close` call. Mirrors the reject disposition
+# branch in post-review.sh — keep in sync.
+REJECT_CLOSE_RESULT='{"version":2,"action":"reject","findings":[{"severity":"medium","category":"design-direction","file":"old.go","line":1,"id":"f_close_reject_1","actionable":false}]}'
+
+run_close_on_reject_test() {
+  local test_name="$1"
+  local close_value="$2"    # "UNSET" leaves the variable unset (default)
+  local expect_close="$3"   # "true" | "false"
+
+  local run_dir="${TMPDIR}/run-close-${test_name}"
+  mkdir -p "${run_dir}/iteration-1/output"
+  echo "${REJECT_CLOSE_RESULT}" > "${run_dir}/iteration-1/output/agent-result.json"
+  : > "${GH_LOG}"
+
+  local exit_code=0
+  (
+    # shellcheck disable=SC2030,SC2031
+    cd "${run_dir}"
+    export PATH="${MOCK_BIN}:${PATH}"
+    export REVIEW_TOKEN="fake-token"
+    export PR_NUMBER="99"
+    export REPO_FULL_NAME="test-org/test-repo"
+    export PR_URL="https://github.com/test-org/test-repo/pull/99"
+    export FULLSEND_FORGE="github"
+    export REVIEW_FINDING_SEVERITY_THRESHOLD="low"
+    export REVIEW_RISK_ASSESSMENT_ENABLED="false"
+    export MOCK_PR_FILES="README.md"
+    if [ "${close_value}" != "UNSET" ]; then
+      export REVIEW_CLOSE_ON_REJECT="${close_value}"
+    else
+      # Explicitly unset: an inherited value from the caller's environment
+      # would otherwise silently change what the default case tests.
+      unset REVIEW_CLOSE_ON_REJECT
+    fi
+    bash "${POST_SCRIPT}"
+  ) > "${TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
+
+  if [[ ${exit_code} -ne 0 ]]; then
+    echo "FAIL: ${test_name} — exit code ${exit_code}"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  if ! grep -qF "Reject disposition" "${TMPDIR}/stdout-${test_name}.log"; then
+    echo "FAIL: ${test_name} — expected reject disposition not reached"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  # The rejected label applies in both dispositions — verify it was
+  # actually requested, not just logged about. Anchor to end of line:
+  # the label is the final argument, so "--add-label rejected" must not
+  # match a longer label like "rejected-by-bot".
+  if ! grep -qE -- ' --add-label rejected$' "${GH_LOG}"; then
+    echo "FAIL: ${test_name} — expected rejected label application, none found"
+    cat "${GH_LOG}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  local close_calls
+  close_calls=$(grep -cF "pr close" "${GH_LOG}" || true)
+
+  if [ "${expect_close}" = "true" ] && [ "${close_calls}" -eq 0 ]; then
+    echo "FAIL: ${test_name} — expected gh pr close call, none found"
+    cat "${GH_LOG}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  if [ "${expect_close}" = "false" ] && [ "${close_calls}" -ne 0 ]; then
+    echo "FAIL: ${test_name} — unexpected gh pr close call"
+    cat "${GH_LOG}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  echo "PASS: ${test_name}"
+}
+
+# Default (unset) keeps the historic close-on-reject behavior.
+run_close_on_reject_test "reject-closes-by-default" "UNSET" "true"
+run_close_on_reject_test "reject-closes-when-true" "true" "true"
+# "false" applies the rejected label but leaves the PR open.
+run_close_on_reject_test "reject-label-only-when-false" "false" "false"
+
+run_close_on_reject_invalid_test() {
+  local test_name="$1"
+  local invalid_value="$2"   # "banana" (unrecognized) or "EMPTY" (explicitly empty)
+  local close_value="${invalid_value}"
+  if [ "${invalid_value}" = "EMPTY" ]; then
+    close_value=""
+  fi
+  local run_dir="${TMPDIR}/run-close-${test_name}"
+  mkdir -p "${run_dir}/iteration-1/output"
+  echo "${REJECT_CLOSE_RESULT}" > "${run_dir}/iteration-1/output/agent-result.json"
+  : > "${GH_LOG}"
+
+  local exit_code=0
+  (
+    # shellcheck disable=SC2030,SC2031
+    cd "${run_dir}"
+    export PATH="${MOCK_BIN}:${PATH}"
+    export REVIEW_TOKEN="fake-token"
+    export PR_NUMBER="99"
+    export REPO_FULL_NAME="test-org/test-repo"
+    export PR_URL="https://github.com/test-org/test-repo/pull/99"
+    export FULLSEND_FORGE="github"
+    export REVIEW_FINDING_SEVERITY_THRESHOLD="low"
+    export REVIEW_RISK_ASSESSMENT_ENABLED="false"
+    export MOCK_PR_FILES="README.md"
+    export REVIEW_CLOSE_ON_REJECT="${close_value}"
+    bash "${POST_SCRIPT}"
+  ) > "${TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
+
+  if [[ ${exit_code} -ne 1 ]]; then
+    echo "FAIL: ${test_name} — expected exit code 1, got ${exit_code}"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  if ! grep -qF "REVIEW_CLOSE_ON_REJECT='${close_value}' is invalid" "${TMPDIR}/stdout-${test_name}.log"; then
+    echo "FAIL: ${test_name} — expected invalid value error not found"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  echo "PASS: ${test_name}"
+}
+# Unrecognized value fails closed.
+run_close_on_reject_invalid_test "reject-invalid-close-value-fails-closed" "banana"
+# An explicitly empty value fails closed too (unset-only default; an empty
+# override must not silently enable closing).
+run_close_on_reject_invalid_test "reject-empty-close-value-fails-closed" "EMPTY"
+
 # --- Injection-vuln: sanitization strips workflow delimiters ---
 run_risk_sanitization_test() {
   local test_name="$1"
