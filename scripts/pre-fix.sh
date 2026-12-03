@@ -29,6 +29,47 @@
 #                        trusted as a finding-thread author
 set -euo pipefail
 
+# Re-exec before any repository code can run: unset alone leaves the
+# original environment readable through /proc. Keep Jira credentials in
+# shell memory via an unlinked private descriptor, as post-code does.
+_fix_jira_token=""; _fix_jira_email=""
+_fix_jira_client_id=""; _fix_jira_client_secret=""
+_fix_jira_trace=0; [[ $- == *x* ]] && _fix_jira_trace=1; set +x
+if [[ -n "${_FIX_JIRA_FD:-}" ]]; then
+  _fix_jira_fd="${_FIX_JIRA_FD}"
+  unset _FIX_JIRA_FD
+  { IFS= read -r -d '' _fix_jira_token || true; IFS= read -r -d '' _fix_jira_email || true
+    IFS= read -r -d '' _fix_jira_client_id || true; IFS= read -r -d '' _fix_jira_client_secret || true; } <&"${_fix_jira_fd}"
+  exec {_fix_jira_fd}<&-
+  unset _fix_jira_fd
+elif [[ -n "${JIRA_API_TOKEN+x}${JIRA_API_EMAIL+x}${JIRA_API_CLIENT_ID+x}${JIRA_API_CLIENT_SECRET+x}${JIRA_TOKEN+x}${JIRA_USER_EMAIL+x}${FULLSEND_JIRA_TOKEN+x}${FULLSEND_JIRA_EMAIL+x}${FULLSEND_JIRA_CLIENT_ID+x}${FULLSEND_JIRA_CLIENT_SECRET+x}" ]]; then
+  _fix_jira_file="$(mktemp)"
+  printf '%s\0%s\0%s\0%s\0' "${JIRA_API_TOKEN-${FULLSEND_JIRA_TOKEN-}}" "${JIRA_API_EMAIL-${FULLSEND_JIRA_EMAIL-}}" \
+    "${JIRA_API_CLIENT_ID-${FULLSEND_JIRA_CLIENT_ID-}}" "${JIRA_API_CLIENT_SECRET-${FULLSEND_JIRA_CLIENT_SECRET-}}" > "${_fix_jira_file}"
+  exec {_fix_jira_fd}<"${_fix_jira_file}"
+  rm -f "${_fix_jira_file}"
+  _fix_jira_flags=()
+  (( _fix_jira_trace )) && _fix_jira_flags+=(-x)
+  exec env -u JIRA_API_TOKEN -u JIRA_API_EMAIL -u JIRA_API_CLIENT_ID -u JIRA_API_CLIENT_SECRET \
+    -u JIRA_TOKEN -u JIRA_USER_EMAIL -u FULLSEND_JIRA_TOKEN -u FULLSEND_JIRA_EMAIL \
+    -u FULLSEND_JIRA_CLIENT_ID -u FULLSEND_JIRA_CLIENT_SECRET \
+    _FIX_JIRA_FD="${_fix_jira_fd}" "${BASH}" "${_fix_jira_flags[@]}" "${BASH_SOURCE[0]}" "$@"
+fi
+(( _fix_jira_trace )) && set -x
+unset _fix_jira_trace
+
+# Credentials are exported only into this trusted fetch, never forge
+# readers, git hooks, dependency installers or pre-commit hooks.
+_fix_fetch_jira_context() {
+  local trace=0 rc=0
+  [[ $- == *x* ]] && trace=1; set +x
+  FULLSEND_JIRA_TOKEN="${_fix_jira_token}" FULLSEND_JIRA_EMAIL="${_fix_jira_email}" \
+    FULLSEND_JIRA_CLIENT_ID="${_fix_jira_client_id}" FULLSEND_JIRA_CLIENT_SECRET="${_fix_jira_client_secret}" \
+    python3 "${SCRIPT_DIR}/fetch-fix-jira-context.py" || rc=$?
+  (( trace )) && set -x
+  return "${rc}"
+}
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${FULLSEND_FORGE:?FULLSEND_FORGE is required — set to 'github' or 'gitlab'}"
 # shellcheck source=lib/fix-ops.lib.sh
@@ -477,6 +518,13 @@ forge_parse_pr_url() {
   PR_NUMBER=$(basename "${url}")
 }
 
+# Runner-only metadata for Jira context discovery.
+forge_get_pr_context() {
+  GH_TOKEN="${PUSH_TOKEN:-${GH_TOKEN:-}}" gh pr view "$1" \
+    --repo "${REPO_FULL_NAME}" --json body,createdAt \
+    --jq '{body: .body, created_at: .createdAt}' 2>/dev/null
+}
+
 forge_get_pr_head_ref() {
   local pr_number="$1"
   GH_TOKEN="${PUSH_TOKEN:-${GH_TOKEN:-}}" gh pr view "${pr_number}" \
@@ -895,10 +943,20 @@ forge_parse_pr_url() {
   PR_NUMBER=$(basename "${url}")
 }
 
+# Runner-only metadata for Jira context discovery.
+forge_get_pr_context() {
+  local pr_number="$1"
+  (
+    # shellcheck disable=SC2030,SC2031
+    GITLAB_TOKEN="${PUSH_TOKEN:-${GITLAB_TOKEN:-}}"
+    _gitlab_api GET "/projects/${REPO_ENCODED}/merge_requests/${pr_number}" 2>/dev/null
+  ) | jq '{body: (.description // ""), created_at}'
+}
+
 forge_get_pr_head_ref() {
   local pr_number="$1"
   (
-    # shellcheck disable=SC2030
+    # shellcheck disable=SC2030,SC2031
     GITLAB_TOKEN="${PUSH_TOKEN:-${GITLAB_TOKEN:-}}"
     _gitlab_api GET "/projects/${REPO_ENCODED}/merge_requests/${pr_number}" 2>/dev/null
   ) | jq -r '.source_branch // empty'
@@ -1331,6 +1389,20 @@ if [[ "${ITERATION}" -gt "${CAP}" ]]; then
   fi
   exit 1
 fi
+
+# Fetch current Jira context before repository-controlled tool installation.
+# The sidecar is mounted as data; Jira credentials stay on the runner.
+if [ -n "${REVIEW_BODY_FILE:-}" ]; then
+  _jira_context="${REVIEW_BODY_FILE}.jira-context.json"
+  rm -f "${_jira_context}"
+  if ! forge_get_pr_context "${PR_NUMBER}" \
+    | _fix_fetch_jira_context > "${_jira_context}"; then
+    printf '%s\n' '{"status":"proposal_unavailable"}' > "${_jira_context}"
+    gha_echo warning "Could not read Jira origin context — continuing with PR feedback"
+  fi
+fi
+
+unset _fix_jira_token _fix_jira_email _fix_jira_client_id _fix_jira_client_secret
 
 # ---------------------------------------------------------------------------
 # Summary

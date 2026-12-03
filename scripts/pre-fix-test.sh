@@ -43,6 +43,9 @@ mkdir -p "${MOCK_BIN}" "${DATA}" "${HOME_DIR}"
 # ${DATA}/<field>.fail exists.
 printf '#!/usr/bin/env bash\nLOG=%q\nDATA=%q\n' "${GH_LOG}" "${DATA}" > "${MOCK_BIN}/gh"
 cat >> "${MOCK_BIN}/gh" <<'MOCKEOF'
+for name in FULLSEND_JIRA_TOKEN FULLSEND_JIRA_EMAIL FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET JIRA_TOKEN JIRA_USER_EMAIL JIRA_API_TOKEN JIRA_API_EMAIL JIRA_API_CLIENT_ID JIRA_API_CLIENT_SECRET; do
+  if [[ -v "${name}" ]]; then echo "JIRA-CREDENTIAL-LEAK" >> "${LOG}"; exit 88; fi
+done
 echo "gh $*" >> "${LOG}"
 # `gh api graphql` (review threads): page N+1 is ${DATA}/graphql-<N+1>.json,
 # chosen by the cursor argument (page 1 has none); exits 1 when
@@ -65,6 +68,10 @@ while [[ $# -gt 0 ]]; do
     *) shift ;;
   esac
 done
+if [[ "${field}" == "body,createdAt" ]]; then
+  [[ -f "${DATA}/pr-context.json" ]] && cat "${DATA}/pr-context.json"
+  exit 0
+fi
 [[ -n "${field}" ]] || exit 0
 [[ -f "${DATA}/${field}.fail" ]] && exit 1
 [[ -f "${DATA}/${field}.txt" ]] || exit 0
@@ -80,6 +87,9 @@ MOCKEOF
 # ${DATA}/mr.fail exists.
 printf '#!/usr/bin/env bash\nLOG=%q\nDATA=%q\n' "${CURL_LOG}" "${DATA}" > "${MOCK_BIN}/curl"
 cat >> "${MOCK_BIN}/curl" <<'MOCKEOF'
+for name in FULLSEND_JIRA_TOKEN FULLSEND_JIRA_EMAIL FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET JIRA_TOKEN JIRA_USER_EMAIL JIRA_API_TOKEN JIRA_API_EMAIL JIRA_API_CLIENT_ID JIRA_API_CLIENT_SECRET; do
+  if [[ -v "${name}" ]]; then echo "JIRA-CREDENTIAL-LEAK" >> "${LOG}"; exit 88; fi
+done
 echo "curl $*" >> "${LOG}"
 [[ -f "${DATA}/mr.fail" ]] && exit 22
 [[ -f "${DATA}/mr.json" ]] && cat "${DATA}/mr.json"
@@ -703,6 +713,67 @@ grep -qxF '        dest: /sandbox/workspace/finding-threads.json' "${FIX_HARNESS
   || fail "harness/fix.yaml must mount the manifest at /sandbox/workspace/finding-threads.json"
 grep -qxF '  - skills/finding-ids' "${FIX_HARNESS}" || fail "harness/fix.yaml must load skills/finding-ids"
 grep -qxF '  - skills/finding-ids' "${SCRIPT_DIR}/../harness/review.yaml" || fail "harness/review.yaml must load skills/finding-ids"
+finish
+
+# Jira context sidecar: both forges use the same runner read command.
+JIRA_REVIEW_FILE="${TMPDIR}/review-body.txt"
+JIRA_SIDECAR="${JIRA_REVIEW_FILE}.jira-context.json"
+JIRA_CONFIG="${TMPDIR}/fullsend-config"
+mkdir -p "${JIRA_CONFIG}"
+printf '%s\n' 'tracker: {jira: {base_url: "https://test.atlassian.net", project: TEST}}' > "${JIRA_CONFIG}/config.yaml"
+cat > "${MOCK_BIN}/fullsend" <<'MOCKEOF'
+#!/usr/bin/env bash
+for name in JIRA_API_TOKEN JIRA_API_EMAIL JIRA_API_CLIENT_ID JIRA_API_CLIENT_SECRET; do
+  [[ ! -v "${name}" ]] || exit 88
+done
+case "${EXPECT_FIX_JIRA_AUTH:-token}" in
+  token) [[ "${FULLSEND_JIRA_TOKEN:-}" == jira-fixture-token && "${FULLSEND_JIRA_EMAIL:-}" == fixture@example.com ]] || exit 88 ;;
+  bearer) [[ "${FULLSEND_JIRA_TOKEN:-}" == jira-fixture-token && -z "${FULLSEND_JIRA_EMAIL:-}" ]] || exit 88 ;;
+  oauth) [[ "${FULLSEND_JIRA_CLIENT_ID:-}" == jira-fixture-client && "${FULLSEND_JIRA_CLIENT_SECRET:-}" == jira-fixture-secret && -z "${FULLSEND_JIRA_TOKEN:-}" ]] || exit 88 ;;
+  missing) exit 1 ;;
+esac
+printf '%s\n' '{"number":42,"url":"https://test.atlassian.net/browse/TEST-42","body":"new requirement","comments":[],"custom_fields":{"customfield_10718":"new acceptance criteria"}}'
+MOCKEOF
+chmod +x "${MOCK_BIN}/fullsend"
+JIRA_BODY=$'Description\n\n### Post-script verification\n<!-- fullsend:work-item {"source":"jira","key":"TEST-42","url":"https://test.atlassian.net/browse/TEST-42"} -->'
+reset_data
+jq -n --arg body "${JIRA_BODY}" '{body: $body, created_at: "2026-11-01T00:00:00Z"}' > "${DATA}/pr-context.json"
+run_pre_fix "github-jira-current-context" 0 REVIEW_BODY_FILE="${JIRA_REVIEW_FILE}" FULLSEND_DIR="${JIRA_CONFIG}" \
+  JIRA_API_TOKEN="jira-fixture-token" JIRA_API_EMAIL="fixture@example.com" FIX_JIRA_ACCEPTANCE_CRITERIA_FIELD=customfield_10718
+expect_no_log "${GH_LOG}" "JIRA-CREDENTIAL-LEAK"
+jq -e '.status == "available" and .issue.body == "new requirement" and .acceptance_criteria.value == "new acceptance criteria"' "${JIRA_SIDECAR}" >/dev/null \
+  || fail "GitHub fix did not receive current Jira requirements"
+finish
+
+reset_data
+jq -n --arg body "${JIRA_BODY}" '{description: $body, created_at: "2026-11-01T00:00:00Z", detailed_merge_status: "mergeable"}' > "${DATA}/mr.json"
+run_pre_fix "gitlab-jira-current-context" 0 "${GL_ENV[@]}" REVIEW_BODY_FILE="${JIRA_REVIEW_FILE}" FULLSEND_DIR="${JIRA_CONFIG}" \
+  JIRA_API_CLIENT_ID=jira-fixture-client JIRA_API_CLIENT_SECRET=jira-fixture-secret EXPECT_FIX_JIRA_AUTH=oauth
+jq -e '.status == "available" and .issue.body == "new requirement"' "${JIRA_SIDECAR}" >/dev/null \
+  || fail "GitLab fix did not receive current Jira requirements"
+expect_no_log "${CURL_LOG}" "JIRA-CREDENTIAL-LEAK"
+finish
+
+for auth in bearer canonical missing; do
+  reset_data
+  jq -n --arg body "${JIRA_BODY}" '{body: $body}' > "${DATA}/pr-context.json"
+  auth_env=(EXPECT_FIX_JIRA_AUTH="${auth}")
+  [[ "${auth}" != bearer ]] || auth_env+=(JIRA_API_TOKEN=jira-fixture-token)
+  [[ "${auth}" != canonical ]] || auth_env=(EXPECT_FIX_JIRA_AUTH=token FULLSEND_JIRA_TOKEN=jira-fixture-token FULLSEND_JIRA_EMAIL=fixture@example.com)
+  run_pre_fix "github-jira-${auth}" 0 REVIEW_BODY_FILE="${JIRA_REVIEW_FILE}" FULLSEND_DIR="${JIRA_CONFIG}" "${auth_env[@]}"
+  expected=available
+  [[ "${auth}" != missing ]] || expected=unavailable
+  jq -e --arg expected "${expected}" '.status == $expected' "${JIRA_SIDECAR}" >/dev/null \
+    || fail "Jira ${auth} authentication produced unexpected context"
+  expect_no_log "${GH_LOG}" "JIRA-CREDENTIAL-LEAK"
+  finish
+done
+
+reset_data
+printf '%s\n' '{"body":"https://test.atlassian.net/browse/TEST-42"}' > "${DATA}/pr-context.json"
+run_pre_fix "jira-context-does-not-reuse-stale-sidecar" 0 REVIEW_BODY_FILE="${JIRA_REVIEW_FILE}" FULLSEND_DIR="${JIRA_CONFIG}"
+jq -e '.status == "no_origin" and (has("issue") | not)' "${JIRA_SIDECAR}" >/dev/null \
+  || fail "Stale Jira content survived a run with no origin record"
 finish
 
 # --- Summary ---

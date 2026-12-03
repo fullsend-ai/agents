@@ -6241,6 +6241,9 @@ EOF
   # path), then reports clean on the retry.
   cat > "${gate_mock}/pre-commit" <<EOF
 #!/usr/bin/env bash
+for name in FULLSEND_JIRA_TOKEN FULLSEND_JIRA_EMAIL FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET JIRA_TOKEN JIRA_USER_EMAIL JIRA_API_TOKEN JIRA_API_EMAIL JIRA_API_CLIENT_ID JIRA_API_CLIENT_SECRET; do
+  if [[ -v "\${name}" ]]; then echo "JIRA-CREDENTIAL-LEAK"; exit 88; fi
+done
 marker="${base}/.precommit-ran-marker"
 if [ ! -f "\${marker}" ]; then
   touch "\${marker}"
@@ -6261,6 +6264,11 @@ EOF
   # shellcheck disable=SC2030,SC2031
   (
     export HOME="${base}/home"
+    export FULLSEND_JIRA_TOKEN="jira-fixture-token" FULLSEND_JIRA_EMAIL="fixture@example.com"
+    export FULLSEND_JIRA_CLIENT_ID="jira-fixture-client" FULLSEND_JIRA_CLIENT_SECRET="jira-fixture-secret"
+    export JIRA_API_TOKEN="jira-api-fixture" JIRA_API_EMAIL="api@example.com"
+    export JIRA_API_CLIENT_ID="jira-api-client" JIRA_API_CLIENT_SECRET="jira-api-secret"
+    export JIRA_TOKEN="jira-fixture-alias" JIRA_USER_EMAIL="alias@example.com"
     PRE_AGENT_HEAD="${pr_a_sha}" \
       run_push_rebase_postfix "${base}" "${stdout_log}" "${gate_mock}" \
       "fullsend-ai-review[bot]"
@@ -6269,6 +6277,11 @@ EOF
   if [ "${exit_code}" -ne 0 ]; then
     echo "FAIL: ${test_name} — exit code ${exit_code}"
     cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  if grep -q "JIRA-CREDENTIAL-LEAK" "${stdout_log}"; then
+    echo "FAIL: ${test_name} — pre-commit inherited Jira credentials"
     FAILURES=$((FAILURES + 1))
     return
   fi

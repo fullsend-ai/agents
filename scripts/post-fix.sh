@@ -68,6 +68,15 @@
 #   1  — validation failure or error (nothing pushed)
 set -euo pipefail
 
+# Post-fix never reads Jira. Re-exec with all Jira credential aliases
+# removed before git, repository hooks or dependency installers run.
+if [[ -n "${JIRA_API_TOKEN+x}${JIRA_API_EMAIL+x}${JIRA_API_CLIENT_ID+x}${JIRA_API_CLIENT_SECRET+x}${JIRA_TOKEN+x}${JIRA_USER_EMAIL+x}${FULLSEND_JIRA_TOKEN+x}${FULLSEND_JIRA_EMAIL+x}${FULLSEND_JIRA_CLIENT_ID+x}${FULLSEND_JIRA_CLIENT_SECRET+x}" ]]; then
+  exec env -u JIRA_API_TOKEN -u JIRA_API_EMAIL -u JIRA_API_CLIENT_ID -u JIRA_API_CLIENT_SECRET \
+    -u JIRA_TOKEN -u JIRA_USER_EMAIL -u FULLSEND_JIRA_TOKEN -u FULLSEND_JIRA_EMAIL \
+    -u FULLSEND_JIRA_CLIENT_ID -u FULLSEND_JIRA_CLIENT_SECRET \
+    "${BASH}" "${BASH_SOURCE[0]}" "$@"
+fi
+
 SCRIPT_DIR_POST="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC2034
 SCRIPT_DIR="${SCRIPT_DIR_POST}"
@@ -560,6 +569,13 @@ forge_parse_pr_url() {
   PR_NUMBER=$(basename "${url}")
 }
 
+# Runner-only metadata for Jira context discovery.
+forge_get_pr_context() {
+  GH_TOKEN="${PUSH_TOKEN:-${GH_TOKEN:-}}" gh pr view "$1" \
+    --repo "${REPO_FULL_NAME}" --json body,createdAt \
+    --jq '{body: .body, created_at: .createdAt}' 2>/dev/null
+}
+
 forge_get_pr_head_ref() {
   local pr_number="$1"
   GH_TOKEN="${PUSH_TOKEN:-${GH_TOKEN:-}}" gh pr view "${pr_number}" \
@@ -978,10 +994,20 @@ forge_parse_pr_url() {
   PR_NUMBER=$(basename "${url}")
 }
 
+# Runner-only metadata for Jira context discovery.
+forge_get_pr_context() {
+  local pr_number="$1"
+  (
+    # shellcheck disable=SC2030,SC2031
+    GITLAB_TOKEN="${PUSH_TOKEN:-${GITLAB_TOKEN:-}}"
+    _gitlab_api GET "/projects/${REPO_ENCODED}/merge_requests/${pr_number}" 2>/dev/null
+  ) | jq '{body: (.description // ""), created_at}'
+}
+
 forge_get_pr_head_ref() {
   local pr_number="$1"
   (
-    # shellcheck disable=SC2030
+    # shellcheck disable=SC2030,SC2031
     GITLAB_TOKEN="${PUSH_TOKEN:-${GITLAB_TOKEN:-}}"
     _gitlab_api GET "/projects/${REPO_ENCODED}/merge_requests/${pr_number}" 2>/dev/null
   ) | jq -r '.source_branch // empty'

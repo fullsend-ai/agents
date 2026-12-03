@@ -74,10 +74,20 @@ forge_parse_pr_url() {
   PR_NUMBER=$(basename "${url}")
 }
 
+# Runner-only metadata for Jira context discovery.
+forge_get_pr_context() {
+  local pr_number="$1"
+  (
+    # shellcheck disable=SC2030,SC2031
+    GITLAB_TOKEN="${PUSH_TOKEN:-${GITLAB_TOKEN:-}}"
+    _gitlab_api GET "/projects/${REPO_ENCODED}/merge_requests/${pr_number}" 2>/dev/null
+  ) | jq '{body: (.description // ""), created_at}'
+}
+
 forge_get_pr_head_ref() {
   local pr_number="$1"
   (
-    # shellcheck disable=SC2030
+    # shellcheck disable=SC2030,SC2031
     GITLAB_TOKEN="${PUSH_TOKEN:-${GITLAB_TOKEN:-}}"
     _gitlab_api GET "/projects/${REPO_ENCODED}/merge_requests/${pr_number}" 2>/dev/null
   ) | jq -r '.source_branch // empty'

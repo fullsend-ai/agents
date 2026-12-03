@@ -90,6 +90,9 @@ host_files:
     optional: true
   - src: ${REVIEW_BODY_FILE}
     dest: /sandbox/workspace/review-body.txt
+  - src: ${REVIEW_BODY_FILE}.jira-context.json
+    dest: /sandbox/workspace/jira-context.json
+    optional: true
   - src: ${GCP_OIDC_TOKEN_FILE}
     dest: /sandbox/workspace/.gcp-oidc-token
     optional: true
@@ -117,6 +120,7 @@ env:
     # Conservative default: merge the target into the PR/MR branch when the
     # forge reports a real conflict. Override via base: composition.
     FIX_CONFLICT_UPDATE_STRATEGY: "merge"
+    FIX_JIRA_ACCEPTANCE_CRITERIA_FIELD: ""
   sandbox:
     MAX_RETRIES: "1"
     TIMEOUT_SECONDS: "1500"
@@ -195,3 +199,9 @@ overlays:
         PR_NUMBER: "${MR_NUMBER}"
         PR_URL: "${GITLAB_MR_URL}"
         FULLSEND_FORGE: gitlab
+  # Fix events come from the code forge. Credentials are opt-in through
+  # custom harness env.runner aliases and the runner-secrets channel.
+  - when: 'has(config.tracker) && has(config.tracker.jira)'
+    env:
+      runner:
+        FULLSEND_DIR: "${FULLSEND_DIR}"
