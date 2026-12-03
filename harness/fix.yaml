@@ -82,9 +82,6 @@ host_files:
   - src: env/gcp-vertex.env
     dest: /sandbox/workspace/.env.d/gcp-vertex.env
     expand: true
-  - src: env/ssl-cainfo.env
-    dest: /sandbox/workspace/.env.d/ssl-cainfo.env
-    expand: true
   - src: ${GOOGLE_APPLICATION_CREDENTIALS}
     dest: /tmp/.gcp-credentials.json
     optional: true

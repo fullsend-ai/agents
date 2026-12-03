@@ -56,16 +56,16 @@ while IFS= read -r -d '' file; do
   fi
 done < <(find "${ENV_DIR}" -type f -name '*.env' -print0 | sort -z)
 
-# Test 2: ssl-cainfo.env sets GIT_SSL_CAINFO to the OpenShell CA bundle as a
-# plain assignment, the one form the runner keeps.
-ssl_file="${ENV_DIR}/ssl-cainfo.env"
-value="$(sed -n -E 's/^[[:space:]]*(export[[:space:]]+)?GIT_SSL_CAINFO=//p' "${ssl_file}" | tail -n 1)"
-if [[ "${value}" == "/etc/openshell-tls/ca-bundle.pem" ]]; then
-  pass "ssl-cainfo-sets-git-ssl-cainfo"
+# Test 2: no env file sets GIT_SSL_CAINFO. OpenShell sets it in the sandbox
+# to its combined CA bundle, whose path depends on the driver (Podman uses a
+# path under /run). An env file applied after launch would replace that path
+# and break git against hosts the sandbox's CA signs.
+assignments="$(grep -rnE --include='*.env' '^[[:space:]]*(export[[:space:]]+)?GIT_SSL_CAINFO=' "${ENV_DIR}" || true)"
+if [[ -z "${assignments}" ]]; then
+  pass "no-git-ssl-cainfo-override"
 else
-  fail "ssl-cainfo-sets-git-ssl-cainfo" \
-    "expected: GIT_SSL_CAINFO=/etc/openshell-tls/ca-bundle.pem as a NAME=value line" \
-    "actual:   ${value:-<no NAME=value assignment of GIT_SSL_CAINFO>}"
+  mapfile -t lines <<< "${assignments}"
+  fail "no-git-ssl-cainfo-override: env files must not set GIT_SSL_CAINFO" "${lines[@]}"
 fi
 
 echo ""
