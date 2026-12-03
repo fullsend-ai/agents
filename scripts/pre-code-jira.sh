@@ -29,8 +29,6 @@
 #                         instead of JIRA_TOKEN (needs JIRA_API_URL)
 #   GH_TOKEN / GITLAB_TOKEN — target forge token for the existing-PR check;
 #                         the check is skipped when unset
-#   COMMENT_BODY       — trigger comment; when unset, read from the dispatch
-#                         event payload (${FULLSEND_DIR}/dispatch/event-payload.json)
 #   CODE_JIRA_STARTED_TRANSITION — optional Jira transition after preflight; "off"
 #                         (default) disables it; not proof the sandbox started
 #   CODE_FORCE         — "true" bypasses the existing-PR and child-issue checks
@@ -1782,8 +1780,9 @@ fi
 #   - an issue with child issues (JQL "parent = KEY", subtasks excluded,
 #     so a story split into subtasks still runs) skips the run;
 #     a failed child query logs a warning and proceeds (fail open);
-#   - `/fs-code --force` on the trigger comment's first line, or
-#     CODE_FORCE=true, bypasses both checks.
+#   - CODE_FORCE=true bypasses both checks. Unlike pre-code.src.sh there is
+#     no `/fs-code --force`: on Jira only a label starts the code agent
+#     (fullsend ADR 0096).
 # A skip writes skipped=true through prescript_output and posts one sticky
 # comment on the Jira issue; a failed Jira write still skips. A missing
 # forge token skips the PR check; missing Jira credentials skip the child
@@ -1795,9 +1794,6 @@ fi
 # With client credentials, REST calls send a minted Bearer token to
 # JIRA_API_URL only (#1926).
 #
-# On a GitLab target, the trigger comment reaches neither COMMENT_BODY nor
-# the dispatch payload file, so `/fs-code --force` has no effect there until
-# fullsend exports COMMENT_BODY for Jira jobs (fullsend-ai/fullsend#9187).
 # The GitHub check reads the newest 500 open PRs.
 
 # jira-triage-ops.lib.sh exits at load time without Jira credentials, so
@@ -2426,14 +2422,6 @@ fi
 
 SKIP_COMMENT_MARKER="<!-- fullsend:pre-code-jira-skip -->"
 
-# _jira_first_line_token TEXT N — print the Nth whitespace-separated token of
-# the first line of TEXT. Parameter expansion instead of `head -1` avoids
-# SIGPIPE on a large TEXT under pipefail.
-_jira_first_line_token() {
-  local first_line="${1%%$'\n'*}"
-  printf '%s' "${first_line}" | tr -d '\r' | awk -v n="$2" '{print $n}'
-}
-
 # _jira_post_skip_comment BODY — post the skip comment through
 # `fullsend issues post-comment`, which takes the Jira site and API gateway
 # from tracker.jira in FULLSEND_DIR's config.yaml. Never fails: a skip must
@@ -2525,38 +2513,8 @@ _jira_child_count() {
   printf '%s' "${resp}" | jq -er '.issues | length' 2>/dev/null
 }
 
-# --force counts only as the command's flag token on the trigger comment's
-# first line, the same tokenization as pre-code.src.sh. COMMENT_BODY wins
-# when set; otherwise read the dispatch event payload. A label-triggered run
-# has no comment and therefore no --force.
-FORCE_WORD=""
-if [[ -n "${COMMENT_BODY:-}" ]]; then
-  FORCE_WORD="$(_jira_first_line_token "${COMMENT_BODY}" 2)"
-else
-  EVENT_PAYLOAD_FILE=""
-  for _payload_candidate in \
-    "${FULLSEND_DIR:+${FULLSEND_DIR}/dispatch/event-payload.json}" \
-    "${GITHUB_WORKSPACE:-.}/.fullsend/dispatch/event-payload.json"; do
-    if [[ -n "${_payload_candidate}" && -f "${_payload_candidate}" ]]; then
-      EVENT_PAYLOAD_FILE="${_payload_candidate}"
-      break
-    fi
-  done
-  if [[ -n "${EVENT_PAYLOAD_FILE}" ]]; then
-    # .comment.body is the full comment ("/fs-code --force ..."); the
-    # normalized instruction is the rest of line 1 after the command.
-    _trigger_line="$(jq -r '(.comment.body // "") | (split("\n")[0] // "")' "${EVENT_PAYLOAD_FILE}" 2>/dev/null)" || _trigger_line=""
-    if [[ -n "${_trigger_line}" ]]; then
-      FORCE_WORD="$(_jira_first_line_token "${_trigger_line}" 2)"
-    else
-      _trigger_line="$(jq -r '(._normalized_event.transition.comment.instruction // "") | (split("\n")[0] // "")' "${EVENT_PAYLOAD_FILE}" 2>/dev/null)" || _trigger_line=""
-      FORCE_WORD="$(_jira_first_line_token "${_trigger_line}" 1)"
-    fi
-  fi
-fi
-
 SKIP_EXISTING_CHECKS=0
-if [[ "${CODE_FORCE:-}" == "true" ]] || [[ "${FORCE_WORD}" == "--force" ]]; then
+if [[ "${CODE_FORCE:-}" == "true" ]]; then
   echo "Force override — skipping existing-PR and child-issue checks"
   SKIP_EXISTING_CHECKS=1
 fi
@@ -2588,7 +2546,7 @@ if [[ "${SKIP_EXISTING_CHECKS}" -eq 0 ]]; then
       _jira_post_skip_comment "An open pull request already addresses ${ISSUE_KEY} — skipping automated implementation.
 ${PR_LIST_MD}
 
-To override, comment \`/fs-code --force\` on this issue."
+To run the code agent anyway, close every pull request listed above, then add the \`ready-to-code\` label again. If the label is still on the issue, remove it first."
 
       echo "Skipping code agent — existing PR(s) found for ${ISSUE_KEY}"
       prescript_output "skipped" "true"
@@ -2607,7 +2565,7 @@ To override, comment \`/fs-code --force\` on this issue."
 
       _jira_post_skip_comment "${ISSUE_KEY} has child issues — skipping automated implementation.
 
-The code agent implements leaf work items. Use the child issues for implementation, or comment \`/fs-code --force\` to implement this parent issue anyway."
+The code agent implements leaf work items. Add the \`ready-to-code\` label to the child issues instead. If a child already has it, remove it first."
 
       prescript_output "skipped" "true"
       prescript_output "reason" "${ISSUE_KEY} has child issue(s); implement the child issues instead"

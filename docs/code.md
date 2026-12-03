@@ -16,9 +16,9 @@ No additional setup is required beyond the standard fullsend configuration.
 
 ## Triggers
 
-The code agent is triggered when the `ready-to-code` label is applied to an issue, or via the `/fs-code` command.
+The code agent is triggered when the `ready-to-code` label is applied to an issue, or via the `/fs-code` command. On a Jira issue only the label starts it, because comments do not start agents on Jira ([fullsend ADR 0096](https://github.com/fullsend-ai/fullsend/blob/main/docs/ADRs/0096-request-agents-on-jira-by-label-only.md)). To run it again there, add the label again, removing it first if it is still on the issue. GitHub and GitLab issues accept both.
 
-The harness also declares a CEL `trigger:` for fullsend's harness dispatch: the `ready-to-code` label added to a work item (by a human or a bot), or `/fs-code` from a human on a work item. Work items can be GitHub issues, GitLab issues or Jira issues, so a Jira poller that dispatches the code agent matches the same events; PR and MR comments do not match. Dispatch does not evaluate it for the built-in code agent on GitHub or GitLab yet, so the routing above is what runs there today.
+The harness also declares a CEL `trigger:` for fullsend's harness dispatch: the `ready-to-code` label added to a work item (by a human or a bot), or `/fs-code` from a human on a work item. Work items can be GitHub issues, GitLab issues or Jira issues, so a Jira poller that dispatches the code agent matches the same label events. fullsend drops Jira comments before matching (ADR 0096), so `/fs-code` never matches on Jira. PR and MR comments do not match. Dispatch does not evaluate it for the built-in code agent on GitHub or GitLab yet, so the routing above is what runs there today.
 
 ## Commands
 
@@ -32,6 +32,13 @@ The `/fs-code` command accepts an optional `--force` flag. It can only be used
 on issues (not PRs). `--force` bypasses the existing-PR check and the
 tracking-issue check (issues that have GitHub sub-issues or GitLab child
 work items).
+
+`/fs-code` and `/fs-code --force` do not work on Jira issues, where comments
+do not start agents (see [Triggers](#triggers)). When the code agent skips a
+Jira issue because open pull requests already address it, close every pull
+request its comment lists, then add the `ready-to-code` label again. When it
+skips because the issue has child issues, add the label to the child issues
+instead. Either way, if the issue already has the label, remove it first.
 
 ## Control labels
 
@@ -65,7 +72,7 @@ See [Customizing with AGENTS.md](https://fullsend.sh/docs/guides/user/customizin
 
 The code agent follows a three-phase pipeline: pre-script, sandbox execution, post-script.
 
-1. **Pre-script** validates inputs on the runner before sandbox creation. It also checks for open PRs linked to the issue, and skips tracking issues that have sub-issues (GitHub sub-issues or GitLab work-item children). `/fs-code --force` bypasses both checks.
+1. **Pre-script** validates inputs on the runner before sandbox creation. It also checks for open PRs linked to the issue, and skips tracking issues that have sub-issues (GitHub sub-issues or GitLab work-item children). `/fs-code --force` bypasses both checks; it is not available on Jira (see [Commands](#commands)).
 2. **Sandbox** — the agent reads the issue, explores the codebase, writes code, runs tests and linters, and commits locally. It has restricted network access (enforced by OpenShell).
 3. **Post-script** runs on the runner: it performs protected path checks, secret scanning, pre-commit checks, publishes the branch, creates the PR, and best-effort assigns the PR to a human owner (latest `/fs-code` invoker, else issue assignee, else issue author).
 

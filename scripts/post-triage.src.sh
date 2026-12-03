@@ -625,9 +625,14 @@ ${FAILED_CREATES}"
     fi
 
     if [[ -n "${FAILED_DISPATCHES}" ]]; then
+      DISPATCH_RETRY_HINT="run \`/fs-triage\` manually on these issues"
+      # Comments do not start agents on Jira (fullsend ADR 0096).
+      if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+        DISPATCH_RETRY_HINT="add the \`ready-for-triage\` label to these issues"
+      fi
       COMMENT="${COMMENT}
 
-**Triage dispatch failed** (run \`/fs-triage\` manually on these issues):
+**Triage dispatch failed** (${DISPATCH_RETRY_HINT}):
 ${FAILED_DISPATCHES}"
     fi
 

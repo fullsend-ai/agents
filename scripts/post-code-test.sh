@@ -2574,6 +2574,10 @@ elif ! grep -q "file.txt" "${_sec_kill_log}"; then
   echo "FAIL: killed-before-commit-staged-exits-nonzero — staged file not listed"
   cat "${_sec_kill_log}"
   FAILURES=$((FAILURES + 1))
+elif ! grep -qF 'Retry with `/fs-code` if appropriate.' "${_sec_kill_log}"; then
+  echo "FAIL: killed-before-commit-staged-exits-nonzero — missing /fs-code retry hint"
+  cat "${_sec_kill_log}"
+  FAILURES=$((FAILURES + 1))
 else
   echo "PASS: killed-before-commit-staged-exits-nonzero (exit ${_sec_kill_rc})"
 fi
@@ -2605,6 +2609,10 @@ if [ "${_sec_noop_rc}" -ne 0 ]; then
   FAILURES=$((FAILURES + 1))
 elif ! grep -q "agent determined no changes needed" "${_sec_noop_log}"; then
   echo "FAIL: genuine-noop-clean-tree-exits-zero — missing no-op comment"
+  cat "${_sec_noop_log}"
+  FAILURES=$((FAILURES + 1))
+elif ! grep -qF 'Retry with `/fs-code` if appropriate.' "${_sec_noop_log}"; then
+  echo "FAIL: genuine-noop-clean-tree-exits-zero — missing the /fs-code retry line"
   cat "${_sec_noop_log}"
   FAILURES=$((FAILURES + 1))
 else
@@ -4518,7 +4526,10 @@ fi
 # No-PR outcomes reach the Jira issue (#1953). A run that stops without a
 # feature branch writes the no-op reason, with the agent's no_pr_reason as
 # context, to its own sticky outcome comment, never to the PR-link comment.
+# It asks for the ready-to-code label, not /fs-code: on Jira only a label
+# starts the code agent (fullsend ADR 0096).
 JIRA_NOOP_RESULT='{"target_branch":"main","no_pr_reason":"Stopped: the issue has no acceptance criteria."}'
+JIRA_RETRY_HINT='If appropriate, retry by adding the `ready-to-code` label again, removing it first if it is still on the issue.'
 for _jira_noop_forge in github gitlab; do
   JIRA_INT_NO_BRANCH=1 JIRA_INT_RESULT_JSON="${JIRA_NOOP_RESULT}" \
     run_jira_int "jira-noop-${_jira_noop_forge}" "${_jira_noop_forge}"
@@ -4536,6 +4547,9 @@ for _jira_noop_forge in github gitlab; do
        || ! grep -qF "Agent did not create a feature branch (current: 'main')" "${JIRA_INT_FULLSEND_LOG}" \
        || ! grep -qF "Stopped: the issue has no acceptance criteria." "${JIRA_INT_FULLSEND_LOG}"; then
     jira_int_fail "${_jira_noop_name}" "Jira comment lacks the no-op reason or agent context"
+  elif ! grep -qF "${JIRA_RETRY_HINT}" "${JIRA_INT_FULLSEND_LOG}" \
+       || grep -qF "/fs-code" "${JIRA_INT_FULLSEND_LOG}"; then
+    jira_int_fail "${_jira_noop_name}" "Jira comment does not ask for the ready-to-code label, or names /fs-code"
   elif grep -qE "^gh (issue|pr) (comment|create)" "${JIRA_INT_FORGE_LOG}" \
        || grep -qE "/(notes|merge_requests)( |$)" "${JIRA_INT_FORGE_LOG}"; then
     jira_int_fail "${_jira_noop_name}" "wrote to the code host for a Jira no-op"
@@ -4701,6 +4715,9 @@ elif [ "$(grep -c "^fullsend issues post-comment" "${JIRA_INT_FULLSEND_LOG}")" -
      || ! grep -qF "Branch validation failed" "${JIRA_INT_FULLSEND_LOG}" \
      || ! grep -qF "Agent requested branch 'release' but allowed branches are: main" "${JIRA_INT_FULLSEND_LOG}"; then
   jira_int_fail "jira-post-failure-to-jira" "failure category and detail not written to Jira"
+elif ! grep -qF "Please check the workflow logs for full details. ${JIRA_RETRY_HINT}" "${JIRA_INT_FULLSEND_LOG}" \
+     || grep -qF "/fs-code" "${JIRA_INT_FULLSEND_LOG}"; then
+  jira_int_fail "jira-post-failure-to-jira" "Jira comment does not ask for the ready-to-code label, or names /fs-code"
 elif grep -q "^gh issue comment" "${JIRA_INT_FORGE_LOG}"; then
   jira_int_fail "jira-post-failure-to-jira" "commented on a GitHub issue for a Jira work item"
 else

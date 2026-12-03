@@ -1322,12 +1322,14 @@ tracker_post_comment() {
   tracker_post_marked_comment "${body}" "${marker}"
 }
 
-# triage_find_skip_label — print the first skip label on the issue (#2076).
+# triage_find_skip_labels — print each skip label on the issue (#2076), one
+# per line in issue order.
 # A skip label keeps an issue with a planning process: the built-in
 # skip-triage, plus each label in the comma-separated TRIAGE_SKIP_LABELS.
 # Returns 0 when the issue carries one, 1 when it carries none, and 2 when
 # its labels cannot be read. Call after tracker_parse_issue_url.
-triage_find_skip_label() {
+triage_find_skip_labels() {
+  local found=1
   local issue_labels
   issue_labels=$(tracker_list_issue_labels) || return 2
 
@@ -1344,11 +1346,20 @@ triage_find_skip_label() {
     for label in "${skip_labels[@]}"; do
       if [[ -n "${current}" && "${current}" == "${label}" ]]; then
         printf '%s\n' "${current}"
-        return 0
+        found=0
+        break
       fi
     done
   done <<< "${issue_labels}"
-  return 1
+  return "${found}"
+}
+
+# triage_find_skip_label — print the first skip label on the issue, with
+# the return codes of triage_find_skip_labels.
+triage_find_skip_label() {
+  local labels
+  labels="$(triage_find_skip_labels)" || return "$?"
+  printf '%s\n' "${labels%%$'\n'*}"
 }
 # END bundled: lib/triage-ops.lib.sh
 # shellcheck source=lib/github-triage-images.lib.sh
@@ -1823,12 +1834,28 @@ if [[ "${TRIAGE_SKIP_LABEL_OVERRIDE:-}" == "true" ]]; then
   echo "Human /fs-triage request — skip labels do not apply"
 else
   skip_rc=0
-  SKIP_LABEL="$(triage_find_skip_label)" || skip_rc=$?
+  SKIP_LABELS="$(triage_find_skip_labels)" || skip_rc=$?
   if [[ "${skip_rc}" -eq 0 ]]; then
-    SAFE_SKIP_LABEL="$(_gha_sanitize "${SKIP_LABEL}")"
+    SAFE_SKIP_LABEL="$(_gha_sanitize "${SKIP_LABELS%%$'\n'*}")"
     echo "::notice::Issue carries skip label '${SAFE_SKIP_LABEL}' — skipping triage"
     prescript_output "skipped" "true"
-    prescript_output "reason" "issue carries skip label '${SAFE_SKIP_LABEL}'; comment /fs-triage to triage it anyway"
+    SKIP_WHAT="skip label '${SAFE_SKIP_LABEL}'"
+    SKIP_HINT="comment /fs-triage to triage it anyway"
+    if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+      SKIP_HINT="to triage it, remove that label (and ready-for-triage if present), then add ready-for-triage"
+      # Name every skip label: while one stays on the issue, adding
+      # ready-for-triage again does not triage it. The names go last,
+      # because fullsend's status comment shortens a long reason.
+      if [[ "${SKIP_LABELS}" == *$'\n'* ]]; then
+        SKIP_NAMES=""
+        while IFS= read -r label; do
+          SKIP_NAMES+="${SKIP_NAMES:+, }'$(_gha_sanitize "${label}")'"
+        done <<< "${SKIP_LABELS}"
+        SKIP_WHAT="skip labels"
+        SKIP_HINT="to triage it, remove all of them (and ready-for-triage if present), then add ready-for-triage. Skip labels: ${SKIP_NAMES}"
+      fi
+    fi
+    prescript_output "reason" "issue carries ${SKIP_WHAT}; ${SKIP_HINT}"
     exit 0
   elif [[ "${skip_rc}" -ne 1 ]]; then
     echo "::error::Cannot read the issue labels to check for skip labels" >&2
