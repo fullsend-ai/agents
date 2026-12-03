@@ -27,6 +27,8 @@ All automatic triggers require the actor to have write-level repository permissi
 
 It can also be triggered manually with the `/fs-review` command.
 
+**Skipped push re-reviews (GitHub):** When commits are pushed to a PR that the review bot already approved with no findings, the review agent skips re-review if the list of changed file paths is unchanged. New code edits in those same files are not reviewed automatically. To keep that from leaving an approval on unreviewed content, the skip dismisses the bot's earlier approval, so the PR has no active bot approval until a review runs. Adding, removing, or renaming files, a push that is not the latest head, an approval that was already dismissed, and any lookup or dismissal error trigger a normal review. A `/fs-review` comment is never skipped. The run logs the skip reason. Because the push also removes `ready-for-merge`, run `/fs-review` to review the new head and restore the label.
+
 The harness also declares a CEL `trigger:` for fullsend's harness dispatch that selects the same events on GitHub (on GitLab, MR opened and `/fs-review` only). Dispatch does not evaluate it for the built-in review agent yet, so the routing above is what runs today.
 
 ## Commands
@@ -48,11 +50,14 @@ These labels reflect the review outcome and are updated after each review.
 | `ready-for-review` | Workflow state marker on the PR. Applied by the [code agent](code.md) after pushing. In per-repo installs, triggers review when applied to a PR. |
 | `ready-for-merge` | The review agent approved the PR. No blocking findings. |
 | `requires-manual-review` | The review agent found issues that require human judgment — it could not confidently approve or reject. Also applied when the risk verdict gate downgrades an approval. |
-| `rejected` | The review agent rejected the PR and closed it. |
+| `rejected` | The review agent rejected the PR, and (by default) closed it. Set `REVIEW_CLOSE_ON_REJECT` to `false` to leave the PR open — see [Reject behavior](#reject-behavior). |
 
 Each review run on an open PR removes `ready-for-merge` before the review
 starts, including runs skipped by `REVIEW_SKIP_AUTHORS`. The label comes back
 only when that run approves the current head.
+
+A push re-review that the pre-script skips (see [Triggers](#triggers)) still
+removes `ready-for-merge`, so run `/fs-review` to have the new head approved.
 
 When the review agent requests changes (without rejecting), no outcome label is
 applied — the `pull_request_review` event triggers the [fix agent](fix.md) directly.
@@ -87,6 +92,50 @@ Risk score gates the review outcome when risk assessment is enabled:
 The `issue-labels` skill may also apply contextual labels (e.g., `area/api`,
 `priority/high`) but these are informational — they do not control agent
 behavior.
+
+### Reject behavior
+
+By default a `reject` verdict closes the PR (`REVIEW_CLOSE_ON_REJECT`,
+default `"true"`). Setting `REVIEW_CLOSE_ON_REJECT` to `"false"` leaves the
+PR open instead, and a human decides its fate.
+
+**Label lifecycle.** The `rejected` label applies to the run that emits the
+verdict. A later review replaces it: `requires-manual-review` when the
+prior-reject hold downgrades the verdict to `comment`, no outcome label
+when the re-review itself requests changes, and `rejected` again only if
+the new verdict is also `reject`. The hold itself persists in the findings
+ledger — automatic re-review promotion stays withheld — until a human
+acts.
+
+**Fix-agent interaction.** A reject is published as a request-changes
+review, and that post can trigger the [fix agent](fix.md) as a
+request-changes verdict does. Eligibility differs by forge:
+
+- On GitHub, the automatic trigger requires a bot-authored PR or the
+  `fullsend-fix` label, and respects `fullsend-no-fix`.
+- On GitLab, a bot-posted changes-requested note on a same-repo MR
+  triggers fix with only `fullsend-no-fix` as the gate — the
+  `fullsend-fix` opt-in half is not yet implemented there (see the
+  [GitLab scope note](https://github.com/fullsend-ai/fullsend/blob/main/docs/agents/fix.md)
+  in the fullsend repo) — so a rejected human-authored MR can also
+  start a fix run.
+
+With the close enabled the loop does not continue: the review
+pre-script skips closed PRs, so a fix push cannot start another review
+round. With the PR left open, the fix agent can iterate on the
+rejected approach until the iteration cap. Add the `fullsend-no-fix`
+label to prevent fix runs on a rejected-but-open PR; on GitHub,
+`/fs-fix-stop` applies it for you. On GitLab — where every rejected
+same-repo MR is fix-eligible by default — applying the label
+proactively is recommended when running with `false`. On GitHub the
+routing event is `pull_request_review`; on GitLab, the review posts as
+a note on the MR and the MR-note event routes instead. The close
+toggle itself applies to both forges.
+
+Fail-closed: a value other than `true` or `false` (including an explicitly
+empty value) aborts the post-script before a review is posted. The variable
+is read by the post-script only, so it is set in `env.runner` in the harness;
+it applies to GitHub and GitLab alike.
 
 ## Configuration
 
@@ -321,6 +370,7 @@ After the disable example run, the job log showed this warning. It appears only 
 | `REVIEW_SKIP_AUTHORS` | Comma-separated list of forge usernames to skip review for. When a PR/MR is opened by a user in this list, the review dispatch exits early without running the agent. Set in `env.runner` in your harness YAML (consumed by the pre-script on the runner). | _(empty — all PRs/MRs are reviewed)_ | Comma-separated logins, e.g. `app/renovate,app/dependabot` |
 | `REVIEW_PROTECTED_PATHS` | Comma-separated list of path prefixes the review agent treats as protected. PRs that modify files under these paths cannot be approved by the agent — only a human can grant approval. Default is set in `harness/review.yaml` (`env.runner` and `env.sandbox`); an unset value is a misconfiguration (fail-closed). Set to an empty string to deliberately disable protected-path enforcement entirely. When set to a value that parses to no valid paths (e.g. stray or consecutive commas), the script aborts (fail-closed) as a likely misconfiguration. | See [`harness/review.yaml`](https://github.com/fullsend-ai/agents/blob/main/harness/review.yaml) | Comma-separated path prefixes (e.g. `.github/,deploy/,manifests/`) |
 | `REVIEW_RISK_ASSESSMENT_ENABLED` | Enables the risk assessment (GitHub only). When `true`, the orchestrator dispatches a risk-assessment sub-agent alongside the review dimensions. The sub-agent computes a composite 1–5 risk score from metadata signals, git history, and linked issue context. The post-script applies a `risk/*` label, posts a sticky risk comment, and gates the review verdict when the score is at or above `REVIEW_RISK_VERDICT_THRESHOLD`. Set in `forge.github.env` in the harness — not in the top-level `env:` block, since the risk assessment scripts depend on the GitHub API and produce fabricated scores on other forges. | `true` (GitHub) | `"true"`, `"false"` |
+| `REVIEW_CLOSE_ON_REJECT` | Whether the `reject` verdict closes the PR — see [Reject behavior](#reject-behavior). | `true` | `"true"`, `"false"` |
 | `REVIEW_RISK_VERDICT_THRESHOLD` | Risk score threshold at or above which the review verdict is downgraded from `approve` to `comment`. Only active when `REVIEW_RISK_ASSESSMENT_ENABLED` is `true`. Scores ≥ threshold, missing scores, and degraded assessments all trigger the downgrade (fail-closed). Set in `forge.github.env` in the harness. Set to `6` to disable verdict gating (retains `risk/*` label and comment while keeping informational-only scoring). | `4` | Integer `1`–`6` |
 | `REVIEW_GIT_FETCH_DEPTH` | Controls clone deepening for git history analysis (risk assessment Tier 2). When set to `"0"`, the pre-script unshallows the target repo clone so the risk-assessment sub-agent can access full commit history. When unset and `REVIEW_RISK_ASSESSMENT_ENABLED` is `true`, defaults to `"0"` automatically — the Tier 2 sub-agent requires full git history. Set explicitly to any other value (e.g., `"1"`) to disable deepening even with risk assessment enabled (opts out of deepening). Not forwarded to the sandbox, so the post-script re-checks the checkout: a clone still shallow after a failed deepen is a degraded risk assessment and withholds auto-approval. Set in `env.runner` in harness YAML (consumed by the pre-script on the runner). | _(auto: `"0"` when risk assessment enabled, no deepening otherwise)_ | `"0"` to fully unshallow |
 | `TIMEOUT_SECONDS` | Mirror of the harness `timeout_minutes`, in seconds, read by the `pr-review` skill to skip the challenger pass and write a result before the deadline (see [Time budget](#time-budget)). Set in `env.sandbox`; change it together with `timeout_minutes`. | `2700` | Seconds, equal to `timeout_minutes × 60` |
@@ -362,8 +412,8 @@ fails closed when `CI_SERVER_HOST` is not set.
 
 The review agent follows the same pre-script / sandbox / post-script pipeline as the other agents.
 
-1. **Pre-script** validates inputs and fetches PR metadata. On a re-review, it also fetches current review-thread state, applies verified human dismissals to the prior-finding ledger, and discards the raw thread content before sandbox creation.
-2. **Sandbox** — the agent runs the `pr-review` orchestrator skill. The orchestrator runs a security-triage pre-pass for large PRs, then dispatches the specialized dimension sub-agents in parallel (plus the risk-assessment sub-agent when enabled), each covering a distinct review dimension (correctness, security, intent & coherence, style & conventions, docs currency, user experience, and optionally cross-repo contracts — whichever personas are staged; see [Add, replace or disable a review persona](#add-replace-or-disable-a-review-persona)). Sub-agents run concurrently and return structured findings. The orchestrator collects, deduplicates, and synthesizes findings across dimensions, runs PR-level checks (scope authorization, protected paths), and produces a structured JSON review result. The agent cannot push files, edit code, or push — it is strictly read-only.
+1. **Pre-script** validates inputs and fetches PR metadata. It skips a push re-review of a cleanly approved PR whose changed file set is unchanged (see [Triggers](#triggers)). On a re-review, it also fetches current review-thread state, applies verified human dismissals to the prior-finding ledger, and discards the raw thread content before sandbox creation.
+2. **Sandbox** — the agent runs the `pr-review` orchestrator skill. The orchestrator runs a security-triage pre-pass for large PRs, then dispatches the specialized dimension sub-agents in parallel (plus the risk-assessment sub-agent when enabled), each covering a distinct review dimension (correctness, security, intent & coherence, style & conventions, docs currency, user experience, and optionally cross-repo contracts — whichever personas are staged; see [Add, replace or disable a review persona](#add-replace-or-disable-a-review-persona)). Sub-agents run concurrently and return structured findings; on codex, at most four run at once, and the orchestrator starts the next as each one ends. The orchestrator collects, deduplicates, and synthesizes findings across dimensions, runs PR-level checks (scope authorization, protected paths), and produces a structured JSON review result. The agent cannot push files, edit code, or push — it is strictly read-only.
 3. **Validation loop** — the output is checked against a schema. The review harness runs a single iteration (see [Time budget](#time-budget)), so a failed validation is not retried and the review is lost. Contract change: `finding.category` in `schemas/review-result.schema.json` is a closed enum (the dimension categories in `pr-review` `references/re-review.md` plus `protected-path`, `provenance-warning`, `scope-authorization-implicit`, `sub-agent-failure`), no longer any non-empty string. Anything that produces review results must emit only these categories. The `pr-review` orchestrator remaps stray dimensional categories in step 6b to limit this risk.
 4. **Post-script** posts the review on the PR. On GitHub, it also resolves still-open review threads whose only comments are outdated inline comments authored by the review agent, so stale comments do not remain in the PR's unresolved-review state.
    On a re-review, on GitHub and GitLab, it also closes the thread of each prior finding this review settled. That means an effective `resolved_by_change` disposition with rationale and evidence, for an id this review does not report again, recorded in the written projection. `open` and `reclassified` findings keep their current thread open; only their older duplicate threads are resolved (see below).
@@ -414,7 +464,7 @@ A review is six phases, and only one of them scales with the PR:
 | Phase | What happens | Typical |
 |---|---|---|
 | context | PR metadata, diff and PR-head files written to `/sandbox/workspace/` (a manifest marks each file `ok`, `too-large`, `binary`, `failed` or `unsafe`) | 1–2 min |
-| dispatch | prompts composed; risk assessment + dimension sub-agents in one message | 3 min |
+| dispatch | prompts composed; risk assessment + dimension sub-agents in one message, or in waves of up to four on codex | 3 min |
 | dimensions | sub-agents review in parallel; `correctness` is the long pole | 4–13 min (grows with the diff) |
 | synthesis | merge, de-duplicate | ~1 min |
 | challenger | one sub-agent re-checks every finding | 2.5–6 min |
@@ -461,6 +511,22 @@ nothing:
 
   This PR was NOT reviewed. Do not count this as an approval.
   ```
+
+On codex, the orchestrator also checks the time before each wait on a
+child. With under 240 s left, it stops the running children (it closes
+them on a V1 parent and interrupts them on a V2 one) and writes the same
+`time-budget` failure if any selected sub-agent has not finished. A
+child still running 900 s after its spawn is stopped too. Unless
+stopping it returns a result, it is final for its sub-agent, as is a
+child that ends without one (errored, shut down, not found, or withheld
+by the runtime): the skill's failure fallback for that sub-agent
+applies, and the spawn is not retried. The challenger starts only once
+every dimension sub-agent, and the risk assessment when enabled, has a
+result or a failure, and the same 240 s check runs before each wait on
+it; without its result, the review falls back to the findings merged
+before the challenger, and a `low` finding says so. In the local V1
+review runs the parent skipped the time-budget checks; see
+[Runtime support](#runtime-support).
 
 As soon as the PR is identified, the orchestrator writes a provisional
 `failure` result with `reason: tool-failure`, and replaces it with the
@@ -521,9 +587,26 @@ If this agent needs to reach hosts beyond the defaults, see the
 
 ## Runtime support
 
-Supported runtimes: **claude** (stable default), **pi** (experimental). On pi, each sub-agent runs with its own model, see [Fullsend pi docs](https://fullsend.sh/docs/runtimes/pi) on how to define a different model for a sub-agent.
+Supported runtimes: **claude** (stable default), **pi** (experimental), **codex** (experimental). On pi, each sub-agent runs with its own model, see [Fullsend pi docs](https://fullsend.sh/docs/runtimes/pi) on how to define a different model for a sub-agent.
 
-**Codex** is not a supported runtime for review yet. The `pr-review` skill dispatches native Codex children only when the runtime note lists registered sub-agent roles, which depends on [fullsend #6970](https://github.com/fullsend-ai/fullsend/issues/6970); this section changes after a live review run on Codex is linked here. The skill passes no `model`: the runner binds each child's model from `agents[].subagents`, or its run-level default.
+On codex, review's sub-agents run as [native Codex children](https://fullsend.sh/docs/runtimes/codex#sub-agents), at most four at once, when both of these hold:
+
+- harness security is on (`security.enabled`, the default);
+- Codex resolves the parent model to [collaboration V1 or V2](https://fullsend.sh/docs/runtimes/codex#sub-agents) at its pinned version.
+
+Even then, they do not in these cases:
+
+- the parent model is a `gateway/` model;
+- the parent is on V2 and a child model selects V2.
+
+In every other case, the parent does the sub-agents' work itself, in one context.
+
+The skill passes no `model`: a persona with its own entry in `agents[].subagents` runs on that model, and every other child on the run-level child model ([child models](https://fullsend.sh/docs/runtimes/codex#child-models)). The GitHub fleet workflows do not pass `FULLSEND_CODEX_SUBAGENT_MODEL`, so on that path set the run-level child model with `subagents.default` on the agent's `agents:` entry.
+
+Review has run this way only locally, not through the fleet workflows:
+
+- On a V1 parent, twice on macOS ([fullsend #6970](https://github.com/fullsend-ai/fullsend/issues/6970#issuecomment-6606379606)) and once on Fedora ([fullsend #6970](https://github.com/fullsend-ai/fullsend/issues/6970#issuecomment-6609114516)). In all three runs the parent skipped the time-budget checks before each wait and before the challenger ([fullsend #9657](https://github.com/fullsend-ai/fullsend/issues/9657)). In two of them a persona the skill selects did not run, and neither result said so ([fullsend #9073](https://github.com/fullsend-ai/fullsend/issues/9073), [fullsend #9657](https://github.com/fullsend-ai/fullsend/issues/9657)).
+- On a V2 parent, once on macOS ([fullsend #9085](https://github.com/fullsend-ai/fullsend/issues/9085#issuecomment-6920231259)). The parent dropped findings the challenger kept ([fullsend #9657](https://github.com/fullsend-ai/fullsend/issues/9657)).
 
 Effort: `high` (explicit in the harness; override per run with `fullsend run --effort` or `FULLSEND_EFFORT`, values `low`–`max`).
 
