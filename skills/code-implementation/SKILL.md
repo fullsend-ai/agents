@@ -246,8 +246,9 @@ and commit messages. When the source tracker differs from the target forge,
 derive it from `ISSUE_URL`; do not assume a target-forge issue
 number exists.
 
-If the issue does not have a `ready-to-code` label (or equivalent signal
-that triage is complete, like env `CODE_STARTED_BY_LABEL=true`), follow
+If the sandbox env var `CODE_STARTED_BY_LABEL` is `true`, triage is already
+complete; go on to step 2. Otherwise, if the issue does not have a
+`ready-to-code` label (or equivalent signal that triage is complete), follow
 "Stopping without a commit" in `agents/code.md` to initialize output, set
 `no_pr_reason`, validate, and stop.
 
