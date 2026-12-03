@@ -1153,6 +1153,233 @@ for bundle in pre-code.sh pre-code-jira.sh; do
   fi
 done
 
+# --- Issue images (#1922) ---
+# pre-code stages only images posted by the issue author or by a user whose
+# role is admin, maintain or write, and only PNG, JPEG, GIF and WebP by their
+# leading bytes, under RUNNER_TEMP for harness/code.yaml to copy into the
+# sandbox. The gh mock serves the rendered issue and comments from fixtures
+# and each poster's permission from IMG_PERMS/<login> (no file: the lookup
+# fails). The curl mock serves real signatures by file name and always
+# reports image/png, so the file type has to come from the bytes: diagram.svg
+# is an SVG, text.png is HTML, wave.png is RIFF but not WebP, and fail.png
+# fails the download.
+IMG_BIN="${TMPDIR}/img-bin"
+IMG_LOG="${TMPDIR}/img-calls.log"
+IMG_ISSUE="${TMPDIR}/img-issue.json"
+IMG_COMMENTS="${TMPDIR}/img-comments.json"
+IMG_PERMS="${TMPDIR}/img-perms"
+IMG_RUNNER_TEMP="${TMPDIR}/img-runner-temp"
+IMG_DIR="${IMG_RUNNER_TEMP}/fullsend-code-images"
+mkdir -p "${IMG_BIN}" "${IMG_PERMS}" "${IMG_RUNNER_TEMP}"
+
+printf '#!/usr/bin/env bash\necho "gh $*" >> %s\n' "${IMG_LOG}" > "${IMG_BIN}/gh"
+cat >> "${IMG_BIN}/gh" <<GHMOCK
+endpoint="" jq_expr=""
+prev=""
+for arg in "\$@"; do
+  [[ "\${prev}" == "--jq" ]] && jq_expr="\${arg}"
+  [[ "\${arg}" == repos/* ]] && endpoint="\${arg}"
+  prev="\${arg}"
+done
+case "\${endpoint}" in
+  */issues/*/comments) cat "${IMG_COMMENTS}"; exit 0 ;;
+  */issues/[0-9]*) cat "${IMG_ISSUE}"; exit 0 ;;
+  */collaborators/*/permission)
+    login="\${endpoint%/permission}"; login="\${login##*/}"
+    [[ -f "${IMG_PERMS}/\${login}" ]] || { echo "HTTP 404" >&2; exit 1; }
+    jq -r "\${jq_expr}" "${IMG_PERMS}/\${login}"; exit 0 ;;
+esac
+echo '[]'
+exit 0
+GHMOCK
+chmod +x "${IMG_BIN}/gh"
+
+printf '#!/usr/bin/env bash\necho "curl $*" >> %s\n' "${IMG_LOG}" > "${IMG_BIN}/curl"
+cat >> "${IMG_BIN}/curl" <<'CURLMOCK'
+out="" url="" prev=""
+for arg in "$@"; do
+  [[ "${prev}" == "--output" ]] && out="${arg}"
+  [[ "${arg}" == https://* ]] && url="${arg}"
+  prev="${arg}"
+done
+path="${url%%\?*}"
+case "${path}" in
+  *fail.png) exit 22 ;;
+  *text.png) printf '<html><body>not an image</body></html>' > "${out}" ;;
+  *diagram.svg) printf '<svg xmlns="http://www.w3.org/2000/svg"><script>1</script></svg>' > "${out}" ;;
+  *wave.png) printf 'RIFF\x24\x00\x00\x00WAVEfmt ' > "${out}" ;;
+  *.jpg) printf '\xff\xd8\xff\xe0\x00\x10JFIF' > "${out}" ;;
+  *.gif) printf 'GIF89a\x01\x00\x01\x00' > "${out}" ;;
+  *.webp) printf 'RIFF\x24\x00\x00\x00WEBPVP8 ' > "${out}" ;;
+  *) printf '\x89PNG\r\n\x1a\n\x00\x00\x00\x0d' > "${out}" ;;
+esac
+printf 'image/png'
+CURLMOCK
+chmod +x "${IMG_BIN}/curl"
+
+# img_perm LOGIN ROLE_NAME PERMISSION — the collaborator permission response.
+img_perm() {
+  jq -n --arg r "$2" --arg p "$3" '{role_name: $r, permission: $p}' > "${IMG_PERMS}/$1"
+}
+img_perm bob write write
+img_perm erin maintain write
+img_perm carol read read
+
+# img_html IMAGE_NAME... — rendered HTML with one private image per name.
+img_html() {
+  local name out=""
+  for name in "$@"; do
+    out+="<p><img src=\"https://private-user-images.githubusercontent.com/1/${name}?jwt=tok&amp;x=1\"></p>"
+  done
+  printf '%s' "${out}"
+}
+
+# img_comment ID LOGIN IMAGE_NAME... — one rendered comment.
+img_comment() {
+  local id="$1" login="$2"; shift 2
+  jq -nc --arg id "${id}" --arg l "${login}" --arg h "$(img_html "$@")" \
+    '{html_url: ("https://github.com/test-org/test-repo/issues/42#issuecomment-" + $id), user: {login: $l}, body_html: $h}'
+}
+
+jq -n --arg h "$(img_html a1.png diagram.svg)" '{user: {login: "alice"}, body_html: $h}' > "${IMG_ISSUE}"
+{
+  img_comment 101 bob b1.jpg
+  img_comment 102 carol c1.png
+  img_comment 103 frank f1.png
+  img_comment 104 erin e1.webp
+  img_comment 105 alice a2.gif
+  img_comment 106 bob text.png fail.png wave.png
+} | jq -s '.' > "${IMG_COMMENTS}"
+
+# run_image_test NAME — run pre-code on the GitHub issue; it must succeed.
+# CODE_FORCE skips the existing-PR check, which the mock does not serve.
+run_image_test() {
+  local test_name="$1" exit_code=0
+  : > "${IMG_LOG}"
+  env -u FULLSEND_PRESCRIPT_OUTPUT -u COMMENT_BODY \
+    PATH="${IMG_BIN}:${PATH}" \
+    ISSUE_NUMBER="42" \
+    REPO_FULL_NAME="test-org/test-repo" \
+    ISSUE_URL="https://github.com/test-org/test-repo/issues/42" \
+    FULLSEND_FORGE="github" \
+    GH_TOKEN="fake-gh-token" \
+    CODE_FORCE="true" \
+    RUNNER_TEMP="${IMG_RUNNER_TEMP}" \
+    bash "${PRE_SCRIPT}" > "${TMPDIR}/img-stdout.log" 2>&1 || exit_code=$?
+  if [[ ${exit_code} -ne 0 ]]; then
+    echo "FAIL: ${test_name} — exit code ${exit_code}"
+    cat "${TMPDIR}/img-stdout.log"
+    FAILURES=$((FAILURES + 1))
+    return 1
+  fi
+}
+
+# check NAME CONDITION... — PASS when the command succeeds.
+check() {
+  local test_name="$1"; shift
+  if "$@"; then
+    echo "PASS: ${test_name}"
+  else
+    echo "FAIL: ${test_name}"
+    [[ -f "${IMG_DIR}/manifest.json" ]] && cat "${IMG_DIR}/manifest.json"
+    cat "${TMPDIR}/img-stdout.log"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+
+manifest_is() { [[ "$(jq -c "$1" "${IMG_DIR}/manifest.json" 2>/dev/null)" == "$2" ]]; }
+
+if run_image_test "github-images-mixed-posters"; then
+  # The issue author (body and comment), a user with write access and one
+  # with maintain are staged in order; the types come from the bytes.
+  check "github-images-allowed-posters-staged" manifest_is '[.images[].posted_by]' \
+    '["alice","bob","erin","alice"]'
+  check "github-images-types-from-bytes" manifest_is '[.images[].type]' \
+    '["image/png","image/jpeg","image/webp","image/gif"]'
+  check "github-images-body-entry" manifest_is '.images[0]' \
+    '{"file":"image-1","source":"issue body","posted_by":"alice","type":"image/png","attachment_id":"a1.png"}'
+  check "github-images-comment-entry-has-link" manifest_is '.images[1]' \
+    '{"file":"image-2","source":"https://github.com/test-org/test-repo/issues/42#issuecomment-101","posted_by":"bob","type":"image/jpeg","attachment_id":"b1.jpg"}'
+  check "github-images-files-staged" test -f "${IMG_DIR}/image-1" -a -f "${IMG_DIR}/image-4"
+  # Another commenter (read) and a failed role lookup are left out and counted.
+  check "github-images-other-commenters-left-out" manifest_is '.not_authorized' '2'
+  check "github-images-no-download-for-other-commenters" \
+    bash -c "! grep -qE '/(c1|f1)\.png' '${IMG_LOG}'"
+  # An SVG, HTML named .png, a RIFF file that is not WebP and a failed
+  # download are counted, and none of them is staged.
+  check "github-images-failed-counted" manifest_is '.failed' '4'
+  check "github-images-over-limit-zero" manifest_is '.over_limit' '0'
+  check "github-images-only-kept-files-staged" \
+    bash -c "[[ \$(ls '${IMG_DIR}' | sort | tr '\n' ' ') == 'image-1 image-2 image-3 image-4 manifest.json ' ]]"
+  check "github-images-svg-and-html-never-staged" \
+    bash -c "! grep -rlE '<svg|<html|WAVE' '${IMG_DIR}'"
+  check "github-images-curl-carries-no-token" \
+    bash -c "! grep -E '^curl ' '${IMG_LOG}' | grep -qiE 'authorization|fake-gh-token'"
+  check "github-images-author-not-looked-up" \
+    bash -c "! grep -q 'collaborators/alice/permission' '${IMG_LOG}'"
+  check "github-images-permission-looked-up-once" \
+    test "$(grep -c 'collaborators/bob/permission' "${IMG_LOG}")" -eq 1
+  check "github-images-signed-url-not-logged" \
+    bash -c "! grep -q 'jwt=' '${TMPDIR}/img-stdout.log'"
+  check "github-images-signed-url-not-in-manifest" \
+    bash -c "! grep -qE 'jwt|tok|user-images' '${IMG_DIR}/manifest.json'"
+fi
+
+# More than 10 kept images: only the first 10 are downloaded and staged, the
+# rest are counted, and a poster who is not allowed is counted separately.
+jq -n --arg h "$(img_html i1.png i2.png i3.png i4.png i5.png i6.png i7.png i8.png i9.png i10.png i11.png i12.png)" \
+  '{user: {login: "alice"}, body_html: $h}' > "${IMG_ISSUE}"
+img_comment 201 carol c9.png | jq -s '.' > "${IMG_COMMENTS}"
+if run_image_test "github-images-limit"; then
+  check "github-images-limit-ten-staged" manifest_is '.images | length' '10'
+  check "github-images-limit-over-limit-counted" manifest_is '.over_limit' '2'
+  check "github-images-limit-not-authorized-counted" manifest_is '.not_authorized' '1'
+  check "github-images-limit-no-eleventh-file" test ! -e "${IMG_DIR}/image-11"
+  check "github-images-limit-ten-downloads" test "$(grep -c '^curl ' "${IMG_LOG}")" -eq 10
+fi
+
+# A failed image does not use up a slot.
+jq -n --arg h "$(img_html fail.png text.png a1.png)" \
+  '{user: {login: "alice"}, body_html: $h}' > "${IMG_ISSUE}"
+echo '[]' > "${IMG_COMMENTS}"
+if run_image_test "github-images-failures-keep-slots"; then
+  check "github-images-failures-first-slot-kept" manifest_is '[.images[] | .file]' '["image-1"]'
+  check "github-images-failures-counted" manifest_is '.failed' '2'
+fi
+
+# No images: an empty manifest, so the agent knows staging ran.
+jq -n '{user: {login: "alice"}, body_html: "<p>text only</p>"}' > "${IMG_ISSUE}"
+if run_image_test "github-images-none"; then
+  check "github-images-none-empty-manifest" manifest_is '.' \
+    '{"images":[],"not_authorized":0,"failed":0,"over_limit":0}'
+  check "github-images-stale-files-removed" test ! -e "${IMG_DIR}/image-1"
+fi
+
+# The images cannot be listed: the run goes on, with no manifest.
+echo 'not json' > "${IMG_ISSUE}"
+if run_image_test "github-images-listing-fails"; then
+  check "github-images-listing-fails-no-manifest" test ! -e "${IMG_DIR}/manifest.json"
+  check "github-images-listing-fails-warns" grep -qF "Cannot list the images" "${TMPDIR}/img-stdout.log"
+fi
+
+# The harness copies the staged files and gives the sandbox no image-host route.
+CODE_HARNESS="${SCRIPT_DIR}/../harness/code.yaml"
+check "github-images-harness-no-attachment-provider" \
+  bash -c "! grep -qF 'github-attachments' '${CODE_HARNESS}'"
+check "github-images-attachment-provider-files-removed" \
+  test ! -e "${SCRIPT_DIR}/../providers/github-attachments.yaml" \
+    -a ! -e "${SCRIPT_DIR}/../profiles/fullsend-github-attachments.yaml"
+check "github-images-harness-mounts-manifest" \
+  grep -qxF '      - src: ${RUNNER_TEMP}/fullsend-code-images/manifest.json' "${CODE_HARNESS}"
+check "github-images-harness-manifest-destination" \
+  grep -qxF '        dest: /tmp/issue-attachments/manifest.json' "${CODE_HARNESS}"
+for slot in 1 2 3 4 5 6 7 8 9 10; do
+  check "github-images-harness-mounts-slot-${slot}" \
+    grep -qxF "      - src: \${RUNNER_TEMP}/fullsend-code-images/image-${slot}" "${CODE_HARNESS}"
+  check "github-images-harness-slot-${slot}-destination" \
+    grep -qxF "        dest: /tmp/issue-attachments/image-${slot}" "${CODE_HARNESS}"
+done
+
 # --- Summary ---
 
 echo ""

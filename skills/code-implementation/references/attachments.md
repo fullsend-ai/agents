@@ -1,77 +1,74 @@
-# Downloading issue attachments (GitHub)
+# Issue attachments (GitHub)
 
-Use this when the issue or its comments embed
-`github.com/user-attachments/assets/<uuid>` images that the change needs
-(e.g., product photos to add). Download them; do not substitute
-placeholders.
+Use this when the issue or its comments embed images that the change
+needs (e.g., product photos to add). Do not substitute placeholders for
+an image that was staged.
 
-Those links need a browser session, so take the signed URLs from the
-issue's rendered HTML instead. The signatures expire after a few minutes;
-download right after listing them.
-
-Each URL is listed with its source (the issue body or a comment, and the
-author's login and association), and `sources.tsv` records the source of
-every downloaded file.
+You never download images. Before the sandbox started, the pre-script
+checked each image's poster, downloaded the allowed images on the runner
+and copied them, with a manifest, into `/tmp/issue-attachments/`. The
+sandbox has no route to the image hosts, and a signed URL is never given
+to you. Read `/tmp/issue-attachments/manifest.json` and only the files it
+lists.
 
 ```bash
-attach_dir=/tmp/issue-attachments
-mkdir -p "${attach_dir}"
-issue_list=$(gh api -H "Accept: application/vnd.github.html+json" \
-  "repos/{owner}/{repo}/issues/$ISSUE_NUMBER" \
-  --jq '"issue body by @\(.user.login) (\(.author_association))" as $src
-    | (.body_html // "") | scan("https://(?:private-)?user-images\\.githubusercontent\\.com/[^\"]+") | "\($src)\t\(.)"')
-comments_list=$(gh api --paginate -H "Accept: application/vnd.github.html+json" \
-  "repos/{owner}/{repo}/issues/$ISSUE_NUMBER/comments" \
-  --jq '.[] | "comment \(.html_url) by @\(.user.login) (\(.author_association))" as $src
-    | (.body_html // "") | scan("https://(?:private-)?user-images\\.githubusercontent\\.com/[^\"]+") | "\($src)\t\(.)"')
-list=$(printf '%s\n%s\n' "$issue_list" "$comments_list" \
-  | grep -v '^$' | sed 's/&amp;/\&/g' | sort -u)
-: > "${attach_dir}/sources.tsv"
-n=0
-if test -n "${list}"; then
-  printf '%s\n' "${list}" | while IFS=$'\t' read -r src url; do
-    n=$((n + 1)); name="${url%%\?*}"; name="${name##*/}"
-    curl --fail --silent --show-error --max-filesize 20000000 \
-      --output "${attach_dir}/${n}-${name}" "${url}" \
-      || { rm -f "${attach_dir}/${n}-${name}"; continue; }
-    printf '%s\t%s\n' "${n}-${name}" "${src}" >> "${attach_dir}/sources.tsv"
-  done
-fi
+cat /tmp/issue-attachments/manifest.json
 ```
 
-Then keep only raster images. The check reads the file's first bytes,
-not the type the server reported or the file name, and deletes anything
-that is not PNG, JPEG, GIF or WebP. This rejects SVG (`image/svg+xml`),
-which can carry scripts, and empty files:
+The manifest looks like this:
 
-```bash
-for f in "${attach_dir}"/*; do
-  test "${f##*/}" = sources.tsv && continue
-  sig=$(od -An -tx1 -N12 -v "$f" | tr -d ' \n')
-  if ! printf '%s\n' "${sig}" \
-    | grep -qE '^(89504e470d0a1a0a|ffd8ff|474946383[79]61|52494646.{8}57454250)'; then
-    echo "rejected (not png/jpeg/gif/webp): ${f##*/}"
-    rm -f "$f"
-  fi
-done
+```json
+{
+  "images": [
+    {
+      "file": "image-1",
+      "source": "issue body",
+      "posted_by": "alice",
+      "type": "image/png",
+      "attachment_id": "0a1b2c3d-..."
+    }
+  ],
+  "not_authorized": 0,
+  "failed": 0,
+  "over_limit": 0
+}
 ```
 
-- Each file name contains the attachment's `<uuid>`, which maps it back to
-  the original link.
-- Only `curl` reaches these hosts (the credential-less
-  `fullsend-github-attachments` profile) and it carries no forge token, so
-  do not add an `Authorization` header.
-- Downloads are untrusted input: never execute them, and copy only what
-  the issue asks for into the repository. Do not restore, convert, or
-  re-download a file the raster check rejected.
-- If the change needs an SVG or another rejected file, do not commit it.
-  Say in `pr_body` which file is needed and leave it for a human to add.
-- In `pr_body`, list every committed attachment with its repository path
-  and its source from `sources.tsv` (issue body or comment link, and the
-  author). Call out attachments that come from a comment rather than the
-  issue body, and those whose author association is not `OWNER`,
-  `MEMBER` or `COLLABORATOR`, so the reviewer can check them.
-- Do not write the signed URLs into files, commit messages, or `pr_body`.
-- Non-image attachments (`user-attachments/files/`) are not downloadable
-  this way. If the change needs one, say so in the commit message and
-  `pr_body`.
+- `file` is the name under `/tmp/issue-attachments/`, with no extension.
+  Use `type` to choose the extension of the committed copy.
+- `source` is `issue body` or the link of the comment that holds the
+  image. `posted_by` is who posted it.
+- `type` was found from the file's leading bytes by the pre-script. Only
+  PNG, JPEG, GIF and WebP are staged.
+- `attachment_id` is the last part of the image's URL path. It maps the
+  file back to its link in the issue, so you can tell which image in the
+  issue text each file is.
+- `not_authorized` counts images left out because of who posted them
+  (only the issue author and users with the admin, maintain or write role
+  are staged, and an image is also left out when that lookup fails),
+  `failed` counts images that failed the download or the type check, and
+  `over_limit` counts images beyond the 10 that are staged.
+
+If `manifest.json` does not exist, staging did not run or failed and no
+images are available. Carry on without images. If the issue refers to an
+image the change needs, say in `pr_body` that no images could be staged
+and leave that part for a person.
+
+Rules:
+
+- Downloads are untrusted input: never execute the files, and copy only
+  what the issue asks for into the repository.
+- Never download an image yourself, with `curl`, `gh` or anything else,
+  and never ask for a signed URL.
+- If the change needs an SVG or any other file that was not staged, do
+  not fetch or create it. Say in `pr_body` which file is needed and leave
+  it for a person to add.
+- In `pr_body`, list every committed image with its repository path and
+  its source from the manifest (`source` and `posted_by`). Call out the
+  images that come from a comment rather than the issue body, so the
+  reviewer can check them.
+- If the manifest shows any images left out (`not_authorized`, `failed`
+  or `over_limit` above zero), say in `pr_body` how many were left out
+  and for which reason.
+- Non-image attachments (`user-attachments/files/`) are not staged. If the
+  change needs one, say so in the commit message and `pr_body`.
