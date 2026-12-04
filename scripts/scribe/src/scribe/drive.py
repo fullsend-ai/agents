@@ -82,21 +82,34 @@ class DriveClient:
             q_parts.append(f"name contains '{escaped_query}'")
 
         q_string = " and ".join(q_parts)
-        params = urllib.parse.urlencode({
+        base_params = {
             "q": q_string,
-            "fields": "files(id,name,createdTime,modifiedTime,webViewLink)",
+            "fields": "nextPageToken,files(id,name,createdTime,modifiedTime,webViewLink)",
             "orderBy": "modifiedTime desc",
             "pageSize": 50,
             "supportsAllDrives": "true",
             "includeItemsFromAllDrives": "true"
-        })
+        }
+        return self._get_all_pages("https://www.googleapis.com/drive/v3/files", base_params, "files", token)
 
-        url = f"https://www.googleapis.com/drive/v3/files?{params}"
-        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
-
-        with urllib.request.urlopen(req) as resp:
-            result = json.loads(resp.read().decode("utf-8"))
-            return result.get("files", [])
+    def _get_all_pages(self, url: str, params: Dict[str, Any], items_key: str, token: str) -> List[Dict[str, Any]]:
+        """Follow nextPageToken until the listing is exhausted."""
+        items: List[Dict[str, Any]] = []
+        page_token = ""
+        while True:
+            page_params = dict(params)
+            if page_token:
+                page_params["pageToken"] = page_token
+            req = urllib.request.Request(
+                f"{url}?{urllib.parse.urlencode(page_params)}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            with urllib.request.urlopen(req) as resp:
+                result = json.loads(resp.read().decode("utf-8"))
+            items.extend(result.get(items_key, []))
+            page_token = result.get("nextPageToken", "")
+            if not page_token:
+                return items
 
     def fetch_doc_data(self, file_id: str) -> Dict[str, Any]:
         """
@@ -122,19 +135,16 @@ class DriveClient:
 
     def fetch_comments(self, file_id: str) -> List[Dict[str, Any]]:
         """
-        Fetches comments from Drive Comments API v3.
+        Fetches all comments from Drive Comments API v3 (every page).
+
+        Raises on failure so the caller can leave the document unsynchronized
+        instead of archiving it with an apparently empty comment list.
         """
         token = self._get_access_token()
-        url = (
-            f"https://www.googleapis.com/drive/v3/files/{file_id}/comments"
-            "?fields=comments(id,author(displayName),content,quotedFileContent(value),resolved,createdTime,replies(id,author(displayName),content,createdTime))"
-            "&pageSize=100"
+        params = {
+            "fields": "nextPageToken,comments(id,author(displayName),content,quotedFileContent(value),resolved,createdTime,replies(id,author(displayName),content,createdTime))",
+            "pageSize": 100,
+        }
+        return self._get_all_pages(
+            f"https://www.googleapis.com/drive/v3/files/{file_id}/comments", params, "comments", token
         )
-        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
-
-        try:
-            with urllib.request.urlopen(req) as resp:
-                res = json.loads(resp.read().decode("utf-8"))
-                return res.get("comments", [])
-        except Exception:
-            return []

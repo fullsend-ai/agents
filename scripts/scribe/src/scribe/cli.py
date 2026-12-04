@@ -1,11 +1,14 @@
 import argparse
+import base64
+import os
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from scribe.archive import render_document
+from scribe.cleaner import scrub_metadata
 from scribe.config import ScribeConfig
 from scribe.drive import DriveClient
 from scribe.gitlab import GitLabClient
@@ -13,10 +16,12 @@ from scribe.parser import get_target_path
 from scribe.state import should_sync
 
 
-def run_cmd(cmd: List[str], cwd: Path, check: bool = True, secret: str = "") -> subprocess.CompletedProcess:
+def run_cmd(
+    cmd: List[str], cwd: Path, check: bool = True, secret: str = "", env: Optional[Dict[str, str]] = None
+) -> subprocess.CompletedProcess:
     """Run a git command. ``secret`` is masked in any error that is raised."""
     try:
-        return subprocess.run(cmd, cwd=cwd, check=check, capture_output=True, text=True)
+        return subprocess.run(cmd, cwd=cwd, check=check, capture_output=True, text=True, env=env)
     except subprocess.CalledProcessError as e:
         mask = (lambda s: s.replace(secret, "***")) if secret else (lambda s: s)
         raise RuntimeError(f"command failed ({e.returncode}): {mask(' '.join(cmd))}\n{mask(e.stderr or '')}") from None
@@ -70,25 +75,49 @@ def run(config: ScribeConfig, dry_run: bool = False, drive: Optional[DriveClient
 
     publish = config.publishes and not dry_run
     gitlab = None
-    auth_remote_url = None
+    remote_url = ""
+    git_env: Optional[Dict[str, str]] = None
     if publish:
         gitlab = GitLabClient(host=config.forge_host, project_path=config.forge_project, token=config.forge_token)
-        auth_remote_url = f"https://oauth2:{config.forge_token}@{config.forge_host}/{config.forge_project}.git"
+        # The remote URL carries no credentials, so nothing secret is stored in
+        # .git/config or passed in process arguments. Authentication is supplied
+        # per command through the environment (GIT_CONFIG_*), never persisted.
+        remote_url = f"https://{config.forge_host}/{config.forge_project}.git"
+        basic = base64.b64encode(f"oauth2:{config.forge_token}".encode("utf-8")).decode("ascii")
+        idx = int(os.environ.get("GIT_CONFIG_COUNT", "0") or 0)
+        git_env = {
+            **os.environ,
+            "GIT_CONFIG_COUNT": str(idx + 1),
+            f"GIT_CONFIG_KEY_{idx}": "http.extraHeader",
+            f"GIT_CONFIG_VALUE_{idx}": f"Authorization: Basic {basic}",
+        }
         print(f"Publishing to: {config.forge_host}/{config.forge_project} (branch {config.default_branch})")
 
     # Identity is passed per command; the repository's git config is never modified.
     git_id = ["-c", f"user.name={config.bot_name}", "-c", f"user.email={config.bot_email}"]
 
-    def git(*args: str, check: bool = True):
-        return run_cmd(["git", *git_id, *args], cwd=root, check=check, secret=config.forge_token)
+    def git(*args: str, check: bool = True, auth: bool = False):
+        kwargs = {"env": git_env} if auth else {}
+        return run_cmd(["git", *git_id, *args], cwd=root, check=check, secret=config.forge_token, **kwargs)
 
     for doc in docs:
         doc_id = doc["id"]
+        # Titles and links are external input: sanitize them before they reach
+        # paths, branch names, logs, commit messages or merge request text.
+        doc = {**doc, "name": scrub_metadata(doc.get("name", "Untitled Document"), config)}
+        safe_url = scrub_metadata(doc.get("webViewLink", ""), config)
         raw_name = doc["name"]
         modified_time = doc.get("modifiedTime", "")
 
         section, item_title, rel_path, transcript_rel_path, branch_tag = get_target_path(doc)
         target_file = root / rel_path
+        branch_name = f"scribe/archive-{branch_tag}"
+
+        if gitlab:
+            # Decide whether to sync against the fresh remote default branch, not
+            # a stale local checkout or a leftover archive branch.
+            git("fetch", remote_url, config.default_branch, auth=True)
+            git("checkout", "-B", branch_name, "FETCH_HEAD")
 
         if not should_sync(doc, target_file):
             print(f"Skip: '{rel_path}' is already up-to-date ({modified_time}).")
@@ -98,15 +127,19 @@ def run(config: ScribeConfig, dry_run: bool = False, drive: Optional[DriveClient
 
         try:
             doc_data = drive.fetch_doc_data(doc_id)
-            raw_comments = drive.fetch_comments(doc_id)
         except Exception as e:
-            print(f"WARNING: Could not fetch doc {doc_id} via Docs API: {e}. Falling back to HTML export.")
+            print(f"WARNING: Could not fetch doc {doc_id} via Docs API: {e}. Falling back to HTML export.", file=sys.stderr)
             try:
                 doc_data = {"fallback_html": drive.export_doc_html(doc_id)}
-                raw_comments = []
             except Exception as e2:
-                print(f"ERROR: Fallback HTML export also failed: {e2}")
+                print(f"ERROR: Fallback HTML export also failed: {e2}", file=sys.stderr)
                 continue
+        try:
+            raw_comments = drive.fetch_comments(doc_id)
+        except Exception as e:
+            # Do not archive without comments: the document stays unsynchronized and is retried.
+            print(f"WARNING: Could not fetch comments for {doc_id}: {e}. Skipping so it is retried.", file=sys.stderr)
+            continue
 
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         notes_content, transcript_content = render_document(
@@ -123,15 +156,10 @@ def run(config: ScribeConfig, dry_run: bool = False, drive: Optional[DriveClient
 
         is_update = target_file.exists()
         action_verb = "update" if is_update else "archive"
-        branch_name = f"scribe/archive-{branch_tag}"
 
-        if gitlab:
-            if gitlab.mr_exists(branch_name):
-                print(f"Open MR already exists for branch {branch_name}. Skipping.")
-                continue
-            # Branch from the fresh remote default branch (avoids stale local drift)
-            git("fetch", auth_remote_url, config.default_branch)
-            git("checkout", "-B", branch_name, "FETCH_HEAD")
+        if gitlab and gitlab.mr_exists(branch_name):
+            print(f"Open MR already exists for branch {branch_name}. Skipping.")
+            continue
 
         for path, content in outputs.items():
             out = root / path
@@ -152,12 +180,13 @@ def run(config: ScribeConfig, dry_run: bool = False, drive: Optional[DriveClient
         git("commit", "-m", commit_msg)
 
         print(f"Pushing branch {branch_name}...")
-        git("push", "-u", auth_remote_url, branch_name, "--force")
+        # No -u/--set-upstream: tracking would persist the remote in .git/config.
+        git("push", remote_url, branch_name, "--force", auth=True)
 
         mr_desc = (
             f"Automated {action_verb} by Scribe for: **{item_title}**\n\n"
-            f"- Section: `{section}`\n- Source: {doc.get('webViewLink', '')}\n- Target: `{rel_path}`\n"
-            f"- Google Drive Modified: `{modified_time}`"
+            f"- Section: `{section}`\n- Source: {safe_url}\n- Target: `{rel_path}`\n"
+            f"- Google Drive Modified: `{scrub_metadata(modified_time, config)}`"
         )
         if transcript_content:
             mr_desc += f"\n- Transcript: `{transcript_rel_path}`"
@@ -170,7 +199,7 @@ def run(config: ScribeConfig, dry_run: bool = False, drive: Optional[DriveClient
                 merged = gitlab.merge_mr(mr["iid"], auto_merge=True)
                 print(f"Merge status: {'Merged/Armed' if merged else 'Pending'}")
         else:
-            print(f"Warning: Could not create MR: {mr}")
+            print(f"Warning: Could not create MR: {mr}", file=sys.stderr)
 
     if gitlab:
         git("checkout", config.default_branch, check=False)

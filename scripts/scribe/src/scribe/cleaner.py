@@ -19,7 +19,7 @@ def scrub_text(raw_text: str, is_meeting: bool = True, is_transcript: bool = Fal
     text = raw_text
 
     # 1. Unicode cleansing (Always active: remove BOM, zero-width, bidirectional overrides)
-    text = re.sub(r'[\ufeff\u200b\u200c\u200d\u202a-\u202e\u2066-\u2069]', '', text)
+    text = re.sub(r'[\ufeff\u200b\u200c\u200d\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f]', '', text)
 
     # 2. Structural filtering for meeting notes
     if is_meeting and not is_transcript:
@@ -34,10 +34,19 @@ def scrub_text(raw_text: str, is_meeting: bool = True, is_transcript: bool = Fal
             lines.append(line)
         text = "\n".join(lines)
 
-        # 3. Speaker Name Scrubbing (config.scrub_names)
-        if cfg.scrub_names:
-            text = re.sub(r'\[[A-Z][a-zA-Z .,-]+\]', '[attendee]', text)
-            text = re.sub(r'(?m)^([ \t]*[-*][ \t]*)[A-Z][a-zA-Z]+ [A-Z][a-zA-Z .-]+:', r'\1[attendee]:', text)
+    # 3. Speaker Name Scrubbing (config.scrub_names). Independent of the
+    # boilerplate filter above so transcript speakers are anonymized too.
+    # Structured authors (comments, replies, person chips) are anonymized in
+    # the converter, where they are still separate fields.
+    if cfg.scrub_names and is_meeting:
+        text = re.sub(r'\[(?!Resolved\])[A-Z][a-zA-Z .,-]+\](?!\()', '[attendee]', text)
+        text = re.sub(r'(?m)^([ \t]*[-*][ \t]*)[A-Z][a-zA-Z]+ [A-Z][a-zA-Z .-]+:', r'\1[attendee]:', text)
+        # Transcript speaker labels: "00:00:05 Pat Example: ..."
+        text = re.sub(
+            r"(?m)^([ \t]*(?:[-*][ \t]*)?\d{1,2}:\d{2}(?::\d{2})?[ \t]+)[A-Z][a-zA-Z.'-]*(?: [A-Z][a-zA-Z.'-]*)*:",
+            r'\1[attendee]:',
+            text,
+        )
 
     # 4. Email Scrubbing (config.scrub_emails and config.email_allowlist)
     if cfg.scrub_emails:
@@ -60,7 +69,9 @@ def scrub_text(raw_text: str, is_meeting: bool = True, is_transcript: bool = Fal
     # AWS Access Keys
     text = re.sub(r'\b(AKIA|ABIA|ACCA|ASIA)[0-9A-Z]{16}\b', '[REDACTED_AWS_KEY]', text)
     # GitHub / GitLab tokens
-    text = re.sub(r'\b(ghp|gho|ghs|ghr|glpat)_[A-Za-z0-9_.-]{20,255}\b', '[REDACTED_TOKEN]', text)
+    text = re.sub(r'\b(ghp|gho|ghs|ghr|ghu|glpat)_[A-Za-z0-9_.-]{20,255}\b', '[REDACTED_TOKEN]', text)
+    # GitLab PATs use "glpat-" (routable tokens contain dots); GitHub fine-grained PATs use "github_pat_"
+    text = re.sub(r'\b(?:glpat-|github_pat_)[A-Za-z0-9_.-]{20,}', '[REDACTED_TOKEN]', text)
     # Slack incoming webhooks
     text = re.sub(r'https://hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+', '[REDACTED_SLACK_WEBHOOK]', text)
     # Private keys
@@ -73,3 +84,10 @@ def scrub_text(raw_text: str, is_meeting: bool = True, is_transcript: bool = Fal
     # Normalize whitespace (max 2 consecutive newlines)
     text = re.sub(r'\n{3,}', '\n\n', text).strip()
     return text
+
+
+def scrub_metadata(value: str, config: Optional[ScribeConfig] = None) -> str:
+    """Sanitize an externally supplied single-line value (document title, URL,
+    id, timestamp) before it is used in file content, paths, logs, commit
+    messages or merge request text."""
+    return " ".join(scrub_text(value or "", is_meeting=False, config=config).split())

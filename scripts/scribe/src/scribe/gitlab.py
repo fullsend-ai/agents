@@ -1,4 +1,5 @@
 import json
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -28,7 +29,7 @@ class GitLabClient:
                 return json.loads(body) if body else {}
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8")
-            print(f"GitLab API Error ({e.code}) on {method} {endpoint}: {err_body}")
+            print(f"GitLab API Error ({e.code}) on {method} {endpoint}: {err_body}", file=sys.stderr)
             return None
 
     def mr_exists(self, source_branch: str) -> bool:

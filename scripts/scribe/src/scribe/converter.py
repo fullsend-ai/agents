@@ -3,16 +3,38 @@ import urllib.parse
 from html.parser import HTMLParser
 from typing import List, Tuple, Dict, Any, Optional
 
-def doc_tab_to_markdown(tab_content: Dict[str, Any]) -> str:
-    """
-    Converts Google Docs API v1 DocumentTab JSON to clean Markdown.
-    Preserves headings, links, bullet points, and inline styling.
-    """
+def _table_to_lines(table: Dict[str, Any], scrub_names: bool) -> List[str]:
+    """Render a Docs API table as a Markdown table, converting each cell's content recursively."""
+    rows = []
+    for row in table.get("tableRows", []):
+        cells = []
+        for cell in row.get("tableCells", []):
+            cell_lines = _elements_to_lines(cell.get("content", []), scrub_names)
+            text = " ".join(line.strip() for line in cell_lines if line.strip())
+            cells.append(text.replace("|", "\\|"))
+        rows.append(cells)
+    if not any(cell for row in rows for cell in row):
+        return []
+    width = max(len(r) for r in rows)
+    out = [""]
+    for idx, r in enumerate(rows):
+        r = r + [""] * (width - len(r))
+        out.append("| " + " | ".join(r) + " |")
+        if idx == 0:
+            out.append("|" + " --- |" * width)
+    out.append("")
+    return out
+
+
+def _elements_to_lines(content: List[Dict[str, Any]], scrub_names: bool) -> List[str]:
     lines = []
-    body = tab_content.get("body", {})
-    content = body.get("content", [])
 
     for elem in content:
+        table = elem.get("table")
+        if table:
+            lines.extend(_table_to_lines(table, scrub_names))
+            continue
+
         para = elem.get("paragraph")
         if not para:
             continue
@@ -42,6 +64,8 @@ def doc_tab_to_markdown(tab_content: Dict[str, Any]) -> str:
             if person:
                 props = person.get("personProperties", {})
                 person_name = props.get("name") or props.get("email") or "mention"
+                if scrub_names:
+                    person_name = "[attendee]"
                 para_text.append(f"@{person_name} ")
                 continue
 
@@ -91,7 +115,16 @@ def doc_tab_to_markdown(tab_content: Dict[str, Any]) -> str:
         else:
             lines.append("")
 
-    md = "\n".join(lines)
+    return lines
+
+
+def doc_tab_to_markdown(tab_content: Dict[str, Any], scrub_names: bool = False) -> str:
+    """
+    Converts Google Docs API v1 DocumentTab JSON to clean Markdown.
+    Preserves headings, links, bullet points, tables, and inline styling.
+    """
+    content = tab_content.get("body", {}).get("content", [])
+    md = "\n".join(_elements_to_lines(content, scrub_names))
     md = re.sub(r'\n{3,}', '\n\n', md).strip()
     return md
 
@@ -186,14 +219,14 @@ def html_to_markdown(html_content: str) -> str:
     parser.feed(html_content)
     return parser.get_markdown()
 
-def format_comments_markdown(comments: List[Dict[str, Any]]) -> str:
+def format_comments_markdown(comments: List[Dict[str, Any]], scrub_names: bool = False) -> str:
     if not comments:
         return ""
 
     lines = ["\n\n---\n\n## Comments\n"]
     for c in comments:
         cid = c.get("id", "")
-        author = c.get("author", {}).get("displayName", "Unknown")
+        author = "[attendee]" if scrub_names else c.get("author", {}).get("displayName", "Unknown")
         date_str = c.get("createdTime", "")[:10]
         resolved = " [Resolved]" if c.get("resolved") else ""
 
@@ -210,7 +243,7 @@ def format_comments_markdown(comments: List[Dict[str, Any]]) -> str:
         if replies:
             lines.append("**Replies:**")
             for r in replies:
-                r_author = r.get("author", {}).get("displayName", "Unknown")
+                r_author = "[attendee]" if scrub_names else r.get("author", {}).get("displayName", "Unknown")
                 r_date = r.get("createdTime", "")[:10]
                 lines.append(f"- *{r_author}* ({r_date}): {r.get('content', '')}")
             lines.append("")

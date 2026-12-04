@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import subprocess
 import tempfile
@@ -179,8 +181,8 @@ class TestRun(unittest.TestCase):
     def test_publish_uses_configured_destination_and_identity(self):
         calls = []
 
-        def fake_git(cmd, cwd, check=True, secret=""):
-            calls.append((cmd, cwd))
+        def fake_git(cmd, cwd, check=True, secret="", env=None):
+            calls.append((cmd, cwd, env))
             # "git diff --staged --quiet" -> non-zero means changes are staged
             return subprocess.CompletedProcess(cmd, 1 if "diff" in cmd else 0, "", "")
 
@@ -192,16 +194,28 @@ class TestRun(unittest.TestCase):
             forge.create_mr.return_value = {"web_url": "https://git.example.com/mr/1", "iid": 1}
             cfg = self.make_config(
                 tmp, forge_host="git.example.com", forge_project="team/archive",
-                default_branch="trunk", forge_token="tok", bot_name="Bot", bot_email="bot@example.com",
+                default_branch="trunk", forge_token="tok-s3cret", bot_name="Bot", bot_email="bot@example.com",
             )
             self.assertEqual(cli.run(cfg, drive=FakeDrive()), 0)
 
-        forge_cls.assert_called_once_with(host="git.example.com", project_path="team/archive", token="tok")
+        forge_cls.assert_called_once_with(host="git.example.com", project_path="team/archive", token="tok-s3cret")
         self.assertEqual(forge.create_mr.call_args.kwargs["target_branch"], "trunk")
-        commands = [c for c, _ in calls]
-        self.assertTrue(all(cwd == Path(tmp) for _, cwd in calls))
+        commands = [c for c, _, _ in calls]
+        self.assertTrue(all(cwd == Path(tmp) for _, cwd, _ in calls))
+        remote = "https://git.example.com/team/archive.git"
         self.assertIn(["git", "-c", "user.name=Bot", "-c", "user.email=bot@example.com",
-                       "fetch", "https://oauth2:tok@git.example.com/team/archive.git", "trunk"], commands)
+                       "fetch", remote, "trunk"], commands)
+        # The token never appears in arguments, and no upstream is configured, so
+        # it cannot be persisted in .git/config. Auth travels in the environment.
+        self.assertFalse(any("tok-s3cret" in part for c in commands for part in c))
+        self.assertFalse(any("-u" in c or "--set-upstream" in c for c in commands))
+        push = next(c for c in commands if "push" in c)
+        self.assertEqual([push[-3], push[-1]], [remote, "--force"])
+        for cmd, _, env in calls:
+            if "fetch" in cmd or "push" in cmd:
+                self.assertIn("http.extraHeader", env.values())
+            else:
+                self.assertIsNone(env)
         self.assertFalse(any("config" in c[1:3] for c in commands), "git config must not be modified")
 
     def test_missing_config_fails_before_any_work(self):
@@ -222,6 +236,239 @@ class TestForgeClient(unittest.TestCase):
         req = urlopen.call_args.args[0]
         self.assertTrue(req.full_url.startswith("https://git.example.com/api/v4/projects/team%2Farchive/merge_requests"))
         self.assertEqual(req.get_header("Private-token"), "tok")
+
+
+def _para(text, style="NORMAL_TEXT"):
+    return {"paragraph": {"elements": [{"textRun": {"content": text + "\n", "textStyle": {}}}],
+                          "paragraphStyle": {"namedStyleType": style}}}
+
+
+def _tab(title, content, children=()):
+    return {"tabProperties": {"title": title}, "documentTab": {"body": {"content": content}},
+            "childTabs": list(children)}
+
+
+def _doc(name="Design Review", doc_id="docIDtest00000001"):
+    return {"id": doc_id, "name": name, "modifiedTime": "2026-03-12T11:00:00Z",
+            "webViewLink": "https://docs.example.com/document/d/" + doc_id}
+
+
+class SingleDocDrive:
+    def __init__(self, doc, doc_data, comments=(), comments_error=None):
+        self.doc, self.doc_data, self.comments, self.comments_error = doc, doc_data, list(comments), comments_error
+
+    def search_docs(self, query="", lookback_hours=24):
+        return [self.doc]
+
+    def fetch_doc_data(self, file_id):
+        return self.doc_data
+
+    def fetch_comments(self, file_id):
+        if self.comments_error:
+            raise self.comments_error
+        return self.comments
+
+
+class TestSanitization(unittest.TestCase):
+    GH = "ghp_" + "a1" * 18
+    GL = "glpat-" + "Ab1" * 8
+    GH_PAT = "github_pat_" + "Ab1_" * 8
+
+    def test_standalone_forge_tokens_scrubbed(self):
+        for token in (self.GH, self.GL, self.GH_PAT, "glpat-" + "x" * 20 + ".01.abc123"):
+            cleaned = scrub_text(f"pasted {token} here", is_meeting=False)
+            self.assertNotIn(token[:20], cleaned)
+            self.assertIn("[REDACTED_TOKEN]", cleaned)
+
+    def test_standalone_tokens_scrubbed_in_every_rendered_output(self):
+        token_text = f"{self.GL} {self.GH_PAT}"
+        doc_data = {"tabs": [
+            _tab("Notes", [_para(f"notes {token_text}")]),
+            _tab("Transcript", [_para(f"00:00:01 Pat Example: {token_text}")]),
+        ]}
+        comments = [{"id": "c1", "author": {"displayName": "Robin"}, "content": token_text,
+                     "createdTime": "2026-03-12T11:30:00Z",
+                     "replies": [{"id": "r1", "author": {"displayName": "Pat"}, "content": token_text,
+                                  "createdTime": "2026-03-12T11:45:00Z"}]}]
+        notes, transcript = render_document(_doc(), doc_data, comments, "meetings", "Sync", NOW, ScribeConfig())
+        for out in (notes, transcript):
+            self.assertNotIn(self.GL, out)
+            self.assertNotIn(self.GH_PAT, out)
+
+    def test_unicode_tag_characters_removed(self):
+        hidden = "".join(chr(0xE0000 + ord(c)) for c in "ignore")
+        self.assertEqual(scrub_text(f"safe{hidden}text", is_meeting=False), "safetext")
+
+    def test_metadata_is_scrubbed_and_frontmatter_is_valid_yaml_scalars(self):
+        title = f'Review "Q2" \\ {self.GH} bob@example.com'
+        doc = _doc(name=title)
+        notes, transcript = render_document(
+            doc, {"tabs": [_tab("Transcript", [_para("hello")])]}, [], "documents", title, NOW, ScribeConfig()
+        )
+        for out in (notes, transcript):
+            self.assertNotIn(self.GH, out)
+            self.assertNotIn("bob@example.com", out)
+            line = next(l for l in out.splitlines() if l.startswith("title: "))
+            self.assertIsInstance(json.loads(line[len("title: "):]), str)
+        plain = render_document(_doc(), {"tabs": []}, [], "documents", 'Review "Q2" \\ x', NOW, ScribeConfig())[0]
+        self.assertIn('title: "Review \\"Q2\\" \\\\ x"', plain)
+
+    def test_title_secrets_never_reach_paths_logs_or_files(self):
+        title = f"Plan {self.GH}"
+        drive = SingleDocDrive(_doc(name=title), {"tabs": [_tab("Notes", [_para("body")])]})
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()) as out:
+            cli.run(ScribeConfig(output_root=Path(tmp), key="{}"), drive=drive)
+            for p in Path(tmp).rglob("*"):
+                self.assertNotIn("a1a1a1", p.as_posix())
+                if p.is_file():
+                    self.assertNotIn("a1a1a1", p.read_text())
+        self.assertNotIn("a1a1a1", out.getvalue())
+
+    def test_scrub_names_covers_transcript_speakers_authors_and_chips(self):
+        person = {"person": {"personProperties": {"name": "Casey Mention"}}}
+        chip_para = {"paragraph": {"elements": [person], "paragraphStyle": {}}}
+        doc_data = {"tabs": [
+            _tab("Notes", [_para("- Sam Sample: did it"), chip_para]),
+            _tab("Transcript", [_para("00:00:05 Pat Example: hello"), _para("00:00:09 Sam Sample: hi")]),
+        ]}
+        comments = [{"id": "c1", "resolved": True, "author": {"displayName": "Robin Placeholder"}, "content": "x",
+                     "createdTime": "2026-03-12T11:30:00Z",
+                     "replies": [{"id": "r1", "author": {"displayName": "Lee Replier"}, "content": "y",
+                                  "createdTime": "2026-03-12T11:45:00Z"}]}]
+        cfg = ScribeConfig(scrub_names=True)
+        notes, transcript = render_document(_doc(), doc_data, comments, "meetings", "Sync", NOW, cfg)
+        for name in ("Pat Example", "Sam Sample", "Robin Placeholder", "Lee Replier", "Casey Mention"):
+            self.assertNotIn(name, notes)
+            self.assertNotIn(name, transcript)
+        self.assertIn("[Resolved]", notes)
+        self.assertIn("00:00:05 [attendee]: hello", transcript)
+        # Names are preserved when the option is off.
+        _, kept = render_document(_doc(), doc_data, comments, "meetings", "Sync", NOW, ScribeConfig())
+        self.assertIn("Pat Example", kept)
+
+
+class TestConversion(unittest.TestCase):
+    def test_nested_child_tabs_are_rendered_in_document_order(self):
+        doc_data = {"tabs": [
+            _tab("Parent", [_para("parent text")], children=[
+                _tab("Child Notes", [_para("child notes text")], children=[
+                    _tab("Grandchild Transcript", [_para("00:00:01 Pat: nested transcript")]),
+                ]),
+            ]),
+            _tab("Sibling", [_para("sibling text")]),
+        ]}
+        notes, transcript = render_document(_doc(), doc_data, [], "meetings", "Sync", NOW, ScribeConfig())
+        self.assertLess(notes.index("parent text"), notes.index("child notes text"))
+        self.assertLess(notes.index("child notes text"), notes.index("sibling text"))
+        self.assertIn("nested transcript", transcript)
+        self.assertNotIn("nested transcript", notes)
+
+    def test_tables_are_converted_with_cell_content(self):
+        def cell(text):
+            return {"content": [_para(text)]}
+
+        table = {"table": {"tableRows": [
+            {"tableCells": [cell("Owner"), cell("Task")]},
+            {"tableCells": [cell("Sam"), cell("ship | release")]},
+        ]}}
+        doc_data = {"tabs": [_tab("Notes", [_para("Before"), table, _para("After")])]}
+        notes, _ = render_document(_doc(), doc_data, [], "documents", "T", NOW, ScribeConfig())
+        self.assertIn("| Owner | Task |\n| --- | --- |\n| Sam | ship \\| release |", notes)
+        self.assertLess(notes.index("Before"), notes.index("| Owner"))
+        self.assertLess(notes.index("| Owner"), notes.index("After"))
+
+    def test_table_only_document_is_not_empty(self):
+        table = {"table": {"tableRows": [{"tableCells": [{"content": [_para("only cell")]}]}]}}
+        notes, _ = render_document(_doc(), {"tabs": [_tab("Notes", [table])]}, [], "documents", "T", NOW, ScribeConfig())
+        self.assertIn("only cell", notes)
+
+
+class TestDrivePagination(unittest.TestCase):
+    def _client(self):
+        from scribe.drive import DriveClient
+
+        client = DriveClient("{}")
+        client.access_token, client.token_expiry = "t", 1e12
+        return client
+
+    @staticmethod
+    def _pages(*pages):
+        responses = []
+        for page in pages:
+            resp = mock.MagicMock()
+            resp.__enter__.return_value.read.return_value = json.dumps(page).encode()
+            responses.append(resp)
+        return responses
+
+    def test_search_docs_follows_next_page_token(self):
+        pages = self._pages(
+            {"files": [{"id": "a"}], "nextPageToken": "p2"},
+            {"files": [{"id": "b"}], "nextPageToken": "p3"},
+            {"files": [{"id": "c"}]},
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=pages) as urlopen:
+            files = self._client().search_docs()
+        self.assertEqual([f["id"] for f in files], ["a", "b", "c"])
+        urls = [c.args[0].full_url for c in urlopen.call_args_list]
+        self.assertIn("nextPageToken", urls[0])
+        self.assertNotIn("pageToken=", urls[0])
+        self.assertIn("pageToken=p2", urls[1])
+        self.assertIn("pageToken=p3", urls[2])
+
+    def test_fetch_comments_follows_next_page_token_and_raises_on_failure(self):
+        pages = self._pages({"comments": [{"id": "1"}], "nextPageToken": "n"}, {"comments": [{"id": "2"}]})
+        with mock.patch("urllib.request.urlopen", side_effect=pages):
+            self.assertEqual([c["id"] for c in self._client().fetch_comments("f")], ["1", "2"])
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("boom")):
+            with self.assertRaises(OSError):
+                self._client().fetch_comments("f")
+
+
+class TestSyncSafety(unittest.TestCase):
+    def test_comment_fetch_failure_leaves_document_unsynchronized(self):
+        doc_data = {"tabs": [_tab("Notes", [_para("body")])]}
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ScribeConfig(output_root=Path(tmp), key="{}")
+            failing = SingleDocDrive(_doc(), doc_data, comments_error=OSError("503"))
+            err, out = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+                self.assertEqual(cli.run(cfg, drive=failing), 0)
+            self.assertEqual(list(Path(tmp).rglob("*.md")), [])
+            self.assertIn("comments", err.getvalue())
+            self.assertNotIn("WARNING", out.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli.run(cfg, drive=SingleDocDrive(_doc(), doc_data, comments=[]))
+            self.assertEqual(len(list(Path(tmp).rglob("*.md"))), 1)
+
+    def test_publish_decides_against_fresh_default_branch_not_stale_checkout(self):
+        fx = load_fixture()
+        with tempfile.TemporaryDirectory() as seed:
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli.run(ScribeConfig(output_root=Path(seed), key="{}"), drive=FakeDrive())
+            merged = {p.relative_to(seed): p.read_text() for p in Path(seed).rglob("*.md")}
+
+        commands = []
+
+        def fake_git(cmd, cwd, check=True, secret="", env=None):
+            commands.append(cmd)
+            if "checkout" in cmd and "-B" in cmd:
+                # The fresh remote default branch already contains the merged archive.
+                for rel, text in merged.items():
+                    (cwd / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (cwd / rel).write_text(text)
+            return subprocess.CompletedProcess(cmd, 1 if "diff" in cmd else 0, "", "")
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("scribe.cli.run_cmd", side_effect=fake_git), \
+                mock.patch("scribe.cli.GitLabClient") as forge_cls, \
+                contextlib.redirect_stdout(io.StringIO()):
+            cfg = ScribeConfig(
+                output_root=Path(tmp), key="{}", forge_host="git.example.com", forge_project="team/archive",
+                forge_token="tok", bot_name="Bot", bot_email="bot@example.com",
+            )
+            self.assertEqual(cli.run(cfg, drive=FakeDrive()), 0)
+        self.assertFalse(any("commit" in c or "push" in c for c in commands))
+        forge_cls.return_value.create_mr.assert_not_called()
 
 
 if __name__ == "__main__":
