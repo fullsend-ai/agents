@@ -90,7 +90,8 @@ PR descriptions before it is written. If that scan finds a possible secret
 or cannot run, the failure was itself a secret-scan block, or the changes
 include binary files (which the text scan cannot inspect), the patch is
 withheld: nothing is written, and the comment reports only the changed paths
-and the reason. No recovery files are written on a successful run, when the
+and the reason. The path lists get the same scan; if it finds a possible
+secret in a path or cannot run, the lists are replaced by counts. No recovery files are written on a successful run, when the
 branch was already pushed, or when there are no changes. A process killed
 before the post-script runs is not covered.
 

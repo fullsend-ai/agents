@@ -4377,18 +4377,37 @@ recovery_snapshot() {
     untracked="${untracked}${untracked:+$'\n'}${line}"
   done < <(trusted_git ls-files --others --exclude-standard 2>/dev/null)
 
-  local paths_block untracked_block=""
+  # Paths reach the public comment, log and README even when the patch is
+  # withheld, and sanitize_failure_detail only redacts forge tokens. Scan the
+  # joined path text with the same built-in rules and fall back to counts
+  # only when it has a finding or the scan cannot run.
+  local paths_listed=true paths_scan_rc=0
+  if ! install_gitleaks; then
+    paths_listed=false
+  else
+    scan_public_text "${changed}${untracked:+$'\n'}${untracked}" || paths_scan_rc=$?
+    [ "${paths_scan_rc}" -eq 0 ] || paths_listed=false
+  fi
+
+  local paths_block untracked_block="" changed_list untracked_list=""
+  if [ "${paths_listed}" = "true" ]; then
+    changed_list="$(recovery_path_block "${changed}")"
+    [ -z "${untracked}" ] || untracked_list="$(recovery_path_block "${untracked}")"
+  else
+    changed_list="    (path list omitted: it could not be confirmed free of secrets)"
+    untracked_list="${changed_list}"
+  fi
   paths_block="**Starting commit:** \`${base}\`
 
 **Changed paths ($(printf '%s\n' "${changed}" | wc -l | tr -d ' ')):**
 
-$(recovery_path_block "${changed}")"
+${changed_list}"
   if [ -n "${untracked}" ]; then
     untracked_block="
 
 **Untracked files included ($(printf '%s\n' "${untracked}" | wc -l | tr -d ' ')):**
 
-$(recovery_path_block "${untracked}")"
+${untracked_list}"
   fi
 
   # The patch encodes binary payloads (NUL-containing files, or files the

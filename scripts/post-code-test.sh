@@ -3211,6 +3211,30 @@ else
   echo "PASS: ${_rec_name}"
 fi
 
+# --- Secret in a filename: path lists reduce to counts ---------------------
+_rec_name="recovery-secret-in-filename-paths-omitted"
+_rec_dir="${SEC_CODE_TMPDIR}/run-${_rec_name}"
+_rec_log="${SEC_CODE_TMPDIR}/stdout-${_rec_name}.log"
+setup_sec_code_repo "${_rec_dir}" "agent/99-recover-secret-path"
+echo "tracked edit" > "${_rec_dir}/repo/file.txt"
+echo "data" > "${_rec_dir}/repo/RECOVERY-PATH-MARKER-77.txt"
+_rec_rc=0
+run_recovery_post_code "${_rec_dir}" "${_rec_log}" \
+  "MOCK_PUSH_FAIL=fatal: repository not found" \
+  "MOCK_GITLEAKS_TEXT_FINDING=RECOVERY-PATH-MARKER" || _rec_rc=$?
+if [ "${_rec_rc}" -eq 0 ]; then
+  recovery_fail "${_rec_name}" "expected non-zero exit" "${_rec_log}"
+elif [ -e "${_rec_dir}/recovery" ]; then
+  recovery_fail "${_rec_name}" "recovery files written despite secret in a path" "${_rec_log}"
+elif grep -q "RECOVERY-PATH-MARKER-77" "${_rec_log}"; then
+  recovery_fail "${_rec_name}" "secret in a filename leaked into the log" "${_rec_log}"
+elif ! grep -q "path list omitted" "${_rec_log}" \
+     || ! grep -q "Recovered work withheld" "${_rec_log}"; then
+  recovery_fail "${_rec_name}" "comment missing omitted path lists" "${_rec_log}"
+else
+  echo "PASS: ${_rec_name}"
+fi
+
 # --- Commit secret scan blocked the push: patch withheld ------------------
 _rec_name="recovery-secret-scan-block-withheld"
 _rec_dir="${SEC_CODE_TMPDIR}/run-${_rec_name}"
