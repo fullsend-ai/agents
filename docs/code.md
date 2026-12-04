@@ -52,7 +52,7 @@ See [Customizing with AGENTS.md](https://fullsend.sh/docs/guides/user/customizin
 |----------|-------------|---------|--------------|
 | `CODE_JIRA_STARTED_TRANSITION` | Named Jira transition after Jira preflight accepts the run, before sandbox creation; configure through a derived harness's `env.runner`. See [Jira workflow transitions](#jira-workflow-transitions). | `"off"` (disabled) | Exact Jira transition name, or `"off"` |
 | `CODE_JIRA_PR_READY_TRANSITION` | Named Jira transition to execute after the post-script confirms an open, non-draft PR/MR; configure through a derived harness's `env.runner`. See [Jira workflow transitions](#jira-workflow-transitions). | `"off"` (disabled) | Exact Jira transition name, or `"off"` |
-| `CODE_ALLOWED_TARGET_BRANCHES` | Restricts which branches the code agent can target when pushing. The post-code script reads it from the runner when present and validates the agent's chosen target branch before pushing. It is never injected into the sandbox. | Repo default branch (auto-detected via forge API; falls back to `main`) | Comma-separated branch names (e.g. `main,develop`) or `*` for any branch |
+| `CODE_ALLOWED_TARGET_BRANCHES` | Restricts which branches the code agent can target when pushing. The post-code script reads it from the runner when present and validates the agent's chosen target branch before pushing. It is never injected into the sandbox. Not declared in `env.runner`, so it cannot be set from a `harness:` block in your config; configure it through a derived harness's `env.runner`. See [Allowed target branches](#allowed-target-branches). | Repo default branch (auto-detected via forge API; falls back to `main`) | Comma-separated branch names (e.g. `main,develop`) or `*` for any branch |
 | `FULLSEND_FORGE` | Forge platform. Set automatically by the harness overlay `env` section (matched via `when: 'runtime.forge == "<platform>"'`). | (set by harness) | `"github"`, `"gitlab"` |
 | `FULLSEND_TRACKER` | Source tracker for the work item (matches triage convention). When set to `"jira"`, the code agent reads the Jira work item directly via provider-backed Jira API access (fullsend's builtin `jira` provider handles credential injection at the network layer). Set by the Jira-source overlay in `harness/code.yaml`. | (unset — forge-native) | `"jira"` |
 | `ISSUE_NUMBER` | Numeric source issue identifier used when the source tracker is the target forge. It is optional for external-tracker runs because that work-item key is not a target-forge issue number. | (set by forge-native workflows) | Positive integer |
@@ -60,6 +60,57 @@ See [Customizing with AGENTS.md](https://fullsend.sh/docs/guides/user/customizin
 | `CODE_AUTO_MERGE_METHOD` | Merge method for auto-merge: `"squash"`, `"rebase"`, or `"merge"`. When unset, auto-detected from the repo's allowed merge methods (prefers squash). Omitted automatically when the target branch uses a merge queue. Ignored unless `CODE_AUTO_MERGE` is `"true"`. | Auto-detected (prefers squash) | `"squash"`, `"rebase"`, `"merge"` |
 | `FULLSEND_APP_SET` | GitHub App identity prefix for custom deployments. The pre-script derives the bot/coder bot logins (`<prefix>[bot]` / `<prefix>-coder[bot]`) excluded from the existing-PR check, so PRs opened by a custom coder bot aren't misclassified as human PRs. | `"fullsend-ai"` | Any GitHub App identity prefix |
 | `GITHUB_SIGNED_COMMITS` | Set to `"true"` to publish the branch through the GitHub Git Data API so GitHub signs the commits (see [Signed commits](#signed-commits)); anything else keeps `git push`. The default is set in the GitHub overlay of `harness/code.yaml` (and `harness/fix.yaml` for the fix agent); override per repo via `base:` composition. | `"false"` | `"true"`, `"false"` |
+
+### Allowed target branches
+
+By default the code agent can only open PRs against the repository's default
+branch. To let it target other branches (for example a maintenance branch
+named in the issue), set `CODE_ALLOWED_TARGET_BRANCHES` in a derived code
+harness.
+
+**Why a `harness:` block does not work.** An agent entry's `harness:` block
+in your config can only change variables that the upstream
+`harness/code.yaml` already declares in `env.runner`. That is why
+`CODE_JIRA_PR_READY_TRANSITION` can be set there. `CODE_ALLOWED_TARGET_BRANCHES`
+is not declared, so fullsend rejects it:
+
+```text
+harness.env.runner.CODE_ALLOWED_TARGET_BRANCHES: the "code" harness does not declare this variable in env.runner; a harness: block only changes declared variables (ADR 0162), so add it with a base: harness
+```
+
+The variable is left out on purpose. It is optional, and the post-code script
+falls back to the default branch when it is unset. Declaring it upstream as a
+`${CODE_ALLOWED_TARGET_BRANCHES}` passthrough would make every run fail on hosts
+that do not define it.
+
+**How to set it.** Create a derived harness with `base:` composition and put
+the variable in its `env.runner`:
+
+```yaml
+# .fullsend/code.yaml
+base: https://raw.githubusercontent.com/fullsend-ai/agents/<SHA>/harness/code.yaml#sha256=<sha256sum>
+env:
+  runner:
+    CODE_ALLOWED_TARGET_BRANCHES: "main,sustaining-engineering"
+    # Declared variables can live here too, next to it:
+    CODE_JIRA_PR_READY_TRANSITION: "In Progress"
+```
+
+Then point the code agent entry in your config at that file with `source:`,
+instead of at the upstream harness URL:
+
+```yaml
+# .fullsend/config.yaml
+agents:
+  - name: code
+    source: code.yaml
+```
+
+See [Custom sandbox image — How to configure](#how-to-configure) for how to
+get `<SHA>` and `<sha256sum>`. The value is a comma-separated list with no
+spaces (`main,develop`), or `*` to allow any branch. The post-code script
+validates the agent's chosen branch against this list and fails the run if
+it is not in the list.
 
 ## How the agent works
 
