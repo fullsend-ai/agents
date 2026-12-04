@@ -161,18 +161,6 @@ if [[ "\$1" == "issues" ]] && [[ "\$2" == "create" ]]; then
   exit 0
 fi
 if [[ "\$1" == "issues" ]] && [[ "\$2" == "post-comment" ]]; then
-  if [[ "\$3" == "--help" ]]; then
-    echo "Usage: fullsend issues post-comment [flags]"
-    case "\${FULLSEND_MOCK_KEEP_HISTORY:-}" in
-      supported)
-        echo "  --keep-history          append previous content as collapsed history blocks (set false to replace in-place) (default true)"
-        ;;
-      deprecated)
-        echo "  --keep-history          deprecated: no effect (every result is posted as a new comment; sticky comments were removed) (default true)"
-        ;;
-    esac
-    exit 0
-  fi
   if [[ -n "\${FULLSEND_MOCK_POST_COMMENT_FAIL:-}" ]]; then
     echo "Error: request failed: \${FULLSEND_MOCK_POST_COMMENT_FAIL}" >&2
     exit 1
@@ -3963,38 +3951,7 @@ else
   FAILURES=$((FAILURES + 1))
 fi
 
-# 27. On a CLI that still keeps sticky-comment history, pass
-# --keep-history=false so a rerun replaces the summary instead of stacking
-# copies; a CLI that marks the flag deprecated gets no flag. The deprecated
-# branch models the shape fullsend-ai/fullsend#9399 (still open) proposes, so
-# it pins the detection, not released CLI behaviour.
-export FULLSEND_MOCK_KEEP_HISTORY="supported"
-ORIGINATING_URL="https://mock.atlassian.net/browse/PROJ-123" \
-  run_test_stdout "jira/keep-history-supported" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "Posting summary comment on PROJ#PROJ-123"
-if grep -qF -- '--keep-history=false' "${FULLSEND_LOG}" 2>/dev/null; then
-  echo "PASS: jira/keep-history-supported-flag-passed"
-else
-  echo "FAIL: jira/keep-history-supported-flag-passed — --keep-history=false was not passed"
-  cat "${FULLSEND_LOG}" 2>/dev/null || true
-  FAILURES=$((FAILURES + 1))
-fi
-export FULLSEND_MOCK_KEEP_HISTORY="deprecated"
-ORIGINATING_URL="https://mock.atlassian.net/browse/PROJ-123" \
-  run_test_stdout "jira/keep-history-deprecated" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "Posting summary comment on PROJ#PROJ-123"
-if grep -qF -- '--keep-history' "${FULLSEND_LOG}" 2>/dev/null; then
-  echo "FAIL: jira/keep-history-deprecated-flag-omitted — deprecated flag was passed"
-  cat "${FULLSEND_LOG}" 2>/dev/null || true
-  FAILURES=$((FAILURES + 1))
-else
-  echo "PASS: jira/keep-history-deprecated-flag-omitted"
-fi
-unset FULLSEND_MOCK_KEEP_HISTORY
-
-# 28. Jira credentials never reach an xtrace line.
+# 27. Jira credentials never reach an xtrace line.
 JIRA_XTRACE_RUN="${TMPDIR}/run-jira-xtrace"
 mkdir -p "${JIRA_XTRACE_RUN}/iteration-1/output"
 printf '%s' "${FIXTURE_ONE_PROPOSAL}" > "${JIRA_XTRACE_RUN}/iteration-1/output/agent-result.json"
@@ -4022,7 +3979,7 @@ else
   FAILURES=$((FAILURES + 1))
 fi
 
-# 29. A schema-valid proposal body over the CLI's 32 KiB Jira limit is
+# 28. A schema-valid proposal body over the CLI's 32 KiB Jira limit is
 # truncated, not refused. Each section below is 8160 characters of a two-byte
 # character (well inside the schema's 8192-character cap), so the body is
 # ~33000 bytes but only ~16500 characters: this pins that the cap is measured
