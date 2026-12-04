@@ -35,7 +35,11 @@ class GitLabClient:
     def mr_exists(self, source_branch: str) -> bool:
         endpoint = f"/merge_requests?state=opened&source_branch={urllib.parse.quote(source_branch, safe='')}"
         res = self._api_request("GET", endpoint)
-        return bool(res and len(res) > 0)
+        if not isinstance(res, list):
+            # A failed lookup is not "no MR": the caller would force-push over
+            # the branch of an MR that may already be open.
+            raise RuntimeError(f"could not check for an existing merge request on {source_branch}")
+        return len(res) > 0
 
     def create_mr(self, source_branch: str, target_branch: str, title: str, description: str) -> Optional[Dict[str, Any]]:
         endpoint = "/merge_requests"

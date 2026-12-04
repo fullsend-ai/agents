@@ -148,29 +148,44 @@ def run(config: ScribeConfig, dry_run: bool = False, drive: Optional[DriveClient
         outputs = {rel_path: notes_content}
         if transcript_content and transcript_rel_path:
             outputs[transcript_rel_path] = transcript_content
+        # A transcript archived by an earlier version of the document that no
+        # longer has one is obsolete: remove it so it cannot outlive the notes.
+        stale = [transcript_rel_path] if transcript_rel_path and transcript_rel_path not in outputs \
+            and (root / transcript_rel_path).exists() else []
 
         if dry_run:
             for path, content in outputs.items():
                 print(f"[DRY-RUN] Would write {path} ({len(content)} bytes)")
+            for path in stale:
+                print(f"[DRY-RUN] Would remove {path}")
             continue
 
         is_update = target_file.exists()
         action_verb = "update" if is_update else "archive"
 
-        if gitlab and gitlab.mr_exists(branch_name):
-            print(f"Open MR already exists for branch {branch_name}. Skipping.")
-            continue
+        if gitlab:
+            try:
+                mr_open = gitlab.mr_exists(branch_name)
+            except RuntimeError as e:
+                # Never push when the lookup failed: the branch may belong to an open MR.
+                print(f"WARNING: {e}. Skipping {rel_path} so it is retried.", file=sys.stderr)
+                continue
+            if mr_open:
+                print(f"Open MR already exists for branch {branch_name}. Skipping.")
+                continue
 
         for path, content in outputs.items():
             out = root / path
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(content, encoding="utf-8")
+        for path in stale:
+            (root / path).unlink()
 
         if not gitlab:
-            print(f"Wrote {', '.join(outputs)}.")
+            print(f"Wrote {', '.join(outputs)}." + (f" Removed {', '.join(stale)}." if stale else ""))
             continue
 
-        for path in outputs:
+        for path in [*outputs, *stale]:
             git("add", path)
         if git("diff", "--staged", "--quiet", check=False).returncode == 0:
             print(f"No changes staged for {rel_path}. Skipping.")

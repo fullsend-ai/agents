@@ -295,6 +295,41 @@ class TestSanitization(unittest.TestCase):
             self.assertNotIn(self.GL, out)
             self.assertNotIn(self.GH_PAT, out)
 
+    @staticmethod
+    def _styled_para(*runs):
+        """Paragraph of (text, bold) runs, so styling splits the logical text."""
+        elements = [{"textRun": {"content": text, "textStyle": {"bold": True} if bold else {}}} for text, bold in runs]
+        elements[-1]["textRun"]["content"] += "\n"
+        return {"paragraph": {"elements": elements, "paragraphStyle": {"namedStyleType": "NORMAL_TEXT"}}}
+
+    def test_emphasis_markers_cannot_defeat_secret_scrubbing(self):
+        secret = "abcdefghijklmnopqrstuvwxyz"
+        cases = [
+            [("password", True), (f": {secret}", False)],
+            [("password:", True), (f" {secret}", False)],
+            [("api_key", True), (f" = {secret}", False)],
+            [("ghp_", True), ("a1" * 18, False)],
+            [("see ", False), ("glpat-", True), ("Ab1" * 8, True)],
+            [("github_pat_", False), ("Ab1_" * 4, True), ("Ab1_" * 4, False)],
+        ]
+        leaked = (secret, "a1a1a1", "Ab1Ab1", "Ab1_Ab1_", "glpat-")
+        for runs in cases:
+            for is_meeting_tab in ("Notes", "Transcript"):
+                doc_data = {"tabs": [_tab(is_meeting_tab, [self._styled_para(*runs)])]}
+                notes, transcript = render_document(_doc(), doc_data, [], "meetings", "Sync", NOW, ScribeConfig())
+                for out in (notes, transcript):
+                    for fragment in leaked:
+                        self.assertNotIn(fragment, out, runs)
+        html = f"<p><b>password</b>: {secret}</p><p><b>ghp_</b>{'a1' * 18}</p>"
+        notes, _ = render_document(_doc(), {"fallback_html": html}, [], "documents", "T", NOW, ScribeConfig())
+        self.assertNotIn(secret, notes)
+        self.assertNotIn("a1a1a1", notes)
+        self.assertIn("[REDACTED", notes)
+
+    def test_emphasis_is_kept_when_there_is_no_secret(self):
+        cleaned = scrub_text("**Decision**: ship *soon*\n* **item** done", is_meeting=False)
+        self.assertEqual(cleaned, "**Decision**: ship *soon*\n* **item** done")
+
     def test_unicode_tag_characters_removed(self):
         hidden = "".join(chr(0xE0000 + ord(c)) for c in "ignore")
         self.assertEqual(scrub_text(f"safe{hidden}text", is_meeting=False), "safetext")
@@ -303,7 +338,7 @@ class TestSanitization(unittest.TestCase):
         title = f'Review "Q2" \\ {self.GH} bob@example.com'
         doc = _doc(name=title)
         notes, transcript = render_document(
-            doc, {"tabs": [_tab("Transcript", [_para("hello")])]}, [], "documents", title, NOW, ScribeConfig()
+            doc, {"tabs": [_tab("Transcript", [_para("hello")])]}, [], "meetings", title, NOW, ScribeConfig()
         )
         for out in (notes, transcript):
             self.assertNotIn(self.GH, out)
@@ -422,6 +457,97 @@ class TestDrivePagination(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", side_effect=OSError("boom")):
             with self.assertRaises(OSError):
                 self._client().fetch_comments("f")
+
+
+class TestTranscriptHandling(unittest.TestCase):
+    MEETING = "Platform Sync - 2026/03/12 10:30 PDT - Notes by Gemini"
+
+    def _drive(self, name, tabs, modified):
+        doc = {**_doc(name=name, doc_id="docIDsync0000001"), "modifiedTime": modified}
+        return SingleDocDrive(doc, {"tabs": tabs})
+
+    def test_general_document_keeps_transcript_tab_in_notes(self):
+        tabs = [_tab("Notes", [_para("body")]), _tab("Transcript", [_para("verbatim words")])]
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            cli.run(ScribeConfig(output_root=Path(tmp), key="{}"), drive=self._drive("Design Review", tabs, "2026-03-12T11:00:00Z"))
+            files = list(Path(tmp).rglob("*.md"))
+            self.assertEqual(len(files), 1)
+            self.assertIn("verbatim words", files[0].read_text())
+
+    def test_removed_transcript_is_deleted_on_update(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            cfg = ScribeConfig(output_root=Path(tmp), key="{}")
+            v1 = [_tab("Notes", [_para("body")]), _tab("Transcript", [_para("00:00:01 Pat: hi")])]
+            cli.run(cfg, drive=self._drive(self.MEETING, v1, "2026-03-12T11:00:00Z"))
+            self.assertEqual(len(list(Path(tmp).rglob("*_transcript.md"))), 1)
+            v2 = [_tab("Notes", [_para("body v2")])]
+            cli.run(cfg, drive=self._drive(self.MEETING, v2, "2026-03-12T12:00:00Z"))
+            self.assertEqual(list(Path(tmp).rglob("*_transcript.md")), [])
+            self.assertIn("body v2", next(Path(tmp).rglob("*.md")).read_text())
+
+    def test_removed_transcript_deletion_is_staged_when_publishing(self):
+        commands = []
+
+        def fake_git(cmd, cwd, check=True, secret="", env=None):
+            commands.append(cmd)
+            if "checkout" in cmd and "-B" in cmd:
+                # The fresh default branch holds the previously archived version.
+                base = cwd / "meetings" / "platform-sync"
+                base.mkdir(parents=True, exist_ok=True)
+                (base / "2026-03-12_1030_docIDsyn_transcript.md").write_text("old transcript")
+                (base / "2026-03-12_1030_docIDsyn.md").write_text('---\ngdrive_modified: "old"\n---\nold')
+            return subprocess.CompletedProcess(cmd, 1 if "diff" in cmd else 0, "", "")
+
+        drive = self._drive(self.MEETING, [_tab("Notes", [_para("body v2")])], "2026-03-12T12:00:00Z")
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("scribe.cli.run_cmd", side_effect=fake_git), \
+                mock.patch("scribe.cli.GitLabClient") as forge_cls, \
+                contextlib.redirect_stdout(io.StringIO()):
+            forge_cls.return_value.mr_exists.return_value = False
+            forge_cls.return_value.create_mr.return_value = {"web_url": "u", "iid": 1}
+            cfg = ScribeConfig(
+                output_root=Path(tmp), key="{}", forge_host="git.example.com", forge_project="team/archive",
+                forge_token="tok", bot_name="Bot", bot_email="bot@example.com",
+            )
+            self.assertEqual(cli.run(cfg, drive=drive), 0)
+            self.assertFalse((Path(tmp) / "meetings/platform-sync/2026-03-12_1030_docIDsyn_transcript.md").exists())
+        added = [c[-1] for c in commands if "add" in c]
+        self.assertIn("meetings/platform-sync/2026-03-12_1030_docIDsyn_transcript.md", added)
+
+
+class TestMrLookupFailure(unittest.TestCase):
+    def test_failed_lookup_is_not_reported_as_no_mr(self):
+        import urllib.error
+        from scribe.gitlab import GitLabClient
+
+        client = GitLabClient(host="git.example.com", project_path="team/archive", token="tok")
+        err = urllib.error.HTTPError("u", 500, "boom", {}, io.BytesIO(b"oops"))
+        with mock.patch("urllib.request.urlopen", side_effect=err), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(RuntimeError):
+                client.mr_exists("scribe/archive-x")
+
+    def test_lookup_failure_prevents_push_and_mr_creation(self):
+        commands = []
+
+        def fake_git(cmd, cwd, check=True, secret="", env=None):
+            commands.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1 if "diff" in cmd else 0, "", "")
+
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("scribe.cli.run_cmd", side_effect=fake_git), \
+                mock.patch("scribe.cli.GitLabClient") as forge_cls, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            forge_cls.return_value.mr_exists.side_effect = RuntimeError("lookup failed")
+            cfg = ScribeConfig(
+                output_root=Path(tmp), key="{}", forge_host="git.example.com", forge_project="team/archive",
+                forge_token="tok", bot_name="Bot", bot_email="bot@example.com",
+            )
+            self.assertEqual(cli.run(cfg, drive=FakeDrive()), 0)
+            self.assertEqual(list(Path(tmp).rglob("*.md")), [])
+        self.assertFalse(any("push" in c or "commit" in c for c in commands))
+        forge_cls.return_value.create_mr.assert_not_called()
+        self.assertIn("lookup failed", err.getvalue())
 
 
 class TestSyncSafety(unittest.TestCase):

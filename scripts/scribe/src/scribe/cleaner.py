@@ -66,6 +66,31 @@ def scrub_text(raw_text: str, is_meeting: bool = True, is_transcript: bool = Fal
             text = text.replace(ph, original)
 
     # 5. Secret & Credential Scrubbing (always on)
+    text = _scrub_emphasized_secrets(_scrub_secrets(text))
+
+    # Normalize whitespace (max 2 consecutive newlines)
+    text = re.sub(r'\n{3,}', '\n\n', text).strip()
+    return text
+
+
+def _scrub_emphasized_secrets(text: str) -> str:
+    """Catch secrets that Markdown emphasis markers split apart.
+
+    The converters wrap styled runs in ``*``/``**``/``***``, so a bold label
+    (``**password**: value``) or a partially styled token (``**ghp_**abc...``)
+    is not contiguous in the Markdown. Check each line with the markers removed
+    and, if that reveals a secret, keep the redacted plain line (dropping its
+    emphasis) so nothing is leaked."""
+    lines = []
+    for line in text.split("\n"):
+        prefix, body = re.match(r'^(\s*(?:\*\s+)?)(.*)$', line).groups()
+        plain = body.replace("*", "")
+        redacted = _scrub_secrets(plain)
+        lines.append(prefix + redacted if redacted != plain else line)
+    return "\n".join(lines)
+
+
+def _scrub_secrets(text: str) -> str:
     # AWS Access Keys
     text = re.sub(r'\b(AKIA|ABIA|ACCA|ASIA)[0-9A-Z]{16}\b', '[REDACTED_AWS_KEY]', text)
     # GitHub / GitLab tokens
@@ -80,9 +105,6 @@ def scrub_text(raw_text: str, is_meeting: bool = True, is_transcript: bool = Fal
     text = re.sub(r'\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b', '[REDACTED_JWT]', text)
     # Generic API keys, passwords, bearer tokens
     text = re.sub(r'(?i)(api[_-]?key|secret|password|bearer|token)\s*[:=]\s*["\']?[A-Za-z0-9_.~+/-]{20,}["\']?', r'\1: [REDACTED]', text)
-
-    # Normalize whitespace (max 2 consecutive newlines)
-    text = re.sub(r'\n{3,}', '\n\n', text).strip()
     return text
 
 

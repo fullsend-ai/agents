@@ -49,12 +49,15 @@ def render_document(
     tabs = doc_data.get("tabs", [])
     notes_parts: List[str] = []
     transcript_parts: List[str] = []
+    is_meeting = section == "meetings"
 
     if tabs:
         for t in _iter_tabs(tabs):
             tab_title = t.get("tabProperties", {}).get("title", "")
             md_chunk = doc_tab_to_markdown(t.get("documentTab", {}), scrub_names=config.scrub_names)
-            if "transcript" in tab_title.lower():
+            # Only meetings have a transcript output file; for general documents
+            # a "Transcript" tab is ordinary content and stays in the notes.
+            if is_meeting and "transcript" in tab_title.lower():
                 if md_chunk.strip():
                     transcript_parts.append(md_chunk)
             elif md_chunk.strip():
@@ -69,7 +72,6 @@ def render_document(
     if comments_md:
         notes_parts.append(comments_md)
 
-    is_meeting = section == "meetings"
     cleaned_notes = scrub_text("\n\n".join(notes_parts), is_meeting=is_meeting, is_transcript=False, config=config)
     cleaned_transcript = scrub_text(transcript_md, is_meeting=is_meeting, is_transcript=True, config=config) if transcript_md else ""
 
