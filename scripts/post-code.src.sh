@@ -748,20 +748,27 @@ trusted_git() {
   # defined in the tree's own .git/config, update-index/status/add can invoke
   # that filter's arbitrary command when the file's cached stat looks stale
   # (routine after extraction, and certain for dirty files on the
-  # timeout-kill path). Discover any repo-local filter drivers, including
-  # ones pulled in through include.path / includeIf in the tree's own
-  # .git/config (--includes), and neutralize each one; reading config values
-  # doesn't execute them, only invoking the filter does. Overrides go through
-  # GIT_CONFIG_KEY_n/VALUE_n rather than -c so a driver name containing "="
-  # cannot split the key. Fail closed when discovery itself fails (exit 1
-  # only means no filter is configured).
-  local filter_names filter_rc=0 filter_key
-  filter_names="$(git config --local --includes --name-only \
-    --get-regexp '^filter\..*\.(clean|smudge|process)$' 2>/dev/null)" || filter_rc=$?
-  if [ "${filter_rc}" -gt 1 ]; then
-    echo "trusted_git: could not enumerate filter drivers in the repo config" >&2
-    return 1
-  fi
+  # timeout-kill path). Discover any repo-local filter drivers, from both
+  # the local config and the per-worktree config (config.worktree, read when
+  # extensions.worktreeConfig is enabled; --local does not cover it),
+  # including ones pulled in through include.path / includeIf in either file
+  # (--includes), and neutralize each one; reading config values doesn't
+  # execute them, only invoking the filter does. Without
+  # extensions.worktreeConfig, --worktree behaves like --local. Overrides go
+  # through GIT_CONFIG_KEY_n/VALUE_n rather than -c so a driver name
+  # containing "=" cannot split the key. Fail closed when discovery itself
+  # fails in either scope (exit 1 only means no filter is configured).
+  local filter_names="" scope_names scope scope_rc filter_key
+  for scope in --local --worktree; do
+    scope_rc=0
+    scope_names="$(git config "${scope}" --includes --name-only \
+      --get-regexp '^filter\..*\.(clean|smudge|process)$' 2>/dev/null)" || scope_rc=$?
+    if [ "${scope_rc}" -gt 1 ]; then
+      echo "trusted_git: could not enumerate filter drivers in the repo config" >&2
+      return 1
+    fi
+    filter_names="${filter_names}${filter_names:+$'\n'}${scope_names}"
+  done
   local cfg_count="${GIT_CONFIG_COUNT:-0}"
   [[ "${cfg_count}" =~ ^[0-9]+$ ]] || cfg_count=0
   local cfg_env=()
@@ -880,6 +887,33 @@ recovery_path_block() {
   if [ "${total}" -gt "${max}" ]; then
     printf '    ... %s more not shown\n' "$((total - max))"
   fi
+}
+
+# Copy the patch and README into <out_dir> (${RUN_DIR}/recovery) without
+# following repository-controlled symlinks. RUN_DIR can sit inside the
+# extracted repo (REPO_DIR=. or ..), so the agent's tree may carry a
+# `recovery` symlink, or symlinked agent-work.patch / README.md entries
+# inside a real recovery directory, that would redirect these writes outside
+# the run output. Refuse a symlinked or escaping directory, and unlink any
+# existing destination (rm removes a symlink itself, never its target)
+# before copying to a path that is confirmed to be free.
+recovery_install_files() {
+  local out_dir="$1" patch="$2" readme="$3"
+  local real_run real_out name
+  real_run="$(cd -P -- "${RUN_DIR}" 2>/dev/null && pwd -P)" || return 1
+  [ ! -L "${out_dir}" ] || return 1
+  mkdir -p -- "${out_dir}" || return 1
+  [ ! -L "${out_dir}" ] || return 1
+  real_out="$(cd -P -- "${out_dir}" 2>/dev/null && pwd -P)" || return 1
+  [ "${real_out}" = "${real_run%/}/recovery" ] || return 1
+  for name in agent-work.patch README.md; do
+    rm -f -- "${out_dir}/${name}" 2>/dev/null || true
+    if [ -e "${out_dir}/${name}" ] || [ -L "${out_dir}/${name}" ]; then
+      return 1
+    fi
+  done
+  cp -- "${patch}" "${out_dir}/agent-work.patch" || return 1
+  cp -- "${readme}" "${out_dir}/README.md" || return 1
 }
 
 recovery_snapshot() {
@@ -1019,9 +1053,7 @@ ${paths_block}${untracked_block}"
   local apply_steps="    git checkout -b ${recover_branch} ${base}
     git apply --index agent-work.patch
     git commit"
-  if ! mkdir -p "${out_dir}" \
-     || ! cp "${patch}" "${out_dir}/agent-work.patch" \
-     || ! cat > "${out_dir}/README.md" <<EOF
+  if ! cat > "${work_dir}/README.md" <<EOF
 # Recovered agent work
 
 The post-code step failed before the branch was pushed
@@ -1038,6 +1070,10 @@ Then push the branch and open a pull request.
 EOF
   then
     recovery_unavailable "the recovery files could not be written"
+    return 0
+  fi
+  if ! recovery_install_files "${out_dir}" "${patch}" "${work_dir}/README.md"; then
+    recovery_unavailable "the recovery files could not be written safely"
     return 0
   fi
 
@@ -1069,18 +1105,22 @@ post_failure_capture_recovery() {
     return 0
   fi
 
+  # The starting commit must come from the remote, never from the agent's
+  # own HEAD: a patch against HEAD silently omits everything the agent
+  # already committed. Prefer the merge-base; when that fails, use the
+  # resolved origin/<ref> commit itself, as the main script's
+  # origin/${TARGET_BRANCH}..HEAD fallback does. With neither, report
+  # recovery as unavailable.
   if [ -z "${base}" ]; then
     for ref in "${TARGET_BRANCH:-}" "${DEFAULT_BRANCH:-}" HEAD; do
       [ -z "${ref}" ] && continue
       base="$(git merge-base "origin/${ref}" HEAD 2>/dev/null)" && break
+      base="$(git rev-parse --verify -q "origin/${ref}^{commit}" 2>/dev/null)" && break
       base=""
     done
   fi
   if [ -z "${base}" ]; then
-    base="$(git rev-parse --verify -q HEAD 2>/dev/null)" || base=""
-  fi
-  if [ -z "${base}" ]; then
-    recovery_unavailable "the starting commit could not be determined"
+    recovery_unavailable "the starting commit could not be determined, so committed work cannot be captured as a patch"
     return 0
   fi
 

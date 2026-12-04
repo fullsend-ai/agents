@@ -3302,6 +3302,127 @@ else
   echo "PASS: ${_rec_name}"
 fi
 
+# --- Filter driver defined in config.worktree is not run --------------------
+# --local does not read config.worktree, which Git consults when
+# extensions.worktreeConfig is enabled.
+_rec_name="recovery-worktree-config-filter-not-run"
+_rec_dir="${SEC_CODE_TMPDIR}/run-${_rec_name}"
+_rec_log="${SEC_CODE_TMPDIR}/stdout-${_rec_name}.log"
+setup_sec_code_repo "${_rec_dir}" "agent/99-recover-worktree-filter"
+_rec_marker="${_rec_dir}/filter-ran"
+${REAL_GIT} -C "${_rec_dir}/repo" config --local extensions.worktreeConfig true
+${REAL_GIT} -C "${_rec_dir}/repo" config --worktree filter.evil.clean "touch ${_rec_marker}; cat"
+echo "*.evil filter=evil" > "${_rec_dir}/repo/.gitattributes"
+echo "payload" > "${_rec_dir}/repo/payload.evil"
+_rec_rc=0
+run_recovery_post_code "${_rec_dir}" "${_rec_log}" "MOCK_PUSH_FAIL=fatal: repository not found" || _rec_rc=$?
+if [ "${_rec_rc}" -eq 0 ]; then
+  recovery_fail "${_rec_name}" "expected non-zero exit" "${_rec_log}"
+elif [ -e "${_rec_marker}" ]; then
+  recovery_fail "${_rec_name}" "config.worktree filter driver ran during recovery" "${_rec_log}"
+elif [ ! -s "${_rec_dir}/recovery/agent-work.patch" ] \
+     || ! grep -q "^+++ b/payload.evil" "${_rec_dir}/recovery/agent-work.patch"; then
+  recovery_fail "${_rec_name}" "recovery patch missing the filtered file" "${_rec_log}"
+else
+  echo "PASS: ${_rec_name}"
+fi
+
+# --- Committed work, no resolvable starting commit: not silently omitted -----
+# The invalid-branch failure runs before DEFAULT_BRANCH/TARGET_BRANCH are set,
+# so only origin/HEAD is tried, and this checkout has none. A patch against
+# the agent's own HEAD would report no changes; recovery must be reported as
+# unavailable instead.
+_rec_name="recovery-no-baseline-committed-work"
+_rec_dir="${SEC_CODE_TMPDIR}/run-${_rec_name}"
+_rec_log="${SEC_CODE_TMPDIR}/stdout-${_rec_name}.log"
+setup_sec_code_repo "${_rec_dir}" "agent/99-recover-no-baseline"
+mkdir -p "${_rec_dir}/iteration-1/output"
+echo '{"target_branch":"bad branch!"}' > "${_rec_dir}/iteration-1/output/agent-result.json"
+_rec_rc=0
+run_recovery_post_code "${_rec_dir}" "${_rec_log}" || _rec_rc=$?
+if [ "${_rec_rc}" -eq 0 ]; then
+  recovery_fail "${_rec_name}" "expected non-zero exit" "${_rec_log}"
+elif ! grep -q "Invalid branch name from agent output" "${_rec_log}"; then
+  recovery_fail "${_rec_name}" "did not fail on branch validation" "${_rec_log}"
+elif grep -q "No agent changes relative to" "${_rec_log}" \
+     || [ -e "${_rec_dir}/recovery" ]; then
+  recovery_fail "${_rec_name}" "HEAD used as the starting commit" "${_rec_log}"
+elif ! grep -q "starting commit could not be determined" "${_rec_log}"; then
+  recovery_fail "${_rec_name}" "comment does not report recovery as unavailable" "${_rec_log}"
+else
+  echo "PASS: ${_rec_name}"
+fi
+
+# --- Merge-base fails but origin/<ref> resolves: committed work is saved ----
+_rec_name="recovery-unrelated-history-uses-origin-ref"
+_rec_dir="${SEC_CODE_TMPDIR}/run-${_rec_name}"
+_rec_log="${SEC_CODE_TMPDIR}/stdout-${_rec_name}.log"
+setup_sec_code_repo "${_rec_dir}" "agent/99-recover-unrelated"
+${REAL_GIT} -C "${_rec_dir}/repo" checkout -q --orphan agent/99-recover-orphan
+${REAL_GIT} -C "${_rec_dir}/repo" commit -q -m "fix: orphan agent work"
+_rec_rc=0
+run_recovery_post_code "${_rec_dir}" "${_rec_log}" "MOCK_PUSH_FAIL=fatal: repository not found" || _rec_rc=$?
+if [ "${_rec_rc}" -eq 0 ]; then
+  recovery_fail "${_rec_name}" "expected non-zero exit" "${_rec_log}"
+elif [ ! -s "${_rec_dir}/recovery/agent-work.patch" ] \
+     || ! grep -q "^+++ b/file.txt" "${_rec_dir}/recovery/agent-work.patch"; then
+  recovery_fail "${_rec_name}" "committed work missing from recovery patch" "${_rec_log}"
+else
+  echo "PASS: ${_rec_name}"
+fi
+
+# --- Symlinked recovery directory cannot redirect writes (REPO_DIR=..) ------
+# The run dir is a subdirectory of the extracted repo, so the agent's tree can
+# carry <run dir>/recovery as a symlink pointing outside the run output.
+_rec_name="recovery-symlinked-directory-not-followed"
+_rec_dir="${SEC_CODE_TMPDIR}/run-${_rec_name}"
+_rec_log="${SEC_CODE_TMPDIR}/stdout-${_rec_name}.log"
+setup_sec_code_repo "${_rec_dir}" "agent/99-recover-symlink-dir"
+mkdir -p "${_rec_dir}/outside" "${_rec_dir}/repo/sub"
+ln -s "${_rec_dir}/outside" "${_rec_dir}/repo/sub/recovery"
+${REAL_GIT} -C "${_rec_dir}/repo" add sub/recovery
+${REAL_GIT} -C "${_rec_dir}/repo" commit -q -m "chore: add recovery symlink"
+_rec_rc=0
+run_recovery_post_code "${_rec_dir}/repo/sub" "${_rec_log}" \
+  "REPO_DIR=.." "MOCK_PUSH_FAIL=fatal: repository not found" || _rec_rc=$?
+if [ "${_rec_rc}" -eq 0 ]; then
+  recovery_fail "${_rec_name}" "expected non-zero exit" "${_rec_log}"
+elif [ -n "$(ls -A "${_rec_dir}/outside")" ]; then
+  recovery_fail "${_rec_name}" "recovery files written through a symlinked directory" "${_rec_log}"
+elif ! grep -q "could not be written safely" "${_rec_log}"; then
+  recovery_fail "${_rec_name}" "comment does not report recovery as unavailable" "${_rec_log}"
+else
+  echo "PASS: ${_rec_name}"
+fi
+
+# --- Symlinked recovery destination files are replaced, not followed --------
+_rec_name="recovery-symlinked-destination-not-followed"
+_rec_dir="${SEC_CODE_TMPDIR}/run-${_rec_name}"
+_rec_log="${SEC_CODE_TMPDIR}/stdout-${_rec_name}.log"
+setup_sec_code_repo "${_rec_dir}" "agent/99-recover-symlink-file"
+mkdir -p "${_rec_dir}/outside" "${_rec_dir}/repo/sub/recovery"
+echo "SENTINEL" > "${_rec_dir}/outside/patch-target"
+echo "SENTINEL" > "${_rec_dir}/outside/readme-target"
+ln -s "${_rec_dir}/outside/patch-target" "${_rec_dir}/repo/sub/recovery/agent-work.patch"
+ln -s "${_rec_dir}/outside/readme-target" "${_rec_dir}/repo/sub/recovery/README.md"
+${REAL_GIT} -C "${_rec_dir}/repo" add sub/recovery
+${REAL_GIT} -C "${_rec_dir}/repo" commit -q -m "chore: add recovery symlinks"
+_rec_rc=0
+run_recovery_post_code "${_rec_dir}/repo/sub" "${_rec_log}" \
+  "REPO_DIR=.." "MOCK_PUSH_FAIL=fatal: repository not found" || _rec_rc=$?
+_rec_out="${_rec_dir}/repo/sub/recovery"
+if [ "${_rec_rc}" -eq 0 ]; then
+  recovery_fail "${_rec_name}" "expected non-zero exit" "${_rec_log}"
+elif [ "$(cat "${_rec_dir}/outside/patch-target")" != "SENTINEL" ] \
+     || [ "$(cat "${_rec_dir}/outside/readme-target")" != "SENTINEL" ]; then
+  recovery_fail "${_rec_name}" "symlink target outside the run output was overwritten" "${_rec_log}"
+elif [ -L "${_rec_out}/agent-work.patch" ] || [ -L "${_rec_out}/README.md" ] \
+     || [ ! -s "${_rec_out}/agent-work.patch" ] || [ ! -s "${_rec_out}/README.md" ]; then
+  recovery_fail "${_rec_name}" "recovery files not written as regular files" "${_rec_log}"
+else
+  echo "PASS: ${_rec_name}"
+fi
+
 # --- Binary payload cannot be scanned: patch withheld -----------------------
 _rec_name="recovery-binary-withheld"
 _rec_dir="${SEC_CODE_TMPDIR}/run-${_rec_name}"

@@ -83,7 +83,12 @@ binary-safe patch against the starting commit to `recovery/agent-work.patch`
 uploads as an artifact. The failure comment lists the starting commit, the
 changed and untracked paths, and the commands to apply the patch. For a
 workflow-permission rejection it also explains that the pull request must be
-opened manually, or the workflow changes removed before retrying.
+opened manually, or the workflow changes removed before retrying. The starting
+commit is always taken from the remote (the merge-base, or the remote branch
+tip when there is none), never from the agent's own HEAD; when it cannot be
+determined, the comment reports recovery as unavailable instead of omitting
+committed work. The recovery files are never written through a symlinked
+recovery directory or destination file.
 
 The patch is secret-scanned with the same built-in-rules text scan used for
 PR descriptions before it is written. If that scan finds a possible secret
