@@ -203,13 +203,15 @@ else
   assert_pass "code-optional-target-branches-not-required"
 fi
 
-# when: must guard event.source so non-Jira runs skip instead of CEL-erroring
+# when: must guard event.source so non-Jira runs skip instead of CEL-erroring.
+# Each overlay whose when names jira needs its own guard.
 code_jira_when="$(jira_overlay_field "${CODE_HARNESS}" ".when")"
-if echo "${code_jira_when}" | grep -qF 'has(event.source)'; then
+code_jira_unguarded="$(jira_overlay_field "${CODE_HARNESS}" 'select(.when | contains("has(event.source)") | not) | .when')"
+if [[ -n "${code_jira_when}" && -z "${code_jira_unguarded}" ]]; then
   assert_pass "code-jira-when-guards-source"
 else
   assert_fail "code-jira-when-guards-source" \
-    "when expression lacks has(event.source) guard: ${code_jira_when}"
+    "when expression lacks has(event.source) guard: ${code_jira_unguarded:-no Jira overlay}"
 fi
 
 check_builtin_jira_provider "${CODE_HARNESS}" code
@@ -287,6 +289,18 @@ if grep -qF '**Parent Issue**' "${CODE_SKILL}" \
   assert_pass "code-skill-jira-parent-one-level"
 else
   assert_fail "code-skill-jira-parent-one-level" "code-implementation lacks the one-level Jira parent read"
+fi
+
+# fullsend removes the label that started a Jira run (fullsend ADR 0096), so
+# the skill's stop rule must check the overlay's CODE_STARTED_BY_LABEL before
+# the label rule, and keep the label rule's triage-complete qualifier for
+# /fs-code runs (TestCodeStartedByLabelOverlay checks the overlay). Line
+# breaks are folded, so any wrapping passes and any reordering fails.
+code_skill_flat="$(tr -s '[:space:]' ' ' < "${CODE_SKILL}")"
+if [[ "${code_skill_flat}" == *'If the sandbox env var `CODE_STARTED_BY_LABEL` is `true`, triage is already complete; go on to step 2. Otherwise, if the issue does not have a `ready-to-code` label (or equivalent signal that triage is complete), follow'* ]]; then
+  assert_pass "code-skill-started-by-label-signal"
+else
+  assert_fail "code-skill-started-by-label-signal" "code-implementation stop rule must check CODE_STARTED_BY_LABEL before the label rule and keep its triage-complete qualifier"
 fi
 
 # ---------------------------------------------------------------------------
