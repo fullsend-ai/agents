@@ -20,7 +20,7 @@ fetching to these commands when `FULLSEND_FORGE=github`.
 # survive between Bash tool calls; files do. Step 6e reads them for
 # metadata verification and the raw description.
 gh api "repos/$REPO_FULL_NAME/pulls/$PR_NUMBER" > /sandbox/workspace/pr-data.json \
-  && jq -e '.head.sha | strings' /sandbox/workspace/pr-data.json > /dev/null \
+  && jq -e '.head.sha | strings | length > 0' /sandbox/workspace/pr-data.json > /dev/null \
   || { echo "PR metadata unavailable — produce a failure result (reason tool-failure)"; exit 1; }
 jq -r '.body // ""' /sandbox/workspace/pr-data.json > /sandbox/workspace/pr-body.txt
 HEAD_SHA=$(jq -r '.head.sha' /sandbox/workspace/pr-data.json)

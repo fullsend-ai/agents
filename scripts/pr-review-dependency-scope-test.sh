@@ -881,6 +881,20 @@ else
   fail "PR data fetching fails closed on an HTTP error body — rc=${rc}"
 fi
 
+# An empty head SHA is not a usable snapshot even though jq accepts it as a
+# string; the guard must require a non-empty value.
+new_case pr-data-empty-sha
+printf '%s\n' '{"head":{"sha":""}}' > "${FIX}/pulls_10"
+snippet=$(extract_bash_section "PR data fetching" | sed "s#/sandbox/workspace#${CASE_DIR}/workspace#g")
+rc=0
+env PATH="${CASE_DIR}/bin:${PATH}" FIXTURES="${FIX}" REPO_FULL_NAME=example/repo PR_NUMBER=10 \
+  bash -u -c "${snippet}" > "${CASE_DIR}/out" 2> "${CASE_DIR}/err" || rc=$?
+if test "$rc" -ne 0 && ! test -e "${CASE_DIR}/workspace/pr-body.txt"; then
+  pass "PR data fetching fails closed on an empty head SHA"
+else
+  fail "PR data fetching fails closed on an empty head SHA — rc=${rc}"
+fi
+
 # A complete small PR (count recorded by "PR data fetching") must not be
 # marked commit_messages_incomplete.
 extract_commit_messages_snippet() {
