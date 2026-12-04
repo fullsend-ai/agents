@@ -1397,6 +1397,13 @@ run_test "unconfigured-label-bug-gets-ready-to-code" \
   "${AUTO_CODE_BUG_FIXTURE}" \
   "gh api repos/test-org/test-repo/issues/42/labels -f labels[]=ready-to-code --silent"
 
+# With two skip labels the notice still names the first only.
+printf '%s\n' "needs-design" "skip-triage" > "${MOCK_ISSUE_LABELS_FILE}"
+run_test_stdout_with_env "two-skip-labels-bug-logs-first" \
+  "${AUTO_CODE_BUG_FIXTURE}" \
+  "Issue carries skip label 'needs-design' — not promoting to ready-to-code" \
+  "TRIAGE_SKIP_LABELS=needs-design"
+
 # Labels that cannot be read withhold promotion.
 touch "${MOCK_ISSUE_LABELS_FAIL}"
 run_test "skip-label-read-failure-gets-triaged" \
@@ -1570,7 +1577,7 @@ else
     echo "FAIL: ${DISPATCH_FAIL_NAME} — expected 2 dispatch attempts, got ${DISPATCH_COUNT}"
     DISPATCH_FAIL_FAILURES=$((DISPATCH_FAIL_FAILURES + 1))
   fi
-  if ! grep -qF "Triage dispatch failed" "${GH_LOG}"; then
+  if ! grep -qF '**Triage dispatch failed** (run `/fs-triage` manually on these issues):' "${GH_LOG}"; then
     echo "FAIL: ${DISPATCH_FAIL_NAME} — dispatch failure not disclosed in comment"
     DISPATCH_FAIL_FAILURES=$((DISPATCH_FAIL_FAILURES + 1))
   fi
@@ -2373,6 +2380,12 @@ if [[ "${URL}" =~ /issue/[A-Z]+-[0-9]+\?fields=components ]] && [[ "${METHOD}" =
   exit 0
 fi
 
+# MOCK_JIRA_DISPATCH_FAIL=1 fails the ready-for-triage label add (the split's
+# triage dispatch).
+if [[ -n "${MOCK_JIRA_DISPATCH_FAIL:-}" && "$*" == *'"add":"ready-for-triage"'* ]]; then
+  exit 22
+fi
+
 # Everything else (label add/remove PUTs, transition POSTs): accept silently.
 exit 0
 CURLMOCK
@@ -2525,6 +2538,21 @@ run_jira_test "jira-split-dispatches-triage" \
 run_jira_test_stdout "jira-split-dispatch-logged" \
   '{"action":"split","reasoning":"bundles two independent features","sub_issues":[{"title":"Feature A","body":"Do A"},{"title":"Feature B","body":"Do B"}],"comment":"Splitting into two sub-issues."}' \
   "Dispatching triage for sub-issue:"
+
+# Jira split: a failed triage dispatch asks for the ready-for-triage label,
+# since comments do not start agents on Jira (fullsend ADR 0096).
+export MOCK_JIRA_DISPATCH_FAIL=1
+run_jira_test "jira-split-dispatch-failure-asks-for-label" \
+  '{"action":"split","reasoning":"bundles two independent features","sub_issues":[{"title":"Feature A","body":"Do A"},{"title":"Feature B","body":"Do B"}],"comment":"Splitting into two sub-issues."}' \
+  '**Triage dispatch failed** (add the `ready-for-triage` label to these issues):'
+unset MOCK_JIRA_DISPATCH_FAIL
+if grep -qF -- "/fs-triage" "${GH_LOG}"; then
+  echo "FAIL: jira-split-dispatch-failure-omits-fs-triage — /fs-triage found in Jira comment"
+  cat "${GH_LOG}"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: jira-split-dispatch-failure-omits-fs-triage"
+fi
 
 # Jira split with multi-paragraph body produces ADF with separate paragraph nodes.
 # Verifies that newlines in sub-issue bodies are converted to hardBreak / separate
