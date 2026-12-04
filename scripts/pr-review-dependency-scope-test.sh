@@ -865,6 +865,22 @@ else
   fail "PR data fetching persists metadata, body, and commit count — err: $(cat "${CASE_DIR}/err")"
 fi
 
+# gh api writes its HTTP error body to stdout, so a non-empty response
+# without a head SHA must fail closed instead of producing artifacts.
+new_case pr-data-http-error
+printf '%s\n' '{"message":"Not Found","documentation_url":"https://docs.github.com/rest","status":"404"}' \
+  > "${FIX}/pulls_10"
+: > "${FIX}/pulls_10.fail"
+snippet=$(extract_bash_section "PR data fetching" | sed "s#/sandbox/workspace#${CASE_DIR}/workspace#g")
+rc=0
+env PATH="${CASE_DIR}/bin:${PATH}" FIXTURES="${FIX}" REPO_FULL_NAME=example/repo PR_NUMBER=10 \
+  bash -u -c "${snippet}" > "${CASE_DIR}/out" 2> "${CASE_DIR}/err" || rc=$?
+if test "$rc" -ne 0 && ! test -e "${CASE_DIR}/workspace/pr-body.txt"; then
+  pass "PR data fetching fails closed on an HTTP error body"
+else
+  fail "PR data fetching fails closed on an HTTP error body — rc=${rc}"
+fi
+
 # A complete small PR (count recorded by "PR data fetching") must not be
 # marked commit_messages_incomplete.
 extract_commit_messages_snippet() {

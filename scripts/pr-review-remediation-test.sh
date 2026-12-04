@@ -207,7 +207,7 @@ assert_contains "GitLab comparison writes incremental diff" "${GITLAB_FORGE}" \
 assert_contains "GitLab MR data fetching persists the description body" "${GITLAB_FORGE}" \
   'jq -r '"'"'.description // ""'"'"' /sandbox/workspace/mr-data.json > /sandbox/workspace/mr-body.txt'
 assert_contains "GitLab MR data fetching fails closed on empty metadata" "${GITLAB_FORGE}" \
-  'test -s /sandbox/workspace/mr-data.json || { : > /tmp/gitlab-api.curlrc; echo "EMPTY MR metadata — produce a failure result (reason tool-failure)"; exit 1; }'
+  'jq -e '"'"'.sha | strings'"'"' /sandbox/workspace/mr-data.json > /dev/null || { : > /tmp/gitlab-api.curlrc; echo "MR metadata unavailable — produce a failure result (reason tool-failure)"; exit 1; }'
 assert_contains "candidate matching uses structured file fields" "${REREVIEW}" \
   'prior structured `file`'
 assert_not_contains "candidate matching rejects free-text targets" "${REREVIEW}" \
