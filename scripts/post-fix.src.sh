@@ -30,8 +30,9 @@
 #   - Post a summary comment on the PR documenting fixes and disagreements
 #   - Apply a proposed pr_title / pr_body (after schema validation and the
 #     result-file secret scan pass; skipped on a concurrent edit; non-fatal)
-#   - Reply to and resolve the review-bot finding threads the agent gave a
-#     disposition, and resolve outdated review-bot threads (GitHub; non-fatal)
+#   - Reply to and resolve the review-bot finding threads (GitLab: MR
+#     discussions) the agent gave a disposition, and resolve outdated
+#     review-bot threads (GitHub only; all non-fatal)
 #   - Apply labels (needs-human) if the iteration cap is approaching
 #
 # Required environment variables:
@@ -57,7 +58,7 @@
 #                       forge-reported merge conflict the agent reconciled
 #   POST_FAILURE_DETAIL_MAX_LINES
 #                     — max lines of failure detail in issue/PR comments (default: 30)
-#   RUNNER_TEMP       — GitHub: directory holding the finding-thread manifest
+#   RUNNER_TEMP       — directory holding the finding-thread manifest
 #                       pre-fix wrote for the agent
 #   FULLSEND_APP_SET  — GitHub: app-set prefix whose -review bot is also
 #                       trusted as a finding-thread author
@@ -1300,15 +1301,20 @@ else
     FIX_RESULT_SECRET_SCAN=passed
   fi
 
-  # Finding threads (GitHub, issue #2187): the processor replies to and
-  # resolves review-bot finding threads only while the live PR head is the
-  # commit this run left behind, and compares thread replies with the
-  # manifest pre-fix gave the agent. After a push that is the commit the push
-  # published (issue #2195), not HEAD: a signed push can leave the local
-  # branch on the unsigned commits.
+  # Finding threads (GitHub, issue #2187; GitLab, issue #1946): the
+  # processor replies to and resolves review-bot finding threads only while
+  # the live PR head is the commit this run left behind, and compares thread
+  # replies with the manifest pre-fix gave the agent. After a GitHub push that
+  # is the commit the push published (issue #2195), not HEAD: a signed push
+  # can leave the local branch on the unsigned commits. A GitLab push is a
+  # plain git push of HEAD.
   FIX_PUBLISHED_HEAD_SHA=""
   FIX_FINDING_THREADS_MANIFEST=""
-  if [ "${FULLSEND_FORGE}" = "github" ]; then
+  if [ "${FULLSEND_FORGE}" = "gitlab" ]; then
+    FIX_PUBLISHED_HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
+    [ -z "${FORGE_PUSHED_SHA_FILE:-}" ] || rm -f "${FORGE_PUSHED_SHA_FILE}"
+    FIX_FINDING_THREADS_MANIFEST="$(finding_threads_manifest_path || true)"
+  elif [ "${FULLSEND_FORGE}" = "github" ]; then
     if [ "${NO_PUSH}" = "true" ]; then
       FIX_PUBLISHED_HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
     else

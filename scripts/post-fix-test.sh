@@ -8616,6 +8616,143 @@ if run_finding_threads_postfix "finding-threads-changed-head" other seen; then
   fi
 fi
 
+# GitLab (issue #1946): the same wiring on merge-request discussions.
+# run_gitlab_finding_threads_postfix <name> <live-head: local|other> <manifest: seen|unseen>
+run_gitlab_finding_threads_postfix() {
+  local test_name="$1" live_head="$2" manifest="$3"
+  local run_dir="${FT_TMPDIR}/${test_name}"
+  local mock_bin="${run_dir}/bin" head
+  mkdir -p "${mock_bin}" "${run_dir}/repo" "${run_dir}/runner-temp" "${run_dir}/validated-output" "${run_dir}/api"
+
+  git init -q -b main "${run_dir}/repo"
+  git -C "${run_dir}/repo" config user.email "test@example.com"
+  git -C "${run_dir}/repo" config user.name "Test"
+  git -C "${run_dir}/repo" commit --allow-empty -m "init" -q
+  head="$(git -C "${run_dir}/repo" rev-parse HEAD)"
+  [ "${live_head}" = "local" ] || head="0000000000000000000000000000000000000000"
+
+  jq -n --arg head "${head}" '{source_branch: "main", target_branch: "main", labels: [],
+    sha: $head, diff_refs: {head_sha: $head}}' > "${run_dir}/api/mr.json"
+  jq -n '[{id: "d1", notes: [
+    {id: 1, body: "Bug.\n<!-- finding:f_aaa -->", system: false, resolvable: true, resolved: false,
+     created_at: "2026-01-01T00:00:00.000Z", author: {id: 10, username: "project_7_bot_review"}},
+    {id: 2, body: "Also cover nulls.", system: false, resolvable: true, resolved: false,
+     created_at: "2026-01-02T00:00:00.000Z", author: {id: 30, username: "alice"}}]}]' > "${run_dir}/api/discussions.json"
+  if [ "${manifest}" = "seen" ]; then
+    jq -n '{complete: true, threads: [{finding_id: "f_aaa", comments: [
+      {id: 1, body: "Bug.\n<!-- finding:f_aaa -->"}, {id: 2, body: "Also cover nulls."}]}]}'
+  else
+    jq -n '{complete: true, threads: [{finding_id: "f_aaa", comments: [
+      {id: 1, body: "Bug.\n<!-- finding:f_aaa -->"}]}]}'
+  fi > "${run_dir}/runner-temp/fullsend-fix-finding-threads.json"
+  jq -n '{pr_number: 99, trigger_source: "bot", summary: "Fixed it.", tests_passed: true, files_changed: [],
+    actions: [{type: "fix", finding: "Null input", finding_id: "f_aaa", disposition: "fixed",
+               description: "Rejected null input."}]}' > "${run_dir}/validated-output/agent-result.json"
+
+  printf '#!/usr/bin/env bash\nexit 0\n' > "${mock_bin}/gitleaks"
+  printf '#!/usr/bin/env bash\necho "ERROR: gh should not be called in GitLab mode" >&2\nexit 1\n' > "${mock_bin}/gh"
+  cat > "${mock_bin}/curl" <<MOCKEOF
+#!/usr/bin/env bash
+method=GET
+data=()
+args=("\$@")
+for ((i = 0; i < \${#args[@]}; i++)); do
+  case "\${args[i]}" in
+    --request) method="\${args[i+1]}" ;;
+    --data-urlencode) data+=("\${args[i+1]}") ;;
+  esac
+done
+url="\${args[\${#args[@]}-1]}"
+case "\${method} \${url}" in
+  "POST "*/merge_requests/99/discussions/d1/notes) printf '%s\n' "\${data[@]}" >> "${run_dir}/reply.log"; echo '{}' ;;
+  "PUT "*/merge_requests/99/discussions/d1) printf '%s\n' "\${data[@]}" >> "${run_dir}/resolve.log"; echo '{}' ;;
+  "POST "*/merge_requests/99/notes) printf '%s\n' "\${data[@]}" > "${run_dir}/comment.log"; echo '{}' ;;
+  "GET "*/merge_requests/99/discussions\?*page=1) cat "${run_dir}/api/discussions.json" ;;
+  "GET "*/merge_requests/99/discussions\?*) echo '[]' ;;
+  "GET "*/merge_requests/99) cat "${run_dir}/api/mr.json" ;;
+  "GET "*/api/v4/user) echo '{"id": 20, "username": "project_7_bot_coder", "bot": true}' ;;
+  "GET "*/users/10) echo '{"id": 10, "bot": true}' ;;
+  "GET "*/users/30) echo '{"id": 30, "bot": false}' ;;
+  "GET "*/members/all/10) echo '{"id": 10, "access_level": 30}' ;;
+  "GET "*/members/all/30) echo '{"id": 30, "access_level": 40}' ;;
+  *) echo '{}' ;;
+esac
+exit 0
+MOCKEOF
+  chmod +x "${mock_bin}/gitleaks" "${mock_bin}/gh" "${mock_bin}/curl"
+
+  local exit_code=0
+  # shellcheck disable=SC2030,SC2031
+  (
+    cd "${run_dir}"
+    export PATH="${mock_bin}:${PATH}"
+    export PUSH_TOKEN="fake-gitlab-token"
+    export GITLAB_TOKEN="fake-gitlab-token"
+    export REPO_FULL_NAME="test-group/test-project"
+    export GITLAB_HOST="gitlab.com"
+    export CI_SERVER_HOST="gitlab.com"
+    export PR_NUMBER="99"
+    export PR_URL="https://gitlab.com/test-group/test-project/-/merge_requests/99"
+    export TRIGGER_SOURCE="project_7_bot_review"
+    export REPO_DIR="repo"
+    export FULLSEND_FORGE="gitlab"
+    export RUNNER_TEMP="${run_dir}/runner-temp"
+    export FULLSEND_VALIDATED_ITERATION_DIR="${run_dir}/validated-output"
+    export FULLSEND_OUTPUT_SCHEMA="${SCRIPT_DIR}/../schemas/fix-result.schema.json"
+    PRE_AGENT_HEAD="$(git -C repo rev-parse HEAD)"
+    export PRE_AGENT_HEAD
+    bash "${POST_SCRIPT}"
+  ) > "${run_dir}/stdout.log" 2>&1 || exit_code=$?
+  FT_RUN_DIR="${run_dir}"
+  if [ "${exit_code}" -ne 0 ]; then
+    echo "FAIL: ${test_name} — exit code ${exit_code}"
+    cat "${run_dir}/stdout.log"
+    FAILURES=$((FAILURES + 1))
+    return 1
+  fi
+  if grep -q "gh should not be called" "${run_dir}/stdout.log"; then
+    ft_fail "${test_name}" "gh was called in GitLab mode"
+    return 1
+  fi
+}
+
+if run_gitlab_finding_threads_postfix "gitlab-finding-threads-fixed-resolved" local seen; then
+  name="gitlab-finding-threads-fixed-resolved"
+  if ! grep -qF 'disposition=fixed' "${FT_RUN_DIR}/reply.log" 2>/dev/null; then
+    ft_fail "${name}" "no explanatory reply in the stamped discussion"
+  elif ! grep -qx 'resolved=true' "${FT_RUN_DIR}/resolve.log" 2>/dev/null; then
+    ft_fail "${name}" "stamped discussion not resolved"
+  elif ! grep -qF '`f_aaa` (fixed): replied and resolved — [thread](https://gitlab.com/test-group/test-project/-/merge_requests/99#note_1)' \
+    "${FT_RUN_DIR}/comment.log" 2>/dev/null; then
+    ft_fail "${name}" "MR summary missing the discussion outcome"
+  else
+    echo "PASS: ${name}"
+  fi
+fi
+
+if run_gitlab_finding_threads_postfix "gitlab-finding-threads-unread-human-reply" local unseen; then
+  name="gitlab-finding-threads-unread-human-reply"
+  if [ -e "${FT_RUN_DIR}/reply.log" ] || [ -e "${FT_RUN_DIR}/resolve.log" ]; then
+    ft_fail "${name}" "discussion changed although the agent never saw the human reply"
+  elif ! grep -qF 'Finding threads that need attention (1)' "${FT_RUN_DIR}/comment.log" 2>/dev/null \
+    || ! grep -qF '#note_1' "${FT_RUN_DIR}/comment.log"; then
+    ft_fail "${name}" "MR summary missing the discussion that needs attention"
+  else
+    echo "PASS: ${name}"
+  fi
+fi
+
+if run_gitlab_finding_threads_postfix "gitlab-finding-threads-changed-head" other seen; then
+  name="gitlab-finding-threads-changed-head"
+  if [ -e "${FT_RUN_DIR}/reply.log" ] || [ -e "${FT_RUN_DIR}/resolve.log" ]; then
+    ft_fail "${name}" "discussion changed although the MR head moved"
+  elif ! grep -qF 'the PR head changed after this run' "${FT_RUN_DIR}/comment.log" 2>/dev/null; then
+    ft_fail "${name}" "MR summary missing the changed-head note"
+  else
+    echo "PASS: ${name}"
+  fi
+fi
+
 rm -rf "${FT_TMPDIR}"
 
 # --- Summary ---

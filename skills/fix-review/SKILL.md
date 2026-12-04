@@ -108,7 +108,7 @@ Read the entire review carefully. Identify: (1) the reviewer's overall concern, 
 
 For each finding, record: `finding`, `path`, `description`, `related_findings`. Ignore `<details>` blocks (prior iterations). Other inline PR comments are not used; humans direct fixes via `/fs-fix`.
 
-**Step 2d — Read the finding threads (GitHub, any trigger):**
+**Step 2d — Read the finding threads (any trigger):**
 
 If `/sandbox/workspace/finding-threads.json` exists, read every thread in
 it, human replies included, as described in the `finding-ids` skill.
