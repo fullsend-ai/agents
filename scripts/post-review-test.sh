@@ -456,8 +456,9 @@ cat > "${MOCK_BIN}/gh" <<MOCKEOF
 # MOCK_REVIEW_THREADS_FAIL / MOCK_RESOLVE_THREAD_FAIL simulate errors.
 # MOCK_RESOLVE_THREAD_FAIL picks how a resolve fails: graphql (a GraphQL error
 # in a successful response), transport (no response, an error on stderr),
-# secret (credentials on stderr), anything else a GraphQL FORBIDDEN error the
-# way gh reports one. MOCK_RESOLVE_THREAD_FAIL_ID limits it to one thread.
+# secret (credentials on stderr), secret-start / secret-punct (a Bearer or
+# token keyword at the start or after punctuation), anything else a GraphQL
+# FORBIDDEN error the way gh reports one. MOCK_RESOLVE_THREAD_FAIL_ID limits it to one thread.
 if [[ "\$1" == "api" && "\$2" == "graphql" ]]; then
   echo "gh \$*" >> "${GH_LOG}"
   if [[ "\$*" == *"resolveReviewThread"* ]]; then
@@ -475,6 +476,14 @@ if [[ "\$1" == "api" && "\$2" == "graphql" ]]; then
           printf '%s\n' "HTTP 401: Bad credentials" "Authorization: Bearer abc.def.ghi" \
             "token ghs_\$(printf '%036d' 0) x-access-token:\${GH_TOKEN}@github.com \${GH_TOKEN}" \
             "see https://alice:opaque-password@example.com/x" >&2
+          exit 1
+          ;;
+        secret-start)
+          echo 'Bearer x.y.z' >&2
+          exit 1
+          ;;
+        secret-punct)
+          echo '(Bearer x.y.z) (token abcdefghij0123456789klm)' >&2
           exit 1
           ;;
         *)
@@ -6463,6 +6472,22 @@ for ft_secret in "ghs_000000" "abc.def.ghi" "fake-token" "opaque-password"; do
   # post-review masks its own token first; that line is the only expected copy.
   ft_check "finding-thread-github-resolve-reason-redacted" "no ${ft_secret} in the log" \
     bash -c '! grep -v "^::add-mask::" "$2" | grep -qF -- "$1"' _ "${ft_secret}" "${TMPDIR}/stdout-finding-thread-github-resolve-reason-redacted.log"
+done
+# The keyword boundary must be portable (no GNU-only \b): a keyword that starts
+# the reason or follows punctuation is still redacted.
+export MOCK_RESOLVE_THREAD_FAIL=secret-start
+ft_github_case "finding-thread-github-resolve-reason-redacted-start" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-resolve-reason-redacted-start" "keyword at the start is redacted" \
+  ft_notice_has "**Reason:** \`Bearer [REDACTED]\`."
+ft_check "finding-thread-github-resolve-reason-redacted-start" "no x.y.z in the notice" \
+  bash -c '! grep -qF -- "x.y.z" "$1"' _ "${TMPDIR}/last-thread-notice.txt"
+export MOCK_RESOLVE_THREAD_FAIL=secret-punct
+ft_github_case "finding-thread-github-resolve-reason-redacted-punct" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-resolve-reason-redacted-punct" "keywords after punctuation are redacted" \
+  ft_notice_has "**Reason:** \`(Bearer [REDACTED] (token [REDACTED])\`."
+for ft_secret in "x.y.z" "abcdefghij0123456789klm"; do
+  ft_check "finding-thread-github-resolve-reason-redacted-punct" "no ${ft_secret} in the notice" \
+    bash -c '! grep -qF -- "$1" "$2"' _ "${ft_secret}" "${TMPDIR}/last-thread-notice.txt"
 done
 unset MOCK_RESOLVE_THREAD_FAIL
 
