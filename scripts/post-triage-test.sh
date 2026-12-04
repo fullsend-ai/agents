@@ -1858,6 +1858,147 @@ run_test_stdout "old-allow-targets-key-warns" \
   "${PREREQ_ORG_TARGET}" \
   "::warning::config.yaml sets create_issues.allow_targets, which is no longer read"
 
+# ---------------------------------------------------------------------------
+# Provider-named connection targets (connections.<provider>.allowed_targets)
+# connections merge by name across layers and a more-specific layer replaces
+# the whole entry; combining them with tracker is invalid and fails closed.
+# ---------------------------------------------------------------------------
+
+CONN_BACKEND='version: "1"
+connections:
+  github:
+    kind: github
+    allowed_targets:
+      repos:
+        - example/backend'
+LEGACY_BACKEND='version: "1"
+tracker:
+  github:
+    allowed_targets:
+      repos:
+        - example/backend'
+PREREQ_BACKEND_TARGET='{"action":"prerequisites","reasoning":"The frontend fix depends on a backend fix.","prerequisites":{"existing":[],"create":[{"repo":"example/backend","title":"Backend prerequisite","body":"Implement the backend change."}]},"comment":"Blocked on the backend change."}'
+SPLIT_BACKEND_TARGET='{"action":"split","reasoning":"spans repos","sub_issues":[{"title":"Local fix","body":"Fix here."},{"repo":"example/backend","title":"Backend fix","body":"Fix the backend."}],"comment":"Split across repos."}'
+
+layered_workspace "conn-only" "" "${CONN_BACKEND}"
+run_test "connections-target-prerequisite-allowed" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "gh issue create --repo example/backend"
+run_test "connections-target-split-allowed" \
+  "${SPLIT_BACKEND_TARGET}" \
+  "gh issue create --repo example/backend"
+run_test_stdout "connections-disallowed-target-names-connection-key" \
+  "${PREREQ_ORG_TARGET}" \
+  "::warning::Skipping issue creation in 'test-org/other-repo' — not in connections.github.allowed_targets"
+run_test "connections-source-repo-allowed" \
+  "${PREREQ_SOURCE_TARGET}" \
+  "gh issue create --repo test-org/test-repo"
+
+layered_workspace "conn-legacy" "" "${LEGACY_BACKEND}"
+run_test "connections-legacy-tracker-equivalent-allowed" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "gh issue create --repo example/backend"
+
+# A base connection grant is inherited when the overlay does not name that
+# connection, including when the overlay declares other connections.
+layered_workspace "conn-base" "${CONN_BACKEND}" "${LAYERED_SPARSE_OVERLAY}"
+run_test "connections-base-grant-inherited" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "gh issue create --repo example/backend"
+layered_workspace "conn-base-other" "${CONN_BACKEND}" 'version: "1"
+connections:
+  secrets-vault:
+    kind: vault
+    vault_address: https://vault.example.com'
+run_test "connections-base-grant-inherited-past-other-entries" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "gh issue create --repo example/backend"
+
+# A local entry replaces the whole base entry: an explicit empty policy or an
+# entry without allowed_targets revokes the base grant.
+layered_workspace "conn-local-empty" "${CONN_BACKEND}" 'version: "1"
+connections:
+  github:
+    kind: github
+    allowed_targets:
+      repos: []'
+run_test_stdout "connections-local-empty-policy-not-inherited" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "::warning::Skipping issue creation in 'example/backend' — not in connections.github.allowed_targets"
+run_test "connections-local-empty-policy-source-repo-allowed" \
+  "${PREREQ_SOURCE_TARGET}" \
+  "gh issue create --repo test-org/test-repo"
+layered_workspace "conn-local-bare" "${CONN_BACKEND}" 'version: "1"
+connections:
+  github:
+    kind: github'
+run_test_stdout "connections-local-entry-without-targets-not-inherited" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "::warning::Skipping issue creation in 'example/backend'"
+
+# Only the connection named after the provider is read.
+layered_workspace "conn-other-name" "" 'version: "1"
+connections:
+  ghe:
+    kind: github
+    allowed_targets:
+      repos:
+        - example/backend'
+run_test_stdout "connections-unrelated-connection-not-honored" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "::warning::Skipping issue creation in 'example/backend' — not in connections.github.allowed_targets"
+
+# Invalid configurations grant no cross-repo targets.
+layered_workspace "conn-tracker-mix" "${LEGACY_BACKEND}" "${CONN_BACKEND}"
+run_test_stdout "connections-tracker-mix-warns" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "::warning::tracker cannot be combined with entity-source configuration (connections.github)"
+run_test_stdout "connections-tracker-mix-fails-closed" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "::warning::Skipping issue creation in 'example/backend'"
+layered_workspace "conn-wrong-kind" "" 'version: "1"
+connections:
+  github:
+    kind: gitlab
+    allowed_targets:
+      repos:
+        - example/backend'
+run_test_stdout "connections-wrong-kind-warns" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "::warning::connections.github is invalid: kind must be github"
+run_test_stdout "connections-wrong-kind-fails-closed" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "::warning::Skipping issue creation in 'example/backend'"
+layered_workspace "conn-wrong-field" "" 'version: "1"
+connections:
+  github:
+    allowed_targets:
+      groups:
+        - example'
+run_test_stdout "connections-wrong-field-fails-closed" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "::warning::connections.github is invalid: allowed_targets accepts only lists of orgs and repos"
+# A non-mapping connections or entity_sources value in any layer is invalid:
+# it must not be coerced to empty and let the base grant through.
+layered_workspace "conn-malformed-list" "${CONN_BACKEND}" 'version: "1"
+connections: []'
+run_test_stdout "connections-malformed-list-warns" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "::warning::connections.github is invalid: connections and entity_sources must be mappings in every layer"
+run_test_stdout "connections-malformed-list-fails-closed" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "::warning::Skipping issue creation in 'example/backend'"
+layered_workspace "conn-malformed-false" "${CONN_BACKEND}" 'version: "1"
+connections: false'
+run_test_stdout "connections-malformed-false-fails-closed" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "::warning::connections.github is invalid: connections and entity_sources must be mappings in every layer"
+layered_workspace "conn-malformed-sources" "${CONN_BACKEND}" 'version: "1"
+entity_sources: []'
+run_test_stdout "connections-malformed-entity-sources-fails-closed" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "::warning::connections.github is invalid: connections and entity_sources must be mappings in every layer"
+
 export GITHUB_WORKSPACE="${WORKSPACE}"
 
 # ---------------------------------------------------------------------------
@@ -2238,6 +2379,23 @@ run_gitlab_test "gitlab-prerequisites-repo-target-allowed" \
   '{"action":"prerequisites","reasoning":"needs upstream fix","prerequisites":{"existing":[],"create":[{"repo":"allowed-org/allowed-repo","title":"Need Z","body":"We need Z."}]},"comment":"Blocked on upstream work."}' \
   "projects/allowed-org%2Fallowed-repo/issues"
 
+# GitLab: a group granted on connections.gitlab covers its subgroups' projects.
+cat > "${WORKSPACE}/config.yaml" <<CFGEOF
+version: "1"
+connections:
+  gitlab:
+    allowed_targets:
+      groups:
+        - conn-group
+CFGEOF
+run_gitlab_test "gitlab-prerequisites-connection-group-allowed" \
+  '{"action":"prerequisites","reasoning":"needs upstream fix","prerequisites":{"existing":[],"create":[{"repo":"conn-group/sub/project","title":"Need Z","body":"We need Z."}]},"comment":"Blocked on upstream work."}' \
+  "projects/conn-group%2Fsub%2Fproject/issues"
+run_gitlab_test_stdout "gitlab-prerequisites-connection-skips-disallowed-target" \
+  '{"action":"prerequisites","reasoning":"needs upstream fix","prerequisites":{"existing":[],"create":[{"repo":"allowed-org/allowed-repo","title":"Need Z","body":"We need Z."}]},"comment":"Blocked on upstream work."}' \
+  "not in connections.gitlab.allowed_targets"
+write_tracker_config gitlab
+
 # GitLab: a group name is matched by path segment, not by string prefix.
 run_gitlab_test_stdout "gitlab-prerequisites-group-prefix-not-matched" \
   '{"action":"prerequisites","reasoning":"needs upstream fix","prerequisites":{"existing":[],"create":[{"repo":"test-org-other/project","title":"Need Z","body":"We need Z."}]},"comment":"Blocked on upstream work."}' \
@@ -2575,6 +2733,25 @@ unset MOCK_JIRA_CREATE_NO_KEY
 run_jira_test_stdout "jira-prerequisites-skips-disallowed-target" \
   '{"action":"prerequisites","reasoning":"needs upstream fix","prerequisites":{"existing":[],"create":[{"repo":"DISALLOWEDPROJ","title":"Need Y","body":"We need Y."}]},"comment":"Blocked on upstream work."}' \
   "not in tracker.jira.allowed_targets"
+
+# Jira prerequisites: a project granted on connections.jira is allowed.
+cat > "${WORKSPACE}/config.yaml" <<CFGEOF
+version: "1"
+connections:
+  jira:
+    kind: jira
+    base_url: https://example.atlassian.net
+    allowed_targets:
+      projects:
+        - CONNPROJ
+CFGEOF
+run_jira_test "jira-prerequisites-connection-target-allowed" \
+  '{"action":"prerequisites","reasoning":"needs upstream fix","prerequisites":{"existing":[],"create":[{"repo":"CONNPROJ","title":"Need X","body":"We need X for downstream."}]},"comment":"Blocked on upstream work."}' \
+  '"key":"CONNPROJ"'
+run_jira_test_stdout "jira-prerequisites-connection-skips-disallowed-target" \
+  '{"action":"prerequisites","reasoning":"needs upstream fix","prerequisites":{"existing":[],"create":[{"repo":"ALLOWEDPROJ","title":"Need Y","body":"We need Y."}]},"comment":"Blocked on upstream work."}' \
+  "not in connections.jira.allowed_targets"
+write_tracker_config jira
 
 # --- JIRA_API_URL routing (#1876) ---
 # With JIRA_API_URL set (as `fullsend run` exports it), the curl helpers send

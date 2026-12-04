@@ -1737,6 +1737,122 @@ run_test_no_gh_call "old-allow-targets-key-warns" \
   "gh issue create" \
   "::warning::config.yaml sets create_issues.allow_targets, which is no longer read"
 
+# ---------------------------------------------------------------------------
+# Provider-named connection targets (connections.<provider>.allowed_targets)
+# connections merge by name across layers and a more-specific layer replaces
+# the whole entry; combining them with tracker is invalid and fails closed.
+# ---------------------------------------------------------------------------
+
+CONN_BACKEND='version: "1"
+connections:
+  github:
+    kind: github
+    allowed_targets:
+      repos:
+        - example/backend'
+LEGACY_BACKEND='version: "1"
+tracker:
+  github:
+    allowed_targets:
+      repos:
+        - example/backend'
+FIXTURE_BACKEND_TARGET=$(jq -c '.proposals[0].target_repo = "example/backend"' <<<"${FIXTURE_ONE_PROPOSAL}")
+
+layered_workspace "conn-only" "" "${CONN_BACKEND}"
+run_test "connections-target-allowed" \
+  "${FIXTURE_BACKEND_TARGET}" \
+  "gh issue create --repo example/backend"
+run_test_no_gh_call "connections-disallowed-target-skipped" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "gh issue create" \
+  "::warning::Skipping issue creation in 'test-org/target-repo' — not in connections.github.allowed_targets"
+run_test_stdin "connections-summary-names-connection-key" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "update \`connections.github.allowed_targets\` in config.yaml"
+
+layered_workspace "conn-legacy" "" "${LEGACY_BACKEND}"
+run_test "connections-legacy-tracker-equivalent-allowed" \
+  "${FIXTURE_BACKEND_TARGET}" \
+  "gh issue create --repo example/backend"
+
+# A base connection grant is inherited when the overlay does not name that
+# connection.
+layered_workspace "conn-base" "${CONN_BACKEND}" "${LAYERED_SPARSE_OVERLAY}"
+run_test "connections-base-grant-inherited" \
+  "${FIXTURE_BACKEND_TARGET}" \
+  "gh issue create --repo example/backend"
+
+# A local entry replaces the whole base entry: an explicit empty policy
+# revokes the base grant, and the originating repo stays allowed.
+layered_workspace "conn-local-empty" "${CONN_BACKEND}" 'version: "1"
+connections:
+  github:
+    kind: github
+    allowed_targets: {}'
+run_test_no_gh_call "connections-local-empty-policy-not-inherited" \
+  "${FIXTURE_BACKEND_TARGET}" \
+  "gh issue create" \
+  "::warning::Skipping issue creation in 'example/backend'"
+# shellcheck disable=SC2031 # ORIGINATING_URL exported for subshell test run
+ORIGINATING_URL="https://github.com/unlisted-org/originating-repo/pull/10"
+run_test "connections-local-empty-policy-originating-allowed" \
+  "${FIXTURE_ORIGINATING_REPO_TARGET}" \
+  "gh issue create --repo unlisted-org/originating-repo"
+# shellcheck disable=SC2031 # ORIGINATING_URL exported for subshell test run
+ORIGINATING_URL="https://github.com/test-org/test-repo/pull/10"
+
+# Only the connection named after the provider is read.
+layered_workspace "conn-other-name" "" 'version: "1"
+connections:
+  ghe:
+    kind: github
+    allowed_targets:
+      repos:
+        - example/backend'
+run_test_no_gh_call "connections-unrelated-connection-not-honored" \
+  "${FIXTURE_BACKEND_TARGET}" \
+  "gh issue create" \
+  "::warning::Skipping issue creation in 'example/backend'"
+
+# Invalid configurations grant no cross-repo targets.
+layered_workspace "conn-tracker-mix" "${LEGACY_BACKEND}" "${CONN_BACKEND}"
+run_test_no_gh_call "connections-tracker-mix-fails-closed" \
+  "${FIXTURE_BACKEND_TARGET}" \
+  "gh issue create" \
+  "::warning::tracker cannot be combined with entity-source configuration (connections.github)"
+layered_workspace "conn-wrong-kind" "" 'version: "1"
+connections:
+  github:
+    kind: vault
+    allowed_targets:
+      repos:
+        - example/backend'
+run_test_no_gh_call "connections-wrong-kind-fails-closed" \
+  "${FIXTURE_BACKEND_TARGET}" \
+  "gh issue create" \
+  "::warning::connections.github is invalid: kind must be github"
+
+# A non-mapping connections or entity_sources value in any layer is invalid:
+# it must not be coerced to empty and let the base grant through.
+layered_workspace "conn-malformed-list" "${CONN_BACKEND}" 'version: "1"
+connections: []'
+run_test_no_gh_call "connections-malformed-list-fails-closed" \
+  "${FIXTURE_BACKEND_TARGET}" \
+  "gh issue create" \
+  "::warning::connections.github is invalid: connections and entity_sources must be mappings in every layer"
+layered_workspace "conn-malformed-false" "${CONN_BACKEND}" 'version: "1"
+connections: false'
+run_test_no_gh_call "connections-malformed-false-fails-closed" \
+  "${FIXTURE_BACKEND_TARGET}" \
+  "gh issue create" \
+  "::warning::connections.github is invalid: connections and entity_sources must be mappings in every layer"
+layered_workspace "conn-malformed-sources" "${CONN_BACKEND}" 'version: "1"
+entity_sources: []'
+run_test_no_gh_call "connections-malformed-entity-sources-fails-closed" \
+  "${FIXTURE_BACKEND_TARGET}" \
+  "gh issue create" \
+  "::warning::connections.github is invalid: connections and entity_sources must be mappings in every layer"
+
 # shellcheck disable=SC2031 # GITHUB_WORKSPACE exported for subshell test run
 export GITHUB_WORKSPACE="${WORKSPACE}"
 
@@ -3342,6 +3458,34 @@ else
   echo "FAIL: jira/allowlist-primary-create-not-called"
   FAILURES=$((FAILURES + 1))
 fi
+
+# 12c. Projects granted on connections.jira are honored; others are denied.
+cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
+version: "1"
+connections:
+  jira:
+    kind: jira
+    base_url: https://mock.atlassian.net
+    allowed_targets:
+      projects:
+        - PROJ
+CFGEOF
+run_test_stdout "jira/allowlist-connection-target-allows" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "Created: https://mock.atlassian.net/browse/PROJ-100"
+cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
+version: "1"
+connections:
+  jira:
+    kind: jira
+    base_url: https://mock.atlassian.net
+    allowed_targets:
+      projects:
+        - OTHER
+CFGEOF
+run_test_stdout "jira/allowlist-connection-unlisted-denies" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "Skipping issue creation in Jira project 'PROJ' — not in connections.jira.allowed_targets"
 
 # 13. Allowlist: config parse error fails closed
 printf 'version: "1"\ntracker: [invalid yaml\n' > "${FULLSEND_DIR}/config.yaml"

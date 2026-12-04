@@ -32,6 +32,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/retro-ops.lib.sh
 source "${SCRIPT_DIR}/lib/retro-ops.lib.sh"
+# shellcheck source=lib/connection-targets.lib.sh
+source "${SCRIPT_DIR}/lib/connection-targets.lib.sh"
 
 forge_validate_originating_url
 forge_parse_originating_url
@@ -112,6 +114,8 @@ fi
 # tracker as a whole object (an explicit empty target policy included);
 # otherwise tracker is inherited from the base. A null or bare `tracker:` in
 # the overlay counts as unset (it inherits the base), matching that merge.
+# Targets on the provider-named connection (connections.<provider>) are
+# resolved by resolve_connection_targets with fullsend's per-name merge.
 BASE_CONFIG_FILE="$(dirname "${CONFIG_FILE}")/config.base.yaml"
 
 # ALLOWED_SCOPES holds GitHub orgs or GitLab groups (a scope admits every
@@ -130,12 +134,17 @@ fi
 if command -v yq &>/dev/null; then
   TRACKER_JSON="null"
   OVERLAY_TRACKER_NULL="false"
+  # Each layer's connections and entity_sources, most specific first.
+  ENTITY_LAYERS="[]"
   for layer_file in "${CONFIG_FILE}" "${BASE_CONFIG_FILE}"; do
     [[ -f "${layer_file}" ]] || continue
     # Fail closed: an unparseable layer disables cross-repo issue creation.
-    if ! layer_tracker=$(yq -o=json '.tracker' "${layer_file}" 2>/dev/null); then
+    if ! layer_tracker=$(yq -o=json '.tracker' "${layer_file}" 2>/dev/null) \
+      || ! layer_entities=$(yq -o=json '{"connections": .connections, "entity_sources": .entity_sources}' "${layer_file}" 2>/dev/null) \
+      || ! ENTITY_LAYERS=$(jq -c --argjson layer "${layer_entities}" '. + [$layer]' <<<"${ENTITY_LAYERS}" 2>/dev/null); then
       echo "::warning::cannot parse $(basename "${layer_file}") — cross-repo issue creation disabled"
       TRACKER_JSON="null"
+      ENTITY_LAYERS="[]"
       JIRA_ALLOWLIST_STATE="failed"
       break
     fi
@@ -155,6 +164,7 @@ if command -v yq &>/dev/null; then
       OVERLAY_TRACKER_NULL="true"
     fi
   done
+  resolve_connection_targets "${TRACKER_PROVIDER}"
   # Warn when a tracker mapping selects other or several providers, since it
   # then grants no cross-repo targets. For Jira the primary project is still
   # permitted, because it is not a cross-project grant.
