@@ -254,14 +254,20 @@ def _doc(name="Design Review", doc_id="docIDtest00000001"):
 
 
 class SingleDocDrive:
-    def __init__(self, doc, doc_data, comments=(), comments_error=None):
+    def __init__(self, doc, doc_data, comments=(), comments_error=None, fallback_html=None):
         self.doc, self.doc_data, self.comments, self.comments_error = doc, doc_data, list(comments), comments_error
+        self.fallback_html = fallback_html
 
     def search_docs(self, query="", lookback_hours=24):
         return [self.doc]
 
     def fetch_doc_data(self, file_id):
+        if self.fallback_html is not None:
+            raise OSError("503 Docs API unavailable")
         return self.doc_data
+
+    def export_doc_html(self, file_id):
+        return self.fallback_html
 
     def fetch_comments(self, file_id):
         if self.comments_error:
@@ -325,6 +331,36 @@ class TestSanitization(unittest.TestCase):
         self.assertNotIn(secret, notes)
         self.assertNotIn("a1a1a1", notes)
         self.assertIn("[REDACTED", notes)
+
+    def test_link_syntax_cannot_defeat_secret_scrubbing(self):
+        secret = "Zq9" * 8
+        link = "https://example.com/x"
+
+        def linked(text, *rest):
+            elements = [{"textRun": {"content": text, "textStyle": {"link": {"url": link}}}}]
+            elements += [{"textRun": {"content": r, "textStyle": {}}} for r in rest]
+            elements[-1]["textRun"]["content"] += "\n"
+            return {"paragraph": {"elements": elements, "paragraphStyle": {"namedStyleType": "NORMAL_TEXT"}}}
+
+        cases = [
+            linked("password", f": {secret}"),
+            linked("api_key", f" = {secret}"),
+            linked("ghp_", "a1" * 18),
+            linked("glpat-", "Ab1" * 8),
+        ]
+        leaked = (secret, "Zq9Zq9", "a1a1a1", "Ab1Ab1", "glpat-")
+        for para in cases:
+            for tab in ("Notes", "Transcript"):
+                doc_data = {"tabs": [_tab(tab, [para])]}
+                notes, transcript = render_document(_doc(), doc_data, [], "meetings", "Sync", NOW, ScribeConfig())
+                for out in (notes, transcript):
+                    for fragment in leaked:
+                        self.assertNotIn(fragment, out)
+                self.assertIn("[REDACTED", notes + transcript)
+
+    def test_links_are_kept_when_there_is_no_secret(self):
+        text = "see [the **plan**](https://example.com/a_(b)) and [docs](https://example.com)"
+        self.assertEqual(scrub_text(text, is_meeting=False), text)
 
     def test_emphasis_is_kept_when_there_is_no_secret(self):
         cleaned = scrub_text("**Decision**: ship *soon*\n* **item** done", is_meeting=False)
@@ -484,6 +520,35 @@ class TestTranscriptHandling(unittest.TestCase):
             cli.run(cfg, drive=self._drive(self.MEETING, v2, "2026-03-12T12:00:00Z"))
             self.assertEqual(list(Path(tmp).rglob("*_transcript.md")), [])
             self.assertIn("body v2", next(Path(tmp).rglob("*.md")).read_text())
+
+    def test_html_fallback_does_not_delete_existing_transcript(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            cfg = ScribeConfig(output_root=Path(tmp), key="{}")
+            v1 = [_tab("Notes", [_para("body")]), _tab("Transcript", [_para("00:00:01 Pat: hi")])]
+            cli.run(cfg, drive=self._drive(self.MEETING, v1, "2026-03-12T11:00:00Z"))
+            notes = next(p for p in Path(tmp).rglob("*.md") if not p.name.endswith("_transcript.md"))
+            before = notes.read_text()
+            doc = {**_doc(name=self.MEETING, doc_id="docIDsync0000001"), "modifiedTime": "2026-03-12T12:00:00Z"}
+            failing = SingleDocDrive(doc, {}, fallback_html="<p>body v2</p>")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(cli.run(cfg, drive=failing), 0)
+            self.assertEqual(len(list(Path(tmp).rglob("*_transcript.md"))), 1)
+            self.assertEqual(notes.read_text(), before)
+            self.assertIn("retried", err.getvalue())
+            # Once the Docs API recovers, the document is processed normally.
+            v2 = [_tab("Notes", [_para("body v2")]), _tab("Transcript", [_para("00:00:01 Pat: hi")])]
+            cli.run(cfg, drive=self._drive(self.MEETING, v2, "2026-03-12T12:00:00Z"))
+            self.assertIn("body v2", notes.read_text())
+            self.assertEqual(len(list(Path(tmp).rglob("*_transcript.md"))), 1)
+
+    def test_html_fallback_still_archives_when_no_transcript_exists(self):
+        doc = {**_doc(name=self.MEETING, doc_id="docIDsync0000001"), "modifiedTime": "2026-03-12T12:00:00Z"}
+        failing = SingleDocDrive(doc, {}, fallback_html="<p>fallback body</p>")
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            cli.run(ScribeConfig(output_root=Path(tmp), key="{}"), drive=failing)
+            self.assertIn("fallback body", next(Path(tmp).rglob("*.md")).read_text())
 
     def test_removed_transcript_deletion_is_staged_when_publishing(self):
         commands = []

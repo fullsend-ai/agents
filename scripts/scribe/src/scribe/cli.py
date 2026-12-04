@@ -134,6 +134,12 @@ def run(config: ScribeConfig, dry_run: bool = False, drive: Optional[DriveClient
             except Exception as e2:
                 print(f"ERROR: Fallback HTML export also failed: {e2}", file=sys.stderr)
                 continue
+            if transcript_rel_path and (root / transcript_rel_path).exists():
+                # The HTML export has no tabs, so it cannot show whether the
+                # transcript still exists. Do not treat its absence as removal:
+                # leave the document unsynchronized so it is retried.
+                print(f"WARNING: HTML fallback cannot establish transcript state for {doc_id}. Skipping so it is retried.", file=sys.stderr)
+                continue
         try:
             raw_comments = drive.fetch_comments(doc_id)
         except Exception as e:

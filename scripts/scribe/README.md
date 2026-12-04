@@ -63,6 +63,12 @@ tokens, webhooks, private keys, JWTs, `key=value` credentials) are **always**
 removed. There is no setting to turn this off. Email and speaker-name scrubbing
 are configurable as above.
 
+Secret scrubbing is pattern-based. Labeled `key=value` credentials (for example
+`password: ...`, `api_key=...`, `token: ...`) are redacted only when the value
+is at least 20 characters from `A-Za-z0-9_.~+/-`; short or free-form values such
+as `password: hunter2` are not detected. Do not rely on scrubbing alone for
+documents that contain short passwords.
+
 ## Reference test
 
 `tests/fixtures/synthetic_meeting.json` is an invented Docs API document

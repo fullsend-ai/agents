@@ -73,18 +73,24 @@ def scrub_text(raw_text: str, is_meeting: bool = True, is_transcript: bool = Fal
     return text
 
 
-def _scrub_emphasized_secrets(text: str) -> str:
-    """Catch secrets that Markdown emphasis markers split apart.
+# Inline Markdown link ``[text](url)``; the URL may contain one level of parentheses.
+_LINK_RE = re.compile(r'\[([^\]\n]*)\]\((?:[^()\s]|\([^()\s]*\))*\)')
 
-    The converters wrap styled runs in ``*``/``**``/``***``, so a bold label
-    (``**password**: value``) or a partially styled token (``**ghp_**abc...``)
-    is not contiguous in the Markdown. Check each line with the markers removed
-    and, if that reveals a secret, keep the redacted plain line (dropping its
-    emphasis) so nothing is leaked."""
+
+def _scrub_emphasized_secrets(text: str) -> str:
+    """Catch secrets that Markdown emphasis or link markers split apart.
+
+    The converters wrap styled runs in ``*``/``**``/``***`` and linked runs in
+    ``[text](url)``, so a bold label (``**password**: value``), a linked label
+    (``[password](url): value``) or a partially styled token (``**ghp_**abc...``,
+    ``[ghp_](url)abc...``) is not contiguous in the Markdown. Check each line
+    with the link syntax and markers removed and, if that reveals a secret,
+    keep the redacted plain line (dropping its emphasis and links) so nothing
+    is leaked."""
     lines = []
     for line in text.split("\n"):
         prefix, body = re.match(r'^(\s*(?:\*\s+)?)(.*)$', line).groups()
-        plain = body.replace("*", "")
+        plain = _LINK_RE.sub(r'\1', body).replace("*", "")
         redacted = _scrub_secrets(plain)
         lines.append(prefix + redacted if redacted != plain else line)
     return "\n".join(lines)
