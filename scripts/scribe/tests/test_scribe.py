@@ -404,6 +404,56 @@ class TestSanitization(unittest.TestCase):
         cleaned = scrub_text("**password**: hunter2", is_meeting=False)
         self.assertNotIn("hunter2", cleaned)
 
+    def test_escaped_quotes_do_not_end_a_quoted_credential(self):
+        for raw, leaked in (
+            ("password: 'can\\'t guess this'", ("guess", "this")),
+            ('password: "say \\"hi\\" now"', ("hi", "now")),
+        ):
+            cleaned = scrub_text(f"{raw} tail", is_meeting=False)
+            self.assertEqual(cleaned, "password: [REDACTED] tail")
+            for fragment in leaked:
+                self.assertNotIn(fragment, cleaned)
+
+    def test_token_split_at_every_position_is_fully_redacted(self):
+        token = "ghp_" + "a1" * 18
+        for pos in range(1, len(token)):
+            for wrap in ("**{}**", "[{}](https://example.com/x)"):
+                text = wrap.format(token[:pos]) + token[pos:]
+                cleaned = scrub_text(text, is_meeting=False)
+                self.assertEqual(cleaned, "[REDACTED_TOKEN]", (pos, wrap))
+                text = token[:pos] + wrap.format(token[pos:])
+                cleaned = scrub_text(text, is_meeting=False)
+                self.assertEqual(cleaned, "[REDACTED_TOKEN]", (pos, wrap))
+
+    def test_linked_label_with_delimiter_redacts_the_value(self):
+        for value in ("hunter2", '"correct horse"', "'p@ss w0rd!'"):
+            for text in (
+                f"[password:](https://example.com) {value} end",
+                f"[password](https://example.com): {value} end",
+                f"**password:** {value} end",
+            ):
+                cleaned = scrub_text(text, is_meeting=False)
+                self.assertEqual(cleaned, "password: [REDACTED] end", text)
+
+    def test_quoted_password_split_across_linked_and_unlinked_runs(self):
+        para = {"paragraph": {"elements": [
+            {"textRun": {"content": "password: \"", "textStyle": {}}},
+            {"textRun": {"content": "correct", "textStyle": {"link": {"url": "https://example.com"}}}},
+            {"textRun": {"content": " horse\"\n", "textStyle": {}}},
+        ], "paragraphStyle": {"namedStyleType": "NORMAL_TEXT"}}}
+        for tab in ("Notes", "Transcript"):
+            doc_data = {"tabs": [_tab(tab, [para])]}
+            notes, transcript = render_document(_doc(), doc_data, [], "meetings", "Sync", NOW, ScribeConfig())
+            for out in (notes, transcript):
+                self.assertNotIn("horse", out)
+                self.assertNotIn("correct", out)
+            self.assertIn("[REDACTED]", notes + transcript)
+
+    def test_secret_in_link_destination_is_still_scrubbed(self):
+        token = "a1" * 18
+        cleaned = scrub_text(f"see [docs](https://example.com/?k=ghp_{token}) ok", is_meeting=False)
+        self.assertNotIn(token, cleaned)
+
     def test_labeled_credential_does_not_consume_next_line(self):
         self.assertEqual(
             scrub_text("password:\nnext line stays", is_meeting=False),

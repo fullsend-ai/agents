@@ -66,7 +66,10 @@ def scrub_text(raw_text: str, is_meeting: bool = True, is_transcript: bool = Fal
             text = text.replace(ph, original)
 
     # 5. Secret & Credential Scrubbing (always on)
-    text = _scrub_emphasized_secrets(_scrub_secrets(text))
+    # Match on the markup-normalized text first (raw-text substitution would
+    # destroy the syntax needed to see where a secret ends), then catch secrets
+    # that live inside markup (link destinations).
+    text = _scrub_secrets(_scrub_logical_secrets(text))
 
     # Normalize whitespace (max 2 consecutive newlines)
     text = re.sub(r'\n{3,}', '\n\n', text).strip()
@@ -126,59 +129,62 @@ def _strip_markup(text: str) -> Tuple[str, List[int]]:
     return "".join(plain), index
 
 
-def _scrub_emphasized_secrets(text: str) -> str:
-    """Catch secrets that Markdown emphasis or link markers split apart.
-
-    The converters wrap styled runs in ``*``/``**``/``***`` and linked runs in
-    ``[text](url)``, so a bold label (``**password**: value``), a linked label
-    (``[password](url): value``) or a partially styled token (``**ghp_**abc...``,
-    ``[ghp_](url)abc...``) is not contiguous in the Markdown.
-
-    Private keys span many lines, so they are located in the whole document with
-    markup removed and the matching original span is replaced. Everything else
-    is checked line by line with the markup removed and, if that reveals a
-    secret, the redacted plain line (without its emphasis and links) is kept so
-    nothing is leaked."""
-    plain, index = _strip_markup(text)
-    spans = [m.span() for m in _PRIVATE_KEY_RE.finditer(plain)]
-    for start, end in reversed(spans):
-        text = text[:index[start]] + "[REDACTED_PRIVATE_KEY]" + text[index[end - 1] + 1:]
-
-    lines = []
-    for line in text.split("\n"):
-        prefix, body = re.match(r'^(\s*(?:\*\s+)?)(.*)$', line).groups()
-        plain_line = _strip_markup(body)[0]
-        redacted = _scrub_secrets(plain_line)
-        lines.append(prefix + redacted if redacted != plain_line else line)
-    return "\n".join(lines)
-
-
 _PRIVATE_KEY_RE = re.compile(
     r'-----BEGIN[ \t]+(?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----[\s\S]*?'
     r'-----END[ \t]+(?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----'
 )
 
+# (pattern, replacement), applied in order; each pattern sees earlier redactions.
+_SECRET_PATTERNS = [
+    # AWS Access Keys
+    (re.compile(r'\b(AKIA|ABIA|ACCA|ASIA)[0-9A-Z]{16}\b'), '[REDACTED_AWS_KEY]'),
+    # GitHub / GitLab tokens
+    (re.compile(r'\b(ghp|gho|ghs|ghr|ghu|glpat)_[A-Za-z0-9_.-]{20,255}\b'), '[REDACTED_TOKEN]'),
+    # GitLab PATs use "glpat-" (routable tokens contain dots); GitHub fine-grained PATs use "github_pat_"
+    (re.compile(r'\b(?:glpat-|github_pat_)[A-Za-z0-9_.-]{20,}'), '[REDACTED_TOKEN]'),
+    # Slack incoming webhooks
+    (re.compile(r'https://hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+'), '[REDACTED_SLACK_WEBHOOK]'),
+    # Private keys
+    (_PRIVATE_KEY_RE, '[REDACTED_PRIVATE_KEY]'),
+    # JWT tokens
+    (re.compile(r'\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b'), '[REDACTED_JWT]'),
+    # Explicitly labeled credentials: redact the whole value (quoted values may
+    # contain spaces and backslash-escaped quotes), whatever its length or
+    # characters.
+    (re.compile(
+        r'(?i)(api[_-]?key|secret|password|bearer|token)[ \t]*[:=][ \t]*'
+        r'(?:"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|\S+)'
+    ), r'\1: [REDACTED]'),
+]
+
 
 def _scrub_secrets(text: str) -> str:
-    # AWS Access Keys
-    text = re.sub(r'\b(AKIA|ABIA|ACCA|ASIA)[0-9A-Z]{16}\b', '[REDACTED_AWS_KEY]', text)
-    # GitHub / GitLab tokens
-    text = re.sub(r'\b(ghp|gho|ghs|ghr|ghu|glpat)_[A-Za-z0-9_.-]{20,255}\b', '[REDACTED_TOKEN]', text)
-    # GitLab PATs use "glpat-" (routable tokens contain dots); GitHub fine-grained PATs use "github_pat_"
-    text = re.sub(r'\b(?:glpat-|github_pat_)[A-Za-z0-9_.-]{20,}', '[REDACTED_TOKEN]', text)
-    # Slack incoming webhooks
-    text = re.sub(r'https://hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+', '[REDACTED_SLACK_WEBHOOK]', text)
-    # Private keys
-    text = _PRIVATE_KEY_RE.sub('[REDACTED_PRIVATE_KEY]', text)
-    # JWT tokens
-    text = re.sub(r'\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b', '[REDACTED_JWT]', text)
-    # Explicitly labeled credentials: redact the whole value (quoted values may
-    # contain spaces), whatever its length or characters.
-    text = re.sub(
-        r'(?i)(api[_-]?key|secret|password|bearer|token)[ \t]*[:=][ \t*]*(?:"[^"\n]*"|\'[^\'\n]*\'|\S+)',
-        r'\1: [REDACTED]',
-        text,
-    )
+    """Redact secrets in ``text`` exactly as written, Markdown syntax included."""
+    for pattern, repl in _SECRET_PATTERNS:
+        text = pattern.sub(repl, text)
+    return text
+
+
+def _scrub_logical_secrets(text: str) -> str:
+    """Redact secrets as they read, not as they are written.
+
+    The converters wrap styled runs in ``*``/``**``/``***`` and linked runs in
+    ``[text](url)``, so a bold label (``**password**: value``), a linked label
+    (``[password:](url) value``) or a partially styled token (``**ghp_**abc...``,
+    ``ghp_abc...**def...**``) is not contiguous in the Markdown. Every pattern is
+    therefore matched against the markup-stripped text and each match is mapped
+    back to the original span it came from, including the markup interleaved
+    with it and the markup removed immediately around it, and replaced there.
+    Because matching happens on the logical text before any raw-text
+    substitution, no substitution can destroy the syntax needed to see where a
+    secret ends."""
+    for pattern, repl in _SECRET_PATTERNS:
+        plain, index = _strip_markup(text)
+        for m in reversed(list(pattern.finditer(plain))):
+            start, end = m.span()
+            lo = index[start - 1] + 1 if start > 0 else 0
+            hi = index[end] if end < len(plain) else len(text)
+            text = text[:lo] + m.expand(repl) + text[hi:]
     return text
 
 
