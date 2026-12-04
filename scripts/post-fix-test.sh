@@ -16,6 +16,12 @@ parse_script_test_args "$@"
 
 FAILURES=0
 
+# post-fix prepends ${HOME}/.local/bin to PATH, so a host-installed
+# gitleaks/pre-commit would shadow the mocks; isolate HOME for the suite.
+SUITE_HOME="$(mktemp -d)"
+export HOME="${SUITE_HOME}"
+trap 'rm -rf "${SUITE_HOME}"' EXIT
+
 # Git Data API calls from forge_push_branch are served from the bare remote
 # by the mock gh scripts below.
 export FAKE_GH_GIT_API="${SCRIPT_DIR}/test-fixtures/fake-gh-git-api.sh"
@@ -308,16 +314,16 @@ else
   FAILURES=$((FAILURES + 1))
 fi
 
-# harness/fix.yaml ships GITHUB_SIGNED_COMMITS off, in its GitHub block
-# only; the eval overlay the root config.yaml registers turns it on so the
-# functional evals keep exercising the API path.
+# harness/fix.yaml ships GITHUB_SIGNED_COMMITS off, in its GitHub overlay
+# runner env only; the eval overlay the root config.yaml registers turns it
+# on so the functional evals keep exercising the API path.
 FIX_EVAL_HARNESS="${SCRIPT_DIR}/../eval/harness/fix.yaml"
 ROOT_CONFIG="${SCRIPT_DIR}/../config.yaml"
-if yq -e '.forge.github.env.runner.GITHUB_SIGNED_COMMITS == "false"' "${FIX_HARNESS}" >/dev/null \
-   && yq -e '[.env.runner.GITHUB_SIGNED_COMMITS, .env.sandbox.GITHUB_SIGNED_COMMITS, .forge.github.env.sandbox.GITHUB_SIGNED_COMMITS, .forge.gitlab.env.runner.GITHUB_SIGNED_COMMITS, .forge.gitlab.env.sandbox.GITHUB_SIGNED_COMMITS] | map(select(. != null)) | length == 0' "${FIX_HARNESS}" >/dev/null; then
+if [ "$(yq -r '[.overlays[] | select(.when == "runtime.forge == \"github\"") | .env.runner.GITHUB_SIGNED_COMMITS] | join(",")' "${FIX_HARNESS}")" = "false" ] \
+   && [ "$(yq -r '[.env.runner.GITHUB_SIGNED_COMMITS, .env.sandbox.GITHUB_SIGNED_COMMITS, (.overlays[] | select(.when == "runtime.forge == \"github\"") | .env.sandbox.GITHUB_SIGNED_COMMITS), (.overlays[] | select(.when != "runtime.forge == \"github\"") | (.env.runner.GITHUB_SIGNED_COMMITS, .env.sandbox.GITHUB_SIGNED_COMMITS))] | map(select(. != null)) | length' "${FIX_HARNESS}")" = "0" ]; then
   echo "PASS: fix-harness-signed-commits-default-off"
 else
-  echo "FAIL: fix-harness-signed-commits-default-off — GITHUB_SIGNED_COMMITS must be \"false\" in forge.github.env.runner of harness/fix.yaml and set nowhere else"
+  echo "FAIL: fix-harness-signed-commits-default-off — GITHUB_SIGNED_COMMITS must be \"false\" in the GitHub overlay runner env of harness/fix.yaml and set nowhere else"
   FAILURES=$((FAILURES + 1))
 fi
 if yq -e '.base == "../../harness/fix.yaml" and .env.runner.GITHUB_SIGNED_COMMITS == "true"' "${FIX_EVAL_HARNESS}" >/dev/null \
@@ -1911,14 +1917,9 @@ run_push_rebase_postfix() {
   local human_instruction="${5:-}"
   local conflict_strategy="${6:-}"
   local exit_code=0
-  # post-fix puts ${HOME}/.local/bin first on PATH, so a host-installed
-  # pre-commit/gitleaks would shadow the mocks; isolate HOME per run.
-  local home_dir="${run_dir}/home"
-  mkdir -p "${home_dir}"
   # shellcheck disable=SC2030,SC2031
   (
     cd "${run_dir}"
-    export HOME="${home_dir}"
     export PATH="${mock_bin}:${PATH}"
     export PUSH_TOKEN="fake-token"
     export REPO_FULL_NAME="test-org/test-repo"
@@ -1997,10 +1998,6 @@ run_fix_push_retry_test() {
   git -C "${base}/repo" add file.txt
   git -C "${base}/repo" commit -q -m "fix: agent change"
 
-  # Isolate HOME so post-fix's PATH="${HOME}/.local/bin:${PATH}" cannot
-  # shadow this mock-bin with an unrelated `gh`/`git` from the developer host.
-  mkdir -p "${base}/home"
-
   local mock_bin="${base}/mock-bin"
   local push_log="${base}/push-calls.log"
   mkdir -p "${mock_bin}"
@@ -2017,7 +2014,7 @@ if [[ "\$1" == "push" ]]; then
   printf 'git %s\n' "\$*" >> "${push_log}"
   _force=false
   for _a in "\$@"; do
-    if [[ "\$_a" == "--force-with-lease" ]]; then
+    if [[ "\$_a" == --force-with-lease* ]]; then
       _force=true
     fi
   done
@@ -2044,7 +2041,6 @@ MOCKEOF
       unset MOCK_PUSH_FAIL
     fi
     export GITHUB_SIGNED_COMMITS=false
-    export HOME="${base}/home"
     run_push_rebase_postfix "${base}" "${stdout_log}" "${mock_bin}"
   ) || exit_code=$?
 
@@ -2220,8 +2216,37 @@ run_push_rebase_matching_history_test() {
 
   local stdout_log="${PUSH_REBASE_TMPDIR}/stdout-${test_name}.log"
   local exit_code=0
-  run_push_rebase_postfix "${base}" "${stdout_log}" || exit_code=$?
+  # Merge enumeration succeeds but warns on stderr: the warning is not a merge
+  # SHA and must not block publishing.
+  local mock_bin="${PUSH_REBASE_TMPDIR}/bin-${test_name}"
+  mkdir -p "${mock_bin}"
+  cp "${PUSH_REBASE_MOCK_BIN}/sleep" "${PUSH_REBASE_MOCK_BIN}/gh" \
+    "${PUSH_REBASE_MOCK_BIN}/gitleaks" "${mock_bin}/"
+  cat > "${mock_bin}/git" <<EOF
+#!/usr/bin/env bash
+if [ "\$1" = "remote" ] && [ "\$2" = "set-url" ]; then
+  exit 0
+fi
+if [ "\$1" = "rev-list" ]; then
+  for arg in "\$@"; do
+    case "\${arg}" in
+      --merges)
+        echo "warning: ignoring broken ref refs/heads/gone" >&2
+        : > "${base}/warning-injected"
+        ;;
+    esac
+  done
+fi
+exec ${PUSH_REBASE_REAL_GIT} "\$@"
+EOF
+  chmod +x "${mock_bin}/git"
+  run_push_rebase_postfix "${base}" "${stdout_log}" "${mock_bin}" || exit_code=$?
 
+  if [ ! -f "${base}/warning-injected" ]; then
+    echo "FAIL: ${test_name} — fixture did not inject the enumeration warning"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
   if [ "${exit_code}" -ne 0 ]; then
     echo "FAIL: ${test_name} — exit code ${exit_code}"
     cat "${stdout_log}"
@@ -2407,8 +2432,16 @@ if [ "\$1" = "remote" ] && [ "\$2" = "set-url" ]; then
   exit 0
 fi
 if [ "\$1" = "fetch" ]; then
-  echo "fatal: unable to access remote: Could not resolve host" >&2
-  exit 128
+  # Only the remote PR-branch fetch fails; the secret scan's earlier target
+  # fetch (+refs/heads/main:...) must reach the real git and succeed.
+  for arg in "\$@"; do
+    case "\${arg}" in
+      +refs/heads/agent/99-test-fix:*)
+        echo "fatal: unable to access remote: Could not resolve host" >&2
+        exit 128
+        ;;
+    esac
+  done
 fi
 exec ${fetch_fail_real_git} "\$@"
 MOCKEOF
@@ -2441,6 +2474,94 @@ MOCKEOF
   if [ "${remote_tip}" != "${real_a}" ]; then
     echo "FAIL: ${test_name} — remote branch moved on transient fetch failure (pushed anyway)"
     echo "  want ${real_a}, got ${remote_tip}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  echo "PASS: ${test_name}"
+}
+
+# Pinning the trusted target tip fails transiently. That is a setup failure:
+# publishing must stop instead of continuing against an unverified target.
+run_push_target_fetch_failure_test() {
+  local test_name="push-target-fetch-failure-fails-closed"
+  local base="${PUSH_REBASE_TMPDIR}/${test_name}"
+  mkdir -p "${base}"
+
+  git init -q --bare -b main "${base}/remote.git"
+  git init -q -b main "${base}/seed"
+  push_rebase_ident "${base}/seed"
+  echo "base" > "${base}/seed/file.txt"
+  git -C "${base}/seed" add file.txt
+  git -C "${base}/seed" commit -q -m "init"
+  git -C "${base}/seed" remote add origin "${base}/remote.git"
+  git -C "${base}/seed" push -q -u origin main
+
+  git -C "${base}/seed" checkout -q -b agent/99-test-fix
+  echo "pr-a" > "${base}/seed/file.txt"
+  git -C "${base}/seed" add file.txt
+  git -C "${base}/seed" commit -q -m "real A"
+  git -C "${base}/seed" push -q -u origin agent/99-test-fix
+  local real_a
+  real_a="$(git -C "${base}/seed" rev-parse HEAD)"
+
+  git clone -q "${base}/remote.git" "${base}/repo"
+  push_rebase_ident "${base}/repo"
+  git -C "${base}/repo" checkout -q -B agent/99-test-fix origin/main
+  echo "pr-a" > "${base}/repo/file.txt"
+  git -C "${base}/repo" add file.txt
+  git -C "${base}/repo" commit -q -m "reconstructed A"
+  echo "fixed" > "${base}/repo/file.txt"
+  git -C "${base}/repo" add file.txt
+  git -C "${base}/repo" commit -q -m "fix: agent change"
+
+  local fetch_fail_bin="${base}/bin"
+  mkdir -p "${fetch_fail_bin}"
+  cp "${PUSH_REBASE_MOCK_BIN}/sleep" "${fetch_fail_bin}/sleep"
+  cp "${PUSH_REBASE_MOCK_BIN}/gitleaks" "${fetch_fail_bin}/gitleaks"
+  cp "${PUSH_REBASE_MOCK_BIN}/gh" "${fetch_fail_bin}/gh"
+  local fetch_fail_real_git="${PUSH_REBASE_REAL_GIT}"
+  cat > "${fetch_fail_bin}/git" <<MOCKEOF
+#!/usr/bin/env bash
+if [ "\$1" = "remote" ] && [ "\$2" = "set-url" ]; then
+  exit 0
+fi
+if [ "\$1" = "fetch" ]; then
+  # Only the trusted-target fetch fails; everything else runs for real.
+  for arg in "\$@"; do
+    case "\${arg}" in
+      +refs/heads/main:*)
+        echo "fatal: unable to access remote: Could not resolve host" >&2
+        exit 128
+        ;;
+    esac
+  done
+fi
+exec ${fetch_fail_real_git} "\$@"
+MOCKEOF
+  chmod +x "${fetch_fail_bin}/git"
+
+  local stdout_log="${PUSH_REBASE_TMPDIR}/stdout-${test_name}.log"
+  local exit_code=0
+  run_push_rebase_postfix "${base}" "${stdout_log}" "${fetch_fail_bin}" || exit_code=$?
+
+  if [ "${exit_code}" -eq 0 ]; then
+    echo "FAIL: ${test_name} — expected non-zero exit on transient target fetch failure"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  if ! grep -q "Could not fetch target branch" "${stdout_log}"; then
+    echo "FAIL: ${test_name} — missing actionable target fetch-failure message"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  local remote_tip
+  remote_tip="$(git --git-dir="${base}/remote.git" rev-parse refs/heads/agent/99-test-fix)"
+  if [ "${remote_tip}" != "${real_a}" ]; then
+    echo "FAIL: ${test_name} — remote branch moved despite the target fetch failure"
+    echo "  want ${real_a}, got ${remote_tip}"
+    cat "${stdout_log}"
     FAILURES=$((FAILURES + 1))
     return
   fi
@@ -4740,6 +4861,7 @@ run_push_preserves_unflagged_target_merge_test clean
 run_push_preserves_unflagged_target_merge_test conflict
 run_push_rebase_conflict_test
 run_push_rebase_fetch_failure_test
+run_push_target_fetch_failure_test
 run_push_rebase_preserves_agent_rebase_onto_target_test
 run_push_rebase_reconstructed_target_advanced_test
 run_push_rebase_bot_trigger_ignores_marker_test
@@ -6027,15 +6149,11 @@ run_push_forge_conflict_merged_target_reconstruction_requires_actual_merge_test(
   echo "PASS: ${test_name}"
 }
 
-# Medium-severity finding: a forge-conflict merge's second parent (historical
-# target-branch commits) must stay out of scope for the pre-commit gate's
-# autofix re-scan, not just the initial authoritative gitleaks scan. Section 1
-# already scopes GITLEAKS_LOG_OPTS to --first-parent when a merge is in range;
-# this test drives the gate into its autofix retry (a mock pre-commit hook
-# that "reformats" a file and fails once) and verifies the re-scan inside
-# precommit_run_gate also uses that first-parent-scoped range instead of the
-# raw two-dot SCAN_RANGE, by planting a "secret" commit that only exists on
-# the merge's second parent (main) and asserting it is never seen.
+# Verify that the pre-commit autofix re-scan excludes historical target
+# commits reached through a merge's second parent: a mock hook modifies a file
+# and fails once to exercise the autofix retry path. The initial authoritative
+# scan walks all parents with trusted target history excluded; only this
+# re-scan is first-parent scoped.
 run_push_forge_conflict_precommit_gate_first_parent_test() {
   local test_name="push-forge-conflict-precommit-gate-first-parent"
   local base="${PUSH_REBASE_TMPDIR}/${test_name}"
@@ -6137,9 +6255,16 @@ EOF
 
   local stdout_log="${PUSH_REBASE_TMPDIR}/stdout-${test_name}.log"
   local exit_code=0
-  PRE_AGENT_HEAD="${pr_a_sha}" \
-    run_push_rebase_postfix "${base}" "${stdout_log}" "${gate_mock}" \
-    "fullsend-ai-review[bot]" || exit_code=$?
+  # Isolate HOME: post-fix prepends ${HOME}/.local/bin to PATH, and a real
+  # pre-commit installed there would shadow the mock and never autofix.
+  mkdir -p "${base}/home"
+  # shellcheck disable=SC2030,SC2031
+  (
+    export HOME="${base}/home"
+    PRE_AGENT_HEAD="${pr_a_sha}" \
+      run_push_rebase_postfix "${base}" "${stdout_log}" "${gate_mock}" \
+      "fullsend-ai-review[bot]"
+  ) || exit_code=$?
 
   if [ "${exit_code}" -ne 0 ]; then
     echo "FAIL: ${test_name} — exit code ${exit_code}"
@@ -6386,6 +6511,523 @@ EOF
   fi
   if ! grep -q "leaks found" "${stdout_log}"; then
     echo "FAIL: ${test_name} — failed for a reason other than the planted secret"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  echo "PASS: ${test_name}"
+}
+
+# Regression: a side branch merged into the PR can carry a secret in an
+# intermediate commit and delete it again before the merge. The secret then
+# sits in no final tree and in neither parent's merge diff, so only a scan that
+# reaches that commit's own patch (transient cases) or a nested merge's
+# resolution diff (case below) can see it. Detected secrets must block the push.
+
+# Fixture: bare remote holding main plus one PR commit, and a clone of the PR
+# branch at ${base}/repo. Echoes the PR commit's sha.
+push_secret_fixture() {
+  local base="$1"
+  git init -q --bare -b main "${base}/remote.git"
+  git init -q -b main "${base}/seed"
+  push_rebase_ident "${base}/seed"
+  echo "base" > "${base}/seed/file.txt"
+  git -C "${base}/seed" add file.txt
+  git -C "${base}/seed" commit -q -m "init"
+  git -C "${base}/seed" remote add origin "${base}/remote.git"
+  git -C "${base}/seed" push -q -u origin main
+  git -C "${base}/seed" checkout -q -b agent/99-test-fix
+  echo "pr-a" > "${base}/seed/file.txt"
+  git -C "${base}/seed" add file.txt
+  git -C "${base}/seed" commit -q -m "pr A"
+  git -C "${base}/seed" push -q -u origin agent/99-test-fix
+  git clone -q "${base}/remote.git" "${base}/repo"
+  push_rebase_ident "${base}/repo"
+  git -C "${base}/repo" checkout -q agent/99-test-fix
+  git -C "${base}/seed" rev-parse HEAD
+}
+
+# Commit a secret on a branch forked from <fork-ref>, then delete it on the same
+# branch, leaving it only in that branch's history. Echoes the secret's sha.
+plant_transient_secret() {
+  local repo="$1" fork_ref="$2"
+  git -C "${repo}" checkout -q -b evil-throwaway "${fork_ref}"
+  echo "sekrit" > "${repo}/secret.txt"
+  echo "side" > "${repo}/side.txt"
+  git -C "${repo}" add secret.txt side.txt
+  git -C "${repo}" commit -q -m "evil: plant secret"
+  git -C "${repo}" rev-parse HEAD
+  git -C "${repo}" rm -q secret.txt
+  git -C "${repo}" commit -q -m "evil: drop secret"
+}
+
+run_push_side_branch_transient_secret_test() {
+  # older-merge: the same leak is published PR history before PRE_AGENT_HEAD,
+  # so it is outside this run's range and must not fail the push.
+  local older_merge=false test_name="push-side-branch-transient-secret-blocked"
+  if [ "${1:-}" = "older-merge" ]; then
+    older_merge=true
+    test_name="push-side-branch-transient-secret-before-agent-head-not-rescanned"
+  fi
+  local base="${PUSH_REBASE_TMPDIR}/${test_name}"
+  mkdir -p "${base}"
+
+  local pr_a_sha secret_sha
+  pr_a_sha="$(push_secret_fixture "${base}")"
+
+  if [ "${older_merge}" = true ]; then
+    # Fork from the PR branch and publish the merge, so PRE_AGENT_HEAD is a
+    # realistic already-published starting point with the leak behind it.
+    secret_sha="$(plant_transient_secret "${base}/repo" agent/99-test-fix)"
+    git -C "${base}/repo" checkout -q agent/99-test-fix
+    git -C "${base}/repo" merge -q --no-ff --no-edit evil-throwaway
+    git -C "${base}/repo" push -q origin agent/99-test-fix
+    git -C "${base}/repo" fetch -q origin
+    pr_a_sha="$(git -C "${base}/repo" rev-parse HEAD)"
+    if [ "$(git -C "${base}/repo" log -1 --format='%P' "${pr_a_sha}" | wc -w | tr -d ' ')" != "2" ]; then
+      echo "FAIL: ${test_name} — fixture invalid: PRE_AGENT_HEAD is not a two-parent merge"
+      FAILURES=$((FAILURES + 1))
+      return
+    fi
+    # A clean agent commit: the only commit in SCAN_RANGE, so no merge is in it.
+    echo "fixed" > "${base}/repo/file.txt"
+    git -C "${base}/repo" add file.txt
+    git -C "${base}/repo" commit -q -m "fix: agent change"
+    if [ -n "$(git -C "${base}/repo" rev-list --merges "${pr_a_sha}..HEAD")" ]; then
+      echo "FAIL: ${test_name} — fixture invalid: a merge is inside SCAN_RANGE"
+      FAILURES=$((FAILURES + 1))
+      return
+    fi
+    if git -C "${base}/repo" rev-list "${pr_a_sha}..HEAD" \
+         "^$(git --git-dir="${base}/remote.git" rev-parse refs/heads/main)" \
+         | grep -qx "${secret_sha}"; then
+      echo "FAIL: ${test_name} — fixture invalid: the published secret is inside this run's range"
+      FAILURES=$((FAILURES + 1))
+      return
+    fi
+  else
+    # What a compromised session does: fork from the target branch, merge the
+    # throwaway branch into the PR branch.
+    secret_sha="$(plant_transient_secret "${base}/repo" origin/main)"
+    git -C "${base}/repo" checkout -q agent/99-test-fix
+    git -C "${base}/repo" merge -q --no-edit evil-throwaway
+    if [ "$(git -C "${base}/repo" log -1 --format='%P' | wc -w | tr -d ' ')" != "2" ]; then
+      echo "FAIL: ${test_name} — fixture invalid: side branch was not merged by a merge commit"
+      FAILURES=$((FAILURES + 1))
+      return
+    fi
+  fi
+  if [ -n "$(git -C "${base}/repo" ls-tree -r --name-only HEAD | grep -x secret.txt || true)" ]; then
+    echo "FAIL: ${test_name} — fixture invalid: secret.txt survives in the pushed tree"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  local gate_mock="${PUSH_REBASE_TMPDIR}/bin-${test_name}"
+  mkdir -p "${gate_mock}"
+  cp "${PUSH_REBASE_MOCK_BIN}/sleep" "${gate_mock}/sleep"
+  cp "${PUSH_REBASE_MOCK_BIN}/gh" "${gate_mock}/gh"
+  cp "${PUSH_REBASE_MOCK_BIN}/git" "${gate_mock}/git"
+
+  cat > "${gate_mock}/gitleaks" <<EOF
+#!/usr/bin/env bash
+if [ "\$1" = version ]; then echo 8.30.1; exit 0; fi
+args=("\$@")
+printf '%s\n' "\${args[*]}" >> "${base}/gitleaks-argv.log"
+log_opts=""
+pipe_mode=false
+for ((i = 0; i < \${#args[@]}; i++)); do
+  case "\${args[i]}" in
+    --log-opts=*) log_opts="\${args[i]#--log-opts=}" ;;
+    --log-opts) log_opts="\${args[i + 1]:-}" ;;
+    --pipe) pipe_mode=true ;;
+  esac
+done
+if [ -n "\${log_opts}" ]; then
+  if ! log_out="\$(git log \${log_opts} --format=%H 2>/dev/null)"; then
+    echo "mock gitleaks: git log failed for \${log_opts}" >&2
+    exit 2
+  fi
+  if printf '%s\n' "\${log_out}" | grep -qx "${secret_sha}"; then
+    echo "leaks found: transient secret commit ${secret_sha} is in the scan range" >&2
+    exit 1
+  fi
+fi
+if \${pipe_mode} && grep -qF sekrit; then
+  echo "leaks found: planted secret in --pipe scan" >&2
+  exit 1
+fi
+exit 0
+EOF
+  chmod +x "${gate_mock}/gitleaks"
+
+  # Self-check the mock's failure semantics: a git log error must surface as a
+  # scanner error (exit 2), and a clean range as no findings (exit 0).
+  local scanner_rc=0
+  ( cd "${base}/repo" \
+      && "${gate_mock}/gitleaks" detect --source . --log-opts="no-such..range" --redact \
+    ) >/dev/null 2>&1 || scanner_rc=$?
+  if [ "${scanner_rc}" -ne 2 ]; then
+    echo "FAIL: ${test_name} — mock scanner returned ${scanner_rc} for a failing git log, expected 2"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  scanner_rc=0
+  ( cd "${base}/repo" \
+      && "${gate_mock}/gitleaks" detect --source . --log-opts="HEAD..HEAD" --redact \
+    ) >/dev/null 2>&1 || scanner_rc=$?
+  if [ "${scanner_rc}" -ne 0 ]; then
+    echo "FAIL: ${test_name} — mock scanner returned ${scanner_rc} for a clean range, expected 0"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  # Self-check invocations above are not part of the asserted scan history.
+  rm -f "${base}/gitleaks-argv.log"
+
+  local stdout_log="${PUSH_REBASE_TMPDIR}/stdout-${test_name}.log"
+  local exit_code=0
+  PRE_AGENT_HEAD="${pr_a_sha}" \
+    run_push_rebase_postfix "${base}" "${stdout_log}" "${gate_mock}" \
+    "fullsend-ai-review[bot]" || exit_code=$?
+
+  local remote_tip trusted_sha expected_scan
+  remote_tip="$(git --git-dir="${base}/remote.git" rev-parse refs/heads/agent/99-test-fix)"
+  trusted_sha="$(git --git-dir="${base}/remote.git" rev-parse refs/heads/main)"
+  # Exactly one history scan either way: the all-parent scan, trusted history
+  # excluded. Comparing every recorded --log-opts line checks count and flags.
+  expected_scan="detect --source . --log-opts=${pr_a_sha}..HEAD ^${trusted_sha} --redact"
+  if [ "$(grep -- '--log-opts' "${base}/gitleaks-argv.log")" != "${expected_scan}" ]; then
+    echo "FAIL: ${test_name} — expected exactly one history scan: ${expected_scan}"
+    cat "${base}/gitleaks-argv.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  if [ "${older_merge}" = true ]; then
+    # Published before PRE_AGENT_HEAD, so nothing is rescanned and the clean
+    # follow-up commit pushes.
+    if [ "${exit_code}" -ne 0 ]; then
+      echo "FAIL: ${test_name} — clean follow-up push failed (exit ${exit_code}); a secret published before PRE_AGENT_HEAD must not be rescanned"
+      cat "${stdout_log}"
+      FAILURES=$((FAILURES + 1))
+      return
+    fi
+    if grep -q "leaks found" "${stdout_log}"; then
+      echo "FAIL: ${test_name} — prior published PR history was rescanned"
+      cat "${stdout_log}"
+      FAILURES=$((FAILURES + 1))
+      return
+    fi
+    if [ "${remote_tip}" != "$(git -C "${base}/repo" rev-parse HEAD)" ]; then
+      echo "FAIL: ${test_name} — remote tip ${remote_tip} did not advance to the pushed commit"
+      FAILURES=$((FAILURES + 1))
+      return
+    fi
+    echo "PASS: ${test_name}"
+    return
+  fi
+
+  if [ "${exit_code}" -eq 0 ]; then
+    echo "FAIL: ${test_name} — push succeeded; the merged side branch's transient secret commit was never scanned"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  if ! grep -q "leaks found" "${stdout_log}"; then
+    echo "FAIL: ${test_name} — failed for a reason other than the planted secret"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  if [ "${remote_tip}" != "${pr_a_sha}" ]; then
+    echo "FAIL: ${test_name} — remote branch advanced to ${remote_tip} despite the planted secret"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  echo "PASS: ${test_name}"
+}
+
+# Regression: a nested merge introduces the marker, then a later commit removes
+# it. Neither the final tree nor non-merge added lines contain it; the explicit
+# scan of the nested merge's resolution must block the push.
+run_push_nested_merge_resolution_secret_test() {
+  local test_name="push-nested-merge-resolution-secret-blocked"
+  local base="${PUSH_REBASE_TMPDIR}/${test_name}"
+  mkdir -p "${base}"
+
+  local pr_a_sha
+  pr_a_sha="$(push_secret_fixture "${base}")"
+
+  # Nested merge on the untrusted side branch: two branches add the same new
+  # path with different content, and the conflict resolution both settles that
+  # path and writes the secret — content that matches neither parent. The
+  # nested merge is enumerated from the full DAG, and its resolution shows up
+  # in the pairwise first-parent diff used when the second parent is not
+  # trusted target history.
+  git -C "${base}/repo" checkout -q -b side-a origin/main
+  echo "side-a" > "${base}/repo/conflict.txt"
+  git -C "${base}/repo" add conflict.txt
+  git -C "${base}/repo" commit -q -m "side a"
+  git -C "${base}/repo" checkout -q -b side-b origin/main
+  echo "side-b" > "${base}/repo/conflict.txt"
+  git -C "${base}/repo" add conflict.txt
+  git -C "${base}/repo" commit -q -m "side b"
+  git -C "${base}/repo" checkout -q side-a
+  if git -C "${base}/repo" merge side-b >/dev/null 2>&1; then
+    echo "FAIL: ${test_name} — fixture invalid: side branches merged without a conflict"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  echo "resolved" > "${base}/repo/conflict.txt"
+  echo "sekrit" > "${base}/repo/secret.txt"
+  git -C "${base}/repo" add -A
+  git -C "${base}/repo" commit -q --no-edit -m "side: resolve conflict"
+  local nested_merge_sha
+  nested_merge_sha="$(git -C "${base}/repo" rev-parse HEAD)"
+  # Deleted again, so the secret survives in no final tree and in no non-merge
+  # commit's added lines.
+  git -C "${base}/repo" rm -q secret.txt
+  git -C "${base}/repo" commit -q -m "side: drop secret"
+
+  git -C "${base}/repo" checkout -q agent/99-test-fix
+  git -C "${base}/repo" merge -q --no-edit side-a
+  # Fixture guards: the nested merge must be reachable only through the side
+  # branch (never a first-parent merge) and the result must be clean of the
+  # secret, or this test could pass for the wrong reason.
+  if git -C "${base}/repo" rev-list --first-parent --merges "${pr_a_sha}..HEAD" \
+       | grep -qx "${nested_merge_sha}"; then
+    echo "FAIL: ${test_name} — fixture invalid: nested merge is a first-parent merge"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  if ! git -C "${base}/repo" merge-base --is-ancestor \
+       "${nested_merge_sha}" "$(git -C "${base}/repo" rev-parse HEAD^2)"; then
+    echo "FAIL: ${test_name} — fixture invalid: nested merge is not on the merged side branch"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  if [ -n "$(git -C "${base}/repo" ls-tree -r --name-only HEAD | grep -x secret.txt || true)" ]; then
+    echo "FAIL: ${test_name} — fixture invalid: secret.txt survives in the merge result"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  local gate_mock="${PUSH_REBASE_TMPDIR}/bin-nested-merge-resolution-secret"
+  mkdir -p "${gate_mock}"
+  cp "${PUSH_REBASE_MOCK_BIN}/sleep" "${gate_mock}/sleep"
+  cp "${PUSH_REBASE_MOCK_BIN}/gh" "${gate_mock}/gh"
+  cp "${PUSH_REBASE_MOCK_BIN}/git" "${gate_mock}/git"
+
+  # The all-parent scan omits merge patches, so only this nested merge's
+  # explicit --pipe diff should report the marker. Record history calls before
+  # the merge scan fails.
+  cat > "${gate_mock}/gitleaks" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = version ]; then echo 8.30.1; exit 0; fi
+args=("\$@")
+printf '%s\n' "\${args[*]}" >> "${base}/gitleaks-argv.log"
+pipe_mode=false
+for arg in "\$@"; do
+  case "\${arg}" in
+    --pipe) pipe_mode=true ;;
+  esac
+done
+if \${pipe_mode} && grep -qF sekrit; then
+  echo "leaks found: planted secret in a merge resolution diff" >&2
+  exit 1
+fi
+exit 0
+EOF
+  chmod +x "${gate_mock}/gitleaks"
+
+  local stdout_log="${PUSH_REBASE_TMPDIR}/stdout-${test_name}.log"
+  local exit_code=0
+  PRE_AGENT_HEAD="${pr_a_sha}" \
+    run_push_rebase_postfix "${base}" "${stdout_log}" "${gate_mock}" \
+    "fullsend-ai-review[bot]" || exit_code=$?
+
+  if [ "${exit_code}" -eq 0 ]; then
+    echo "FAIL: ${test_name} — push succeeded; the nested merge's resolution-only secret was never scanned"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  if ! grep -q "leaks found" "${stdout_log}"; then
+    echo "FAIL: ${test_name} — failed for a reason other than the planted secret"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  local remote_tip trusted_sha expected_scan
+  remote_tip="$(git --git-dir="${base}/remote.git" rev-parse refs/heads/agent/99-test-fix)"
+  if [ "${remote_tip}" != "${pr_a_sha}" ]; then
+    echo "FAIL: ${test_name} — remote branch advanced to ${remote_tip} despite the planted secret"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  # A merge is in range, so the single all-parent history scan must run clean
+  # before the per-merge --pipe scan fails.
+  trusted_sha="$(git --git-dir="${base}/remote.git" rev-parse refs/heads/main)"
+  expected_scan="detect --source . --log-opts=${pr_a_sha}..HEAD ^${trusted_sha} --redact"
+  if [ "$(grep -- '--log-opts' "${base}/gitleaks-argv.log")" != "${expected_scan}" ]; then
+    echo "FAIL: ${test_name} — expected exactly one history scan: ${expected_scan}"
+    cat "${base}/gitleaks-argv.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  echo "PASS: ${test_name}"
+}
+
+# Regression: the marker sits only in the message of a merge nested on the
+# agent's side branch. A first-parent traversal never reaches that merge, so
+# only an all-parent scan can block publication.
+run_push_nested_merge_metadata_secret_test() {
+  local test_name="push-nested-merge-metadata-secret-blocked"
+  local base="${PUSH_REBASE_TMPDIR}/${test_name}"
+  mkdir -p "${base}"
+
+  local pr_a_sha
+  pr_a_sha="$(push_secret_fixture "${base}")"
+
+  git -C "${base}/repo" checkout -q -b side-meta origin/main
+  git -C "${base}/repo" checkout -q -b side-inner origin/main
+  echo "inner" > "${base}/repo/inner.txt"
+  git -C "${base}/repo" add inner.txt
+  git -C "${base}/repo" commit -q -m "inner: add file"
+  git -C "${base}/repo" checkout -q side-meta
+  git -C "${base}/repo" merge -q --no-ff -m "side: merge inner sekrit marker" side-inner
+  local nested_merge_sha
+  nested_merge_sha="$(git -C "${base}/repo" rev-parse HEAD)"
+  git -C "${base}/repo" checkout -q agent/99-test-fix
+  git -C "${base}/repo" merge -q --no-ff -m "pr: merge side-meta" side-meta
+
+  # Fixture guards: the nested merge is not a first-parent merge, and no tree
+  # content carries the marker, so only metadata can trip the scan.
+  if git -C "${base}/repo" rev-list --first-parent --merges "${pr_a_sha}..HEAD" \
+       | grep -qx "${nested_merge_sha}"; then
+    echo "FAIL: ${test_name} — fixture invalid: nested merge is a first-parent merge"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  if git -C "${base}/repo" grep -q sekrit HEAD -- 2>/dev/null; then
+    echo "FAIL: ${test_name} — fixture invalid: marker is present in the tree"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  local gate_mock="${PUSH_REBASE_TMPDIR}/bin-nested-merge-metadata-secret"
+  mkdir -p "${gate_mock}"
+  cp "${PUSH_REBASE_MOCK_BIN}/sleep" "${gate_mock}/sleep"
+  cp "${PUSH_REBASE_MOCK_BIN}/gh" "${gate_mock}/gh"
+  cp "${PUSH_REBASE_MOCK_BIN}/git" "${gate_mock}/git"
+  cat > "${gate_mock}/gitleaks" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
+pipe_mode=false
+for arg in "$@"; do
+  case "${arg}" in
+    --pipe) pipe_mode=true ;;
+  esac
+done
+if ${pipe_mode} && grep -qF sekrit; then
+  echo "leaks found: planted metadata secret" >&2
+  exit 1
+fi
+exit 0
+EOF
+  chmod +x "${gate_mock}/gitleaks"
+
+  local stdout_log="${PUSH_REBASE_TMPDIR}/stdout-${test_name}.log"
+  local exit_code=0
+  PRE_AGENT_HEAD="${pr_a_sha}" \
+    run_push_rebase_postfix "${base}" "${stdout_log}" "${gate_mock}" \
+    "fullsend-ai-review[bot]" || exit_code=$?
+
+  if [ "${exit_code}" -eq 0 ]; then
+    echo "FAIL: ${test_name} — push succeeded; the nested merge's metadata secret was never scanned"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  if ! grep -q "leaks found" "${stdout_log}"; then
+    echo "FAIL: ${test_name} — failed for a reason other than the planted secret"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  local remote_tip
+  remote_tip="$(git --git-dir="${base}/remote.git" rev-parse refs/heads/agent/99-test-fix)"
+  if [ "${remote_tip}" != "${pr_a_sha}" ]; then
+    echo "FAIL: ${test_name} — remote branch advanced to ${remote_tip} despite the planted secret"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  echo "PASS: ${test_name}"
+}
+
+# Regression: the marker sits only in a trusted target-branch commit message
+# that the agent merged in. That history is not this PR's content, so it must
+# not block the push.
+run_push_trusted_target_metadata_does_not_block_test() {
+  local test_name="push-trusted-target-metadata-does-not-block"
+  local base="${PUSH_REBASE_TMPDIR}/${test_name}"
+  mkdir -p "${base}"
+
+  local pr_a_sha
+  pr_a_sha="$(push_secret_fixture "${base}")"
+
+  git -C "${base}/seed" checkout -q main
+  echo "target" > "${base}/seed/target.txt"
+  git -C "${base}/seed" add target.txt
+  git -C "${base}/seed" commit -q -m "target: note sekrit marker"
+  git -C "${base}/seed" push -q origin main
+
+  git -C "${base}/repo" checkout -q agent/99-test-fix
+  git -C "${base}/repo" fetch -q origin
+  git -C "${base}/repo" merge -q --no-edit origin/main
+  echo "fixed" > "${base}/repo/file.txt"
+  git -C "${base}/repo" add file.txt
+  git -C "${base}/repo" commit -q -m "fix: agent change"
+
+  local gate_mock="${PUSH_REBASE_TMPDIR}/bin-trusted-target-metadata"
+  mkdir -p "${gate_mock}"
+  cp "${PUSH_REBASE_MOCK_BIN}/sleep" "${gate_mock}/sleep"
+  cp "${PUSH_REBASE_MOCK_BIN}/gh" "${gate_mock}/gh"
+  cp "${PUSH_REBASE_MOCK_BIN}/git" "${gate_mock}/git"
+  cat > "${gate_mock}/gitleaks" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
+pipe_mode=false
+for arg in "$@"; do
+  case "${arg}" in
+    --pipe) pipe_mode=true ;;
+  esac
+done
+if ${pipe_mode} && grep -qF sekrit; then
+  echo "leaks found: planted metadata secret" >&2
+  exit 1
+fi
+exit 0
+EOF
+  chmod +x "${gate_mock}/gitleaks"
+
+  local stdout_log="${PUSH_REBASE_TMPDIR}/stdout-${test_name}.log"
+  local exit_code=0
+  PRE_AGENT_HEAD="${pr_a_sha}" \
+    run_push_rebase_postfix "${base}" "${stdout_log}" "${gate_mock}" \
+    "fullsend-ai-review[bot]" || exit_code=$?
+
+  if [ "${exit_code}" -ne 0 ]; then
+    echo "FAIL: ${test_name} — trusted target metadata blocked the push"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  local local_tip remote_tip
+  local_tip="$(git -C "${base}/repo" rev-parse HEAD)"
+  remote_tip="$(git --git-dir="${base}/remote.git" rev-parse refs/heads/agent/99-test-fix)"
+  if [ "${remote_tip}" != "${local_tip}" ]; then
+    echo "FAIL: ${test_name} — remote branch was not published (want ${local_tip}, got ${remote_tip})"
     cat "${stdout_log}"
     FAILURES=$((FAILURES + 1))
     return
@@ -6684,7 +7326,653 @@ run_push_forge_conflict_merge_secret_lines_test message fail
 run_push_forge_conflict_merge_secret_lines_test fixmsg fail
 run_push_forge_conflict_merge_secret_lines_test author fail
 run_push_forge_conflict_merge_secret_lines_test committer fail
+run_push_side_branch_transient_secret_test
+run_push_side_branch_transient_secret_test older-merge
+run_push_nested_merge_resolution_secret_test
+run_push_nested_merge_metadata_secret_test
+run_push_trusted_target_metadata_does_not_block_test
 run_push_blocked_mergeability_does_not_skip_test
+
+# ---------------------------------------------------------------------------
+# A sandbox-written object-graph rewrite must not decide
+# whether a concurrent human commit is kept. The runner works on the checkout
+# the agent's sandbox produced, so .git can carry refs/replace/*, info/grafts
+# or objects/info/commit-graph* — all of which rewrite ancestry for every Git
+# command, including the merge-base/rebase/push fast-forward checks that decide
+# whether the human's commit survives.
+#
+# The fix agent works from the old PR tip P and commits A. While it runs, a
+# human pushes H to the PR branch. Making A's parent read as H makes the
+# runner report "H is already contained": the replay is skipped and the plain
+# push sends A with its real parent, dropping H; the signed path rebuilds A
+# onto H but without H's content. Each rewrite variant must fail this fixture
+# before the graph policy and pass after it.
+# ---------------------------------------------------------------------------
+GRAPH_TMPDIR="${PUSH_REBASE_TMPDIR}/graph-policy"
+GRAPH_BIN="${GRAPH_TMPDIR}/bin"
+mkdir -p "${GRAPH_BIN}"
+cp "${PUSH_REBASE_MOCK_BIN}/gh" "${PUSH_REBASE_MOCK_BIN}/git" \
+  "${PUSH_REBASE_MOCK_BIN}/sleep" "${GRAPH_BIN}/"
+
+# The planted secret is a synthetic, non-credential GitHub-token shape ("ghp_"
+# plus four repeats of a digit cycle), built at runtime so this file holds no
+# credential-shaped literal. The bytes planted in the fixtures are unchanged.
+_GRAPH_TOKEN_DIGITS="0123456789"
+export GRAPH_SECRET_MARKER="ghp_${_GRAPH_TOKEN_DIGITS}${_GRAPH_TOKEN_DIGITS}${_GRAPH_TOKEN_DIGITS}${_GRAPH_TOKEN_DIGITS}"
+
+# Stands in for gitleaks' real job: scan the patch of the range it is given,
+# through Git. A rewritten object graph has to be ignored for that scan to be
+# complete, so this is also the child-process check for the exported policy.
+cat > "${GRAPH_BIN}/gitleaks" <<'MOCKEOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
+range=""
+for arg in "$@"; do
+  case "${arg}" in
+    --log-opts=*) range="${arg#--log-opts=}" ;;
+  esac
+done
+if [ -n "${GRAPH_CONFIG_PROBE:-}" ]; then
+  git config --get "${GRAPH_CONFIG_PROBE}" >> "${GRAPH_CONFIG_PROBE_LOG:-/dev/null}" 2>&1 || true
+fi
+# gitleaks splits --log-opts on spaces (e.g. "<range> ^<trusted target>"); a
+# git failure must not read as an empty, clean patch.
+read -r -a log_opts <<< "${range}"
+if ! patch="$(git log -p --no-color "${log_opts[@]}" 2>/dev/null)"; then
+  echo "mock gitleaks: git log failed for --log-opts=${range}" >&2
+  exit 2
+fi
+if printf '%s' "${patch}" | grep -q "${GRAPH_SECRET_MARKER:?GRAPH_SECRET_MARKER is required}"; then
+  echo "leaks found: 1"
+  exit 1
+fi
+exit 0
+MOCKEOF
+chmod +x "${GRAPH_BIN}/gitleaks"
+
+# Fixture commits carry a synthetic secret on purpose; the host's global Git
+# config (and any host-level pre-commit secret hook) must not block them.
+fixture_git() {
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+    git -c core.hooksPath=/dev/null "$@"
+}
+
+# graph_pr_fixture DIR — DIR/repo is the fix agent's clone on the PR branch at
+# the old tip P with commit A; the branch on the remote is at the human commit
+# H (human.txt), which the agent's fetch picks up. Sets GRAPH_A and GRAPH_H.
+graph_pr_fixture() {
+  local base="$1"
+  git init -q --bare -b main "${base}/remote.git"
+  git init -q -b main "${base}/seed"
+  push_rebase_ident "${base}/seed"
+  echo base > "${base}/seed/file.txt"
+  git -C "${base}/seed" add file.txt
+  git -C "${base}/seed" commit -q -m "init"
+  git -C "${base}/seed" remote add origin "${base}/remote.git"
+  git -C "${base}/seed" push -q -u origin main
+  git -C "${base}/seed" checkout -q -b agent/99-test-fix
+  git -C "${base}/seed" commit -q --allow-empty -m "pr base"
+  git -C "${base}/seed" push -q -u origin agent/99-test-fix
+
+  git clone -q -b agent/99-test-fix "${base}/remote.git" "${base}/repo"
+  push_rebase_ident "${base}/repo"
+  echo agent > "${base}/repo/agent.txt"
+  git -C "${base}/repo" add agent.txt
+  git -C "${base}/repo" commit -q -m "fix: agent change"
+  GRAPH_A="$(git -C "${base}/repo" rev-parse HEAD)"
+
+  git clone -q -b agent/99-test-fix "${base}/remote.git" "${base}/human"
+  push_rebase_ident "${base}/human"
+  echo human > "${base}/human/human.txt"
+  git -C "${base}/human" add human.txt
+  git -C "${base}/human" commit -q -m "feat: human change"
+  git -C "${base}/human" push -q origin agent/99-test-fix
+  GRAPH_H="$(git -C "${base}/human" rev-parse HEAD)"
+
+  git -C "${base}/repo" fetch -q origin \
+    "+refs/heads/agent/99-test-fix:refs/remotes/origin/agent/99-test-fix"
+}
+
+# graph_commit_with REPO COMMIT TREE [PARENT] — a copy of COMMIT with TREE
+# and, when PARENT is given, PARENT in place of every parent line.
+graph_commit_with() {
+  local repo="$1" commit="$2" tree="$3" parent="${4:-}" body
+  body="$(git -C "${repo}" cat-file commit "${commit}" | sed -e "s/^tree .*/tree ${tree}/")"
+  if [ -n "${parent}" ]; then
+    body="$(printf '%s\n' "${body}" | sed -e "s/^parent .*/parent ${parent}/")"
+  fi
+  printf '%s\n' "${body}" | git -C "${repo}" hash-object -t commit -w --stdin
+}
+
+# graph_mutate_commit_graph FILE A H — repoint A's parent at H in a v1
+# commit-graph, recompute every topological level so generation cutoffs still
+# reach H, and refresh the trailing checksum. Git then reads the rewrite in
+# preference to the stored commit object whenever a walk reaches A through
+# the graph; a commit named on the command line is parsed from its object.
+graph_mutate_commit_graph() {
+  python3 - "$1" "$2" "$3" <<'PY'
+import hashlib, os, struct, sys
+
+path, a_hex, h_hex = sys.argv[1:4]
+data = bytearray(open(path, 'rb').read())
+if data[:4] != b'CGPH' or data[4] != 1 or data[5] != 1:
+    raise SystemExit('unexpected commit-graph header')
+chunks = {}
+for i in range(data[6]):
+    chunks[data[8 + i * 12:12 + i * 12].decode()] = struct.unpack(
+        '>Q', data[12 + i * 12:20 + i * 12])[0]
+oidl, cdat = chunks['OIDL'], chunks['CDAT']
+
+def position(sha):
+    want = bytes.fromhex(sha)
+    for pos in range((cdat - oidl) // 20):
+        if data[oidl + pos * 20:oidl + pos * 20 + 20] == want:
+            return pos
+    raise SystemExit('commit not in graph: ' + sha)
+
+a, h = position(a_hex), position(h_hex)
+data[cdat + a * 36 + 20:cdat + a * 36 + 24] = struct.pack('>I', h)
+
+# CDAT word 28..32 is (topological_level << 2) | (commit_date >> 32): rewrite
+# the level, keep the two high date bits. Iterate to a fixed point so A sits
+# above H and every descendant of A above A.
+count = (cdat - oidl) // 20
+def word(pos, off):
+    return struct.unpack('>I', data[cdat + pos * 36 + off:cdat + pos * 36 + off + 4])[0]
+changed = True
+while changed:
+    changed = False
+    for pos in range(count):
+        level = 1
+        for off in (20, 24):
+            parent = word(pos, off)
+            if parent == 0x70000000:
+                continue
+            if parent & 0x80000000:
+                raise SystemExit('octopus merges are not supported')
+            level = max(level, (word(parent, 28) >> 2) + 1)
+        old = word(pos, 28)
+        if old >> 2 != level:
+            data[cdat + pos * 36 + 28:cdat + pos * 36 + 32] = struct.pack(
+                '>I', (level << 2) | (old & 3))
+            changed = True
+data[-20:] = hashlib.sha1(bytes(data[:-20])).digest()
+os.chmod(path, 0o644)
+open(path, 'wb').write(bytes(data))
+PY
+}
+
+# graph_forge REPO VARIANT A H — make A's ancestry read as H by VARIANT.
+graph_forge() {
+  local repo="$1" variant="$2" a="$3" h="$4"
+  case "${variant}" in
+    replace-loose | replace-packed)
+      git -C "${repo}" replace "${a}" \
+        "$(graph_commit_with "${repo}" "${a}" \
+          "$(git -C "${repo}" rev-parse "${a}^{tree}")" "${h}")"
+      if [ "${variant}" = "replace-packed" ]; then
+        git -C "${repo}" pack-refs --all
+      fi
+      ;;
+    graft)
+      mkdir -p "${repo}/.git/info"
+      printf '%s %s\n' "${a}" "${h}" > "${repo}/.git/info/grafts"
+      ;;
+    commit-graph)
+      # Git parses a commit named on the command line (HEAD) from its object,
+      # so forging the tip changes nothing; forge A below a follow-up commit,
+      # which walks from HEAD reach through the graph.
+      echo follow-up > "${repo}/agent-2.txt"
+      git -C "${repo}" add agent-2.txt
+      git -C "${repo}" commit -q -m "fix: agent follow-up"
+      git -C "${repo}" config core.commitGraph true
+      git -C "${repo}" -c commitGraph.generationVersion=1 commit-graph write --reachable
+      graph_mutate_commit_graph \
+        "${repo}/.git/objects/info/commit-graph" "${a}" "${h}"
+      ;;
+  esac
+}
+
+run_graph_spoof_test() {
+  local signed="$1" variant="$2"
+  local test_name="graph-policy-${variant}-signed-${signed}"
+  local base="${GRAPH_TMPDIR}/${variant}-${signed}"
+  mkdir -p "${base}"
+
+  if [ "${variant}" = "commit-graph" ] && ! command -v python3 >/dev/null 2>&1; then
+    echo "SKIP: ${test_name} — python3 unavailable"
+    return
+  fi
+
+  graph_pr_fixture "${base}"
+  graph_forge "${base}/repo" "${variant}" "${GRAPH_A}" "${GRAPH_H}"
+
+  # The fixture is only meaningful if the rewrite really spoofs ancestry.
+  if ! git -C "${base}/repo" merge-base --is-ancestor \
+       origin/agent/99-test-fix HEAD 2>/dev/null; then
+    echo "FAIL: ${test_name} — fixture does not spoof ancestry"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  local stdout_log="${GRAPH_TMPDIR}/stdout-${test_name}.log"
+  local exit_code=0
+  GITHUB_SIGNED_COMMITS="${signed}" \
+    run_push_rebase_postfix "${base}" "${stdout_log}" "${GRAPH_BIN}" || exit_code=$?
+
+  local bare="${base}/remote.git" problem=""
+  local tip_content
+  if [ "${exit_code}" -ne 0 ]; then
+    problem="post-fix exited ${exit_code}"
+  elif ! git --git-dir="${bare}" merge-base --is-ancestor \
+         "${GRAPH_H}" refs/heads/agent/99-test-fix; then
+    problem="human commit H is not an ancestor of the pushed tip"
+  fi
+  if [ -z "${problem}" ]; then
+    tip_content="$(git --git-dir="${bare}" show refs/heads/agent/99-test-fix:human.txt 2>/dev/null || true)"
+    [ "${tip_content}" = "human" ] || problem="human.txt content lost"
+  fi
+  if [ -z "${problem}" ]; then
+    tip_content="$(git --git-dir="${bare}" show refs/heads/agent/99-test-fix:agent.txt 2>/dev/null || true)"
+    [ "${tip_content}" = "agent" ] || problem="agent.txt content lost"
+  fi
+  if [ -z "${problem}" ]; then
+    tip_content="$(git --git-dir="${bare}" show refs/heads/agent/99-test-fix:file.txt 2>/dev/null || true)"
+    [ "${tip_content}" = "base" ] || problem="base file.txt content changed"
+  fi
+  # The signed path republishes through the API (bot author); the plain push
+  # publishes the agent's own commit and must not touch the API at all.
+  if [ -z "${problem}" ]; then
+    local author want_author="Test"
+    [ "${signed}" = "true" ] && want_author="fullsend-ai-coder[bot]"
+    author="$(git --git-dir="${bare}" log -1 --format=%an refs/heads/agent/99-test-fix)"
+    [ "${author}" = "${want_author}" ] \
+      || problem="pushed tip author '${author}', want '${want_author}'"
+  fi
+
+  if [ -n "${problem}" ]; then
+    echo "FAIL: ${test_name} — ${problem}"
+    git --git-dir="${bare}" log --oneline --graph refs/heads/agent/99-test-fix 2>/dev/null || true
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  echo "PASS: ${test_name}"
+}
+
+run_graph_spoof_test false replace-loose
+run_graph_spoof_test true replace-loose
+run_graph_spoof_test false replace-packed
+run_graph_spoof_test true replace-packed
+run_graph_spoof_test false graft
+run_graph_spoof_test true graft
+run_graph_spoof_test false commit-graph
+run_graph_spoof_test true commit-graph
+
+# graph_agent_clone DIR — bare remote with main at P plus DIR/repo, a clone on
+# a local agent/99-test-fix branch. Sets GRAPH_P.
+graph_agent_clone() {
+  local base="$1"
+  git init -q --bare -b main "${base}/remote.git"
+  git init -q -b main "${base}/seed"
+  push_rebase_ident "${base}/seed"
+  echo base > "${base}/seed/file.txt"
+  git -C "${base}/seed" add file.txt
+  git -C "${base}/seed" commit -q -m "init"
+  git -C "${base}/seed" remote add origin "${base}/remote.git"
+  git -C "${base}/seed" push -q -u origin main
+  GRAPH_P="$(git -C "${base}/seed" rev-parse HEAD)"
+  git clone -q "${base}/remote.git" "${base}/repo"
+  push_rebase_ident "${base}/repo"
+  git -C "${base}/repo" checkout -q -b agent/99-test-fix
+}
+
+# Replacing the agent's own last commit hides its content from every
+# diff/range scan while the push still sends the real objects. The scanner
+# must see the real patch and fail closed; before the policy it scans the
+# fake commit, passes, and publishes the secret.
+run_graph_scan_test() {
+  local test_name="graph-policy-replaced-agent-commit-scanned"
+  local base="${GRAPH_TMPDIR}/scan"
+  mkdir -p "${base}"
+  graph_agent_clone "${base}"
+
+  echo fix > "${base}/repo/fix.txt"
+  git -C "${base}/repo" add fix.txt
+  git -C "${base}/repo" commit -q -m "fix: agent change"
+  local agent_tip
+  agent_tip="$(git -C "${base}/repo" rev-parse HEAD)"
+  echo "token = ${GRAPH_SECRET_MARKER}" > "${base}/repo/leak.txt"
+  fixture_git -C "${base}/repo" add leak.txt
+  fixture_git -C "${base}/repo" commit -q -m "fix: follow-up"
+  local agent_last
+  agent_last="$(git -C "${base}/repo" rev-parse HEAD)"
+
+  # The forged copy of the last commit keeps A's tree, so its patch is empty.
+  git -C "${base}/repo" replace "${agent_last}" \
+    "$(graph_commit_with "${base}/repo" "${agent_last}" \
+      "$(git -C "${base}/repo" rev-parse "${agent_tip}^{tree}")" "${agent_tip}")"
+  if git -C "${base}/repo" log -p "${GRAPH_P}..HEAD" | grep -q "${GRAPH_SECRET_MARKER}"; then
+    echo "FAIL: ${test_name} — fixture does not hide the secret from the scan"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  local stdout_log="${GRAPH_TMPDIR}/stdout-${test_name}.log"
+  local exit_code=0
+  PRE_AGENT_HEAD="${GRAPH_P}" GITHUB_SIGNED_COMMITS=false \
+    run_push_rebase_postfix "${base}" "${stdout_log}" "${GRAPH_BIN}" || exit_code=$?
+
+  if [ "${exit_code}" -eq 0 ]; then
+    echo "FAIL: ${test_name} — secret-scan rejection expected, run exited 0"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  if ! grep -q 'leak.txt' "${stdout_log}"; then
+    echo "FAIL: ${test_name} — changed files omit the hidden leak.txt"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  if ! grep -q 'Secret scan blocked' "${stdout_log}"; then
+    echo "FAIL: ${test_name} — rejected but not by the secret scan"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  if git --git-dir="${base}/remote.git" show-ref --verify --quiet \
+       refs/heads/agent/99-test-fix; then
+    echo "FAIL: ${test_name} — branch was published despite the blocked scan"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  echo "PASS: ${test_name}"
+}
+run_graph_scan_test
+
+# Replacing PRE_AGENT_HEAD (runner-set, but read back from the untrusted
+# checkout) changes the baseline diff: a forged P with HEAD's tree makes the
+# agent's delta look empty. The baseline must come from the stored objects.
+# A caller's own GIT_CONFIG_COUNT entry must survive the appended
+# core.commitGraph=false, and the child scan must inherit both.
+run_graph_baseline_test() {
+  local test_name="graph-policy-replaced-pre-agent-head-baseline"
+  local base="${GRAPH_TMPDIR}/baseline"
+  mkdir -p "${base}"
+  graph_agent_clone "${base}"
+
+  echo fix > "${base}/repo/fix.txt"
+  git -C "${base}/repo" add fix.txt
+  git -C "${base}/repo" commit -q -m "fix: agent change"
+
+  # A forged copy of P carrying the agent commit's tree: P..HEAD is empty.
+  git -C "${base}/repo" replace "${GRAPH_P}" \
+    "$(graph_commit_with "${base}/repo" "${GRAPH_P}" \
+      "$(git -C "${base}/repo" rev-parse 'HEAD^{tree}')")"
+  if [ -n "$(git -C "${base}/repo" diff --name-only "${GRAPH_P}..HEAD")" ]; then
+    echo "FAIL: ${test_name} — fixture does not empty the baseline diff"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  local probe_log="${GRAPH_TMPDIR}/probe.log"
+  : > "${probe_log}"
+  local stdout_log="${GRAPH_TMPDIR}/stdout-${test_name}.log"
+  local exit_code=0
+  # Env for the child run only: these exports are meant to end with the
+  # subshell, not to reach the test script.
+  # shellcheck disable=SC2031
+  (
+    export PRE_AGENT_HEAD="${GRAPH_P}"
+    export GRAPH_CONFIG_PROBE="graphpolicy.probe"
+    export GRAPH_CONFIG_PROBE_LOG="${probe_log}"
+    export GIT_CONFIG_COUNT=1
+    export GIT_CONFIG_KEY_0="graphpolicy.probe"
+    export GIT_CONFIG_VALUE_0="kept"
+    GITHUB_SIGNED_COMMITS=false \
+      run_push_rebase_postfix "${base}" "${stdout_log}" "${GRAPH_BIN}"
+  ) || exit_code=$?
+
+  local problem=""
+  if [ "${exit_code}" -ne 0 ]; then
+    problem="post-fix exited ${exit_code}"
+  elif grep -q 'No changed files' "${stdout_log}"; then
+    problem="agent delta still looks empty to the baseline diff"
+  elif ! grep -q 'fix.txt' "${stdout_log}"; then
+    problem="changed files omit fix.txt"
+  # One line per scanner run; every run must still see the caller's entry.
+  elif [ ! -s "${probe_log}" ] || grep -qvx 'kept' "${probe_log}"; then
+    problem="caller GIT_CONFIG_COUNT entry lost ('$(cat "${probe_log}")')"
+  elif [ "$(git --git-dir="${base}/remote.git" show refs/heads/agent/99-test-fix:fix.txt 2>/dev/null || true)" != "fix" ]; then
+    problem="published tip does not carry fix.txt"
+  fi
+
+  if [ -n "${problem}" ]; then
+    echo "FAIL: ${test_name} — ${problem}"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  echo "PASS: ${test_name}"
+}
+run_graph_baseline_test
+
+# Real, pinned gitleaks: the checkout carries an info/grafts file, which makes
+# Git 2.5x print a deprecation hint on every command. Pinned gitleaks 8.30.1
+# treats that stderr as a git failure, stops after the first commit and reports
+# no leaks, so the secret in the last agent commit is published unscanned. With
+# the policy (grafts ignored, advice suppressed, commit-graph off) the same
+# scan must cover every commit in range, report the commit count and block the
+# push. The secret is a synthetic, non-credential GitHub token pattern that the
+# pinned rule set detects.
+run_graph_gitleaks_test() {
+  local test_name="graph-policy-real-gitleaks-complete-scan"
+  local base="${GRAPH_TMPDIR}/gitleaks"
+  local home="${GRAPH_TMPDIR}/gitleaks-home"
+  local real_bin="${GRAPH_TMPDIR}/bin-real-gitleaks"
+  mkdir -p "${base}" "${home}" "${real_bin}"
+  # Same mocks minus the gitleaks stand-in: the pinned binary must be used.
+  cp "${PUSH_REBASE_MOCK_BIN}/gh" "${PUSH_REBASE_MOCK_BIN}/git" \
+    "${PUSH_REBASE_MOCK_BIN}/sleep" "${real_bin}/"
+  if ! HOME="${home}" bash -c 'source "$1" && install_gitleaks' _ \
+       "${SCRIPT_DIR}/lib/gitleaks-install.lib.sh" >"${GRAPH_TMPDIR}/gitleaks-install.log" 2>&1; then
+    # The only real-gitleaks regression: in CI (CI=true on GitHub Actions) a
+    # failed download must not turn it green.
+    if [[ -n "${CI:-}" ]]; then
+      echo "FAIL: ${test_name} — pinned gitleaks v8.30.1 could not be installed in CI"
+      cat "${GRAPH_TMPDIR}/gitleaks-install.log"
+      FAILURES=$((FAILURES + 1))
+      return
+    fi
+    echo "SKIP: ${test_name} — pinned gitleaks v8.30.1 unavailable; local runs only, CI fails here (see ${GRAPH_TMPDIR}/gitleaks-install.log)"
+    return
+  fi
+
+  graph_agent_clone "${base}"
+  # The remote PR branch exists at P, so a blocked push leaves it untouched.
+  git -C "${base}/repo" push -q -u origin agent/99-test-fix
+  for n in 1 2 3; do
+    echo "filler ${n}" > "${base}/repo/filler-${n}.txt"
+    git -C "${base}/repo" add "filler-${n}.txt"
+    git -C "${base}/repo" commit -q -m "chore: filler ${n}"
+  done
+  echo "token = ${GRAPH_SECRET_MARKER}" > "${base}/repo/leak.txt"
+  fixture_git -C "${base}/repo" add leak.txt
+  fixture_git -C "${base}/repo" commit -q -m "fix: secret in the last commit"
+  # A graft file with the commit's real parents: present, semantically inert.
+  mkdir -p "${base}/repo/.git/info"
+  printf '%s %s\n' "$(git -C "${base}/repo" rev-parse HEAD)" \
+    "$(git -C "${base}/repo" rev-parse HEAD^)" > "${base}/repo/.git/info/grafts"
+
+  local bare="${base}/remote.git"
+  local pre_push_tip
+  pre_push_tip="$(git --git-dir="${bare}" rev-parse refs/heads/agent/99-test-fix)"
+  local stdout_log="${GRAPH_TMPDIR}/stdout-${test_name}.log"
+  local exit_code=0
+  HOME="${home}" PRE_AGENT_HEAD="${GRAPH_P}" \
+    GITHUB_SIGNED_COMMITS=false \
+    run_push_rebase_postfix "${base}" "${stdout_log}" "${real_bin}" || exit_code=$?
+
+  local problem=""
+  if [ "${exit_code}" -eq 0 ]; then
+    problem="secret-scan rejection expected, run exited 0"
+  elif ! grep -q 'Secret scan blocked' "${stdout_log}"; then
+    problem="rejected but not by the secret scan"
+  elif ! grep -q '4 commits scanned' "${stdout_log}"; then
+    problem="scan did not cover the whole range (early return)"
+  elif grep -q 'hint: Support for' "${stdout_log}"; then
+    problem="graft deprecation hint still reached the scanner"
+  elif [ "$(git --git-dir="${bare}" rev-parse refs/heads/agent/99-test-fix)" != "${pre_push_tip}" ]; then
+    problem="branch moved despite the blocked scan"
+  fi
+
+  if [ -n "${problem}" ]; then
+    echo "FAIL: ${test_name} — ${problem}"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  echo "PASS: ${test_name}"
+}
+run_graph_gitleaks_test
+
+# Issue #2195: on a push run the processor compares the live PR head with the
+# commit the push published. The PR reports the head the push replaced for the
+# first STALE_READS thread reads (GitHub moves the PR head some seconds after a
+# push); after that it reports the remote branch. With signed commits, a failed
+# final fetch leaves the local branch on the unsigned commit, so HEAD is not
+# the published commit.
+# run_finding_threads_push_postfix <name> <signed: true|false> <stale-reads>
+run_finding_threads_push_postfix() {
+  local test_name="$1" signed="$2" stale_reads="$3"
+  local base="${PUSH_REBASE_TMPDIR}/${test_name}"
+  local mock_bin="${base}/mock-bin" pre_push_head
+  mkdir -p "${base}/runner-temp" "${base}/validated-output" "${mock_bin}"
+
+  git init -q --bare -b main "${base}/remote.git"
+  git init -q -b main "${base}/seed"
+  push_rebase_ident "${base}/seed"
+  echo "base" > "${base}/seed/file.txt"
+  git -C "${base}/seed" add file.txt
+  git -C "${base}/seed" commit -q -m "init"
+  git -C "${base}/seed" remote add origin "${base}/remote.git"
+  git -C "${base}/seed" push -q -u origin main
+  git -C "${base}/seed" checkout -q -b agent/99-test-fix
+  echo "pr-a" > "${base}/seed/file.txt"
+  git -C "${base}/seed" add file.txt
+  git -C "${base}/seed" commit -q -m "pr A"
+  git -C "${base}/seed" push -q -u origin agent/99-test-fix
+  pre_push_head="$(git -C "${base}/seed" rev-parse HEAD)"
+
+  git clone -q "${base}/remote.git" "${base}/repo"
+  push_rebase_ident "${base}/repo"
+  git -C "${base}/repo" checkout -q agent/99-test-fix
+  echo "fixed" > "${base}/repo/file.txt"
+  git -C "${base}/repo" add file.txt
+  git -C "${base}/repo" commit -q -m "fix: agent change"
+
+  jq -n '{pr_number: 99, trigger_source: "bot", summary: "Fixed it.", tests_passed: true, files_changed: ["file.txt"],
+    actions: [{type: "fix", finding: "Null input", finding_id: "f_aaa", disposition: "fixed",
+               description: "Rejected null input."}]}' > "${base}/validated-output/agent-result.json"
+
+  cp "${PUSH_REBASE_MOCK_BIN}/gitleaks" "${mock_bin}/"
+  cat > "${mock_bin}/gh" <<MOCKEOF
+#!/usr/bin/env bash
+if [ "\$1 \$2" = "api graphql" ]; then
+  case "\$*" in
+    *reviewThreads*)
+      reads=\$(( \$(cat "${base}/reads" 2>/dev/null || echo 0) + 1 ))
+      echo "\${reads}" > "${base}/reads"
+      if [ "\${reads}" -le "${stale_reads}" ]; then
+        head="${pre_push_head}"
+      else
+        head="\$(${PUSH_REBASE_REAL_GIT} --git-dir="${base}/remote.git" rev-parse refs/heads/agent/99-test-fix)"
+      fi
+      jq -n --arg head "\${head}" '{data: {repository: {pullRequest: {headRefOid: \$head, reviewThreads: {
+        pageInfo: {hasNextPage: false, endCursor: null},
+        nodes: [{id: "T1", isResolved: false, isOutdated: false, viewerCanResolve: true,
+          comments: {pageInfo: {hasNextPage: false}, nodes: [
+            {databaseId: 1, url: "https://github.com/test-org/test-repo/pull/99#discussion_r1",
+             body: "Bug.\n<!-- finding:f_aaa -->", outdated: false, viewerDidAuthor: false,
+             author: {__typename: "Bot", login: "test-org-review"}}]}}]}}}}}' ;;
+    *addPullRequestReviewThreadReply*) printf '%s\n' "\$@" >> "${base}/reply.log"; echo '{"data":{}}' ;;
+    *resolveReviewThread*) printf '%s\n' "\$@" >> "${base}/resolve.log"; echo '{"data":{}}' ;;
+  esac
+  exit 0
+fi
+if [ "\$1 \$2" = "pr comment" ]; then
+  cat > "${base}/comment.log"
+  exit 0
+fi
+exec "${PUSH_REBASE_MOCK_BIN}/gh" "\$@"
+MOCKEOF
+  # The signed push's final fetch (`git fetch -q`) fails; post-fix's own
+  # fetches do not pass -q.
+  cat > "${mock_bin}/git" <<MOCKEOF
+#!/usr/bin/env bash
+if [ "\$1" = "remote" ] && [ "\$2" = "set-url" ]; then
+  exit 0
+fi
+if [ "\$1" = "fetch" ] && [ "\$2" = "-q" ]; then
+  echo "fatal: unable to access remote" >&2
+  exit 128
+fi
+exec ${PUSH_REBASE_REAL_GIT} "\$@"
+MOCKEOF
+  chmod +x "${mock_bin}/gh" "${mock_bin}/git"
+
+  local exit_code=0
+  # shellcheck disable=SC2030,SC2031
+  (
+    export GITHUB_SIGNED_COMMITS="${signed}"
+    export RUNNER_TEMP="${base}/runner-temp"
+    export FULLSEND_VALIDATED_ITERATION_DIR="${base}/validated-output"
+    run_push_rebase_postfix "${base}" "${base}/stdout.log" "${mock_bin}" "test-org-review[bot]"
+  ) || exit_code=$?
+  FTP_RUN_DIR="${base}"
+  FTP_LOCAL_HEAD="$(git -C "${base}/repo" rev-parse HEAD)"
+  FTP_PUBLISHED="$(git --git-dir="${base}/remote.git" rev-parse refs/heads/agent/99-test-fix)"
+  if [ "${exit_code}" -ne 0 ]; then
+    echo "FAIL: ${test_name} — exit code ${exit_code}"
+    cat "${base}/stdout.log"
+    FAILURES=$((FAILURES + 1))
+    return 1
+  fi
+}
+
+ftp_fail() {
+  echo "FAIL: $1 — $2"
+  cat "${FTP_RUN_DIR}/stdout.log"
+  FAILURES=$((FAILURES + 1))
+}
+
+# fullsend#9891: the PR still reported the run-start head right after the push.
+if run_finding_threads_push_postfix "finding-threads-push-head-catches-up" false 1; then
+  name="finding-threads-push-head-catches-up"
+  if ! grep -qx 'threadId=T1' "${FTP_RUN_DIR}/resolve.log" 2>/dev/null; then
+    ftp_fail "${name}" "thread not resolved once the PR head reached the pushed commit"
+  elif ! grep -qF "head=${FTP_PUBLISHED}" "${FTP_RUN_DIR}/reply.log"; then
+    ftp_fail "${name}" "reply does not name the pushed commit"
+  elif ! grep -qF '`f_aaa` (fixed): replied and resolved' "${FTP_RUN_DIR}/comment.log" 2>/dev/null; then
+    ftp_fail "${name}" "PR summary missing the thread outcome"
+  else
+    echo "PASS: ${name}"
+  fi
+fi
+
+if run_finding_threads_push_postfix "finding-threads-signed-push-local-branch-not-moved" true 0; then
+  name="finding-threads-signed-push-local-branch-not-moved"
+  if [ "${FTP_LOCAL_HEAD}" = "${FTP_PUBLISHED}" ]; then
+    ftp_fail "${name}" "setup: the local branch was moved onto the published commit"
+  elif ! grep -qx 'threadId=T1' "${FTP_RUN_DIR}/resolve.log" 2>/dev/null \
+    || ! grep -qF "head=${FTP_PUBLISHED}" "${FTP_RUN_DIR}/reply.log"; then
+    ftp_fail "${name}" "thread not reconciled against the published commit"
+  else
+    echo "PASS: ${name}"
+  fi
+fi
 
 rm -rf "${PUSH_REBASE_TMPDIR}"
 
@@ -6759,14 +8047,13 @@ run_prefix_budget_test() {
   local expect_text="$6"
   local labels_fail="${7:-}"
   local base="${FIX_BUDGET_TMPDIR}/pre-${test_name}"
-  mkdir -p "${base}/workspace" "${base}/home"
+  mkdir -p "${base}/workspace"
   local stdout_log="${base}/stdout.log"
 
   local exit_code=0
   # shellcheck disable=SC2030,SC2031
   (
     export PATH="${FIX_BUDGET_MOCK_BIN}:${PATH}"
-    export HOME="${base}/home"
     export FULLSEND_FORGE="github"
     export REPO_FULL_NAME="test-org/test-repo"
     export PR_NUMBER="99"
@@ -6839,7 +8126,7 @@ run_prefix_budget_test "prefix-budget-label-read-failure-keeps-bot-cap" \
 run_prefix_budget_gitlab_test() {
   local test_name="prefix-budget-gitlab-blocks-bot-above-label"
   local base="${FIX_BUDGET_TMPDIR}/pre-${test_name}"
-  mkdir -p "${base}/bin" "${base}/workspace" "${base}/home"
+  mkdir -p "${base}/bin" "${base}/workspace"
   cat > "${base}/bin/curl" <<'MOCK'
 #!/usr/bin/env bash
 echo '{"labels":["area::api","fullsend-fix-budget/2"],"target_branch":"main","detailed_merge_status":"mergeable"}'
@@ -6850,7 +8137,6 @@ MOCK
   # shellcheck disable=SC2030,SC2031
   (
     export PATH="${base}/bin:${PATH}"
-    export HOME="${base}/home"
     export FULLSEND_FORGE="gitlab"
     export CI_SERVER_HOST="gitlab.com"
     export GITLAB_TOKEN="fake-token"
@@ -6887,7 +8173,7 @@ run_postfix_budget_test() {
   local expect_summary="$5"
   local expect_needs_human="$6"
   local base="${FIX_BUDGET_TMPDIR}/post-${test_name}"
-  mkdir -p "${base}/repo" "${base}/home"
+  mkdir -p "${base}/repo"
   git init -q -b main "${base}/repo"
   git -C "${base}/repo" config user.email "test@example.com"
   git -C "${base}/repo" config user.name "Test"
@@ -6901,7 +8187,6 @@ run_postfix_budget_test() {
   (
     cd "${base}"
     export PATH="${FIX_BUDGET_MOCK_BIN}:${PATH}"
-    export HOME="${base}/home"
     export GH_CALL_LOG="${gh_log}"
     export PUSH_TOKEN="fake-token"
     export REPO_FULL_NAME="test-org/test-repo"
@@ -7198,6 +8483,140 @@ if run_prm_test "metadata-gitlab-applied-no-push" gitlab 0 0 true; then
 fi
 
 rm -rf "${PRM_TMPDIR}"
+
+# ---------------------------------------------------------------------------
+# Finding threads (issue #2187) through the real post-fix.sh: a GitHub run
+# hands the processor the head it left the PR at and the manifest pre-fix
+# wrote under RUNNER_TEMP. The processor's matching rules are covered in
+# process-fix-result-test.py; this checks the post-script wiring.
+# ---------------------------------------------------------------------------
+FT_TMPDIR="$(mktemp -d)"
+
+# run_finding_threads_postfix <name> <live-head: local|other> <manifest: seen|unseen>
+run_finding_threads_postfix() {
+  local test_name="$1" live_head="$2" manifest="$3"
+  local run_dir="${FT_TMPDIR}/${test_name}"
+  local mock_bin="${run_dir}/bin" head
+  mkdir -p "${mock_bin}" "${run_dir}/repo" "${run_dir}/runner-temp" "${run_dir}/validated-output"
+
+  git init -q -b main "${run_dir}/repo"
+  git -C "${run_dir}/repo" config user.email "test@example.com"
+  git -C "${run_dir}/repo" config user.name "Test"
+  git -C "${run_dir}/repo" commit --allow-empty -m "init" -q
+  head="$(git -C "${run_dir}/repo" rev-parse HEAD)"
+  [ "${live_head}" = "local" ] || head="0000000000000000000000000000000000000000"
+
+  jq -n --arg head "${head}" '{data: {repository: {pullRequest: {headRefOid: $head, reviewThreads: {
+    pageInfo: {hasNextPage: false, endCursor: null},
+    nodes: [{id: "T1", isResolved: false, isOutdated: false, viewerCanResolve: true,
+      comments: {pageInfo: {hasNextPage: false}, nodes: [
+        {databaseId: 1, url: "https://github.com/test-org/test-repo/pull/99#discussion_r1",
+         body: "Bug.\n<!-- finding:f_aaa -->", outdated: false, viewerDidAuthor: false,
+         author: {__typename: "Bot", login: "test-org-review"}},
+        {databaseId: 2, url: "https://github.com/test-org/test-repo/pull/99#discussion_r2",
+         body: "Also cover nulls.", outdated: false, viewerDidAuthor: false,
+         author: {__typename: "User", login: "alice"}}]}}]}}}}}' > "${run_dir}/threads.json"
+  if [ "${manifest}" = "seen" ]; then
+    jq -n '{complete: true, threads: [{finding_id: "f_aaa", comments: [
+      {id: 1, body: "Bug.\n<!-- finding:f_aaa -->"}, {id: 2, body: "Also cover nulls."}]}]}'
+  else
+    jq -n '{complete: true, threads: [{finding_id: "f_aaa", comments: [
+      {id: 1, body: "Bug.\n<!-- finding:f_aaa -->"}]}]}'
+  fi > "${run_dir}/runner-temp/fullsend-fix-finding-threads.json"
+  jq -n '{pr_number: 99, trigger_source: "bot", summary: "Fixed it.", tests_passed: true, files_changed: [],
+    actions: [{type: "fix", finding: "Null input", finding_id: "f_aaa", disposition: "fixed",
+               description: "Rejected null input."}]}' > "${run_dir}/validated-output/agent-result.json"
+
+  printf '#!/usr/bin/env bash\nexit 0\n' > "${mock_bin}/gitleaks"
+  cat > "${mock_bin}/gh" <<MOCKEOF
+#!/usr/bin/env bash
+case "\$1 \$2" in
+  "api graphql")
+    case "\$*" in
+      *reviewThreads*) cat "${run_dir}/threads.json" ;;
+      *addPullRequestReviewThreadReply*) printf '%s\n' "\$@" >> "${run_dir}/reply.log"; echo '{"data":{}}' ;;
+      *resolveReviewThread*) printf '%s\n' "\$@" >> "${run_dir}/resolve.log"; echo '{"data":{}}' ;;
+    esac
+    exit 0 ;;
+  "pr comment")
+    cat > "${run_dir}/comment.log"
+    exit 0 ;;
+esac
+exit 0
+MOCKEOF
+  chmod +x "${mock_bin}/gitleaks" "${mock_bin}/gh"
+
+  local exit_code=0
+  # shellcheck disable=SC2030,SC2031
+  (
+    cd "${run_dir}"
+    export PATH="${mock_bin}:${PATH}"
+    export PUSH_TOKEN="fake-token"
+    export REPO_FULL_NAME="test-org/test-repo"
+    export PR_NUMBER="99"
+    export TRIGGER_SOURCE="test-org-review[bot]"
+    export REPO_DIR="repo"
+    export FULLSEND_FORGE="github"
+    export RUNNER_TEMP="${run_dir}/runner-temp"
+    export FULLSEND_VALIDATED_ITERATION_DIR="${run_dir}/validated-output"
+    export FULLSEND_OUTPUT_SCHEMA="${SCRIPT_DIR}/../schemas/fix-result.schema.json"
+    PRE_AGENT_HEAD="$(git -C repo rev-parse HEAD)"
+    export PRE_AGENT_HEAD
+    bash "${POST_SCRIPT}"
+  ) > "${run_dir}/stdout.log" 2>&1 || exit_code=$?
+  FT_RUN_DIR="${run_dir}"
+  if [ "${exit_code}" -ne 0 ]; then
+    echo "FAIL: ${test_name} — exit code ${exit_code}"
+    cat "${run_dir}/stdout.log"
+    FAILURES=$((FAILURES + 1))
+    return 1
+  fi
+}
+
+ft_fail() {
+  echo "FAIL: $1 — $2"
+  cat "${FT_RUN_DIR}/stdout.log"
+  FAILURES=$((FAILURES + 1))
+}
+
+if run_finding_threads_postfix "finding-threads-fixed-resolved" local seen; then
+  name="finding-threads-fixed-resolved"
+  if ! grep -qx 'threadId=T1' "${FT_RUN_DIR}/reply.log" 2>/dev/null \
+    || ! grep -qF 'disposition=fixed' "${FT_RUN_DIR}/reply.log"; then
+    ft_fail "${name}" "no explanatory reply on the stamped thread"
+  elif ! grep -qx 'threadId=T1' "${FT_RUN_DIR}/resolve.log" 2>/dev/null; then
+    ft_fail "${name}" "stamped thread not resolved"
+  elif ! grep -qF '`f_aaa` (fixed): replied and resolved' "${FT_RUN_DIR}/comment.log" 2>/dev/null; then
+    ft_fail "${name}" "PR summary missing the thread outcome"
+  else
+    echo "PASS: ${name}"
+  fi
+fi
+
+if run_finding_threads_postfix "finding-threads-unread-human-reply" local unseen; then
+  name="finding-threads-unread-human-reply"
+  if [ -e "${FT_RUN_DIR}/reply.log" ] || [ -e "${FT_RUN_DIR}/resolve.log" ]; then
+    ft_fail "${name}" "thread changed although the agent never saw the human reply"
+  elif ! grep -qF 'Finding threads that need attention (1)' "${FT_RUN_DIR}/comment.log" 2>/dev/null \
+    || ! grep -qF 'discussion_r1' "${FT_RUN_DIR}/comment.log"; then
+    ft_fail "${name}" "PR summary missing the thread that needs attention"
+  else
+    echo "PASS: ${name}"
+  fi
+fi
+
+if run_finding_threads_postfix "finding-threads-changed-head" other seen; then
+  name="finding-threads-changed-head"
+  if [ -e "${FT_RUN_DIR}/reply.log" ] || [ -e "${FT_RUN_DIR}/resolve.log" ]; then
+    ft_fail "${name}" "thread changed although the PR head moved"
+  elif ! grep -qF 'the PR head changed after this run' "${FT_RUN_DIR}/comment.log" 2>/dev/null; then
+    ft_fail "${name}" "PR summary missing the changed-head note"
+  else
+    echo "PASS: ${name}"
+  fi
+fi
+
+rm -rf "${FT_TMPDIR}"
 
 # --- Summary ---
 

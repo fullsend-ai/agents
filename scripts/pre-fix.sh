@@ -10,7 +10,7 @@
 # Required environment variables (set by the workflow):
 #   PR_NUMBER          — must be a positive integer
 #   REPO_FULL_NAME     — must be owner/repo format
-#   TRIGGER_SOURCE     — forge username that triggered the fix (GitHub: [bot] suffix; GitLab: _bot suffix)
+#   TRIGGER_SOURCE     — forge username that triggered the fix (GitHub: [bot] suffix; GitLab: _bot suffix or service_account_ prefix)
 #   FULLSEND_FORGE     — "github" or "gitlab"
 #
 # Optional environment variables:
@@ -23,6 +23,10 @@
 #   FIX_CONFLICT_UPDATE_STRATEGY
 #                      — merge (default) or rebase; how to publish a
 #                        forge-reported merge conflict the agent reconciled
+#   RUNNER_TEMP        — GitHub: directory the finding-thread manifest is
+#                        written to (mounted into the sandbox by the harness)
+#   FULLSEND_APP_SET   — GitHub: app-set prefix whose -review bot is also
+#                        trusted as a finding-thread author
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -90,6 +94,9 @@ GITHUB_FIX_OPS_SH_LOADED=1
 #   PUSH_TOKEN     — GitHub App installation token (GH_TOKEN as fallback)
 #   GIT_BOT_EMAIL  — the App bot's noreply address; only a commit it
 #                    authored keeps an existing Authored-by trailer
+#   FORGE_PUSHED_SHA_FILE — optional; after a successful push, receives the
+#                    commit origin/BRANCH was published at, which can differ
+#                    from HEAD when the local branch could not be moved
 # origin must carry push credentials (forge_set_push_remote) for the final
 # fetch.
 
@@ -275,6 +282,11 @@ _signed_push_repo_id() {
   echo "${id}"
 }
 
+# _forge_record_pushed SHA — writes SHA to FORGE_PUSHED_SHA_FILE when set.
+_forge_record_pushed() {
+  [ -z "${FORGE_PUSHED_SHA_FILE:-}" ] || printf '%s\n' "$1" > "${FORGE_PUSHED_SHA_FILE}"
+}
+
 # _signed_push_update_ref BRANCH BEFORE AFTER FORCE — moves refs/heads/BRANCH
 # from BEFORE (all zeros: create) to AFTER. updateRefs applies it only while
 # the ref is still at BEFORE, the compare-and-swap --force-with-lease needs,
@@ -314,9 +326,21 @@ _signed_push_update_ref() {
 forge_push_branch() {
   local rc=0 _SIGNED_PUSH_DIR _SIGNED_PUSH_MAP _SIGNED_PUSH_BLOBS
   if [ "${GITHUB_SIGNED_COMMITS:-false}" != "true" ]; then
-    local branch="$1"
+    local branch="$1" lease
     shift
-    git push "$@" -u origin -- "${branch}"
+    if [ "${1:-}" = "--force-with-lease" ]; then
+      # Lease on the tracking ref explicitly: a single-branch clone has no
+      # fetch refspec for BRANCH, so a bare --force-with-lease reports stale info.
+      lease="$(git rev-parse -q --verify "refs/remotes/origin/${branch}")" || {
+        echo "error: no remote-tracking ref origin/${branch} to lease on; refusing the non-fast-forward update" >&2
+        return 1
+      }
+      git push --force-with-lease="refs/heads/${branch}:${lease}" -u origin -- "${branch}" || return
+      _forge_record_pushed "$(git rev-parse "refs/heads/${branch}")"
+      return
+    fi
+    git push "$@" -u origin -- "${branch}" || return
+    _forge_record_pushed "$(git rev-parse "refs/heads/${branch}")"
     return
   fi
   _SIGNED_PUSH_DIR="$(mktemp -d)"
@@ -365,6 +389,7 @@ _forge_push_branch() {
   else
     _signed_push_update_ref "${branch}" "${remote_sha:-${_SIGNED_PUSH_ZERO}}" "${tip}" false || return 1
   fi
+  _forge_record_pushed "${tip}"
 
   # The push is complete once the ref moved; failing to move the local
   # branch is a warning, not a failed push.
@@ -378,10 +403,51 @@ _forge_push_branch() {
     return 0
   fi
   git reset -q --soft "${tip}" || return 1
-  git branch -q --set-upstream-to="origin/${branch}" || return 1
+  # Set the upstream as `git push -u` does: --set-upstream-to refuses a
+  # remote-tracking ref outside the fetch refspec, as in a single-branch
+  # clone.
+  git config "branch.${branch}.remote" origin || return 1
+  git config "branch.${branch}.merge" "refs/heads/${branch}" || return 1
   echo "Branch ${branch} is at ${tip} on origin"
 }
 # END bundled: lib/github-signed-push.lib.sh
+# shellcheck source=github-host.lib.sh
+# BEGIN bundled: lib/github-host.lib.sh
+# shellcheck shell=bash
+# github-host.lib.sh — Shared GitHub host handling for GitHub ops.
+#
+# Derives the GitHub origin the run executes against from GITHUB_SERVER_URL,
+# a GitHub Actions default variable (https://github.com on github.com, the
+# instance URL on GitHub Enterprise Server). Defaults to https://github.com
+# when unset. Issue/PR URL validation, URL parsing and generated links use
+# this origin instead of a hard-coded github.com.
+#
+# Sourced by the github-*-ops.lib.sh files and inlined by the bundler.
+
+[[ -n "${GITHUB_HOST_SH_LOADED:-}" ]] && return 0
+GITHUB_HOST_SH_LOADED=1
+
+# Prints the GitHub origin (https://host[:port]) without a trailing slash.
+# Fails closed when GITHUB_SERVER_URL is not an HTTPS origin.
+_github_server_url() {
+  local origin="${GITHUB_SERVER_URL:-https://github.com}"
+  origin="${origin%/}"
+  if [[ ! "${origin}" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?$ ]]; then
+    echo "ERROR: GITHUB_SERVER_URL is not an HTTPS origin (https://host[:port]): $(printf '%s' "${origin}" | tr -d '\n\r')" >&2
+    return 1
+  fi
+  printf '%s\n' "${origin}"
+}
+
+# Prints the remainder of a URL after "<origin>/" when the URL is on the
+# GitHub origin; fails (printing nothing) when it is on another host.
+_github_url_path() {
+  local url="$1" base
+  base="$(_github_server_url)/" || return 1
+  [[ "${url}" == "${base}"* ]] || return 1
+  printf '%s\n' "${url#"${base}"}"
+}
+# END bundled: lib/github-host.lib.sh
 
 if ! declare -F gha_echo >/dev/null 2>&1; then
   gha_echo() {
@@ -396,8 +462,9 @@ fi
 # --- PR/MR operations ---
 
 forge_validate_pr_url() {
-  local url="${1:-${PR_URL:-}}"
-  if [[ ! "${url}" =~ ^https://github\.com/[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+/pull/[1-9][0-9]*$ ]]; then
+  local url="${1:-${PR_URL:-}}" path
+  if ! path=$(_github_url_path "${url}") \
+    || [[ ! "${path}" =~ ^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+/pull/[1-9][0-9]*$ ]]; then
     echo "ERROR: PR_URL does not match expected GitHub pattern: ${url}" >&2
     return 1
   fi
@@ -405,7 +472,7 @@ forge_validate_pr_url() {
 
 forge_parse_pr_url() {
   local url="${1:-${PR_URL:-}}"
-  REPO_FULL_NAME=$(echo "${url}" | sed 's|https://github.com/||; s|/pull/.*||')
+  REPO_FULL_NAME=$(_github_url_path "${url}" | sed 's|/pull/.*||')
   # shellcheck disable=SC2034
   PR_NUMBER=$(basename "${url}")
 }
@@ -464,9 +531,10 @@ forge_get_pr_labels() {
 # --- Push operations ---
 
 forge_set_push_remote() {
-  local token="$1"
+  local token="$1" server
+  server=$(_github_server_url) || return 1
   git remote set-url origin \
-    "https://x-access-token:${token}@github.com/${REPO_FULL_NAME}.git"
+    "https://x-access-token:${token}@${server#https://}/${REPO_FULL_NAME}.git"
 }
 
 forge_setup_push_token() {
@@ -526,6 +594,160 @@ forge_get_workspace_dir() {
 forge_append_path() {
   local dir="$1"
   echo "${dir}" >> "${GITHUB_PATH:-/dev/null}"
+}
+
+# --- Finding threads ---
+
+# finding_threads_manifest_path — where pre-fix writes the finding-thread
+# manifest and post-fix reads it back (issue #2187). harness/fix.yaml mounts
+# the same path into the sandbox as /sandbox/workspace/finding-threads.json.
+# Fails when RUNNER_TEMP is unset (outside GitHub Actions).
+finding_threads_manifest_path() {
+  [[ -n "${RUNNER_TEMP:-}" ]] || return 1
+  printf '%s/fullsend-fix-finding-threads.json\n' "${RUNNER_TEMP}"
+}
+
+# _finding_threads_manifest_from_nodes COMPLETE HEAD_SHA — reads a JSON array
+# of reviewThreads.nodes on stdin and prints the manifest. A thread is listed
+# when it is unresolved and its first comment is a trusted review-bot comment
+# carrying exactly one <!-- finding:f_... --> stamp. Every comment in the
+# thread is kept, human replies included. Trusted review bots are
+# <org>-review, fullsend-ai-review and, when FULLSEND_APP_SET is set,
+# <app-set>-review (the same identities post-review trusts).
+_finding_threads_manifest_from_nodes() {
+  local complete="$1" head_sha="$2"
+  jq -c --argjson complete "${complete}" --arg head "${head_sha}" \
+    --arg org "${REPO_FULL_NAME%%/*}" --arg app_set "${FULLSEND_APP_SET:-}" '
+    ([ ($org + "-review"), ($org + "-review[bot]"),
+       "fullsend-ai-review", "fullsend-ai-review[bot]",
+       (if $app_set == "" then empty else ($app_set + "-review"), ($app_set + "-review[bot]") end)
+     ] | map(ascii_downcase)) as $trusted
+    | def review_bot:
+        (.author.__typename // "") == "Bot"
+        and (((.author.login // "") | ascii_downcase) as $l | ($trusted | index($l)) != null);
+    [ .[]
+      | select(type == "object" and .isResolved == false)
+      | (.comments.nodes // [] | map(select(type == "object"))) as $cs
+      | select(($cs | length) > 0)
+      | select($cs[0] | review_bot)
+      | ([ $cs[0].body // "" | scan("<!--[[:space:]]+finding:(f_[A-Za-z0-9]+)[[:space:]]+-->") | .[0] ] | unique) as $ids
+      | select(($ids | length) == 1)
+      | {
+          finding_id: $ids[0],
+          url: ($cs[0].url // ""),
+          path: .path,
+          line: .line,
+          is_outdated: (.isOutdated == true),
+          comments_complete: ((.comments.pageInfo.hasNextPage // false) | not),
+          comments: [ $cs[] | {
+            id: .databaseId,
+            author: (.author.login // "ghost"),
+            review_bot: review_bot,
+            created_at: .createdAt,
+            url: .url,
+            body: (.body // "")
+          } ]
+        }
+    ] as $threads
+    | ([ $threads | group_by(.finding_id)[] | select(length > 1) | .[0].finding_id ]) as $dups
+    | {
+        complete: $complete,
+        head_sha: $head,
+        threads: [ $threads[] | . + {ambiguous: (.finding_id as $f | ($dups | index($f)) != null)} ]
+      }
+  '
+}
+
+# forge_write_finding_threads_manifest PATH — write the open review-bot
+# finding threads of the PR to PATH for the fix agent (issue #2187).
+# Best-effort: a failed or truncated fetch writes a manifest with
+# complete=false (and whatever threads were read) and still succeeds, so the
+# run is never blocked on it.
+forge_write_finding_threads_manifest() {
+  local out="$1"
+  local owner name query cursor has_next page response page_nodes nodes_json
+  local head_sha complete tmp
+  local -a gh_args
+
+  owner="${REPO_FULL_NAME%%/*}"
+  name="${REPO_FULL_NAME##*/}"
+  cursor=""
+  has_next="true"
+  page=0
+  nodes_json="[]"
+  head_sha=""
+  complete="true"
+
+  query='query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+    repository(owner: $owner, name: $name) {
+      pullRequest(number: $number) {
+        headRefOid
+        reviewThreads(first: 100, after: $cursor) {
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            isResolved
+            isOutdated
+            path
+            line
+            comments(first: 100) {
+              pageInfo { hasNextPage }
+              nodes {
+                databaseId
+                url
+                body
+                createdAt
+                author { __typename login }
+              }
+            }
+          }
+        }
+      }
+    }
+  }'
+
+  while [[ "${has_next}" == "true" ]]; do
+    page=$((page + 1))
+    if [[ "${page}" -gt 20 ]]; then
+      gha_echo warning "Review thread pagination hit page cap — finding-thread manifest is incomplete"
+      complete="false"
+      break
+    fi
+    gh_args=(api graphql
+      -f owner="${owner}"
+      -f name="${name}"
+      -F number="${PR_NUMBER}"
+      -f query="${query}")
+    if [[ -n "${cursor}" ]]; then
+      gh_args+=(-f cursor="${cursor}")
+    fi
+    if ! response="$(GH_TOKEN="${PUSH_TOKEN:-${GH_TOKEN:-}}" gh "${gh_args[@]}" 2>/dev/null)" \
+      || ! jq -e '(.errors // []) == [] and (.data.repository.pullRequest.reviewThreads.nodes | type) == "array"' \
+        <<< "${response}" >/dev/null 2>&1; then
+      gha_echo warning "Could not read review threads — finding-thread manifest is incomplete"
+      complete="false"
+      break
+    fi
+    page_nodes="$(jq -c '.data.repository.pullRequest.reviewThreads.nodes' <<< "${response}")"
+    nodes_json="$(jq -c --argjson page "${page_nodes}" '. + $page' <<< "${nodes_json}")"
+    head_sha="$(jq -r '.data.repository.pullRequest.headRefOid // empty' <<< "${response}")"
+    has_next="$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage // false' <<< "${response}")"
+    cursor="$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.endCursor // empty' <<< "${response}")"
+    if [[ "${has_next}" == "true" && -z "${cursor}" ]]; then
+      gha_echo warning "Review thread page missing cursor — finding-thread manifest is incomplete"
+      complete="false"
+      break
+    fi
+  done
+
+  tmp="$(mktemp "${out}.XXXXXX")" || return 0
+  if _finding_threads_manifest_from_nodes "${complete}" "${head_sha}" <<< "${nodes_json}" > "${tmp}" \
+    && mv -f "${tmp}" "${out}"; then
+    echo "Wrote finding-thread manifest: $(jq '.threads | length' "${out}") open thread(s), complete=${complete}"
+  else
+    rm -f "${tmp}"
+    gha_echo warning "Could not write the finding-thread manifest"
+  fi
+  return 0
 }
 # END bundled: lib/github-fix-ops.lib.sh
     ;;
@@ -852,9 +1074,13 @@ forge_append_path() {
     ;;
 esac
 
+# is_bot_user USERNAME — true if USERNAME is an automated forge identity.
+# GitLab: access-token bot users (project_<id>_bot) and service accounts
+# (service_account_..., e.g. the installer-created fullsend-analyst /
+# fullsend-coder accounts named service_account_project_<id>_<hash>).
 is_bot_user() {
   if [ "${FULLSEND_FORGE:-}" = "gitlab" ]; then
-    [[ "${1:-}" =~ _bot$ ]]
+    [[ "${1:-}" =~ _bot$ || "${1:-}" =~ ^service_account_ ]]
   else
     [[ "${1:-}" =~ \[bot\]$ ]]
   fi
@@ -1045,10 +1271,12 @@ if [[ "${errors}" -gt 0 ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Human instruction length cap (defense against DoS via oversized input)
+# Human instruction length cap (defense against DoS via oversized input).
+# Applies whenever HUMAN_INSTRUCTION is set, regardless of trigger
+# classification: the harness forwards it into the sandbox either way.
 # ---------------------------------------------------------------------------
 MAX_INSTRUCTION_BYTES=10000
-if ! is_bot_user "${TRIGGER_SOURCE}" && [[ -n "${HUMAN_INSTRUCTION:-}" ]]; then
+if [[ -n "${HUMAN_INSTRUCTION:-}" ]]; then
   INSTRUCTION_LEN="${#HUMAN_INSTRUCTION}"
   if [[ "${INSTRUCTION_LEN}" -gt "${MAX_INSTRUCTION_BYTES}" ]]; then
     gha_echo error "HUMAN_INSTRUCTION is ${INSTRUCTION_LEN} bytes (max: ${MAX_INSTRUCTION_BYTES}). Truncate the instruction."
@@ -1117,6 +1345,24 @@ if ! is_bot_user "${TRIGGER_SOURCE}" && [[ -n "${HUMAN_INSTRUCTION:-}" ]]; then
   # Truncate instruction in logs to avoid leaking long user input.
   INSTR_PREVIEW="${HUMAN_INSTRUCTION:0:200}"
   echo "  HUMAN_INSTRUCTION=${INSTR_PREVIEW}..."
+fi
+
+# ---------------------------------------------------------------------------
+# Finding-thread manifest (GitHub, issue #2187)
+#
+# Hand the fix agent every open review-bot finding thread with its stable
+# f_... id, link and full comment context (human replies included). The
+# harness mounts the file into the sandbox; post-fix reads it back to see
+# which replies the agent had. A stale file from an earlier run is removed
+# first. Without RUNNER_TEMP (outside GitHub Actions) nothing is written.
+# ---------------------------------------------------------------------------
+if [ "${FULLSEND_FORGE}" = "github" ]; then
+  if FINDING_THREADS_MANIFEST="$(finding_threads_manifest_path)"; then
+    rm -f "${FINDING_THREADS_MANIFEST}"
+    forge_write_finding_threads_manifest "${FINDING_THREADS_MANIFEST}"
+  else
+    echo "RUNNER_TEMP is not set — no finding-thread manifest written"
+  fi
 fi
 
 # ---------------------------------------------------------------------------

@@ -109,11 +109,12 @@ SKILL_LOCAL_VARS=(
   HEAD_PIPELINE_ID HEAD_PIPELINE_SHA HEAD_SHA
   IID INCOMPLETE_COMPARE INCREMENTAL_DIFF
   IS_DRAFT ISSUE_KEY
+  JIRA_AUTH JIRA_AUTH_FLAG JIRA_EMAIL JIRA_TOKEN_NOW
   JOB_ID LAST_DEP LINE_COUNT LINES_CHANGED LOGIN_SELECT
   MERGE_BASE_FILE MR_DATA MR_IID MR_JSON MR_SHA
   NET_COMPLETE NET_N NOW NUMBER OLD_NAME ORG OTHER OTHER_PROJECT_ID OWN_N
   OTHERPROJ OWNER PIPELINE_ID PKG POLL_INTERVAL
-  PID PR_COMMIT_COUNT PR_COMMIT_COUNT_FILE PR_DATA PR_HEAD PRBODY
+  PID PR_COMMIT_COUNT PR_COMMIT_COUNT_FILE PR_DATA PR_HEAD
   PR_NUMBER_OR_URL PROJECT_KEY PROTECTED_PATH_COUNT
   REMAINING REPO REPO_ENCODED REVIEW_BODY_FILE REVIEW_COMMENT
   REVIEW_SUB_AGENT_TRUE RUN_FALLBACK RUN_ID
@@ -219,6 +220,28 @@ extract_env_sandbox_keys() {
   # all skill vars will fail the env.sandbox check.
 }
 
+# extract_host_file_env_keys HARNESS_FILE — print the names exported by
+# the harness's local .env.d host files (top-level, forge blocks, and
+# overlays). These reach the sandbox like env.sandbox keys, but expand
+# an unset host variable to empty instead of failing the run, which is
+# why optional values such as JIRA_API_URL are delivered this way.
+# Same union caveat as extract_env_sandbox_keys.
+extract_host_file_env_keys() {
+  local harness_file="$1"
+  yq -r '[
+    (.host_files // []),
+    (.forge[]? | .host_files // []),
+    (.overlays[]? | .host_files // [])
+  ] | flatten | .[] | select(.dest == "*/.env.d/*") | .src' \
+    "${harness_file}" 2>/dev/null \
+    | while IFS= read -r src; do
+        # Only repo-local files can be inspected; ${VAR} sources are
+        # host paths resolved at run time.
+        [[ -f "${REPO_ROOT}/${src}" ]] || continue
+        sed -nE 's/^export ([A-Z][A-Z0-9_]*)=.*/\1/p' "${REPO_ROOT}/${src}"
+      done | sort -u
+}
+
 # extract_skill_paths HARNESS_FILE — print the union of all skill
 # paths from top-level, forge blocks, and overlays
 extract_skill_paths() {
@@ -243,7 +266,7 @@ extract_skill_paths() {
 # tokens delivered by the harness's providers across top-level, forge
 # blocks, and overlays. File-based providers (providers/*.yaml)
 # contribute their credentials keys; built-in github* providers map to
-# GH_TOKEN. These tokens are reachable only in harnesses that list the
+# GH_TOKEN and the built-in jira provider to JIRA_TOKEN. These tokens are reachable only in harnesses that list the
 # matching provider, so they are exempted per harness, never globally.
 extract_provider_tokens() {
   local harness_file="$1"
@@ -262,6 +285,9 @@ extract_provider_tokens() {
             "${REPO_ROOT}/${provider}" 2>/dev/null || true
         elif [[ "$provider" == github* ]]; then
           echo "GH_TOKEN"
+        elif [[ "$provider" == jira ]]; then
+          # Builtin jira provider (fullsend-ai/fullsend#9233).
+          echo "JIRA_TOKEN"
         fi
       done | sort -u
 }
@@ -324,6 +350,9 @@ for harness in "${HARNESS_FILES[@]}"; do
 
   # 1. Extract union of ALL env.sandbox keys
   env_sandbox_keys="$(extract_env_sandbox_keys "$harness")"
+  # 1b. Plus the names exported by .env.d host files
+  env_sandbox_keys="$(printf '%s\n%s\n' "$env_sandbox_keys" \
+    "$(extract_host_file_env_keys "$harness")" | sort -u)"
 
   # 2. Extract skill paths
   skill_paths="$(extract_skill_paths "$harness")"

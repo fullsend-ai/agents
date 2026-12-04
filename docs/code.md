@@ -37,7 +37,7 @@ work items).
 
 | Label | Meaning |
 |-------|---------|
-| `ready-to-code` | Triggers the code agent. Applied by the [triage](triage.md) agent for low-risk categories (bug, documentation, performance), or manually by a human for feature work after prioritization. Not applied when the triage result sets `requires_workflow_changes`, since the code agent cannot modify workflow files. Auto-promotion is also subject to `TRIAGE_AUTO_CODE` — see [Ready-to-code promotion](triage.md#ready-to-code-promotion). |
+| `ready-to-code` | Triggers the code agent. Applied by the [triage](triage.md) agent for low-risk categories (bug, documentation, performance), or manually by a human for feature work after prioritization. Not applied when the triage result sets `requires_workflow_changes`, since the code agent cannot modify workflow files. Auto-promotion is also subject to `TRIAGE_AUTO_CODE` — see [Ready-to-code promotion](triage.md#ready-to-code-promotion) — and never happens while the issue carries a [skip label](triage.md#skip-labels). |
 | `ready-for-review` | Applied by the code agent after pushing a PR. In per-repo installs, triggers the [review agent](review.md) when applied to a PR. Also marks workflow state for humans and the [retro agent](retro.md). |
 | `code-agent-failed` | Last-resort fallback applied to the issue when the post-code script fails and cannot post a failure comment even after retrying transient forge errors. Does not trigger or block the agent — it exists purely so the failure stays discoverable when the forge outage also swallows the comment. |
 
@@ -50,9 +50,11 @@ See [Customizing with AGENTS.md](https://fullsend.sh/docs/guides/user/customizin
 
 | Variable | Description | Default | Valid values |
 |----------|-------------|---------|--------------|
+| `CODE_JIRA_STARTED_TRANSITION` | Named Jira transition after Jira preflight accepts the run, before sandbox creation; configure through a derived harness's `env.runner`. See [Jira workflow transitions](#jira-workflow-transitions). | `"off"` (disabled) | Exact Jira transition name, or `"off"` |
+| `CODE_JIRA_PR_READY_TRANSITION` | Named Jira transition to execute after the post-script confirms an open, non-draft PR/MR; configure through a derived harness's `env.runner`. See [Jira workflow transitions](#jira-workflow-transitions). | `"off"` (disabled) | Exact Jira transition name, or `"off"` |
 | `CODE_ALLOWED_TARGET_BRANCHES` | Restricts which branches the code agent can target when pushing. The post-code script reads it from the runner when present and validates the agent's chosen target branch before pushing. It is never injected into the sandbox. | Repo default branch (auto-detected via forge API; falls back to `main`) | Comma-separated branch names (e.g. `main,develop`) or `*` for any branch |
 | `FULLSEND_FORGE` | Forge platform. Set automatically by the harness overlay `env` section (matched via `when: 'runtime.forge == "<platform>"'`). | (set by harness) | `"github"`, `"gitlab"` |
-| `FULLSEND_TRACKER` | Source tracker for the work item (matches triage convention). When set to `"jira"`, the code agent reads the Jira work item directly via provider-backed Jira API access (the `jira-ro` provider handles credential injection at the network layer). Set by the Jira-source overlay in `harness/code.yaml`. | (unset — forge-native) | `"jira"` |
+| `FULLSEND_TRACKER` | Source tracker for the work item (matches triage convention). When set to `"jira"`, the code agent reads the Jira work item directly via provider-backed Jira API access (fullsend's builtin `jira` provider handles credential injection at the network layer). Set by the Jira-source overlay in `harness/code.yaml`. | (unset — forge-native) | `"jira"` |
 | `ISSUE_NUMBER` | Numeric source issue identifier used when the source tracker is the target forge. It is optional for external-tracker runs because that work-item key is not a target-forge issue number. | (set by forge-native workflows) | Positive integer |
 | `CODE_AUTO_MERGE` | Set to `"true"` to enable auto-merge on PRs/MRs created by the code agent. On GitHub, uses `gh pr merge --auto`; on GitLab, uses `merge_when_pipeline_succeeds`. Requires branch protection with required reviews or status checks on the target branch. Read directly from the runner environment (not declared in `env.runner`). | `""` (disabled) | `"true"` to enable |
 | `CODE_AUTO_MERGE_METHOD` | Merge method for auto-merge: `"squash"`, `"rebase"`, or `"merge"`. When unset, auto-detected from the repo's allowed merge methods (prefers squash). Omitted automatically when the target branch uses a merge queue. Ignored unless `CODE_AUTO_MERGE` is `"true"`. | Auto-detected (prefers squash) | `"squash"`, `"rebase"`, `"merge"` |
@@ -94,13 +96,21 @@ before the post-script runs is not covered.
 
 When the fix belongs in another repository, the agent reports the upstream
 repository, file, and required change without making a commit or restructuring
-this repository. On GitHub/GitLab source issues, the no-PR path sanitizes
-`pr_body`, keeps only its last 30 lines by default, and posts it as "Agent
-context" under a generic "No PR created — agent determined no changes needed"
-notice with retry guidance. Keep escalation text under 25 lines, put the
-repository, file, and required change first, and omit the normal PR template.
-External-tracker runs (such as Jira) emit only a generic notice; the upstream
-explanation remains in the agent's final message in the run transcript.
+this repository. The agent also sets `no_pr_reason` to a short explanation
+whenever it stops without a commit for another reason (gate label, already
+fixed, blocked, missing acceptance criteria). On GitHub, GitLab and Jira
+source issues, the no-PR path prefers `no_pr_reason`, falling back to `pr_body` for older
+agent outputs. It sanitizes and secret-scans the complete selected explanation,
+then keeps its first 30 lines and adds a `... truncated` marker when more lines
+remain. This fixed agent-context limit is independent of
+`POST_FAILURE_DETAIL_MAX_LINES`, which controls failure-log tails. It posts the
+result as "Agent context" under a generic "No PR created — agent determined no
+changes needed" notice with retry guidance.
+Keep escalation text under 25 lines, put the repository, file, and required
+change first, and omit the normal PR template. On a Jira issue the notice
+goes to an outcome comment with its own marker, so a rerun edits it and it
+never replaces the PR/MR link comment. Other external trackers emit only a
+generic notice in the job log.
 
 If the target is referenced by a pinned SHA and the upstream fix has not
 landed in a newer commit reachable from the intended upstream reference, the
@@ -123,7 +133,19 @@ text scan. If a text scan finds a secret or cannot complete, the issue comment
 omits optional context, and the PR/MR description uses a generic fallback. A
 rejected PR body falls back to the normalized commit body only if that text
 passes the same scan. Raw text-scan diagnostics are not logged.
-Jira-source no-PR runs still emit only their existing generic notice.
+The Jira no-PR notice gets the same sanitization and context secret scan.
+
+### Reruns on an open pull request
+
+When you run the code agent again and its branch already backs an open pull
+request, the new run replaces the code agent's earlier commits on that branch.
+The post-script refuses the push if the branch holds a commit by anyone else,
+and names that commit in a failure comment. That includes a commit by you or
+the fix agent, a code agent commit you amended, and the merge commit GitHub's
+**Update branch** button adds.
+To start over, close the pull request and run the code agent again, which
+deletes the old branch; to keep the existing work, ask for changes on the open
+pull request instead.
 
 ### Signed commits
 
@@ -328,16 +350,33 @@ vars. Key differences from single-forge setup:
   per-forge env file (`env/github/code.env` or `env/gitlab/code.env`)
   maps the platform-specific variable to `ISSUE_URL`.
 - **Jira-source overlay** — when the work item originates from Jira
-  (`event.source.system == "jira"`), a dedicated overlay attaches the
-  `jira-ro` provider and `fullsend-jira-ro` OpenShell profile so the
-  sandbox can read the Jira work item via the REST API. Sandbox curl
-  commands use `--user "${JIRA_USER_EMAIL}:${JIRA_TOKEN}"` for Basic
-  auth, but `JIRA_TOKEN` inside the sandbox is the provider's opaque
-  placeholder — the real API token is never expanded into sandbox
-  config or env files. OpenShell replaces the placeholder in the
-  Basic Authorization header at the proxy boundary. The Jira overlay
-  composes with the target-forge overlay (GitHub or GitLab) via
-  merge-all-matching.
+  (`event.source.system == "jira"`), a dedicated overlay lets the sandbox
+  read the Jira work item via the REST API:
+  - It attaches fullsend's builtin `jira` provider (profile
+    `fullsend-jira`,
+    [fullsend-ai/fullsend#9233](https://github.com/fullsend-ai/fullsend/pull/9233)),
+    which reads the Jira credentials on the host (see below).
+  - The skills read the token on every call from
+    `/sandbox/fullsend-jira/token`, falling back to `JIRA_TOKEN`, and send
+    it with `--user` (Basic auth) when `JIRA_USER_EMAIL` is set and
+    `--oauth2-bearer` (Bearer auth) when it is empty.
+  - That token is the provider's opaque placeholder; OpenShell replaces it
+    in the Authorization header at the proxy boundary, so the real
+    credential never reaches sandbox config or env files. With OAuth 2.0
+    client credentials, `fullsend run` mints the access token and
+    rewrites the placeholder file when it refreshes it.
+  - Requests go to `JIRA_API_URL` (the Atlassian API gateway) and fall
+    back to `JIRA_BASE_URL` when it is empty. `JIRA_API_URL` and
+    `JIRA_USER_EMAIL` reach the sandbox through the expanded
+    `env/jira/code.env` host file, so an unset value is empty instead of
+    failing the run.
+  - It loads the `jira-forge` skill. The agent uses its Parent Issue
+    recipe to read the work item's immediate parent (`fields.parent`) as
+    context, one level only. A failed parent read is reported as
+    unavailable context. Parent-only details stay out of commits and the
+    PR description.
+  - The overlay composes with the target-forge overlay (GitHub or GitLab)
+    via merge-all-matching.
 - **External work-item identity** — when the source tracker differs from the
   target forge, the code agent derives the key from `ISSUE_URL`.
   Branch names and PR text use that key and link the source URL; they do not
@@ -350,14 +389,71 @@ vars. Key differences from single-forge setup:
   the post-script posts a short code-stage update with the PR/MR URL to the
   Jira issue through `fullsend issues post-comment --tracker jira`. The
   comment uses the fixed marker `<!-- fullsend:code-agent -->`, so a retried
-  run edits it instead of adding another. The write uses the runner-only
-  `JIRA_USER_EMAIL` and `JIRA_TOKEN` from the Jira overlay of
-  `harness/code.yaml`. These are the same account the Jira poller treats as
-  its own, so the update does not dispatch agents. If the Jira write fails,
+  run edits it instead of adding another. The post-script runs the CLI with
+  the runner-only credentials of the selected mode: `FULLSEND_JIRA_TOKEN`
+  (plus `FULLSEND_JIRA_EMAIL` for bot-user Basic auth), or
+  `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`. It passes
+  `--fullsend-dir "${FULLSEND_DIR}"`, so the CLI takes the Jira site and API
+  gateway from `tracker.jira` in that directory's `config.yaml`. This needs
+  a fullsend release that includes the config-backed Jira commands
+  ([fullsend-ai/fullsend#9078](https://github.com/fullsend-ai/fullsend/pull/9078)).
+
+  Jira secrets — set exactly one of the two credential modes:
+
+  - **Static token:** `FULLSEND_JIRA_TOKEN`. A bot user's token also needs
+    `FULLSEND_JIRA_EMAIL`; a service account's scoped token does not.
+  - **OAuth 2.0 client credentials:** `FULLSEND_JIRA_CLIENT_ID` and
+    `FULLSEND_JIRA_CLIENT_SECRET` of an Atlassian service account, with
+    `FULLSEND_JIRA_TOKEN` and `FULLSEND_JIRA_EMAIL` unset. The Jira overlay
+    maps both to `env.runner` only; the secret never reaches the sandbox, a
+    provider value or a host file. In this mode the post-script runs the CLI with
+    the client variables (and no `FULLSEND_JIRA_TOKEN`), so the CLI
+    mints its own token, and host-side REST calls mint a short-lived
+    token and require `JIRA_API_URL` (the
+    `api.atlassian.com/ex/jira/<cloudId>` gateway, which `fullsend run`
+    sets on Jira-sourced runs) instead of falling back to `JIRA_BASE_URL`.
+  - A token together with client credentials, or only one of the two
+    client variables, fails the run.
+  - The post-script and the sandbox `jira` provider both read the
+    selected credentials. `fullsend run` sets `JIRA_USER_EMAIL` from
+    `FULLSEND_JIRA_EMAIL`.
+  - The legacy `JIRA_TOKEN` and `JIRA_USER_EMAIL` secrets are no longer read.
+  - The builtin `jira` provider needs a fullsend release that includes
+    [fullsend-ai/fullsend#9233](https://github.com/fullsend-ai/fullsend/pull/9233);
+    the `JIRA_USER_EMAIL` mapping needs
+    [fullsend-ai/fullsend#9411](https://github.com/fullsend-ai/fullsend/issues/9411).
+
+  The post-script takes the Jira credentials out of its environment before
+  it runs any git command, so repo-controlled hooks, including the one that
+  fires when it renames the agent branch, cannot read them from their
+  environment or from a parent's `/proc/<pid>/environ`; only the Jira writes
+  receive them. These are the same account the Jira poller treats as its own, so the update does not
+  dispatch agents. If the PR/MR link write fails,
   the step fails, even though the PR/MR already exists. The branch, commits,
   PR/MR, review and merge stay on the code host: GitHub targets get a GitHub
   PR and GitLab targets get a GitLab MR. For GitLab targets the GitLab host
   is taken from `CI_SERVER_HOST`, because `ISSUE_URL` is the Jira URL.
+  A clean no-op writes the notice and agent's explanation to a comment with
+  the marker `<!-- fullsend:code-agent-outcome -->`. A post-script failure
+  writes its category and sanitized detail under the separate marker
+  `<!-- fullsend:code-agent-failure -->`, including a refused rerun that would
+  replace another author's commits. Retries update the matching comment;
+  neither comment replaces the PR/MR link. A later successful run leaves
+  earlier no-op or failure comments alongside its link. These writes are best-effort: a
+  failed write is a warning and the run keeps its exit code. No-op and failure comments
+  each invoke the CLI once and rely on its HTTP retry policy: 429 responses
+  are retried for all methods; HTTP 500–504 and network failures are retried for
+  idempotent methods. There is no additional shell retry. A rerun after an
+  ambiguous comment POST failure relies on the sticky-marker property lookup
+  to find a comment the earlier request may have created. The shared comment
+  writer removes the saved token, email, OAuth client ID and secret (including
+  normalized values) from the comment body before delivery and from the
+  captured CLI stdout and stderr before logging. It also sanitizes workflow
+  commands in that output and preserves the CLI exit status.
+  Failure details use the same bounded regex/literal-token sanitizer as forge
+  failure comments, rather than `scan_public_text`. Failures can occur before
+  the public-text scanner is initialized; the scanner remains required for
+  optional agent context on the no-op path.
 - **Policy** is `policies/base.yaml` for all forges. Network access is
   provided by profiles (`fullsend-gitlab-code` for GitLab). Custom
   harnesses using `base:` composition should override at the forge level
@@ -370,6 +466,79 @@ vars. Key differences from single-forge setup:
   set automatically by the runner. Validation fails closed when
   `CI_SERVER_HOST` is not set. The GitLab profile in
   `profiles/fullsend-gitlab-code.yaml` must also be updated.
+
+## Jira workflow transitions
+
+To opt in, override `env.runner` in your code harness (using `base:`
+composition), following [ADR 0080](https://github.com/fullsend-ai/fullsend/blob/main/docs/ADRs/0080-config-yaml-vs-agent-env-var-scope.md):
+
+```yaml
+env:
+  runner:
+    CODE_JIRA_STARTED_TRANSITION: "In Progress"
+    CODE_JIRA_PR_READY_TRANSITION: "Review"
+```
+
+These are independent optional settings. Each value is a transition name,
+not a destination status. Jira defines which source states allow it and
+where it leads. The example assumes your workflow has transitions named
+`In Progress` and `Review`; replace them with your team's transition names.
+Choose a workflow transition
+that restricts source states appropriately; a global transition can still
+be available from Blocked or Closed. The literal `off` is reserved for
+disabling this feature. An unset or empty value also disables it.
+
+`CODE_JIRA_STARTED_TRANSITION` runs only at the end of the Jira pre-script,
+after URL validation, existing-PR/child-issue skip checks, and the dependency
+setup phase. A skipped run or failed preflight does not transition. Existing
+nonfatal setup warnings still allow preflight to accept the run. `CODE_FORCE=true` bypasses the existing-PR/child checks and
+can therefore reach the transition. This means preflight accepted the run;
+it does not guarantee that the sandbox was created or inference began.
+A later sandbox failure can leave Jira in the new state; there is no
+automatic rollback.
+
+The pre-script removes Jira credentials from its inherited environment by
+re-executing before running repository dependency tools, keeps them in
+unexported shell variables, and resolves the trusted CLI before installation
+can prepend executables to PATH. It checks supplied runner work-item
+identity against the validated Jira issue URL. Missing credentials, CLI,
+configuration directory, identity conflicts or transition failures warn
+and skip the optional write without stopping coding. As with post-code,
+this does not provide isolation from a same-user process with ptrace access.
+
+After the existing Jira stage comment succeeds, the post-script fetches the
+PR/MR's current state from GitHub or GitLab. Only an explicitly open,
+non-draft PR/MR permits the shared `fullsend issues transition --transition`
+command to run. It uses the same validated source issue and runner-only
+Jira credentials as the comment. Both transition settings require
+[Fullsend v0.56.1](https://github.com/fullsend-ai/fullsend/releases/tag/v0.56.1)
+or later, which includes the shared transition command.
+No Jira API calls are added to the sandbox.
+
+Both settings belong only to the code harness, not parallel `config.yaml`
+behavior field or CI workflow environment setting. Repository overrides
+must update the harness settings. The PR-ready setting applies to readiness
+observed during the code post-script, including updates to an existing PR/MR. Neither setting
+watches later draft-to-ready events or closes issues on merge. Configure
+either setting alone or both; neither depends on the other.
+
+Readiness lookup or transition failures produce a warning and leave the
+successful code result intact. The existing Jira stage-comment failure
+still fails the step. Transitions are not automatically retried; inspect
+Jira after an uncertain response before rerunning, because a workflow can
+allow repeated transitions with side effects.
+
+## Issue attachments
+
+On GitHub, the agent can download images attached to the issue or its
+comments (`github.com/user-attachments/assets/<uuid>`). The harness adds
+the credential-less `fullsend-github-attachments` profile, which allows
+read-only `curl` access to `private-user-images.githubusercontent.com`
+and `user-images.githubusercontent.com` and forwards no forge token. The
+agent takes the short-lived signed URLs from the issue's rendered HTML
+(`gh api` with `application/vnd.github.html+json`) and downloads them to
+`/tmp`; see `skills/code-implementation/references/attachments.md`.
+Non-image file attachments (`user-attachments/files/`) are not covered.
 
 ## Custom network policy
 

@@ -6,6 +6,12 @@
 
 set -euo pipefail
 
+# GitHub Actions sets GITHUB_ACTIONS=true in every step, and the Jira
+# client-credentials cases assert that a minted token is masked with the
+# GHA-only ::add-mask:: command. Set it explicitly so those assertions do not
+# depend on the caller's environment.
+export GITHUB_ACTIONS="${GITHUB_ACTIONS:-true}"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=test-lib.sh
 source "${SCRIPT_DIR}/test-lib.sh"
@@ -19,15 +25,27 @@ trap 'rm -rf "${TMPDIR}"' EXIT
 
 # Mock gh: record all calls to a log file.
 GH_LOG="${TMPDIR}/gh-calls.log"
+FULLSEND_ENV_LOG="${TMPDIR}/fullsend-env.log"
+MOCK_ISSUE_LABELS_FILE="${TMPDIR}/mock-issue-labels"
+MOCK_ISSUE_LABELS_FAIL="${TMPDIR}/mock-issue-labels-fail"
+MOCK_ISSUE_LABELS_PERSIST="${TMPDIR}/mock-issue-labels-persist"
+: > "${MOCK_ISSUE_LABELS_FILE}"
 MOCK_BIN="${TMPDIR}/bin"
 mkdir -p "${MOCK_BIN}"
 cat > "${MOCK_BIN}/gh" <<MOCKEOF
 #!/usr/bin/env bash
+# The issue labels list (skip-label check, #2076) returns the labels in
+# MOCK_ISSUE_LABELS_FILE, one per line, or fails when MOCK_ISSUE_LABELS_FAIL exists.
+if [[ "\$1" == "api" ]] && [[ "\$2" == *"/issues/"*"/labels" ]] && [[ "\$*" == *"--paginate"* ]] && [[ "\$*" != *"-f "* ]] && [[ "\$*" != *"-X "* ]]; then
+  [[ -f "${MOCK_ISSUE_LABELS_FAIL}" ]] && exit 1
+  cat "${MOCK_ISSUE_LABELS_FILE}"
+  exit 0
+fi
 # When querying the repo labels list, return a set of known test labels so that
 # the label-existence guard in post-triage.sh allows them through.
 if [[ "\$1" == "api" ]] && [[ "\$2" == *"/labels" ]] && [[ "\$*" == *"--paginate"* ]] && [[ "\$*" != *"-f "* ]] && [[ "\$*" != *"-X "* ]]; then
   # Return labels used by the test fixtures, one per line (--jq '.[].name').
-  printf '%s\n' "area/api" "area/cli" "priority/high" "component/parser" "enhancement" "bug" "documentation" "pr-open"
+  printf '%s\n' "area/api" "area/cli" "priority/high" "component/parser" "enhancement" "bug" "documentation" "pr-open" "needs-design" "skip-triage" "ready-for-triage"
   exit 0
 fi
 # For issue create, return a fake URL on stdout so callers can capture it.
@@ -51,6 +69,12 @@ if echo "\$*" | grep -qF -- "labels[]=ready-for-triage"; then
     exit 0
   fi
 fi
+# When MOCK_ISSUE_LABELS_PERSIST exists, labels added through the labels API
+# are appended to MOCK_ISSUE_LABELS_FILE so later label reads see them.
+label_add_re='-f labels\[\]=([^ ]+)'
+if [[ -f "${MOCK_ISSUE_LABELS_PERSIST}" ]] && [[ "\$*" =~ \$label_add_re ]]; then
+  echo "\${BASH_REMATCH[1]}" >> "${MOCK_ISSUE_LABELS_FILE}"
+fi
 # Capture stdin when --body-file - is used (e.g., gh issue comment).
 if echo "\$*" | grep -q -- "--body-file -"; then
   BODY=\$(cat)
@@ -63,6 +87,8 @@ chmod +x "${MOCK_BIN}/gh"
 
 cat > "${MOCK_BIN}/fullsend" <<MOCKEOF
 #!/usr/bin/env bash
+# Record the Jira credentials the CLI reads from its environment.
+echo "token=\${FULLSEND_JIRA_TOKEN-unset} email=\${FULLSEND_JIRA_EMAIL-unset} client-id=\${FULLSEND_JIRA_CLIENT_ID-unset} client-secret=\${FULLSEND_JIRA_CLIENT_SECRET:+set}" >> "${FULLSEND_ENV_LOG}"
 BODY=""
 PREV=""
 for arg in "\$@"; do
@@ -561,6 +587,17 @@ run_test_stdout "label-actions-completed-control-label-refused" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady.","label_actions":{"reason":"Tried to set completed label.","actions":[{"action":"add","label":"completed"}]}}' \
   "::warning::Refused to add control label 'completed' -- control labels are managed by the triage pipeline"
 
+# ready-for-triage dispatches triage, so the agent adding it to the issue it
+# is triaging would start its own next run (#2082).
+run_test_stdout "label-actions-ready-for-triage-refused" \
+  '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady.","label_actions":{"reason":"Re-run triage.","actions":[{"action":"add","label":"ready-for-triage"}]}}' \
+  "::warning::Refused to add control label 'ready-for-triage' -- control labels are managed by the triage pipeline"
+
+# A remove of ready-for-triage is refused too, like every control label.
+run_test_stdout "label-actions-ready-for-triage-remove-refused" \
+  '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady.","label_actions":{"reason":"Clear the trigger.","actions":[{"action":"remove","label":"ready-for-triage"}]}}' \
+  "::warning::Refused to remove control label 'ready-for-triage' -- control labels are managed by the triage pipeline"
+
 run_test "label-actions-absent-still-posts-comment" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
   "fullsend post-comment --repo test-org/test-repo --number 42 --marker <!-- fullsend:triage-agent -->"
@@ -625,6 +662,11 @@ run_test_no_pattern() {
 
   echo "PASS: ${test_name}"
 }
+
+# The refused ready-for-triage add makes no label call (#2082).
+run_test_no_pattern "label-actions-ready-for-triage-not-applied" \
+  '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady.","label_actions":{"reason":"Re-run triage.","actions":[{"action":"add","label":"ready-for-triage"}]}}' \
+  "labels[]=ready-for-triage"
 
 run_test_no_pattern "label-actions-all-refused-no-reason" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady.","label_actions":{"reason":"Should not appear.","actions":[{"action":"add","label":"ready-to-code"}]}}' \
@@ -1330,6 +1372,65 @@ run_test_with_env "auto-code-discretionary-uppercase-promote-true" \
   "false" \
   "TRIAGE_AUTO_CODE=DISCRETIONARY"
 
+# --- Skip labels never promote to ready-to-code (#2076) ---
+# A human /fs-triage can triage an issue that carries skip-triage or a label
+# in TRIAGE_SKIP_LABELS, but post-triage must not promote it. The mock gh
+# reports the issue labels from MOCK_ISSUE_LABELS_FILE.
+
+printf '%s\n' "kind/bug" "skip-triage" > "${MOCK_ISSUE_LABELS_FILE}"
+run_test "skip-label-bug-gets-triaged" \
+  "${AUTO_CODE_BUG_FIXTURE}" \
+  "gh api repos/test-org/test-repo/issues/42/labels -f labels[]=triaged --silent"
+run_test_no_pattern "skip-label-bug-no-ready-to-code" \
+  "${AUTO_CODE_BUG_FIXTURE}" \
+  "labels[]=ready-to-code"
+run_test_stdout "skip-label-bug-logs-notice" \
+  "${AUTO_CODE_BUG_FIXTURE}" \
+  "Issue carries skip label 'skip-triage' — not promoting to ready-to-code"
+
+printf '%s\n' "needs-design" > "${MOCK_ISSUE_LABELS_FILE}"
+run_test_no_pattern_with_env "configured-skip-label-bug-no-ready-to-code" \
+  "${AUTO_CODE_BUG_FIXTURE}" \
+  "labels[]=ready-to-code" \
+  "TRIAGE_SKIP_LABELS=needs-design"
+run_test "unconfigured-label-bug-gets-ready-to-code" \
+  "${AUTO_CODE_BUG_FIXTURE}" \
+  "gh api repos/test-org/test-repo/issues/42/labels -f labels[]=ready-to-code --silent"
+
+# Labels that cannot be read withhold promotion.
+touch "${MOCK_ISSUE_LABELS_FAIL}"
+run_test "skip-label-read-failure-gets-triaged" \
+  "${AUTO_CODE_BUG_FIXTURE}" \
+  "gh api repos/test-org/test-repo/issues/42/labels -f labels[]=triaged --silent"
+run_test_no_pattern "skip-label-read-failure-no-ready-to-code" \
+  "${AUTO_CODE_BUG_FIXTURE}" \
+  "labels[]=ready-to-code"
+rm -f "${MOCK_ISSUE_LABELS_FAIL}"
+: > "${MOCK_ISSUE_LABELS_FILE}"
+
+# A skip label added through label_actions in the same result also withholds
+# promotion: the deferred ready-to-code label re-checks the labels (#2076).
+SKIP_VIA_LABEL_ACTIONS_FIXTURE='{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady.","label_actions":{"reason":"Needs a design first.","actions":[{"action":"add","label":"needs-design"}]}}'
+touch "${MOCK_ISSUE_LABELS_PERSIST}"
+run_test_no_pattern_with_env "label-actions-skip-label-no-ready-to-code" \
+  "${SKIP_VIA_LABEL_ACTIONS_FIXTURE}" \
+  "labels[]=ready-to-code" \
+  "TRIAGE_SKIP_LABELS=needs-design"
+: > "${MOCK_ISSUE_LABELS_FILE}"
+run_test_with_env "label-actions-skip-label-gets-triaged" \
+  "${SKIP_VIA_LABEL_ACTIONS_FIXTURE}" \
+  "gh api repos/test-org/test-repo/issues/42/labels -f labels[]=triaged --silent" \
+  "false" \
+  "TRIAGE_SKIP_LABELS=needs-design"
+: > "${MOCK_ISSUE_LABELS_FILE}"
+run_test_with_env "label-actions-non-skip-label-gets-ready-to-code" \
+  "${SKIP_VIA_LABEL_ACTIONS_FIXTURE}" \
+  "gh api repos/test-org/test-repo/issues/42/labels -f labels[]=ready-to-code --silent" \
+  "false" \
+  "TRIAGE_SKIP_LABELS=other-label"
+rm -f "${MOCK_ISSUE_LABELS_PERSIST}"
+: > "${MOCK_ISSUE_LABELS_FILE}"
+
 # --- Split action tests (#756) ---
 
 SPLIT_FIXTURE='{"action":"split","reasoning":"issue bundles independent concerns","sub_issues":[{"title":"Fix crash on save","body":"The save handler crashes when input is empty."},{"title":"Update error messages","body":"Error messages are outdated and reference old API."}],"comment":"This issue covers two independent problems that should be tracked separately."}'
@@ -1849,7 +1950,7 @@ fi
 # Return labels list for the project (only page 1).
 if [[ "${URL}" =~ /labels\? ]] && [[ "${METHOD}" == "GET" ]]; then
   if [[ "${URL}" =~ page=1(&|$) ]] || [[ ! "${URL}" =~ page=[0-9] ]]; then
-    echo '[{"name":"area/api"},{"name":"area/cli"},{"name":"priority/high"},{"name":"component/parser"},{"name":"enhancement"},{"name":"bug"},{"name":"documentation"},{"name":"pr-open"}]'
+    echo '[{"name":"area/api"},{"name":"area/cli"},{"name":"priority/high"},{"name":"component/parser"},{"name":"enhancement"},{"name":"bug"},{"name":"documentation"},{"name":"pr-open"},{"name":"ready-for-triage"}]'
   else
     echo '[]'
   fi
@@ -2066,6 +2167,11 @@ run_gitlab_test_stdout "gitlab-control-label-refused" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady.","label_actions":{"reason":"Tried to set control label.","actions":[{"action":"add","label":"ready-to-code"}]}}' \
   "::warning::Refused to add control label 'ready-to-code' -- control labels are managed by the triage pipeline"
 
+# GitLab: ready-for-triage refused (#2082).
+run_gitlab_test_stdout "gitlab-ready-for-triage-refused" \
+  '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady.","label_actions":{"reason":"Re-run triage.","actions":[{"action":"add","label":"ready-for-triage"}]}}' \
+  "::warning::Refused to add control label 'ready-for-triage' -- control labels are managed by the triage pipeline"
+
 # GitLab in-progress action.
 run_gitlab_test "gitlab-in-progress-posts-sticky-comment" \
   '{"action":"in-progress","reasoning":"MR !50 fixes the reported bug","pull_requests":[{"url":"https://gitlab.com/test-group/test-project/-/merge_requests/50"}],"comment":"An open MR is already addressing this issue."}' \
@@ -2211,10 +2317,11 @@ write_tracker_config jira
 export ISSUE_URL="https://test.atlassian.net/browse/TESTPROJ-42"
 export JIRA_USER_EMAIL="triage@example.com"
 export JIRA_TOKEN="fake-jira-token"
+export FULLSEND_DIR="${TMPDIR}/dot-fullsend"
 export JIRA_DUPLICATE_TRANSITION="Duplicate"
 export JIRA_NOT_PLANNED_TRANSITION="Not Planned"
 export JIRA_SPLIT_TRANSITION="Done"
-unset GH_TOKEN CI_SERVER_HOST
+unset GH_TOKEN CI_SERVER_HOST JIRA_API_URL
 
 # Jira mock curl: record calls and return appropriate responses.
 JIRA_CURL_LOG="${TMPDIR}/jira-curl-calls.log"
@@ -2404,6 +2511,12 @@ run_jira_test "jira-split-closes-via-transition" \
   '{"action":"split","reasoning":"bundles two independent features","sub_issues":[{"title":"Feature A","body":"Do A"},{"title":"Feature B","body":"Do B"}],"comment":"Splitting into two sub-issues."}' \
   '{"transition":{"id":"51"}}'
 
+# Jira: ready-for-triage in label_actions is refused like on GitHub and
+# GitLab (#2082); the split's own sub-issue label (below) is unaffected.
+run_jira_test_stdout "jira-ready-for-triage-refused" \
+  '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady.","label_actions":{"reason":"Re-run triage.","actions":[{"action":"add","label":"ready-for-triage"}]}}' \
+  "::warning::Refused to add control label 'ready-for-triage' -- control labels are managed by the triage pipeline"
+
 # Jira split: triage dispatch adds ready-for-triage label to created sub-issues (#1123).
 run_jira_test "jira-split-dispatches-triage" \
   '{"action":"split","reasoning":"bundles two independent features","sub_issues":[{"title":"Feature A","body":"Do A"},{"title":"Feature B","body":"Do B"}],"comment":"Splitting into two sub-issues."}' \
@@ -2462,6 +2575,44 @@ unset MOCK_JIRA_CREATE_NO_KEY
 run_jira_test_stdout "jira-prerequisites-skips-disallowed-target" \
   '{"action":"prerequisites","reasoning":"needs upstream fix","prerequisites":{"existing":[],"create":[{"repo":"DISALLOWEDPROJ","title":"Need Y","body":"We need Y."}]},"comment":"Blocked on upstream work."}' \
   "not in tracker.jira.allowed_targets"
+
+# --- JIRA_API_URL routing (#1876) ---
+# With JIRA_API_URL set (as `fullsend run` exports it), the curl helpers send
+# REST calls to the API gateway — trailing slash stripped — while
+# created-issue links keep the site URL. The comment goes through the
+# config-backed fullsend CLI, which takes the site and gateway from
+# tracker.jira in --fullsend-dir (#1900).
+JIRA_GATEWAY="https://api.atlassian.com/ex/jira/11111111-2222-3333-4444-555555555555"
+export JIRA_API_URL="${JIRA_GATEWAY}/"
+run_jira_test "jira-api-url-routes-label-writes" \
+  '{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Could you share the exact steps to reproduce this?"}' \
+  "${JIRA_GATEWAY}/rest/api/3/issue/TESTPROJ-42"
+if grep -qF "atlassian.net/rest/api/3" "${JIRA_CURL_LOG}"; then
+  echo "FAIL: jira-api-url-no-site-rest-calls — REST call sent to the site URL"
+  cat "${JIRA_CURL_LOG}"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: jira-api-url-no-site-rest-calls"
+fi
+if grep -qF -- "--fullsend-dir ${FULLSEND_DIR} " "${GH_LOG}" \
+  && ! grep -qE -- "--(jira-url|jira-email|token)" "${GH_LOG}"; then
+  echo "PASS: jira-comment-uses-config-backed-cli"
+else
+  echo "FAIL: jira-comment-uses-config-backed-cli — expected --fullsend-dir and no --jira-url/--jira-email/--token"
+  cat "${GH_LOG}"
+  FAILURES=$((FAILURES + 1))
+fi
+run_jira_test_stdout "jira-api-url-created-link-uses-site-url" \
+  '{"action":"prerequisites","reasoning":"needs upstream fix","prerequisites":{"existing":[],"create":[{"repo":"ALLOWEDPROJ","title":"Need X","body":"We need X for downstream."}]},"comment":"Blocked on upstream work."}' \
+  "Created: https://test.atlassian.net/browse/ALLOWEDPROJ-999"
+if grep -qF "${JIRA_GATEWAY}/rest/api/3/issue " "${JIRA_CURL_LOG}"; then
+  echo "PASS: jira-api-url-routes-issue-create"
+else
+  echo "FAIL: jira-api-url-routes-issue-create — create did not go to JIRA_API_URL"
+  cat "${JIRA_CURL_LOG}"
+  FAILURES=$((FAILURES + 1))
+fi
+unset JIRA_API_URL
 
 # On a date(1) without %N support (BSD/macOS before nanosecond support), the
 # comment marker must still be unique to this invocation — a literal "N" would
@@ -2723,14 +2874,16 @@ export FULLSEND_TRACKER="jira"
 export ISSUE_URL="https://test.atlassian.net/browse/TESTPROJ-42"
 export JIRA_USER_EMAIL="triage@example.com"
 export JIRA_TOKEN="fake-jira-token"
+export FULLSEND_DIR="${TMPDIR}/dot-fullsend"
 export JIRA_DUPLICATE_TRANSITION="Duplicate"
 export JIRA_NOT_PLANNED_TRANSITION="Not Planned"
 export JIRA_SPLIT_TRANSITION="Done"
 unset GH_TOKEN
 
-# --- Jira credential guard tests (#876) ---
-# Verify that source-time :? guards reject unset/empty JIRA_TOKEN and
-# JIRA_USER_EMAIL before any API call is made.
+# --- Jira credential guard tests (#876, #1900) ---
+# Verify that the source-time :? guard rejects an unset/empty JIRA_TOKEN
+# before any API call is made. JIRA_USER_EMAIL is optional and selects the
+# auth mode.
 
 unset JIRA_TOKEN
 run_jira_test "jira-missing-token-fails" \
@@ -2746,19 +2899,114 @@ run_jira_test "jira-empty-token-fails" \
   "true"
 export JIRA_TOKEN="fake-jira-token"
 
-unset JIRA_USER_EMAIL
-run_jira_test "jira-missing-email-fails" \
+# Bot user: Basic auth for REST calls, and the CLI gets FULLSEND_JIRA_EMAIL.
+: > "${FULLSEND_ENV_LOG}"
+run_jira_test "jira-email-uses-basic-auth" \
   '{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Could you share the exact steps to reproduce this?"}' \
-  "" \
-  "true"
+  "--user triage@example.com:fake-jira-token"
+if grep -qF "token=fake-jira-token email=triage@example.com" "${FULLSEND_ENV_LOG}" \
+  && ! grep -qF -- "--oauth2-bearer" "${JIRA_CURL_LOG}"; then
+  echo "PASS: jira-email-cli-gets-email"
+else
+  echo "FAIL: jira-email-cli-gets-email — CLI did not get FULLSEND_JIRA_EMAIL, or Bearer was sent"
+  cat "${FULLSEND_ENV_LOG}" "${JIRA_CURL_LOG}"
+  FAILURES=$((FAILURES + 1))
+fi
+
+# Service account: an unset, empty, or blank email selects Bearer auth for
+# the REST calls and gives the CLI no FULLSEND_JIRA_EMAIL, even when one is
+# inherited; never an empty-user Basic header.
+for email_case in unset empty blank; do
+  case "${email_case}" in
+    unset) unset JIRA_USER_EMAIL ;;
+    empty) export JIRA_USER_EMAIL="" ;;
+    blank) export JIRA_USER_EMAIL="  " ;;
+  esac
+  : > "${FULLSEND_ENV_LOG}"
+  FULLSEND_JIRA_EMAIL="inherited@example.com" run_jira_test "jira-email-${email_case}-uses-bearer-auth" \
+    '{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Could you share the exact steps to reproduce this?"}' \
+    "--oauth2-bearer fake-jira-token"
+  if grep -qF -- "--user" "${JIRA_CURL_LOG}" \
+    || ! grep -qF "token=fake-jira-token email=unset" "${FULLSEND_ENV_LOG}" \
+    || grep -qF "email=inherited" "${FULLSEND_ENV_LOG}"; then
+    echo "FAIL: jira-email-${email_case}-no-basic-auth — Basic auth or a CLI email without a configured email"
+    cat "${FULLSEND_ENV_LOG}" "${JIRA_CURL_LOG}"
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "PASS: jira-email-${email_case}-no-basic-auth"
+  fi
+done
 export JIRA_USER_EMAIL="triage@example.com"
 
-export JIRA_USER_EMAIL=""
-run_jira_test "jira-empty-email-fails" \
+# --- OAuth 2.0 client credentials (#1926) ---
+# With only the client credentials, REST calls send a minted Bearer token to
+# JIRA_API_URL, the CLI gets the client variables and no token or email,
+# and the secret reaches no command line and no output. The curl mock is
+# wrapped to answer the Atlassian token endpoint (body on stdin).
+JIRA_CLIENT_SECRET_VALUE="client-secret-DO-NOT-LEAK"
+mv "${MOCK_BIN}/curl" "${TMPDIR}/curl-before-client"
+cat > "${MOCK_BIN}/curl" <<CURLMOCK
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  if [[ "\${arg}" == "https://auth.atlassian.com/oauth/token" ]]; then
+    echo "curl \$*" >> "${JIRA_CURL_LOG}"
+    cat > /dev/null
+    printf '{"access_token":"minted-access-token","expires_in":3600}\n200'
+    exit 0
+  fi
+done
+exec "${TMPDIR}/curl-before-client" "\$@"
+CURLMOCK
+chmod +x "${MOCK_BIN}/curl"
+export JIRA_TOKEN=""
+export FULLSEND_JIRA_CLIENT_ID="client-id-1"
+export FULLSEND_JIRA_CLIENT_SECRET="${JIRA_CLIENT_SECRET_VALUE}"
+export JIRA_API_URL="https://api.atlassian.com/ex/jira/cloud-1"
+: > "${FULLSEND_ENV_LOG}"
+run_jira_test "jira-client-credentials-uses-minted-token" \
+  '{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Could you share the exact steps to reproduce this?"}' \
+  "--oauth2-bearer minted-access-token"
+if grep -qF "token=unset email=unset client-id=client-id-1 client-secret=set" "${FULLSEND_ENV_LOG}" \
+  && grep -F -- "--oauth2-bearer minted-access-token" "${JIRA_CURL_LOG}" | grep -qF "${JIRA_API_URL}/rest/api/3/" \
+  && ! grep -qF -- "--user" "${JIRA_CURL_LOG}" \
+  && grep -qx "::add-mask::minted-access-token" "${TMPDIR}/stdout.log" \
+  && ! grep -qF "${JIRA_CLIENT_SECRET_VALUE}" "${JIRA_CURL_LOG}" "${GH_LOG}" "${TMPDIR}/stdout.log"; then
+  echo "PASS: jira-client-credentials-cli-env-and-secret-hidden"
+else
+  echo "FAIL: jira-client-credentials-cli-env-and-secret-hidden — expected client vars for the CLI, a masked Bearer token to JIRA_API_URL, and no secret in argv or output"
+  cat "${FULLSEND_ENV_LOG}" "${JIRA_CURL_LOG}" "${TMPDIR}/stdout.log"
+  FAILURES=$((FAILURES + 1))
+fi
+# No JIRA_API_URL: no fallback to JIRA_BASE_URL.
+unset JIRA_API_URL
+run_jira_test "jira-client-credentials-without-api-url-fails" \
   '{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Could you share the exact steps to reproduce this?"}' \
   "" \
   "true"
-export JIRA_USER_EMAIL="triage@example.com"
+# A token next to client credentials fails.
+export JIRA_API_URL="https://api.atlassian.com/ex/jira/cloud-1"
+export JIRA_TOKEN="fake-jira-token"
+run_jira_test "jira-token-and-client-credentials-fail" \
+  '{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Could you share the exact steps to reproduce this?"}' \
+  "" \
+  "true"
+if grep -qF "not both" "${TMPDIR}/stdout.log" && ! grep -qF "${JIRA_CLIENT_SECRET_VALUE}" "${TMPDIR}/stdout.log"; then
+  echo "PASS: jira-token-and-client-credentials-error-names-variables"
+else
+  echo "FAIL: jira-token-and-client-credentials-error-names-variables"
+  cat "${TMPDIR}/stdout.log"
+  FAILURES=$((FAILURES + 1))
+fi
+unset FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET JIRA_API_URL
+mv "${TMPDIR}/curl-before-client" "${MOCK_BIN}/curl"
+
+# The config-backed CLI needs FULLSEND_DIR for tracker.jira.
+unset FULLSEND_DIR
+run_jira_test "jira-missing-fullsend-dir-fails" \
+  '{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Could you share the exact steps to reproduce this?"}' \
+  "" \
+  "true"
+export FULLSEND_DIR="${TMPDIR}/dot-fullsend"
 
 # --- Jira work-item output tests (#1841) ---
 # Jira-sourced runs get their identity from FULLSEND_WORK_ITEM_SOURCE/KEY/URL.
@@ -2802,6 +3050,8 @@ chmod +x "${MOCK_BIN}/curl"
 
 cat > "${MOCK_BIN}/fullsend" <<MOCKEOF
 #!/usr/bin/env bash
+# Record the Jira credentials the CLI reads from its environment.
+echo "token=\${FULLSEND_JIRA_TOKEN-unset} email=\${FULLSEND_JIRA_EMAIL-unset} client-id=\${FULLSEND_JIRA_CLIENT_ID-unset} client-secret=\${FULLSEND_JIRA_CLIENT_SECRET:+set}" >> "${FULLSEND_ENV_LOG}"
 BODY=""
 PREV=""
 for arg in "\$@"; do
@@ -2855,7 +3105,7 @@ WI_URL="https://test.atlassian.net/browse/TESTPROJ-42"
   run_jira_case "jira-work-item-source-routes-to-jira" "${JIRA_INSUFFICIENT_JSON}"
   if [[ ${JIRA_CASE_RC} -ne 0 ]]; then
     jira_case_fail "jira-work-item-source-routes-to-jira" "exit code ${JIRA_CASE_RC}"
-  elif ! grep -qF -- "--tracker jira --project TESTPROJ --number 42" "${GH_LOG}" \
+  elif ! grep -qF -- "--tracker jira --fullsend-dir ${FULLSEND_DIR} --project TESTPROJ --number 42" "${GH_LOG}" \
        || grep -q "^gh " "${GH_LOG}"; then
     jira_case_fail "jira-work-item-source-routes-to-jira" "comment not posted to TESTPROJ-42 via the Jira tracker"
   else
@@ -2940,10 +3190,11 @@ jira_comment_marker() {
 # Bot-loop prevention: every comment is written by the configured fullsend
 # Jira account (the identity the Jira poller recognizes as its own) and
 # carries a fullsend marker, so it never reads as a human comment.
+: > "${FULLSEND_ENV_LOG}"
 run_jira_case "jira-comment-uses-bot-identity" "${JIRA_INSUFFICIENT_JSON}"
 if [[ ${JIRA_CASE_RC} -ne 0 ]]; then
   jira_case_fail "jira-comment-uses-bot-identity" "exit code ${JIRA_CASE_RC}"
-elif ! grep -qF -- "--jira-email triage@example.com" "${GH_LOG}" || [[ -z "$(jira_comment_marker)" ]]; then
+elif ! grep -qF "token=fake-jira-token email=triage@example.com" "${FULLSEND_ENV_LOG}" || [[ -z "$(jira_comment_marker)" ]]; then
   jira_case_fail "jira-comment-uses-bot-identity" "comment not written as the configured Jira account with a fullsend marker"
 else
   echo "PASS: jira-comment-uses-bot-identity"

@@ -18,7 +18,7 @@ model: opus
 # effort is unset (internal/runtime/pi_run.go piDefaultThinking). Revisit
 # when the model: above moves to a generation with a different default.
 effort: high
-image: ghcr.io/fullsend-ai/fullsend-code@sha256:8c5953b8bf88d681a66e2435cde5397bcac704f06fca5dc782f2206bcce91718
+image: ghcr.io/fullsend-ai/fullsend-code@sha256:0548bcd89b448bfa00ccaba9e63700791b22d2e57b9f86da9bb310ee9e8087ef
 policy: policies/base.yaml
 providers:
   - vertex-ai
@@ -58,9 +58,6 @@ host_files:
   - src: env/gcp-vertex.env
     dest: /sandbox/workspace/.env.d/gcp-vertex.env
     expand: true
-  - src: env/ssl-cainfo.env
-    dest: /sandbox/workspace/.env.d/ssl-cainfo.env
-    expand: true
   - src: ${GOOGLE_APPLICATION_CREDENTIALS}
     dest: /tmp/.gcp-credentials.json
     optional: true
@@ -87,6 +84,8 @@ validation_loop:
 # Environment variables for runner pre/post scripts and sandbox sessions.
 env:
   runner:
+    CODE_JIRA_STARTED_TRANSITION: "off"
+    CODE_JIRA_PR_READY_TRANSITION: "off"
     TARGET_REPO_DIR: "${TARGET_REPO_DIR}"
     PUSH_TOKEN: "${PUSH_TOKEN}"
     PUSH_TOKEN_SOURCE: "${PUSH_TOKEN_SOURCE}"
@@ -111,9 +110,13 @@ overlays:
   - when: 'runtime.forge == "github"'
     providers:
       - providers/github-code.yaml
+      # Credential-less: lets curl download images attached to the issue
+      # (skills/code-implementation/references/attachments.md).
+      - providers/github-attachments.yaml
     openshell:
       profiles:
         - profiles/fullsend-github-code.yaml
+        - profiles/fullsend-github-attachments.yaml
     skills:
       - skills/github-forge
     host_files:
@@ -164,21 +167,54 @@ overlays:
   # has(event.source) guards the field access: on non-Jira runs event is
   # present but has no source, and unguarded event.source throws CEL
   # "no such key: source" instead of skipping the overlay.
+  # The builtin `jira` provider (profile `fullsend-jira`, shipped with
+  # fullsend; fullsend-ai/fullsend#9233) gives the sandbox a placeholder,
+  # never the real credential. With FULLSEND_JIRA_TOKEN it is an ordinary
+  # provider. With only FULLSEND_JIRA_CLIENT_ID and
+  # FULLSEND_JIRA_CLIENT_SECRET, fullsend run mints the access token,
+  # refreshes it during the run, and keeps the current placeholder in
+  # /sandbox/fullsend-jira/token, which the skills read on every call.
   - when: 'has(event.source) && event.source.system == "jira"'
     providers:
-      - providers/jira-ro.yaml
-    openshell:
-      profiles:
-        - profiles/fullsend-jira-ro.yaml
+      - jira
+    # Parent Issue recipe for code-implementation's Jira parent read.
+    skills:
+      - skills/jira-forge
     pre_script: scripts/pre-code-jira.sh
+    # JIRA_API_URL and JIRA_USER_EMAIL reach the sandbox through an
+    # expanded host file, not env.sandbox: a ${VAR} in env.sandbox fails the
+    # run when the host variable is unset, and older fullsend releases do
+    # not set JIRA_API_URL. fullsend run sets JIRA_USER_EMAIL from the
+    # optional FULLSEND_JIRA_EMAIL repository secret
+    # (fullsend-ai/fullsend#9411); there is no JIRA_USER_EMAIL secret. An
+    # unset value expands to empty here: the skills fall back to
+    # JIRA_BASE_URL, and an empty JIRA_USER_EMAIL selects Bearer auth
+    # (service account). There is no JIRA_TOKEN secret.
+    host_files:
+      - src: env/jira/code.env
+        dest: /sandbox/workspace/.env.d/jira-code.env
+        expand: true
     env:
       runner:
         JIRA_BASE_URL: "${JIRA_BASE_URL}"
-        # Runner-only Jira credentials: post-code writes the code-stage
-        # update and PR/MR URL to the Jira issue. The sandbox never gets the
-        # real token (the jira-ro provider supplies a placeholder).
-        JIRA_USER_EMAIL: "${JIRA_USER_EMAIL}"
-        JIRA_TOKEN: "${JIRA_TOKEN}"
+        # Runner-only Jira credentials: pre-code can apply the configured
+        # started transition; post-code writes the stage update, PR/MR URL,
+        # no-op reason and failure details, and optional PR-ready transition.
+        # The sandbox never gets the real credential
+        # (the jira provider supplies a placeholder). They
+        # come from the FULLSEND_JIRA_TOKEN and optional FULLSEND_JIRA_EMAIL
+        # repository secrets (fullsend#9079). An absent email expands empty
+        # here, and post-code then uses service-account Bearer auth.
+        JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"
+        JIRA_USER_EMAIL: "${FULLSEND_JIRA_EMAIL}"
+        # OAuth 2.0 client credentials, the alternative to the token
+        # (#1926). Optional keys: an unset value is dropped. Runner only —
+        # never env.sandbox, a host file or a provider.
+        # scripts/lib/jira-auth.lib.sh refuses them next to a token.
+        FULLSEND_JIRA_CLIENT_ID: "${FULLSEND_JIRA_CLIENT_ID}"
+        FULLSEND_JIRA_CLIENT_SECRET: "${FULLSEND_JIRA_CLIENT_SECRET}"
+        # `fullsend issues` reads tracker.jira from this directory's config.
+        FULLSEND_DIR: "${FULLSEND_DIR}"
         ISSUE_URL: "${FULLSEND_WORK_ITEM_URL}"
         # A Jira source work item has a key, not a target-forge issue number.
         # Override the inherited compatibility variable so harness expansion
@@ -189,5 +225,4 @@ overlays:
         FULLSEND_TRACKER: jira
         ISSUE_NUMBER: ""
         ISSUE_URL: "${FULLSEND_WORK_ITEM_URL}"
-        JIRA_USER_EMAIL: "${JIRA_USER_EMAIL}"
         JIRA_BASE_URL: "${JIRA_BASE_URL}"

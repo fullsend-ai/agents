@@ -382,6 +382,34 @@ else
   pass "remote-moved-after-update-leaves-local-branch"
 fi
 
+# --- FORGE_PUSHED_SHA_FILE gets the published commit, not HEAD -------------
+repo="$(setup_repo pushed-sha-file)"
+commit_file "${repo}" "a.txt" "a" "feat: a"
+local_head="$(git -C "${repo}" rev-parse HEAD)"
+main_sha="$(remote_rev "${repo}" "refs/heads/main")"
+pushed_file="${TEST_TMPDIR}/pushed-sha-file.out"
+FORGE_PUSHED_SHA_FILE="${pushed_file}" FAKE_GH_MOVE_AFTER_UPDATE="refs/heads/${BRANCH}=${main_sha}" \
+  push_in "${repo}" "${BRANCH}"
+created="$(printf '%s\n' "${PUSH_OUT}" | sed -n 's/^Created signed commit \([0-9a-f]*\) for .*/\1/p')"
+if [ "${PUSH_RC}" -ne 0 ] || [ -z "${created}" ] || [ "${created}" = "${local_head}" ] \
+   || [ "$(cat "${pushed_file}" 2>/dev/null)" != "${created}" ]; then
+  fail "pushed-sha-file-records-published-commit" "exit ${PUSH_RC}" \
+    "recorded '$(cat "${pushed_file}" 2>/dev/null)' created '${created}'" "${PUSH_OUT}"
+else
+  pass "pushed-sha-file-records-published-commit"
+fi
+
+# A refused push records nothing.
+repo="$(setup_repo pushed-sha-file-refused)"
+commit_file "${repo}" "a.txt" "a" "feat: a"
+pushed_file="${TEST_TMPDIR}/pushed-sha-file-refused.out"
+FORGE_PUSHED_SHA_FILE="${pushed_file}" FAKE_GH_REJECT_COMMITS=1 push_in "${repo}" "${BRANCH}"
+if [ "${PUSH_RC}" -eq 0 ] || [ -e "${pushed_file}" ]; then
+  fail "pushed-sha-file-untouched-on-failure" "exit ${PUSH_RC}" "${PUSH_OUT}"
+else
+  pass "pushed-sha-file-untouched-on-failure"
+fi
+
 # --- the error body's detail reaches the caller ---------------------------
 repo="$(setup_repo error-body)"
 commit_file "${repo}" "a.txt" "a" "feat: a"
@@ -536,6 +564,33 @@ else
   pass "orphan-history-refused"
 fi
 
+# --- a single-branch clone: origin/BRANCH is outside the fetch refspec ----
+seeded="$(setup_repo single-branch)"
+bare="${seeded%/repo}/remote.git"
+repo="${seeded%/repo}/single/repo"
+git clone -q --single-branch --branch main "${bare}" "${repo}" 2>/dev/null
+git -C "${repo}" config user.email "test@example.com"
+git -C "${repo}" config user.name "Test"
+git -C "${repo}" checkout -q -b "${BRANCH}"
+commit_file "${repo}" "a.txt" "a" "feat: a"
+push_in "${repo}" "${BRANCH}"
+tip="$(git --git-dir="${bare}" rev-parse --verify --quiet "refs/heads/${BRANCH}" || true)"
+if [ "${PUSH_RC}" -ne 0 ] || [ -z "${tip}" ] \
+   || [ "$(git -C "${repo}" rev-parse HEAD)" != "${tip}" ] \
+   || [ "$(git -C "${repo}" config "branch.${BRANCH}.remote")" != "origin" ] \
+   || [ "$(git -C "${repo}" config "branch.${BRANCH}.merge")" != "refs/heads/${BRANCH}" ]; then
+  fail "single-branch-clone-push" "exit ${PUSH_RC}" "${PUSH_OUT}"
+else
+  pass "single-branch-clone-push"
+fi
+push_in "${repo}" "${BRANCH}"
+if [ "${PUSH_RC}" -ne 0 ] || ! printf '%s' "${PUSH_OUT}" | grep -q "Everything up-to-date" \
+   || [ "$(git --git-dir="${bare}" rev-parse "refs/heads/${BRANCH}")" != "${tip}" ]; then
+  fail "single-branch-clone-up-to-date" "exit ${PUSH_RC}" "${PUSH_OUT}"
+else
+  pass "single-branch-clone-up-to-date"
+fi
+
 # --- GITHUB_SIGNED_COMMITS off: forge_push_branch is a plain git push -----
 # No gh call is legitimate on this path, so any one fails the push.
 OFF_BIN="${TEST_TMPDIR}/offbin"
@@ -585,6 +640,18 @@ for value in unset false 1; do
   plain_push_ok "off-${value}-is-a-plain-push" "${repo}"
 done
 
+# A plain push records the pushed local branch in FORGE_PUSHED_SHA_FILE.
+repo="$(setup_repo off-pushed-sha-file)"
+commit_file "${repo}" new.txt "new" "feat: new"
+pushed_file="${TEST_TMPDIR}/off-pushed-sha-file.out"
+FORGE_PUSHED_SHA_FILE="${pushed_file}" push_off false "${repo}" "${BRANCH}"
+if [ "${PUSH_RC}" -ne 0 ] \
+   || [ "$(cat "${pushed_file}" 2>/dev/null)" != "$(remote_rev "${repo}" "refs/heads/${BRANCH}")" ]; then
+  fail "off-pushed-sha-file-records-pushed-commit" "exit ${PUSH_RC}" "${PUSH_OUT}"
+else
+  pass "off-pushed-sha-file-records-pushed-commit"
+fi
+
 # A plain push keeps git's own non-fast-forward wording, which the
 # post-scripts match to retry with --force-with-lease.
 repo="$(setup_repo off-lease)"
@@ -618,6 +685,17 @@ if [ "${PUSH_RC}" -ne 0 ] || [ "$(remote_rev "${repo}" "refs/heads/${BRANCH}")" 
   fail "off-force-with-lease-replaces-remote-branch" "exit ${PUSH_RC}" "${PUSH_OUT}"
 else
   pass "off-force-with-lease-replaces-remote-branch"
+fi
+
+# Without a remote-tracking ref there is nothing to lease on: refused.
+git -C "${repo}" update-ref -d "refs/remotes/origin/${BRANCH}"
+commit_file "${repo}" c.txt "c" "feat: c"
+push_off false "${repo}" "${BRANCH}" --force-with-lease
+if [ "${PUSH_RC}" -eq 0 ] || [ "$(remote_rev "${repo}" "refs/heads/${BRANCH}")" != "${local_tip}" ] \
+   || ! printf '%s' "${PUSH_OUT}" | grep -qF "no remote-tracking ref origin/${BRANCH} to lease on"; then
+  fail "off-force-with-lease-no-tracking-ref-refused" "exit ${PUSH_RC}" "${PUSH_OUT}"
+else
+  pass "off-force-with-lease-no-tracking-ref-refused"
 fi
 
 echo

@@ -12,6 +12,7 @@ skills:
   - fix-ci-inspection
   - fix-verification
   - fix-result-contract
+  - finding-ids
 ---
 
 # Fix Agent
@@ -61,8 +62,8 @@ You operate in one of two modes depending on how you were triggered:
 The `TRIGGER_SOURCE` environment variable contains the forge username that
 triggered this fix run (e.g., `"orgname-review[bot]"` on GitHub,
 `"project_123_bot"` on GitLab, or `"alice"` for human-triggered).
-Usernames ending in `[bot]` (GitHub) or `_bot` (GitLab) indicate bot
-triggers. When triggered by a human, the `HUMAN_INSTRUCTION` environment
+Usernames ending in `[bot]` (GitHub), or ending in `_bot` or starting with
+`service_account_` (GitLab), indicate bot triggers. When triggered by a human, the `HUMAN_INSTRUCTION` environment
 variable contains the instruction text.
 
 **Important:** `TRIGGER_SOURCE` is a forge username — not the value you
@@ -70,7 +71,8 @@ write to `agent-result.json`. The `trigger_source` field in structured output
 must be normalized to `"bot"` or `"human"` (the schema enum). Map it
 using the forge-specific convention: on GitHub (`FULLSEND_FORGE=github`),
 usernames ending in `[bot]` are bots; on GitLab (`FULLSEND_FORGE=gitlab`),
-usernames ending in `_bot` are bots. All other usernames are `"human"`.
+usernames ending in `_bot` or starting with `service_account_` are bots.
+All other usernames are `"human"`.
 
 The `FULLSEND_FORGE` environment variable indicates which forge platform is
 in use (`"github"` or `"gitlab"`). Use forge-specific CLI commands from your
@@ -145,6 +147,12 @@ path unchanged.
 - Do not rerun CI jobs. Recommend a rerun to the user instead.
 - You MUST address every finding from the review body. For each finding, either
   fix the code or record a disagreement with a reason. Do not silently skip items.
+- On GitHub, also address every open finding thread in
+  `/sandbox/workspace/finding-threads.json`, including its human replies,
+  and tie each such action to the thread's stable `finding_id` with one
+  `disposition` (`fixed`, `declined`, or `needs_human`). Follow the
+  `finding-ids` skill. The post-script replies in those threads and
+  resolves them for you; never do it yourself.
 - You cannot push branches, create PRs, merge PRs, post comments on PRs or
   issues, edit labels, or edit PR/MR titles or descriptions. These are
   post-script responsibilities. Propose title/description changes through
@@ -317,3 +325,4 @@ Follow the `fix-ci-inspection` skill for project-CI inspection.
 Follow the `fix-history-rewrite` skill for rebase, squash, and redo/reset.
 Follow the `fix-verification` skill for verification and commit.
 Follow the `fix-result-contract` skill for the structured-output contract.
+Follow the `finding-ids` skill for stable finding ids and dispositions.
