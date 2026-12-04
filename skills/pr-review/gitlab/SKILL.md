@@ -62,8 +62,9 @@ curl --fail --silent --show-error \
   -K /tmp/gitlab-api.curlrc \
   "https://<GITLAB_HOST>/api/v4/projects/<REPO_ENCODED>/merge_requests/<MR_IID>" \
   > /sandbox/workspace/mr-data.json
+jq -e '.sha | strings | length > 0' /sandbox/workspace/mr-data.json > /dev/null || { : > /tmp/gitlab-api.curlrc; echo "MR metadata unavailable — produce a failure result (reason tool-failure)"; exit 1; }
+jq -r '.description // ""' /sandbox/workspace/mr-data.json > /sandbox/workspace/mr-body.txt
 HEAD_SHA=$(jq -r '.sha' /sandbox/workspace/mr-data.json)
-IS_DRAFT=$(jq -r '.draft' /sandbox/workspace/mr-data.json)
 
 # MR changes (includes diff per file), saved for later Bash calls
 # (shell variables do not survive between calls; files do)
