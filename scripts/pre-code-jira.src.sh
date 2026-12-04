@@ -124,6 +124,18 @@ echo "::notice::🔗 Jira source: $(_gha_sanitize "${ISSUE_URL}") (project=$(_gh
 source "${SCRIPT_DIR}/lib/code-ops.lib.sh"
 
 # ---------------------------------------------------------------------------
+# Clear staged issue images
+# ---------------------------------------------------------------------------
+# This script replaces pre-code.sh for Jira work items, but on a GitHub target
+# the harness overlay still copies the image slots under
+# ${RUNNER_TEMP}/fullsend-code-images into the sandbox. A runner that reuses
+# its host could hold an earlier GitHub issue run's manifest and images there;
+# Jira work items have none, so remove them.
+if [[ "${FULLSEND_FORGE}" == "github" && -n "${RUNNER_TEMP:-}" ]]; then
+  rm -rf "${RUNNER_TEMP}/fullsend-code-images"
+fi
+
+# ---------------------------------------------------------------------------
 # Existing human-PR and child-issue checks, unless bypassed
 # ---------------------------------------------------------------------------
 # Mirrors pre-code.src.sh for Jira-sourced runs:

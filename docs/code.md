@@ -507,15 +507,58 @@ allow repeated transitions with side effects.
 
 ## Issue attachments
 
-On GitHub, the agent can download images attached to the issue or its
-comments (`github.com/user-attachments/assets/<uuid>`). The harness adds
-the credential-less `fullsend-github-attachments` profile, which allows
-read-only `curl` access to `private-user-images.githubusercontent.com`
-and `user-images.githubusercontent.com` and forwards no forge token. The
-agent takes the short-lived signed URLs from the issue's rendered HTML
-(`gh api` with `application/vnd.github.html+json`) and downloads them to
-`/tmp`; see `skills/code-implementation/references/attachments.md`.
+On GitHub, the agent can use images attached to the issue or its comments
+(`github.com/user-attachments/assets/<uuid>`). It does not download them:
+the sandbox has no network access to the image hosts and no forge token
+reaches them.
+
+The pre-script (`scripts/pre-code.sh`, using
+`scripts/lib/github-triage-images.lib.sh`, which triage shares) stages the
+images on the runner, before the sandbox starts. It reads the issue's
+rendered HTML (`gh api` with `application/vnd.github.html+json`) and keeps
+only images posted by the issue author, or by a user whose `role_name` on
+the repository is `admin`, `maintain` or `write`. An image is left out
+when its poster lacks the role or the lookup fails. It downloads up to 10
+kept images without a token and checks each file's leading bytes, not the
+type the server reports or the file extension: only PNG, JPEG, GIF and
+WebP are kept, so an SVG, or HTML named `.png`, is left out. A file that
+fails the download or the type check does not use one of the 10 slots,
+but it does count toward a cap of 20 download attempts in total, kept or
+failed. After that, each image from an allowed poster is counted as over
+the limit and not downloaded. The files
+and a `manifest.json` are written under
+`${RUNNER_TEMP}/fullsend-code-images`, and the GitHub overlay in
+`harness/code.yaml` copies them to `/tmp/issue-attachments/` with an
+optional `host_files` entry for the manifest and one per image slot.
+
+The manifest lists each staged file with where the image was posted (the
+issue body or the comment's link), who posted it, the type found from the
+bytes and the attachment id from the end of the image URL's path. It also
+counts the images left out because of who posted them, the ones that
+failed the download or the type check, and the ones over the limit. A
+signed URL is never written to the manifest or the log. If staging fails,
+the run goes on without images and the agent says so in the PR
+description.
+
+The agent reads the manifest and the files it lists; see
+`skills/code-implementation/references/attachments.md`. It never runs the
+files and copies only what the issue asks for. The PR description lists
+each committed image with its source and the number of images left out.
+When the change needs an SVG or another file that was not staged, the PR
+description says so and leaves it for a person.
 Non-image file attachments (`user-attachments/files/`) are not covered.
+
+A Jira work item uses `scripts/pre-code-jira.sh` instead of
+`scripts/pre-code.sh`, so it stages no images. On a GitHub target it
+removes `${RUNNER_TEMP}/fullsend-code-images`, because the GitHub overlay
+in `harness/code.yaml` still copies the image slots, and a runner that
+reuses `RUNNER_TEMP` could otherwise pass an earlier issue's images to
+the sandbox.
+
+**Migration.** The `providers/github-attachments.yaml` provider and the
+`profiles/fullsend-github-attachments.yaml` profile are removed. A custom
+harness that still lists them must drop them. Anything that read
+`sources.tsv` must read `/tmp/issue-attachments/manifest.json` now.
 
 ## Custom network policy
 
