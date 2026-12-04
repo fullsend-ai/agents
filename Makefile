@@ -82,6 +82,7 @@ script-test:
 	$(call run-timed,bash scripts/jira-auth-test.sh)
 	$(call run-timed,bash scripts/sandbox-credential-boundary-test.sh)
 	$(call run-timed,bash scripts/skill-env-reachability-test.sh)
+	$(call run-timed,bash scripts/skill-env-contract-test.sh)
 	$(call run-timed,bash scripts/skill-jira-token-file-test.sh)
 	$(call run-timed,bash scripts/provider-credentials-test.sh)
 	$(call run-timed,bash scripts/signoff-strip-test.sh)
