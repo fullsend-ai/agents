@@ -358,6 +358,58 @@ class TestSanitization(unittest.TestCase):
                         self.assertNotIn(fragment, out)
                 self.assertIn("[REDACTED", notes + transcript)
 
+    def test_invitation_labels_removed_but_similar_content_kept(self):
+        raw = "\n".join([
+            "Organizer: Pat Example", "Host : Pat Example", "co-host: Robin Example",
+            "Hosting costs fell 30%", "Hostname: staging.example.com", "Organizers met today",
+        ])
+        cleaned = scrub_text(raw, is_meeting=True)
+        self.assertEqual(
+            cleaned.split("\n"),
+            ["Hosting costs fell 30%", "Hostname: staging.example.com", "Organizers met today"],
+        )
+
+    def test_private_key_split_across_styled_runs_is_redacted(self):
+        body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"
+        para = self._styled_para
+        paragraphs = [
+            para(("-----BEGIN ", False), ("PRIVATE", True), (" KEY-----", False)),
+            para((body, False)),
+            para((body[::-1], True)),
+            para(("-----END PRIVATE ", False), ("KEY", True), ("-----", False)),
+        ]
+        for tab in ("Notes", "Transcript"):
+            doc_data = {"tabs": [_tab(tab, paragraphs)]}
+            notes, transcript = render_document(_doc(), doc_data, [], "meetings", "Sync", NOW, ScribeConfig())
+            for out in (notes, transcript):
+                self.assertNotIn(body[:12], out)
+                self.assertNotIn(body[::-1][:12], out)
+                self.assertNotIn("PRIVATE", out.replace("[REDACTED_PRIVATE_KEY]", ""))
+            self.assertIn("[REDACTED_PRIVATE_KEY]", notes + transcript)
+
+    def test_nested_parenthesis_link_destination_cannot_defeat_scrubbing(self):
+        token = "a1" * 18
+        for dest in ("https://example.com/a_(b_(c))", "https://example.com/a_(b"):
+            cleaned = scrub_text(f"see [ghp_]({dest}){token} end", is_meeting=False)
+            self.assertNotIn(token, cleaned, dest)
+            self.assertIn("[REDACTED_TOKEN]", cleaned, dest)
+
+    def test_labeled_credentials_redacted_regardless_of_length_or_characters(self):
+        for value in ("hunter2", "'p@ss w0rd!'", '"correct horse"', "s3cr!t#x", "abc"):
+            for label in ("password", "api_key", "token", "client_secret"):
+                for sep in (": ", "="):
+                    cleaned = scrub_text(f"{label}{sep}{value} trailing", is_meeting=False)
+                    self.assertNotIn(value.strip("'\""), cleaned, (label, sep, value))
+                    self.assertIn("[REDACTED]", cleaned)
+        cleaned = scrub_text("**password**: hunter2", is_meeting=False)
+        self.assertNotIn("hunter2", cleaned)
+
+    def test_labeled_credential_does_not_consume_next_line(self):
+        self.assertEqual(
+            scrub_text("password:\nnext line stays", is_meeting=False),
+            "password:\nnext line stays",
+        )
+
     def test_links_are_kept_when_there_is_no_secret(self):
         text = "see [the **plan**](https://example.com/a_(b)) and [docs](https://example.com)"
         self.assertEqual(scrub_text(text, is_meeting=False), text)

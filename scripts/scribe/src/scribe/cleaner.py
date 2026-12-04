@@ -1,5 +1,5 @@
 import re
-from typing import Optional
+from typing import List, Optional, Tuple
 from scribe.config import ScribeConfig
 
 def scrub_text(raw_text: str, is_meeting: bool = True, is_transcript: bool = False, config: Optional[ScribeConfig] = None) -> str:
@@ -29,7 +29,7 @@ def scrub_text(raw_text: str, is_meeting: bool = True, is_transcript: bool = Fal
             # Drop meeting invitation boilerplate
             if re.match(r'^(Invited|Attendees:?|Participants:?)$', line_stripped, flags=re.IGNORECASE):
                 continue
-            if re.match(r'^(Organizer|Host|Co-host):?', line_stripped, flags=re.IGNORECASE):
+            if re.match(r'^(Organizer|Host|Co-host)\s*:', line_stripped, flags=re.IGNORECASE):
                 continue
             lines.append(line)
         text = "\n".join(lines)
@@ -73,8 +73,57 @@ def scrub_text(raw_text: str, is_meeting: bool = True, is_transcript: bool = Fal
     return text
 
 
-# Inline Markdown link ``[text](url)``; the URL may contain one level of parentheses.
-_LINK_RE = re.compile(r'\[([^\]\n]*)\]\((?:[^()\s]|\([^()\s]*\))*\)')
+def _link_dest_end(text: str, start: int) -> int:
+    """Given ``text[start] == '('`` opening a link destination, return the index
+    just past its closing ``)``, or -1 if there is none.
+
+    Parentheses nest to any depth. If they never balance (a URL with a stray
+    ``(``), the destination is taken to end at the last ``)`` of the
+    non-whitespace run, so the link is still recognized."""
+    depth = 0
+    last_close = -1
+    i = start
+    while i < len(text) and not text[i].isspace():
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            last_close = i
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return last_close + 1 if last_close > start else -1
+
+
+def _strip_markup(text: str) -> Tuple[str, List[int]]:
+    """Remove emphasis markers (``*``) and inline link syntax (``[text](url)``,
+    keeping only ``text``) from ``text``.
+
+    Returns the plain text and, for each plain character, its index in
+    ``text``, so a span found in the plain text can be redacted in the original."""
+    plain: List[str] = []
+    index: List[int] = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "*":
+            i += 1
+            continue
+        if ch == "[":
+            close = text.find("]", i + 1)
+            if close != -1 and "\n" not in text[i + 1:close] and text[close + 1:close + 2] == "(":
+                end = _link_dest_end(text, close + 1)
+                if end != -1:
+                    for j in range(i + 1, close):
+                        if text[j] != "*":
+                            plain.append(text[j])
+                            index.append(j)
+                    i = end
+                    continue
+        plain.append(ch)
+        index.append(i)
+        i += 1
+    return "".join(plain), index
 
 
 def _scrub_emphasized_secrets(text: str) -> str:
@@ -83,17 +132,31 @@ def _scrub_emphasized_secrets(text: str) -> str:
     The converters wrap styled runs in ``*``/``**``/``***`` and linked runs in
     ``[text](url)``, so a bold label (``**password**: value``), a linked label
     (``[password](url): value``) or a partially styled token (``**ghp_**abc...``,
-    ``[ghp_](url)abc...``) is not contiguous in the Markdown. Check each line
-    with the link syntax and markers removed and, if that reveals a secret,
-    keep the redacted plain line (dropping its emphasis and links) so nothing
-    is leaked."""
+    ``[ghp_](url)abc...``) is not contiguous in the Markdown.
+
+    Private keys span many lines, so they are located in the whole document with
+    markup removed and the matching original span is replaced. Everything else
+    is checked line by line with the markup removed and, if that reveals a
+    secret, the redacted plain line (without its emphasis and links) is kept so
+    nothing is leaked."""
+    plain, index = _strip_markup(text)
+    spans = [m.span() for m in _PRIVATE_KEY_RE.finditer(plain)]
+    for start, end in reversed(spans):
+        text = text[:index[start]] + "[REDACTED_PRIVATE_KEY]" + text[index[end - 1] + 1:]
+
     lines = []
     for line in text.split("\n"):
         prefix, body = re.match(r'^(\s*(?:\*\s+)?)(.*)$', line).groups()
-        plain = _LINK_RE.sub(r'\1', body).replace("*", "")
-        redacted = _scrub_secrets(plain)
-        lines.append(prefix + redacted if redacted != plain else line)
+        plain_line = _strip_markup(body)[0]
+        redacted = _scrub_secrets(plain_line)
+        lines.append(prefix + redacted if redacted != plain_line else line)
     return "\n".join(lines)
+
+
+_PRIVATE_KEY_RE = re.compile(
+    r'-----BEGIN[ \t]+(?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----[\s\S]*?'
+    r'-----END[ \t]+(?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----'
+)
 
 
 def _scrub_secrets(text: str) -> str:
@@ -106,11 +169,16 @@ def _scrub_secrets(text: str) -> str:
     # Slack incoming webhooks
     text = re.sub(r'https://hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+', '[REDACTED_SLACK_WEBHOOK]', text)
     # Private keys
-    text = re.sub(r'-----BEGIN[ \t]+(RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END[ \t]+(RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----', '[REDACTED_PRIVATE_KEY]', text)
+    text = _PRIVATE_KEY_RE.sub('[REDACTED_PRIVATE_KEY]', text)
     # JWT tokens
     text = re.sub(r'\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b', '[REDACTED_JWT]', text)
-    # Generic API keys, passwords, bearer tokens
-    text = re.sub(r'(?i)(api[_-]?key|secret|password|bearer|token)\s*[:=]\s*["\']?[A-Za-z0-9_.~+/-]{20,}["\']?', r'\1: [REDACTED]', text)
+    # Explicitly labeled credentials: redact the whole value (quoted values may
+    # contain spaces), whatever its length or characters.
+    text = re.sub(
+        r'(?i)(api[_-]?key|secret|password|bearer|token)[ \t]*[:=][ \t*]*(?:"[^"\n]*"|\'[^\'\n]*\'|\S+)',
+        r'\1: [REDACTED]',
+        text,
+    )
     return text
 
 
