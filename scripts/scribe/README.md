@@ -16,8 +16,8 @@ Python standard library. Requires Python 3.9+.
 
 ```bash
 make script-test                                   # runs these tests with the others
-PYTHONPATH=scribe/src python3 -m unittest discover -s scribe/tests
-pip install -e scribe && scribe --help
+PYTHONPATH=scripts/scribe/src python3 -m unittest discover -s scripts/scribe/tests
+pip install -e scripts/scribe && scribe --help
 ```
 
 ## Modes

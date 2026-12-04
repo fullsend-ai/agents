@@ -117,7 +117,7 @@ script-test:
 	$(call run-timed,bash .github/scripts/check-e2e-authorization-test.sh)
 	$(call run-timed,bash .github/scripts/select-eval-agents-test.sh)
 	$(call run-timed,python3 scripts/process-fix-result-test.py)
-	$(call run-timed,PYTHONPATH=scribe/src python3 -m unittest discover -s scribe/tests)
+	$(call run-timed,PYTHONPATH=scripts/scribe/src python3 -m unittest discover -s scripts/scribe/tests)
 	$(call run-timed,bash eval/scripts/scrub-eval-results-test.sh)
 	$(call run-timed,bash eval/scripts/write-fixture-file-test.sh)
 	$(call run-timed,bash eval/scripts/setup-fixture-test.sh)
