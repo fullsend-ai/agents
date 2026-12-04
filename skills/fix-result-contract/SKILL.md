@@ -162,10 +162,12 @@ On a validation retry:
 - The failure text in the prompt is the only feedback given, and it is
   redacted and truncated. Today it reports structured-output schema
   violations, so the usual fix is to correct `agent-result.json`.
-- Capture `AGENT_START=$(date +%s)` before anything else if the
-  `fix-verification` skill's time checks rely on it — a validation retry
-  does not re-enter the `fix-review` skill's opening steps, and an unset
-  value makes the budget look exhausted.
+- Rewrite the start marker (`date +%s > /sandbox/workspace/agent-start`)
+  before anything else — a validation retry does not re-enter the
+  `fix-review` skill's opening steps, and the `fix-verification` skill's
+  time checks fall back on the marker when `FULLSEND_ITERATION_DEADLINE`
+  is unset. A stale marker from the previous iteration makes the budget
+  look exhausted.
 - The runner clears the output directory between iterations, so
   `agent-result.json` must be written again this iteration even if the
   failure was elsewhere.

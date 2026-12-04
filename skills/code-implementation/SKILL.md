@@ -64,29 +64,34 @@ as plain text on other platforms). **Do this at steps 1, 3, 5, 9a,
 
 ## Time budget
 
-The sandbox may have a hard timeout enforced by the harness. If the
-`TIMEOUT_SECONDS` environment variable is set, use it to avoid
-burning the entire budget on retries. If it is not set, skip all time
-checks — you have no budget to measure against.
-
-Capture the start time at the very beginning of step 1:
+The sandbox may have a hard timeout enforced by the harness. Each Bash
+tool call runs in a new shell, so never carry the clock in a shell
+variable. Read `FULLSEND_ITERATION_DEADLINE` (the Unix time the runner
+kills this iteration, refreshed every iteration); if it is unset, fall
+back to a start marker measured against `TIMEOUT_SECONDS`. Write the
+marker at the very beginning of step 1:
 
 ```bash
-AGENT_START=$(date +%s)
+date +%s > /sandbox/workspace/agent-start
 ```
 
 Before starting pre-commit (9b), before the direct-execution fallback
 inside 9b, before each retry iteration (9c), and before commit (10),
-check remaining time **only if `TIMEOUT_SECONDS` is set**:
+run this **time check** as one Bash call:
 
 ```bash
-if test -n "${TIMEOUT_SECONDS:-}"; then
-  NOW=$(date +%s)
+NOW=$(date +%s); REMAINING=""
+if test -n "${FULLSEND_ITERATION_DEADLINE:-}"; then
+  REMAINING=$((FULLSEND_ITERATION_DEADLINE - NOW))
+elif test -n "${TIMEOUT_SECONDS:-}" && test -s /sandbox/workspace/agent-start; then
+  AGENT_START=$(cat /sandbox/workspace/agent-start)
   ELAPSED=$((NOW - AGENT_START))
   REMAINING=$((TIMEOUT_SECONDS - ELAPSED))
-  echo "::notice::Time check: ${ELAPSED}s elapsed, ${REMAINING}s remaining"
 fi
+echo "::notice::Time check: REMAINING=${REMAINING:-unset}"
 ```
+
+If `REMAINING` is unset, skip the thresholds.
 
 When `TIMEOUT_SECONDS` is set, use these thresholds (fractions of the
 budget so they scale to any timeout value; the one flat value is the
@@ -146,14 +151,14 @@ in your prompt is the whole of what you are given.
 On a retry iteration, do these in order. They are lettered so they are
 not confused with the numbered process steps below:
 
-**R1. Start your clock.** Step 1 normally captures `AGENT_START`, and you
-   are skipping it — without this the time checks at 9b, 9c and 10
-   compute against an unset variable, conclude the budget is exhausted,
-   and skip pre-commit and gitlint on the very iteration that most needs
-   to pass them.
+**R1. Start your clock.** Step 1 normally writes the start marker the
+   time checks fall back on without `FULLSEND_ITERATION_DEADLINE`, and
+   you are skipping it — a stale marker makes the budget look exhausted,
+   so 9b, 9c and 10 skip pre-commit and gitlint on the very iteration
+   that most needs to pass them.
 
    ```bash
-   AGENT_START=$(date +%s)
+   date +%s > /sandbox/workspace/agent-start
    ```
 
 **R2. Read the failure text** in your prompt. It describes the specific
@@ -715,25 +720,21 @@ The first run may be slow (installs hook environments). This is normal.
   timing out mid-install leaves no commit at all — worse than committing
   with the hooks disclosed as unrun. Re-check against a flat 300s floor
   (its cost does not scale with the budget; it may sit below 9c's 20%
-  retry floor, deliberately):
+  retry floor, deliberately). Run the time check above and this as one
+  Bash call:
 
   ```bash
   RUN_FALLBACK=1
-  if test -n "${TIMEOUT_SECONDS:-}" && test -n "${AGENT_START:-}"; then
-    NOW=$(date +%s)
-    REMAINING=$((TIMEOUT_SECONDS - (NOW - AGENT_START)))
-    if test "$REMAINING" -lt 300; then
-      RUN_FALLBACK=0; echo "::warning::Direct-execution fallback skipped: ${REMAINING}s remaining < 300s floor"
-    else
-      echo "::notice::Fallback time check: ${REMAINING}s remaining >= 300s floor — proceeding"
-    fi
+  if test -z "$REMAINING"; then
+    echo "::notice::Fallback time check skipped: REMAINING unset — no floor applied"
+  elif test "$REMAINING" -lt 300; then
+    RUN_FALLBACK=0; echo "::warning::Direct-execution fallback skipped: ${REMAINING}s remaining < 300s floor"
   else
-    echo "::notice::Fallback time check skipped: TIMEOUT_SECONDS or AGENT_START unset — no floor applied"
+    echo "::notice::Fallback time check: ${REMAINING}s remaining >= 300s floor — proceeding"
   fi
   ```
 
-  Guard both variables (an unset `AGENT_START` reads as 0 and would
-  always skip) and print on every path.
+  Print on every path.
 
   If `RUN_FALLBACK` is `0`: skip substeps 1-5 (`repo: local` hooks
   included — a local `entry` can fetch too; 9c's lint still runs), treat
