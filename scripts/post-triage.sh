@@ -2455,13 +2455,23 @@ fi
 
 # --- Append action-hints footer (sufficient only) ---
 
+# Jira users may not be able to post slash commands, but the ready-to-code
+# label triggers the code agent on every tracker, so point Jira at the label.
 if [[ "${ACTION}" == "sufficient" ]]; then
-  COMMENT="${COMMENT}
+  if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+    COMMENT="${COMMENT}
+
+---
+**Next steps:**
+- Add the \`ready-to-code\` label — agent creates a PR to implement this issue"
+  else
+    COMMENT="${COMMENT}
 
 ---
 **Next steps:**
 - \`/fs-code\` — agent creates a PR to implement this issue
 - \`/fs-code <your instruction>\` — agent implements with your specific guidance"
+  fi
 fi
 
 # --- Post comment ---
