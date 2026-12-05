@@ -32,6 +32,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/retro-ops.lib.sh
 source "${SCRIPT_DIR}/lib/retro-ops.lib.sh"
+# shellcheck source=lib/retro-inflight.lib.sh
+source "${SCRIPT_DIR}/lib/retro-inflight.lib.sh"
 
 forge_validate_originating_url
 forge_parse_originating_url
@@ -357,6 +359,20 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
 fi
 echo "All ${PROPOSAL_COUNT} proposal(s) validated"
 
+# Validate extensions per finding: a bad suppression must not discard the
+# summary or valid proposals. Record metrics even if later publication fails.
+FILED_COUNT=0
+EXISTING_COUNT=0
+FAILED_COUNT=0
+ALLOWLIST_COUNT=0
+RECEIPT_COUNT=0
+FILTERED_COUNT=0
+trap 'retro_outcome_metrics "$?"' EXIT
+retro_inflight_report "${RESULT_FILE}"
+INFLIGHT_SUMMARY=$(cat retro-inflight-summary.md)
+UNVERIFIED_COUNT=$(jq '[.unverified[] | .count // 1] | add // 0' retro-inflight-report.json)
+SUPPRESSED_COUNT=$(jq '(.covered | length) + (.supporting_evidence | length)' retro-inflight-report.json)
+
 # Three-state: "unknown" until tracker_validate_create runs, then "ok" or
 # "failed". A failed check is not retried for the remaining proposals, so a
 # misconfigured project costs one CLI/createmeta probe per run, not one per
@@ -487,6 +503,7 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
     # Allowlist gate: reject proposals targeting repos not in allowed_targets.
     if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
       if ! is_target_allowed "${RETRO_JIRA_PROJECT}"; then
+        ALLOWLIST_COUNT=$((ALLOWLIST_COUNT + 1))
         echo "::warning::Skipping issue creation in Jira project '${RETRO_JIRA_PROJECT}' — not in ${ALLOW_TARGETS_KEY}"
         SKIPPED_TARGETS="${SKIPPED_TARGETS}
 - **${TITLE}** (\`${RETRO_JIRA_PROJECT}\`)"
@@ -494,6 +511,7 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
       fi
     else
       if ! is_target_allowed "${TARGET_REPO}"; then
+        ALLOWLIST_COUNT=$((ALLOWLIST_COUNT + 1))
         echo "::warning::Skipping issue creation in '${TARGET_REPO}' — not in ${ALLOW_TARGETS_KEY}"
         SKIPPED_TARGETS="${SKIPPED_TARGETS}
 - **${TITLE}** (\`${TARGET_REPO}\`)"
@@ -523,8 +541,30 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
       and ((\$r | has(\"note\") | not) or (\$r.note | type) == \"string\")
     " "${RESULT_FILE}" >/dev/null 2>&1; then
       echo "::warning::proposal[$i] not filed — missing or malformed dedup receipt (related_issues.searched must be at least 2 distinct non-empty phrases). Folding into summary."
+      RECEIPT_COUNT=$((RECEIPT_COUNT + 1))
       RECEIPT_SKIPPED="${RECEIPT_SKIPPED}
 - **${TITLE}** (${TARGET_REPO}): $(jq -r ".proposals[$i].what_happened | split(\"\\n\")[0]" "${RESULT_FILE}")"
+      continue
+    fi
+
+    # A related in-flight link needs an explanation of why this proposal is
+    # orthogonal or conflicting. Malformed data skips only its own proposal.
+    if ! jq -e --argjson i "$i" '
+      .proposals[$i] |
+      ((has("orthogonal_rationale") | not) or
+        (.orthogonal_rationale | type == "string" and length >= 10 and length <= 2048)) and
+      ((.related_issues | has("related_in_flight") | not) or
+        ((.related_issues.related_in_flight | type == "array") and
+         (.related_issues.related_in_flight | length <= 4) and
+         all(.related_issues.related_in_flight[];
+           type == "string" and test("^https://[A-Za-z0-9./_%?=&:#-]+$") and length <= 512) and
+         ((.related_issues.related_in_flight | length == 0) or
+          (.orthogonal_rationale | type == "string" and length >= 10))))
+    ' "${RESULT_FILE}" >/dev/null 2>&1; then
+      echo "::warning::proposal[$i] not filed — invalid in-flight context or missing orthogonal rationale"
+      RECEIPT_SKIPPED="${RECEIPT_SKIPPED}
+- **${TITLE}** (${TARGET_REPO}): invalid in-flight context; review agent-result.json"
+      RECEIPT_COUNT=$((RECEIPT_COUNT + 1))
       continue
     fi
 
@@ -546,6 +586,12 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
       \"\n\n## Proposed change\n\n\" + .proposed_change +
       (if \$tracker == \"jira\" then \"\n\n**Target repository:** \" + \$tr else \"\" end) +
       \"\n\n## Validation criteria\n\n\" + .validation_criteria +
+      (if .orthogonal_rationale then
+        \"\n\n## Active architectural context\n\n\" + .orthogonal_rationale +
+        (if (.related_issues.related_in_flight // []) | length > 0 then
+          \"\n\nRelated work: \" + (.related_issues.related_in_flight | join(\", \"))
+         else \"\" end)
+       else \"\" end) +
       \"\n\n## Related issues checked\n\nSearched: \" +
       (.related_issues.searched | join(\"; \")) +
       (if (.related_issues.found // []) | length > 0 then
@@ -585,6 +631,7 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
     # Jira rerun protection: skip if an issue with the same summary exists.
     if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
       if [[ "${JIRA_INIT_STATE}" != "ok" ]]; then
+        FAILED_COUNT=$((FAILED_COUNT + 1))
         echo "::warning::Jira REST access was not initialized — cannot create an issue for proposal[$i] (${SAFE_TITLE})"
         FAILED_PROPOSALS="${FAILED_PROPOSALS}
 - **${TITLE}** (\`${RETRO_JIRA_PROJECT}\`)"
@@ -598,6 +645,7 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
         fi
       fi
       if [[ "${JIRA_CREATEMETA_STATE}" != "ok" ]]; then
+        FAILED_COUNT=$((FAILED_COUNT + 1))
         echo "::warning::Jira project validation failed for ${RETRO_JIRA_PROJECT} — cannot create issues"
         FAILED_PROPOSALS="${FAILED_PROPOSALS}
 - **${TITLE}** (\`${RETRO_JIRA_PROJECT}\`)"
@@ -607,6 +655,7 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
       # An issue this run already filed (or already found) is the one case the
       # duplicate search cannot see: /search/jql lags behind writes.
       if _retro_jira_title_seen "${TITLE}"; then
+        EXISTING_COUNT=$((EXISTING_COUNT + 1))
         EXISTING_URL=$(_retro_jira_title_url "${TITLE}")
         echo "Skipping proposal[$i] (${SAFE_TITLE}) — an issue with this summary was already filed or found in this run: ${EXISTING_URL}"
         EXISTING_ISSUES="${EXISTING_ISSUES}- [${TITLE}](${EXISTING_URL}) (in \`${RETRO_JIRA_PROJECT}\`)
@@ -614,12 +663,14 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
         continue
       fi
       if ! EXISTING_URL=$(tracker_find_existing_issue "${TITLE}"); then
+        FAILED_COUNT=$((FAILED_COUNT + 1))
         echo "::warning::Jira duplicate check failed for proposal[$i] (${SAFE_TITLE}) — refusing to create issue"
         FAILED_PROPOSALS="${FAILED_PROPOSALS}
 - **${TITLE}** (\`${RETRO_JIRA_PROJECT}\`)"
         continue
       fi
       if [[ -n "${EXISTING_URL}" ]]; then
+        EXISTING_COUNT=$((EXISTING_COUNT + 1))
         echo "Skipping proposal[$i] (${SAFE_TITLE}) — already exists in Jira: ${EXISTING_URL}"
         _retro_jira_record_title "${TITLE}" "${EXISTING_URL}"
         EXISTING_ISSUES="${EXISTING_ISSUES}- [${TITLE}](${EXISTING_URL}) (in \`${RETRO_JIRA_PROJECT}\`)
@@ -653,6 +704,7 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
     fi
     ISSUE_URL=$(forge_create_issue "${TARGET_REPO}" "${TITLE}" "${BODY}" "${ISSUE_LABELS}") || CREATE_RC=$?
     if [[ ${CREATE_RC} -ne 0 ]]; then
+      FAILED_COUNT=$((FAILED_COUNT + 1))
       SAFE_OUTPUT=$(_gha_sanitize "${ISSUE_URL}")
       if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
         echo "::warning::Failed to create Jira issue in ${RETRO_JIRA_PROJECT} for proposal[$i] (${SAFE_TITLE}): ${SAFE_OUTPUT}"
@@ -678,6 +730,7 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
     fi
 
     echo "Created: ${ISSUE_URL}"
+    FILED_COUNT=$((FILED_COUNT + 1))
     if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
       _retro_jira_record_title "${TITLE}" "${ISSUE_URL}"
       ISSUE_LINKS="${ISSUE_LINKS}- [${TITLE}](${ISSUE_URL}) (in \`${RETRO_JIRA_PROJECT}\`)
@@ -724,6 +777,13 @@ fi
 if [[ -n "${RECEIPT_SKIPPED}" ]]; then
   COMMENT=$(printf '%s\n\n### Proposals skipped (no dedup receipt)\n\nNot filed because they did not record a valid duplicate search (`related_issues`). Re-run retro, or search for duplicates and file manually:\n%s' "${COMMENT}" "${RECEIPT_SKIPPED}")
 fi
+
+if [[ -n "${INFLIGHT_SUMMARY}" ]]; then
+  # The helper budgets each entry in bytes. Put dispositions first so even
+  # a long narrative cannot erase them from a size-limited Jira comment.
+  COMMENT=$(printf '%s\n\n%s' "${INFLIGHT_SUMMARY}" "${COMMENT}")
+fi
+printf '%s\n' "${COMMENT}" > retro-summary.md
 
 if [[ "${RETRO_MODE}" != "issues_only" ]]; then
   # Truncate to the forge-specific comment limit. Jira's limit is enforced by
@@ -773,6 +833,10 @@ if [[ "${RETRO_MODE}" != "issues_only" ]]; then
       # injecting ::set-output or ::save-state directives via crafted responses.
       SAFE_OUTPUT=$(_gha_sanitize "${COMMENT_OUTPUT}")
       echo "::warning::Could not post summary comment to ${ORIGINATING_REPO}#${ORIGINATING_NUMBER}: insufficient permissions (${SAFE_OUTPUT}). Skipping."
+      if [[ $((SUPPRESSED_COUNT + UNVERIFIED_COUNT)) -gt 0 ]]; then
+        echo "ERROR: findings were not published; inspect retro-summary.md and RETRO_INFLIGHT_REPORT in the run logs" >&2
+        exit 1
+      fi
     else
       # Sanitize before echoing to prevent GHA workflow command injection.
       SAFE_OUTPUT=$(_gha_sanitize "${COMMENT_OUTPUT}")
@@ -782,10 +846,18 @@ if [[ "${RETRO_MODE}" != "issues_only" ]]; then
   fi
 else
   echo "Mode is issues_only — skipping summary comment posting"
+  if [[ -n "${INFLIGHT_SUMMARY}" ]]; then
+    echo "In-flight findings retained in retro-summary.md, retro-inflight-report.json and RETRO_INFLIGHT_REPORT logs (issues_only does not publish comments)"
+  fi
   if [[ -n "${FAILED_PROPOSALS}" || -n "${SKIPPED_TARGETS}" || -n "${RECEIPT_SKIPPED}" ]]; then
     echo "ERROR: issues_only mode encountered proposal failures or skipped targets without summary report" >&2
     exit 1
   fi
+fi
+
+if [[ "${UNVERIFIED_COUNT}" -gt 0 ]]; then
+  echo "ERROR: ${UNVERIFIED_COUNT} unverified suppression(s) need review; re-run retro or inspect the preserved findings" >&2
+  exit 1
 fi
 
 # The context file carries the originating Jira issue text, and the harness only

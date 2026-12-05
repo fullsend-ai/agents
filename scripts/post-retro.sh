@@ -1800,6 +1800,333 @@ forge_get_comment_max_len() {
     ;;
 esac
 # END bundled: lib/retro-ops.lib.sh
+# shellcheck source=lib/retro-inflight.lib.sh
+# BEGIN bundled: lib/retro-inflight.lib.sh
+# shellcheck shell=bash
+# Per-entry validation of optional retro findings. Bundled into post-retro.
+# API checks establish identity and freshness, not semantic overlap: that
+# judgment remains the agent's, with its evidence preserved for review.
+
+retro_inflight_report() {
+  local origin
+  if [[ "${FULLSEND_FORGE}" == "github" ]]; then
+    origin=$(_github_server_url)
+  else
+    # A Jira-only origin can have no forge host configured. Keep legacy
+    # output working; new governing links will be unverified without a host.
+    origin=$(_gitlab_trusted_origin 2>/dev/null || true)
+  fi
+  python3 - "$1" "${FULLSEND_FORGE}" "${origin}" <<'PY'
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import quote, urlsplit
+
+result = json.loads(Path(sys.argv[1]).read_text())
+forge, origin = sys.argv[2:]
+now = dt.datetime.now(dt.timezone.utc)
+started = time.monotonic()
+cache = {}
+requests = 0
+config_gaps = []
+
+
+def integer(name, default, maximum):
+    value = os.environ.get(name, str(default))
+    if not re.fullmatch(r"[0-9]+", value) or not 1 <= int(value) <= maximum:
+        config_gaps.append(f"{name} must be between 1 and {maximum}; using {default}")
+        return default
+    return int(value)
+
+
+def timestamp(value):
+    if not isinstance(value, str):
+        raise ValueError("missing activity timestamp")
+    parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None or parsed > now + dt.timedelta(minutes=5):
+        raise ValueError("invalid activity timestamp")
+    return parsed
+
+
+def recent(value, days):
+    return now - timestamp(value) <= dt.timedelta(days=days)
+
+
+def api(endpoint):
+    global requests
+    if endpoint in cache:
+        return cache[endpoint]
+    if requests >= 24 or time.monotonic() - started >= 120:
+        raise ValueError("host verification budget exhausted")
+    requests += 1
+    if forge == "github":
+        command = ["gh", "api", "--hostname", urlsplit(origin).netloc, endpoint]
+    else:
+        command = ["curl", "--fail", "--silent", "--show-error",
+                   "--connect-timeout", "5", "--max-time", "10",
+                   "--max-filesize", "262144", "--header",
+                   "PRIVATE-TOKEN: " + os.environ.get("GITLAB_TOKEN", ""),
+                   origin + "/api/v4/" + endpoint]
+    # Never follow a model-provided URL with host credentials. Endpoints are
+    # constructed below from validated repository, number and pinned path.
+    with tempfile.TemporaryFile() as output:
+        try:
+            completed = subprocess.run(command, stdout=output, stderr=subprocess.DEVNULL,
+                                       timeout=min(12, max(1, 120 - (time.monotonic() - started))),
+                                       check=False)
+            if completed.returncode or output.tell() > 262144:
+                raise ValueError("governing link unreadable or response too large")
+            output.seek(0)
+            value = json.load(output)
+            if not isinstance(value, dict):
+                raise ValueError("unexpected forge response")
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as error:
+            raise ValueError("governing link could not be verified") from error
+    cache[endpoint] = value
+    return value
+
+
+def text_field(item, name, limit):
+    value = item.get(name)
+    if not isinstance(value, str) or not value.strip() or len(value) > limit:
+        raise ValueError(f"missing or invalid {name}")
+    return value.strip()
+
+
+def check_link(link, finding):
+    if not isinstance(link, dict):
+        raise ValueError("invalid governing link")
+    url = text_field(link, "url", 1024)
+    if len(quote(url, safe=":/?.=&%_-").encode()) > 512:
+        raise ValueError("governing URL exceeds the report link budget")
+    kind = link.get("kind")
+    repo = finding["target_repo"]
+    if not url.startswith(origin + "/" + repo + "/"):
+        raise ValueError("governing link host or repository does not match target_repo")
+    path = url[len(origin + "/" + repo + "/"):]
+    prefix = "" if forge == "github" else "-/"
+    pr_path = "pull" if forge == "github" else "merge_requests"
+    resource = "issues" if kind == "issue" else pr_path
+    if kind in ("open_pr", "merged_pr", "issue"):
+        match = re.fullmatch(re.escape(prefix + resource) + r"/([1-9][0-9]*)", path)
+        if not match:
+            raise ValueError("governing link kind does not match URL")
+        number = match[1]
+        if forge == "github":
+            endpoint = f"repos/{repo}/{'issues' if kind == 'issue' else 'pulls'}/{number}"
+        else:
+            endpoint = f"projects/{quote(repo, safe='')}/{resource}/{number}"
+        data = api(endpoint)
+        if data.get("html_url" if forge == "github" else "web_url") != url:
+            raise ValueError("forge response identity does not match governing link")
+        if kind == "issue" and "pull_request" in data:
+            raise ValueError("issue link resolves to a pull request")
+        if kind == "merged_pr":
+            merged = data.get("merged_at")
+            if not recent(merged, doc_days):
+                raise ValueError("merged implementation is outside the recent window")
+            if timestamp(finding.get("observed_at")) > timestamp(merged):
+                raise ValueError("finding recurred after the implementation merged")
+        elif data.get("state") not in ("open", "opened") or not recent(data.get("updated_at"), pr_days):
+            raise ValueError("governing work is closed or stale")
+        return True
+    if kind not in ("adr", "problem_doc"):
+        raise ValueError("unknown governing link kind")
+    match = re.fullmatch(re.escape(prefix + "blob/") + r"([0-9a-f]{40})/(.+)", path)
+    if not match:
+        raise ValueError("architecture link must pin a full commit SHA")
+    ref, doc_path = match.groups()
+    if any(part in ("", ".", "..") for part in doc_path.split("/")) or not any(
+            doc_path.startswith(root + "/") for root in doc_paths):
+        raise ValueError("document is outside configured architecture paths")
+    if forge == "github":
+        data = api(f"repos/{repo}/contents/{quote(doc_path, safe='/')}?ref={ref}")
+        if data.get("type") != "file" or data.get("path") != doc_path:
+            raise ValueError("architecture link does not resolve to a file")
+    else:
+        data = api(f"projects/{quote(repo, safe='')}/repository/files/{quote(doc_path, safe='')}?ref={ref}")
+        if data.get("file_path") != doc_path:
+            raise ValueError("architecture link does not resolve to a file")
+    # An architecture document alone is not evidence of unfinished work.
+    return False
+
+
+report = {"covered": [], "supporting_evidence": [], "unverified": [], "read_gaps": []}
+policy_error = ""
+pr_days = integer("RETRO_INFLIGHT_PR_FRESHNESS_DAYS", 30, 3650)
+doc_days = integer("RETRO_ARCH_DOC_WINDOW_DAYS", 90, 3650)
+max_candidates = integer("RETRO_INFLIGHT_MAX_CANDIDATES", 6, 12)
+doc_paths = [part.strip().rstrip("/") for part in os.environ.get(
+    "RETRO_ARCH_DOC_PATHS", "docs/ADRs,docs/problems").split(",") if part.strip()]
+if any(not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", root) or
+       any(part in (".", "..") for part in root.split("/")) for root in doc_paths):
+    config_gaps.append("Invalid RETRO_ARCH_DOC_PATHS; using docs/ADRs,docs/problems")
+    doc_paths = ["docs/ADRs", "docs/problems"]
+report["read_gaps"].extend(config_gaps)
+report["policy"] = {"pr_freshness_days": pr_days, "arch_doc_window_days": doc_days,
+                    "max_candidates": max_candidates, "arch_doc_paths": doc_paths}
+receipt = result.get("in_flight_check")
+if not isinstance(receipt, dict):
+    policy_error = policy_error or "Missing or malformed in_flight_check policy receipt"
+if receipt is not None:
+    if not isinstance(receipt, dict):
+        report["read_gaps"].append("Malformed in_flight_check receipt")
+    else:
+        gaps = receipt.get("read_gaps", [])
+        if isinstance(gaps, list):
+            report["read_gaps"].extend(str(gap)[:512] for gap in gaps[:8])
+        else:
+            report["read_gaps"].append("Malformed read_gaps receipt")
+        if receipt.get("budget_exhausted") is True:
+            report["read_gaps"].append("Sandbox retrieval budget exhausted; coverage is incomplete")
+        report["agent_reported"] = {key: receipt[key] for key in (
+            "candidates_scanned", "candidates_inspected", "requests")
+            if type(receipt.get(key)) is int and 0 <= receipt[key] <= 10000}
+        if json.dumps(receipt.get("policy"), sort_keys=True) != json.dumps(report["policy"], sort_keys=True):
+            policy_error = "Sandbox policy receipt is missing or differs from runner policy; configure both env sections identically"
+findings = result.get("suppressed_findings", [])
+if not isinstance(findings, list):
+    report["unverified"].append({"title": "suppressed_findings", "reason": "Expected an array; inspect agent-result.json"})
+    findings = []
+if len(findings) > max_candidates:
+    report["unverified"].append({"title": "Additional findings", "count": len(findings) - max_candidates,
+                                 "reason": f"{len(findings) - max_candidates} entries exceed the run-wide limit; inspect agent-result.json"})
+for index, finding in enumerate(findings[:max_candidates]):
+    title = f"Finding {index + 1}"
+    try:
+        if not isinstance(finding, dict):
+            raise ValueError("finding is not an object")
+        title = text_field(finding, "title", 256)
+        repo = text_field(finding, "target_repo", 256)
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+", repo) or any(
+                part in (".", "..") for part in repo.split("/")):
+            raise ValueError("invalid target_repo")
+        disposition = finding.get("disposition")
+        if disposition not in ("covered", "supporting_evidence"):
+            raise ValueError("invalid disposition")
+        reason = text_field(finding, "overlap_reason", 2048)
+        evidence = text_field(finding, "evidence_summary", 2048)
+        if len(reason) < 10 or len(evidence) < 10:
+            raise ValueError("concrete overlap reason and evidence are required")
+        links = finding.get("governing_links")
+        if not isinstance(links, list) or not 1 <= len(links) <= 4:
+            raise ValueError("one to four direct governing links are required")
+        if policy_error:
+            raise ValueError(policy_error)
+        # Do not short-circuit: every supplied link must resolve correctly.
+        verified = [check_link(link, finding) for link in links]
+        if not any(verified):
+            raise ValueError("architecture-only suppression lacks active linked implementation")
+        if any(link["kind"] in ("adr", "problem_doc") for link in links) and not any(
+                link["kind"] in ("open_pr", "issue") for link in links):
+            raise ValueError("architecture suppression requires open linked implementation")
+        report[disposition].append({"title": title, "target_repo": repo,
+                                    "governing_links": [{"url": link["url"], "kind": link["kind"]} for link in links],
+                                    "overlap_reason": reason,
+                                    "evidence_summary": evidence})
+    except (ValueError, TypeError, OverflowError) as error:
+        pending = {"title": title, "reason": str(error)}
+        # Preserve the observation even when the API is inaccessible. These
+        # fields are explicitly unverified, not links the host vouched for.
+        if isinstance(finding, dict):
+            for key in ("target_repo", "overlap_reason", "evidence_summary", "observed_at"):
+                if isinstance(finding.get(key), str):
+                    pending[key] = finding[key][:2048]
+            if isinstance(finding.get("governing_links"), list):
+                pending["governing_links"] = [
+                    {key: link[key][:512] for key in ("url", "kind") if isinstance(link.get(key), str)}
+                    for link in finding["governing_links"][:4] if isinstance(link, dict)]
+        report["unverified"].append(pending)
+report["verification_requests"] = requests
+Path("retro-inflight-report.json").write_text(json.dumps(report, indent=2) + "\n")
+
+
+def markdown(value, limit):
+    # Keep each entry readable and bounded even with hostile Markdown/control
+    # text. Complete reasons remain in the JSON report and original output.
+    value = re.sub(r"[\x00-\x1f\x7f]", " ", value)
+    value = re.sub(r"([\\`*_{}\[\]()<>#!|])", r"\\\1", value)
+    encoded = value.encode(errors="replace")
+    return encoded[:limit].decode(errors="ignore") + ("…" if len(encoded) > limit else "")
+
+
+lines = []
+for disposition, heading in (("covered", "Covered by in-flight or existing work (not filed)"),
+                             ("supporting_evidence", "Supporting evidence (not filed)")):
+    if report[disposition]:
+        lines.extend(["### " + heading, ""])
+        for finding in report[disposition]:
+            lines.append("- **" + markdown(finding["title"], 96) + "** — " +
+                         markdown(finding["overlap_reason"], 160) + " Evidence: " +
+                         markdown(finding["evidence_summary"], 160))
+            link = finding["governing_links"][0]
+            lines.append("  [" + link["kind"] + "](" + quote(link["url"], safe=":/?.=&%_-") + ")" +
+                         (" (additional governing links in the report)" if len(finding["governing_links"]) > 1 else ""))
+        lines.append("")
+for key, heading in (("unverified", "Unverified suppressions — needs review"),
+                     ("read_gaps", "In-flight search gaps")):
+    if report[key]:
+        lines.extend(["### " + heading, ""])
+        for entry in report[key]:
+            message = (entry["title"] + ": " + entry["reason"]) if isinstance(entry, dict) else entry
+            lines.append("- " + markdown(message, 200))
+        lines.append("")
+if lines:
+    lines.append("Full findings and evidence: `retro-inflight-report.json` and `agent-result.json` in the run output. "
+                 "Coverage is agent judgment; link identity and freshness are checked on the host.")
+Path("retro-inflight-summary.md").write_text("\n".join(lines) + ("\n" if lines else ""))
+# JSON is one physical log line; model text cannot inject workflow commands.
+print("RETRO_INFLIGHT_REPORT=" + json.dumps(report, ensure_ascii=True, separators=(",", ":")))
+PY
+}
+
+retro_outcome_metrics() {
+  local exit_status="$1"
+  # Metrics are emitted even when comment publication fails. They are local
+  # run output + logs, not part of fullsend's metadata-only artifact allowlist.
+  python3 - "${exit_status}" "${PROPOSAL_COUNT:-0}" "${FILED_COUNT:-0}" \
+    "${FILTERED_COUNT:-0}" "${EXISTING_COUNT:-0}" "${FAILED_COUNT:-0}" \
+    "${ALLOWLIST_COUNT:-0}" "${RECEIPT_COUNT:-0}" <<'PY' || true
+import json
+from pathlib import Path
+import sys
+
+
+def read_object(path):
+    try:
+        value = json.loads(Path(path).read_text())
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+report = read_object("retro-inflight-report.json")
+metrics = read_object("metrics.json")
+outcome = dict(zip(("post_exit_status", "proposals_emitted", "proposals_filed",
+                    "proposals_filtered_evidence_title", "proposals_existing",
+                    "proposals_failed", "proposals_skipped_allowlist",
+                    "proposals_skipped_receipt"), map(int, sys.argv[1:])))
+for key in ("covered", "supporting_evidence", "unverified"):
+    outcome["suppressed_" + key] = sum(entry.get("count", 1) for entry in report.get(key, []))
+outcome["verification_requests"] = report.get("verification_requests", 0)
+outcome["agent_reported"] = report.get("agent_reported", {})
+outcome["read_gap_count"] = len(report.get("read_gaps", []))
+outcome["policy"] = report.get("policy", {})
+outcome["run_metrics"] = {"present": bool(metrics)}
+for key in ("total_cost_usd", "num_turns", "tool_calls", "token_usage", "per_model_usage"):
+    if key in metrics:
+        outcome["run_metrics"][key] = metrics[key]
+Path("retro-outcome-metrics.json").write_text(json.dumps(outcome, indent=2) + "\n")
+print("RETRO_OUTCOME_METRICS=" + json.dumps(outcome, separators=(",", ":")))
+PY
+}
+# END bundled: lib/retro-inflight.lib.sh
 
 forge_validate_originating_url
 forge_parse_originating_url
@@ -2125,6 +2452,20 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
 fi
 echo "All ${PROPOSAL_COUNT} proposal(s) validated"
 
+# Validate extensions per finding: a bad suppression must not discard the
+# summary or valid proposals. Record metrics even if later publication fails.
+FILED_COUNT=0
+EXISTING_COUNT=0
+FAILED_COUNT=0
+ALLOWLIST_COUNT=0
+RECEIPT_COUNT=0
+FILTERED_COUNT=0
+trap 'retro_outcome_metrics "$?"' EXIT
+retro_inflight_report "${RESULT_FILE}"
+INFLIGHT_SUMMARY=$(cat retro-inflight-summary.md)
+UNVERIFIED_COUNT=$(jq '[.unverified[] | .count // 1] | add // 0' retro-inflight-report.json)
+SUPPRESSED_COUNT=$(jq '(.covered | length) + (.supporting_evidence | length)' retro-inflight-report.json)
+
 # Three-state: "unknown" until tracker_validate_create runs, then "ok" or
 # "failed". A failed check is not retried for the remaining proposals, so a
 # misconfigured project costs one CLI/createmeta probe per run, not one per
@@ -2255,6 +2596,7 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
     # Allowlist gate: reject proposals targeting repos not in allowed_targets.
     if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
       if ! is_target_allowed "${RETRO_JIRA_PROJECT}"; then
+        ALLOWLIST_COUNT=$((ALLOWLIST_COUNT + 1))
         echo "::warning::Skipping issue creation in Jira project '${RETRO_JIRA_PROJECT}' — not in ${ALLOW_TARGETS_KEY}"
         SKIPPED_TARGETS="${SKIPPED_TARGETS}
 - **${TITLE}** (\`${RETRO_JIRA_PROJECT}\`)"
@@ -2262,6 +2604,7 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
       fi
     else
       if ! is_target_allowed "${TARGET_REPO}"; then
+        ALLOWLIST_COUNT=$((ALLOWLIST_COUNT + 1))
         echo "::warning::Skipping issue creation in '${TARGET_REPO}' — not in ${ALLOW_TARGETS_KEY}"
         SKIPPED_TARGETS="${SKIPPED_TARGETS}
 - **${TITLE}** (\`${TARGET_REPO}\`)"
@@ -2291,8 +2634,30 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
       and ((\$r | has(\"note\") | not) or (\$r.note | type) == \"string\")
     " "${RESULT_FILE}" >/dev/null 2>&1; then
       echo "::warning::proposal[$i] not filed — missing or malformed dedup receipt (related_issues.searched must be at least 2 distinct non-empty phrases). Folding into summary."
+      RECEIPT_COUNT=$((RECEIPT_COUNT + 1))
       RECEIPT_SKIPPED="${RECEIPT_SKIPPED}
 - **${TITLE}** (${TARGET_REPO}): $(jq -r ".proposals[$i].what_happened | split(\"\\n\")[0]" "${RESULT_FILE}")"
+      continue
+    fi
+
+    # A related in-flight link needs an explanation of why this proposal is
+    # orthogonal or conflicting. Malformed data skips only its own proposal.
+    if ! jq -e --argjson i "$i" '
+      .proposals[$i] |
+      ((has("orthogonal_rationale") | not) or
+        (.orthogonal_rationale | type == "string" and length >= 10 and length <= 2048)) and
+      ((.related_issues | has("related_in_flight") | not) or
+        ((.related_issues.related_in_flight | type == "array") and
+         (.related_issues.related_in_flight | length <= 4) and
+         all(.related_issues.related_in_flight[];
+           type == "string" and test("^https://[A-Za-z0-9./_%?=&:#-]+$") and length <= 512) and
+         ((.related_issues.related_in_flight | length == 0) or
+          (.orthogonal_rationale | type == "string" and length >= 10))))
+    ' "${RESULT_FILE}" >/dev/null 2>&1; then
+      echo "::warning::proposal[$i] not filed — invalid in-flight context or missing orthogonal rationale"
+      RECEIPT_SKIPPED="${RECEIPT_SKIPPED}
+- **${TITLE}** (${TARGET_REPO}): invalid in-flight context; review agent-result.json"
+      RECEIPT_COUNT=$((RECEIPT_COUNT + 1))
       continue
     fi
 
@@ -2314,6 +2679,12 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
       \"\n\n## Proposed change\n\n\" + .proposed_change +
       (if \$tracker == \"jira\" then \"\n\n**Target repository:** \" + \$tr else \"\" end) +
       \"\n\n## Validation criteria\n\n\" + .validation_criteria +
+      (if .orthogonal_rationale then
+        \"\n\n## Active architectural context\n\n\" + .orthogonal_rationale +
+        (if (.related_issues.related_in_flight // []) | length > 0 then
+          \"\n\nRelated work: \" + (.related_issues.related_in_flight | join(\", \"))
+         else \"\" end)
+       else \"\" end) +
       \"\n\n## Related issues checked\n\nSearched: \" +
       (.related_issues.searched | join(\"; \")) +
       (if (.related_issues.found // []) | length > 0 then
@@ -2353,6 +2724,7 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
     # Jira rerun protection: skip if an issue with the same summary exists.
     if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
       if [[ "${JIRA_INIT_STATE}" != "ok" ]]; then
+        FAILED_COUNT=$((FAILED_COUNT + 1))
         echo "::warning::Jira REST access was not initialized — cannot create an issue for proposal[$i] (${SAFE_TITLE})"
         FAILED_PROPOSALS="${FAILED_PROPOSALS}
 - **${TITLE}** (\`${RETRO_JIRA_PROJECT}\`)"
@@ -2366,6 +2738,7 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
         fi
       fi
       if [[ "${JIRA_CREATEMETA_STATE}" != "ok" ]]; then
+        FAILED_COUNT=$((FAILED_COUNT + 1))
         echo "::warning::Jira project validation failed for ${RETRO_JIRA_PROJECT} — cannot create issues"
         FAILED_PROPOSALS="${FAILED_PROPOSALS}
 - **${TITLE}** (\`${RETRO_JIRA_PROJECT}\`)"
@@ -2375,6 +2748,7 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
       # An issue this run already filed (or already found) is the one case the
       # duplicate search cannot see: /search/jql lags behind writes.
       if _retro_jira_title_seen "${TITLE}"; then
+        EXISTING_COUNT=$((EXISTING_COUNT + 1))
         EXISTING_URL=$(_retro_jira_title_url "${TITLE}")
         echo "Skipping proposal[$i] (${SAFE_TITLE}) — an issue with this summary was already filed or found in this run: ${EXISTING_URL}"
         EXISTING_ISSUES="${EXISTING_ISSUES}- [${TITLE}](${EXISTING_URL}) (in \`${RETRO_JIRA_PROJECT}\`)
@@ -2382,12 +2756,14 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
         continue
       fi
       if ! EXISTING_URL=$(tracker_find_existing_issue "${TITLE}"); then
+        FAILED_COUNT=$((FAILED_COUNT + 1))
         echo "::warning::Jira duplicate check failed for proposal[$i] (${SAFE_TITLE}) — refusing to create issue"
         FAILED_PROPOSALS="${FAILED_PROPOSALS}
 - **${TITLE}** (\`${RETRO_JIRA_PROJECT}\`)"
         continue
       fi
       if [[ -n "${EXISTING_URL}" ]]; then
+        EXISTING_COUNT=$((EXISTING_COUNT + 1))
         echo "Skipping proposal[$i] (${SAFE_TITLE}) — already exists in Jira: ${EXISTING_URL}"
         _retro_jira_record_title "${TITLE}" "${EXISTING_URL}"
         EXISTING_ISSUES="${EXISTING_ISSUES}- [${TITLE}](${EXISTING_URL}) (in \`${RETRO_JIRA_PROJECT}\`)
@@ -2421,6 +2797,7 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
     fi
     ISSUE_URL=$(forge_create_issue "${TARGET_REPO}" "${TITLE}" "${BODY}" "${ISSUE_LABELS}") || CREATE_RC=$?
     if [[ ${CREATE_RC} -ne 0 ]]; then
+      FAILED_COUNT=$((FAILED_COUNT + 1))
       SAFE_OUTPUT=$(_gha_sanitize "${ISSUE_URL}")
       if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
         echo "::warning::Failed to create Jira issue in ${RETRO_JIRA_PROJECT} for proposal[$i] (${SAFE_TITLE}): ${SAFE_OUTPUT}"
@@ -2446,6 +2823,7 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
     fi
 
     echo "Created: ${ISSUE_URL}"
+    FILED_COUNT=$((FILED_COUNT + 1))
     if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
       _retro_jira_record_title "${TITLE}" "${ISSUE_URL}"
       ISSUE_LINKS="${ISSUE_LINKS}- [${TITLE}](${ISSUE_URL}) (in \`${RETRO_JIRA_PROJECT}\`)
@@ -2492,6 +2870,13 @@ fi
 if [[ -n "${RECEIPT_SKIPPED}" ]]; then
   COMMENT=$(printf '%s\n\n### Proposals skipped (no dedup receipt)\n\nNot filed because they did not record a valid duplicate search (`related_issues`). Re-run retro, or search for duplicates and file manually:\n%s' "${COMMENT}" "${RECEIPT_SKIPPED}")
 fi
+
+if [[ -n "${INFLIGHT_SUMMARY}" ]]; then
+  # The helper budgets each entry in bytes. Put dispositions first so even
+  # a long narrative cannot erase them from a size-limited Jira comment.
+  COMMENT=$(printf '%s\n\n%s' "${INFLIGHT_SUMMARY}" "${COMMENT}")
+fi
+printf '%s\n' "${COMMENT}" > retro-summary.md
 
 if [[ "${RETRO_MODE}" != "issues_only" ]]; then
   # Truncate to the forge-specific comment limit. Jira's limit is enforced by
@@ -2541,6 +2926,10 @@ if [[ "${RETRO_MODE}" != "issues_only" ]]; then
       # injecting ::set-output or ::save-state directives via crafted responses.
       SAFE_OUTPUT=$(_gha_sanitize "${COMMENT_OUTPUT}")
       echo "::warning::Could not post summary comment to ${ORIGINATING_REPO}#${ORIGINATING_NUMBER}: insufficient permissions (${SAFE_OUTPUT}). Skipping."
+      if [[ $((SUPPRESSED_COUNT + UNVERIFIED_COUNT)) -gt 0 ]]; then
+        echo "ERROR: findings were not published; inspect retro-summary.md and RETRO_INFLIGHT_REPORT in the run logs" >&2
+        exit 1
+      fi
     else
       # Sanitize before echoing to prevent GHA workflow command injection.
       SAFE_OUTPUT=$(_gha_sanitize "${COMMENT_OUTPUT}")
@@ -2550,10 +2939,18 @@ if [[ "${RETRO_MODE}" != "issues_only" ]]; then
   fi
 else
   echo "Mode is issues_only — skipping summary comment posting"
+  if [[ -n "${INFLIGHT_SUMMARY}" ]]; then
+    echo "In-flight findings retained in retro-summary.md, retro-inflight-report.json and RETRO_INFLIGHT_REPORT logs (issues_only does not publish comments)"
+  fi
   if [[ -n "${FAILED_PROPOSALS}" || -n "${SKIPPED_TARGETS}" || -n "${RECEIPT_SKIPPED}" ]]; then
     echo "ERROR: issues_only mode encountered proposal failures or skipped targets without summary report" >&2
     exit 1
   fi
+fi
+
+if [[ "${UNVERIFIED_COUNT}" -gt 0 ]]; then
+  echo "ERROR: ${UNVERIFIED_COUNT} unverified suppression(s) need review; re-run retro or inspect the preserved findings" >&2
+  exit 1
 fi
 
 # The context file carries the originating Jira issue text, and the harness only
