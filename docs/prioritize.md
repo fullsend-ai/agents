@@ -75,7 +75,7 @@ about it" (Reach 2.0), instead of guessing from the issue text alone.
 
 | Variable | Description | Default | Valid values |
 |----------|-------------|---------|--------------|
-| `FULLSEND_FORGE` | Forge platform. Set automatically by the harness `forge.<platform>.env` section. | (set by harness) | `"github"`, `"gitlab"`, `"jira"` (jira is dark / not dispatched) |
+| `FULLSEND_FORGE` | Forge platform. Set automatically by the harness overlay `env` section (matched via `when: 'runtime.forge == "<platform>"'`). | (set by harness) | `"github"`, `"gitlab"`, `"jira"` (jira is dark / not dispatched) |
 
 The following apply **only** when `FULLSEND_FORGE=jira`. GitHub and GitLab `/fs-prioritize` ignore them. Nothing in this repo dispatches the Jira forge yet.
 
@@ -105,17 +105,20 @@ If you use `base:` composition to override `harness/prioritize.yaml`:
   pre/post scripts that reference `GITHUB_ISSUE_URL` directly should switch to
   `ISSUE_URL`.
 - **`FULLSEND_FORGE` is required**: Pre- and post-scripts require this env var
-  to select the correct forge operations. It is set automatically by the forge
-  sections in the harness; if your override removes the forge sections, set it
+  to select the correct forge operations. It is set automatically by the
+  overlays in the harness; if your override removes the overlays, set it
   explicitly in `env.runner` and `env.sandbox`.
 - **`ORG` and `PROJECT_NUMBER` are now optional**: These were previously
   hard-required; they are now soft-optional. When unset, the project
   board update is skipped and scores are posted as a comment only.
-- **`providers`, `openshell`, `skills`, and `host_files` live in forge sections**: This
+- **`providers`, `openshell`, `skills`, and `host_files` live in overlays**: This
   harness defines providers, openshell profiles, skills, and the forge-specific
   env file (`env/github/prioritize.env` / `env/gitlab/prioritize.env` /
-  `env/jira/prioritize.env`) under `forge.<platform>` rather than at the top
-  level. The Jira section is unused unless `FULLSEND_FORGE=jira`.
+  `env/jira/prioritize.env`) under `overlays` entries rather than at the top
+  level. Each overlay is selected by `runtime.forge` alone
+  (`when: 'runtime.forge == "<platform>"'`), as the `forge.<platform>` map it
+  replaced was, so the triggering event's source system never changes the
+  selection. The Jira overlay is unused unless `FULLSEND_FORGE=jira`.
 
 ### GitLab host validation
 
