@@ -103,6 +103,7 @@ script-test:
 	$(call run-timed,bash scripts/review-body-fallback-test.sh)
 	$(call run-timed,bash scripts/pre-retro-test.sh)
 	$(call run-timed,bash scripts/post-retro-test.sh)
+	$(call run-timed,bash scripts/retro-inflight-test.sh)
 	$(call run-timed,bash scripts/pre-scribe-test.sh)
 	$(call run-timed,bash scripts/post-scribe-test.sh)
 	$(call run-timed,bash scripts/scribe-titles-trust-boundary-test.sh)
