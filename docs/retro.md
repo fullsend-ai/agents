@@ -44,7 +44,7 @@ to focus on:
 
 | Label | Meaning |
 |-------|---------|
-| `ready-for-triage` | Applied to proposal issues so they enter the [triage](triage.md) pipeline automatically. |
+| `fs:triage:ready` | Applied to proposal issues so they enter the [triage](triage.md) pipeline automatically. |
 
 ## Configuration
 
@@ -64,7 +64,7 @@ See [Customizing with AGENTS.md](https://fullsend.sh/docs/guides/user/customizin
 | `RETRO_INFLIGHT_MAX_CANDIDATES` | Maximum distinct candidates inspected deeply across the whole retrospective, including linked work. Set the same value in runner and sandbox. | `"6"` | Integer from `1` to `12` |
 | `RETRO_JIRA_PROJECT` | Jira project key where proposal issues are filed when `FULLSEND_TRACKER=jira`. | none (required for Jira issue creation) | Jira project key (e.g. `"PROJ"`) |
 | `RETRO_JIRA_ISSUE_TYPE` | Issue type name for created Jira issues. | `"Task"` | e.g. `"Task"`, `"Improvement"` |
-| `RETRO_JIRA_LABELS` | Comma-separated Jira labels retro applies to created issues. Set empty to create issues without labels. | `"ready-for-triage"` | Label names of 1–64 characters from letters, digits, `.`, `_`, `:`, `/`, and `-`; `::` is rejected |
+| `RETRO_JIRA_LABELS` | Comma-separated Jira labels retro applies to created issues. Set empty to create issues without labels. | `"fs:triage:ready"` | Label names of 1–64 characters from letters, digits, `.`, `_`, `:`, `/`, and `-`; `::` is rejected |
 | `JIRA_TOKEN` | Jira API token. Required when `FULLSEND_TRACKER=jira` (except forge summary-only runs), unless using OAuth client credentials. | none | Secret string |
 | `FULLSEND_JIRA_CLIENT_ID` / `FULLSEND_JIRA_CLIENT_SECRET` | OAuth client credentials alternative to `JIRA_TOKEN`. They are passed to the `fullsend` CLI, which mints the access token and sends it through the configured Atlassian API gateway. | none | Secret credentials |
 | `FULLSEND_DIR` | The `.fullsend` directory itself (the directory that holds `config.yaml`). Every Jira operation runs as a `fullsend issues` command with this directory, which supplies the Jira connection and its `allowed_targets` policy. Required when `FULLSEND_TRACKER=jira` (except forge summary-only runs). | none | Directory path |

@@ -323,34 +323,34 @@ unset TRIAGE_SKIP_LABELS
 run_skip_test "jira-unconfigured-label-runs" "${JIRA_TEST_URL}" run '"remove":"needs-info"'
 
 # On Jira the reason names every skip label: removing only the first leaves
-# the issue skipped, so adding ready-for-triage again would start nothing.
-echo '["needs-design","area/api","skip-triage"]' > "${MOCK_LABELS_FILE}"
+# the issue skipped, so adding fs:triage:ready again would start nothing.
+echo '["needs-design","area/api","fs:triage:skip"]' > "${MOCK_LABELS_FILE}"
 export TRIAGE_SKIP_LABELS="needs-design"
 run_skip_test "jira-two-skip-labels-skip" "${JIRA_TEST_URL}" skip "--request PUT"
 check_skip_reason "jira-skip-reason-names-every-label" \
-  "issue carries skip labels; to triage it, remove all of them (and ready-for-triage if present), then add ready-for-triage. Skip labels: 'needs-design', 'skip-triage'"
+  "issue carries skip labels; to triage it, remove all of them (and fs:triage:ready if present), then add fs:triage:ready. Skip labels: 'needs-design', 'fs:triage:skip'"
 # The Jira reason names the labels as they are on the issue: the person
 # removes them by name, and nothing decodes the GitHub-log escaping.
 echo '["team::review","50%done"]' > "${MOCK_LABELS_FILE}"
 export TRIAGE_SKIP_LABELS="team::review,50%done"
 run_skip_test "jira-skip-labels-with-symbols-skip" "${JIRA_TEST_URL}" skip "--request PUT"
 check_skip_reason "jira-skip-reason-names-labels-as-set" \
-  "issue carries skip labels; to triage it, remove all of them (and ready-for-triage if present), then add ready-for-triage. Skip labels: 'team::review', '50%done'"
+  "issue carries skip labels; to triage it, remove all of them (and fs:triage:ready if present), then add fs:triage:ready. Skip labels: 'team::review', '50%done'"
 echo '["team::review"]' > "${MOCK_LABELS_FILE}"
 run_skip_test "jira-skip-label-with-symbols-skips" "${JIRA_TEST_URL}" skip "--request PUT"
 check_skip_reason "jira-skip-reason-names-label-as-set" \
-  "issue carries a skip label; to triage it, remove it (and ready-for-triage if present), then add ready-for-triage. Skip label: 'team::review'"
+  "issue carries a skip label; to triage it, remove it (and fs:triage:ready if present), then add fs:triage:ready. Skip label: 'team::review'"
 # fullsend turns the reason from Markdown into Jira's ADF, so \ ` * _ & get
 # a backslash; [ and < none, since fullsend escapes them itself.
 printf '%s\n' '["_wip_","*urgent*","R&D","a\\b","a`b","[wip]","<x>"]' > "${MOCK_LABELS_FILE}"
 export TRIAGE_SKIP_LABELS='_wip_,*urgent*,R&D,a\b,a`b,[wip],<x>'
 run_skip_test "jira-skip-labels-with-markdown-skip" "${JIRA_TEST_URL}" skip "--request PUT"
 check_skip_reason "jira-skip-reason-escapes-markdown" \
-  "issue carries skip labels; to triage it, remove all of them (and ready-for-triage if present), then add ready-for-triage. Skip labels: '\\_wip\\_', '\\*urgent\\*', 'R\\&D', 'a\\\\b', 'a\\\`b', '[wip]', '<x>'"
+  "issue carries skip labels; to triage it, remove all of them (and fs:triage:ready if present), then add fs:triage:ready. Skip labels: '\\_wip\\_', '\\*urgent\\*', 'R\\&D', 'a\\\\b', 'a\\\`b', '[wip]', '<x>'"
 echo '["_wip_"]' > "${MOCK_LABELS_FILE}"
 run_skip_test "jira-skip-label-with-markdown-skips" "${JIRA_TEST_URL}" skip "--request PUT"
 check_skip_reason "jira-skip-reason-escapes-markdown-label" \
-  "issue carries a skip label; to triage it, remove it (and ready-for-triage if present), then add ready-for-triage. Skip label: '\\_wip\\_'"
+  "issue carries a skip label; to triage it, remove it (and fs:triage:ready if present), then add fs:triage:ready. Skip label: '\\_wip\\_'"
 # Only the Jira reason gets the backslashes: the log line keeps the name.
 if grep -qF "::notice::Issue carries skip label '_wip_'" "${TMPDIR}/stdout.log"; then
   echo "PASS: jira-skip-notice-keeps-label"
@@ -360,11 +360,11 @@ else
   FAILURES=$((FAILURES + 1))
 fi
 # A skip label listed twice is still one label on the issue.
-echo '["skip-triage"]' > "${MOCK_LABELS_FILE}"
-export TRIAGE_SKIP_LABELS="skip-triage"
+echo '["fs:triage:skip"]' > "${MOCK_LABELS_FILE}"
+export TRIAGE_SKIP_LABELS="fs:triage:skip"
 run_skip_test "jira-repeated-skip-label-skips" "${JIRA_TEST_URL}" skip "--request PUT"
 check_skip_reason "jira-skip-reason-names-repeated-label-once" \
-  "issue carries a skip label; to triage it, remove it (and ready-for-triage if present), then add ready-for-triage. Skip label: 'skip-triage'"
+  "issue carries a skip label; to triage it, remove it (and fs:triage:ready if present), then add fs:triage:ready. Skip label: 'fs:triage:skip'"
 unset TRIAGE_SKIP_LABELS
 
 echo '["skip-triage"]' > "${MOCK_LABELS_FILE}"

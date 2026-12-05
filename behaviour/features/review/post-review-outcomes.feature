@@ -27,7 +27,7 @@ Feature: Review post-script outcomes
 
   # The default pull request path (behaviour/pr.txt) is not protected, and
   # the fixture's low risk score passes the risk gate.
-  Scenario: An approving review labels the pull request ready-for-merge
+  Scenario: An approving review labels the pull request fs:review:ready-for-merge
     Given a pull request is opened
     And a dummy agent that would:
       | description      | op            | args                                                   |
@@ -36,13 +36,13 @@ Feature: Review post-script outcomes
     Then the harness "review" workflow completes successfully
     And the agent will succeed to Emit review JSON
     And the review agent submitted "approved"
-    And the pull request has label "ready-for-merge"
+    And the pull request has label "fs:review:ready-for-merge"
 
   # A changes-requested review from the review bot starts fix, which no
-  # trigger can switch off; fullsend-no-fix keeps it from running.
+  # trigger can switch off; fs:fix:no-fix keeps it from running.
   Scenario: A changes-requested review posts the review with fix hints
     Given a pull request is opened
-    And the pull request is labeled "fullsend-no-fix"
+    And the pull request is labeled "fs:fix:no-fix"
     And a dummy agent that would:
       | description      | op            | args                                                           |
       | Emit review JSON | write_fixture | output/agent-result.json, fixtures/review/request-changes.json |
@@ -52,11 +52,11 @@ Feature: Review post-script outcomes
     And the review agent submitted "changes_requested"
     And a comment on the pull request contains "Behaviour smoke: the review bot requests changes."
     And a comment on the pull request contains "disable automatic fix runs for this PR"
-    And the pull request does not have label "ready-for-merge"
-    And the pull request does not have label "requires-manual-review"
+    And the pull request does not have label "fs:review:ready-for-merge"
+    And the pull request does not have label "fs:review:manual-review"
 
   # Every closed pull request dispatches retro, so its trigger is off. A
-  # reject is submitted as changes requested, so fullsend-no-fix keeps fix
+  # reject is submitted as changes requested, so fs:fix:no-fix keeps fix
   # from running too. On a second /fs-review of the closed pull request,
   # pre-review.sh posts "Review skipped" and signals the skip, so no sandbox
   # starts and post-review.sh never runs; the footer shows pre-review posted.
@@ -67,7 +67,7 @@ Feature: Review post-script outcomes
         trigger: "false"
       """
     And a pull request is opened
-    And the pull request is labeled "fullsend-no-fix"
+    And the pull request is labeled "fs:fix:no-fix"
     And a dummy agent that would:
       | description      | op            | args                                                  |
       | Emit review JSON | write_fixture | output/agent-result.json, fixtures/review/reject.json |
@@ -92,6 +92,6 @@ Feature: Review post-script outcomes
     When the write actor posts "/fs-review" on the pull request
     Then the harness "review" workflow completes successfully
     And the agent will succeed to Emit review JSON
-    And the pull request has label "requires-manual-review"
-    And the pull request does not have label "ready-for-merge"
+    And the pull request has label "fs:review:manual-review"
+    And the pull request does not have label "fs:review:ready-for-merge"
     And a comment on the pull request contains "The review agent cannot approve PRs that touch these paths."

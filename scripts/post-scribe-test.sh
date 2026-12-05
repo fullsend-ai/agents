@@ -663,10 +663,15 @@ run_validated_dir_test "validated-dir-neither-filename" "none" "true"
 LABEL_FIXTURE='{"topics":[],"new_issues":[{"title":"Add dark mode","summary":"Users want dark mode.","body":"## Problem\nNo dark mode.\n\n## Acceptance criteria\n- [ ] Toggle works","confidence":0.9,"public_safe":true,"public_safe_category":null}],"stats":{"notes_processed":1,"topics_extracted":0,"existing_matched":0,"new_proposed":1,"omitted":0}}'
 export SCRIBE_DRY_RUN="true"
 run_test_stdout "github/absent-labels-keep-provenance" "${LABEL_FIXTURE}" \
-  "[DRY RUN] Labels: meeting-notes"
+  "[DRY RUN] Labels: fs:scribe:meeting-notes"
 run_test_stdout "github/null-labels-keep-provenance" \
   "$(jq -c '.new_issues[0].labels = null' <<<"${LABEL_FIXTURE}")" \
-  "[DRY RUN] Labels: meeting-notes"
+  "[DRY RUN] Labels: fs:scribe:meeting-notes"
+for provenance in meeting-notes fs:scribe:meeting-notes; do
+  run_test_stdout "github/${provenance//:/_}-emits-canonical-provenance" \
+    "$(jq -c --arg label "${provenance}" '.new_issues[0].labels = [$label]' <<<"${LABEL_FIXTURE}")" \
+    "[DRY RUN] Labels: fs:scribe:meeting-notes"
+done
 run_test_stdout "github/empty-labels-have-no-provenance" \
   "$(jq -c '.new_issues[0].labels = []' <<<"${LABEL_FIXTURE}")" \
   "[DRY RUN] Labels: "
@@ -678,10 +683,10 @@ else
 fi
 LABEL_INJECTION_FIXTURE=$(jq -c '.new_issues[0].labels = ["meeting-notes","FS:fix:off","ready-for-review","bug","risk/low","code-agent-failed","team::platform"," area/api","area/api ","safe,fs:code:ready","area/api","team:platform","customer requested"]' <<<"${LABEL_FIXTURE}")
 run_test_stdout "github/dry-run-filters-control-injection" "${LABEL_INJECTION_FIXTURE}" \
-  "[DRY RUN] Labels: meeting-notes,area/api,team:platform,customer requested"
+  "[DRY RUN] Labels: fs:scribe:meeting-notes,area/api,team:platform,customer requested"
 export SCRIBE_DRY_RUN="false"
 run_test "github/live-filters-control-injection" "${LABEL_INJECTION_FIXTURE}" \
-  " --label meeting-notes,area/api,team:platform,customer requested"
+  " --label fs:scribe:meeting-notes,area/api,team:platform,customer requested"
 export SCRIBE_DRY_RUN="true"
 
 # --- GitLab test cases (FULLSEND_FORGE=gitlab) ---
@@ -1268,7 +1273,7 @@ if grep -qF 'LABEL_PUT_DATA=' "${CURL_LOG}" 2>/dev/null; then
   # Extract everything after LABEL_PUT_DATA= on that line.
   LABEL_DATA=$(sed -n 's/^LABEL_PUT_DATA=//p' "${CURL_LOG}" | head -1)
   if echo "${LABEL_DATA}" | jq -e '.update.labels | length > 0' >/dev/null 2>&1 \
-    && echo "${LABEL_DATA}" | jq -e '.update.labels[0].add == "meeting-notes"' >/dev/null 2>&1; then
+    && echo "${LABEL_DATA}" | jq -e '.update.labels[0].add == "fs:scribe:meeting-notes"' >/dev/null 2>&1; then
     echo "PASS: jira/label-put-payload-has-update-labels-add"
   else
     echo "FAIL: jira/label-put-payload-has-update-labels-add — unexpected payload: ${LABEL_DATA}"
@@ -1285,7 +1290,7 @@ JIRA_UNALLOWLISTED_LABELS_ISSUE=$(echo "${JIRA_NEW_ISSUE}" | jq -c '.new_issues[
 run_test_stdout "jira/live-unallowlisted-labels-filtered" "${JIRA_UNALLOWLISTED_LABELS_ISSUE}" \
   "Created: https://mock.atlassian.net/browse/PROJ-100"
 LABEL_DATA=$(sed -n 's/^LABEL_PUT_DATA=//p' "${CURL_LOG}" | head -1)
-if echo "${LABEL_DATA}" | jq -e '.update.labels == [{"add":"meeting-notes"}]' >/dev/null 2>&1; then
+if echo "${LABEL_DATA}" | jq -e '.update.labels == [{"add":"fs:scribe:meeting-notes"}]' >/dev/null 2>&1; then
   echo "PASS: jira/unallowlisted-labels-excluded-from-put"
 else
   echo "FAIL: jira/unallowlisted-labels-excluded-from-put — unexpected payload: ${LABEL_DATA}"
@@ -1293,12 +1298,12 @@ else
 fi
 
 # Custom allowlist: operator-specified allowlist permits multiple configured labels
-export SCRIBE_JIRA_LABELS="meeting-notes,team-a"
+export SCRIBE_JIRA_LABELS="fs:scribe:meeting-notes,team-a"
 JIRA_CUSTOM_ALLOWLIST_ISSUE=$(echo "${JIRA_NEW_ISSUE}" | jq -c '.new_issues[0].labels = ["meeting-notes", "team-a", "unapproved"]')
 run_test_stdout "jira/live-custom-allowlist-applied" "${JIRA_CUSTOM_ALLOWLIST_ISSUE}" \
   "Created: https://mock.atlassian.net/browse/PROJ-100"
 LABEL_DATA=$(sed -n 's/^LABEL_PUT_DATA=//p' "${CURL_LOG}" | head -1)
-if echo "${LABEL_DATA}" | jq -e '.update.labels == [{"add":"meeting-notes"},{"add":"team-a"}]' >/dev/null 2>&1; then
+if echo "${LABEL_DATA}" | jq -e '.update.labels == [{"add":"fs:scribe:meeting-notes"},{"add":"team-a"}]' >/dev/null 2>&1; then
   echo "PASS: jira/custom-allowlist-permitted-labels"
 else
   echo "FAIL: jira/custom-allowlist-permitted-labels — unexpected payload: ${LABEL_DATA}"
@@ -1307,11 +1312,22 @@ fi
 unset SCRIBE_JIRA_LABELS
 
 # Label with comma is rejected by format regex and not split into multiple labels
+export SCRIBE_JIRA_LABELS="meeting-notes"
+run_test_stdout "jira/legacy-only-allowlist-does-not-enable-canonical-provenance" "${JIRA_NEW_ISSUE}" \
+  "Created: https://mock.atlassian.net/browse/PROJ-100"
+if grep -q '^LABEL_PUT_DATA=' "${CURL_LOG}"; then
+  echo "FAIL: jira/legacy-only-allowlist-was-expanded"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: jira/legacy-only-allowlist-remains-literal"
+fi
+unset SCRIBE_JIRA_LABELS
+
 JIRA_COMMA_LABEL_ISSUE=$(echo "${JIRA_NEW_ISSUE}" | jq -c '.new_issues[0].labels = ["label,with,comma", "meeting-notes"]')
 run_test_stdout "jira/live-label-with-comma-rejected-not-split" "${JIRA_COMMA_LABEL_ISSUE}" \
   "Created: https://mock.atlassian.net/browse/PROJ-100"
 LABEL_DATA=$(sed -n 's/^LABEL_PUT_DATA=//p' "${CURL_LOG}" | head -1)
-if echo "${LABEL_DATA}" | jq -e '.update.labels == [{"add":"meeting-notes"}]' >/dev/null 2>&1; then
+if echo "${LABEL_DATA}" | jq -e '.update.labels == [{"add":"fs:scribe:meeting-notes"}]' >/dev/null 2>&1; then
   echo "PASS: jira/label-with-comma-rejected-and-not-split"
 else
   echo "FAIL: jira/label-with-comma-rejected-and-not-split — unexpected payload: ${LABEL_DATA}"
@@ -1322,14 +1338,14 @@ fi
 # 64-char boundary label is preserved.
 LONG_LABEL="this-label-is-sixty-five-characters-long-which-exceeds-the-max-65"
 BOUNDARY_64_LABEL="label-with-exact-length-of-sixty-four-characters-boundary-case64"
-export SCRIBE_JIRA_LABELS="meeting-notes,${LONG_LABEL},${BOUNDARY_64_LABEL}"
+export SCRIBE_JIRA_LABELS="fs:scribe:meeting-notes,${LONG_LABEL},${BOUNDARY_64_LABEL}"
 JIRA_LONG_LABEL_ISSUE=$(echo "${JIRA_NEW_ISSUE}" | jq -c --arg long "${LONG_LABEL}" --arg b64 "${BOUNDARY_64_LABEL}" \
   '.new_issues[0].labels = [$long, $b64, "meeting-notes"]')
 run_test_stdout "jira/live-label-over-64-chars-filtered" "${JIRA_LONG_LABEL_ISSUE}" \
   "Created: https://mock.atlassian.net/browse/PROJ-100"
 LABEL_DATA=$(sed -n 's/^LABEL_PUT_DATA=//p' "${CURL_LOG}" | head -1)
 if echo "${LABEL_DATA}" | jq -e --arg b64 "${BOUNDARY_64_LABEL}" \
-    '.update.labels == [{"add":"meeting-notes"},{"add":$b64}]' >/dev/null 2>&1; then
+    '.update.labels == [{"add":"fs:scribe:meeting-notes"},{"add":$b64}]' >/dev/null 2>&1; then
   echo "PASS: jira/label-over-64-chars-filtered"
 else
   echo "FAIL: jira/label-over-64-chars-filtered — unexpected payload: ${LABEL_DATA}"
@@ -1369,7 +1385,7 @@ fi
 export SCRIBE_DRY_RUN="true"
 JIRA_DRY_RUN_FILTER_ISSUE=$(echo "${JIRA_NEW_ISSUE}" | jq -c '.new_issues[0].labels = ["meeting-notes", "unapproved-label"]')
 run_test_stdout "jira/dry-run-filters-labels-in-output" "${JIRA_DRY_RUN_FILTER_ISSUE}" \
-  "[DRY RUN] Labels: meeting-notes"
+  "[DRY RUN] Labels: fs:scribe:meeting-notes"
 if grep -qF "unapproved-label" "${TMPDIR}/stdout.log"; then
   echo "FAIL: jira/dry-run-filters-labels-in-output — unapproved label leaked into stdout"
   FAILURES=$((FAILURES + 1))

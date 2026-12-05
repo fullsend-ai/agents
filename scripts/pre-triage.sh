@@ -1872,17 +1872,17 @@ else
       # get a backslash; [ and < none, since its sanitizeDetail escapes them.
       SKIP_LABELS="$(sed 's/[\\`*_&]/\\&/g' <<< "${SKIP_LABELS}")"
       # Name every skip label: while one stays on the issue, adding
-      # ready-for-triage again does not triage it. The names go last,
+      # fs:triage:ready again does not triage it. The names go last,
       # because fullsend's status comment shortens a long reason.
       SKIP_NAMES=""
       while IFS= read -r label; do
         SKIP_NAMES+="${SKIP_NAMES:+, }'${label}'"
       done <<< "${SKIP_LABELS}"
       SKIP_WHAT="a skip label"
-      SKIP_HINT="to triage it, remove it (and ready-for-triage if present), then add ready-for-triage. Skip label: ${SKIP_NAMES}"
+      SKIP_HINT="to triage it, remove it (and fs:triage:ready if present), then add fs:triage:ready. Skip label: ${SKIP_NAMES}"
       if [[ "${SKIP_LABELS}" == *$'\n'* ]]; then
         SKIP_WHAT="skip labels"
-        SKIP_HINT="to triage it, remove all of them (and ready-for-triage if present), then add ready-for-triage. Skip labels: ${SKIP_NAMES}"
+        SKIP_HINT="to triage it, remove all of them (and fs:triage:ready if present), then add fs:triage:ready. Skip labels: ${SKIP_NAMES}"
       fi
     fi
     prescript_output "reason" "issue carries ${SKIP_WHAT}; ${SKIP_HINT}"
@@ -1896,7 +1896,7 @@ fi
 echo "Resetting triage labels on ${REPO}#${ISSUE_NUMBER}"
 
 TRIAGE_LABELS=(
-  needs-info ready-to-code duplicate feature question not-planned completed pr-open
+  needs-info ready-to-code not-planned completed pr-open
   fs:triage:needs-info fs:code:ready fs:triage:duplicate fs:triage:category/feature
   fs:triage:question fs:triage:not-planned fs:triage:completed fs:code:pr-open
 )

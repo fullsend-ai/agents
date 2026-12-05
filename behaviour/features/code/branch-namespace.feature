@@ -21,7 +21,7 @@ Feature: Code applier branch handling
   agent/<issue>-.* head assertion can never match the decoy itself.
 
   A review trigger of "false" keeps the code run's pull request, which
-  is labeled ready-for-review, from starting a review that would run the
+  is labeled fs:review:ready, from starting a review that would run the
   code fixture.
 
   Background:
@@ -41,7 +41,7 @@ Feature: Code applier branch handling
       | description            | op              | args                                                     |
       | Check out decoy branch | checkout_branch | agent/990000099-decoy                                    |
       | Emit code JSON         | write_fixture   | output/agent-result.json, fixtures/code/implemented.json |
-    When the issue is labeled "ready-to-code"
+    When the issue is labeled "fs:code:ready"
     Then the harness "code" workflow completes successfully
     And the agent will succeed to Check out decoy branch
     And the pull request head branch matches "agent/<issue>-.*"
@@ -60,9 +60,9 @@ Feature: Code applier branch handling
       | description                 | op              | args                                                     |
       | Check out namespaced branch | checkout_branch | agent/<issue>-impl                                       |
       | Emit code JSON              | write_fixture   | output/agent-result.json, fixtures/code/implemented.json |
-    When the issue is labeled "ready-to-code"
+    When the issue is labeled "fs:code:ready"
     Then the harness "code" workflow completes successfully
     And the agent will succeed to Check out namespaced branch
     And the pull request head branch matches "agent/<issue>-impl"
     And the pull request body contains "Closes #<issue>"
-    And the pull request has label "ready-for-review"
+    And the pull request has label "fs:review:ready"

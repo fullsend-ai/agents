@@ -248,7 +248,7 @@ number exists.
 
 If the sandbox env var `CODE_STARTED_BY_LABEL` is `true`, triage is already
 complete; go on to step 2. Otherwise, if the issue does not have a
-`ready-to-code` (or canonical `fs:code:ready`) label (or equivalent signal
+`fs:code:ready` (or leftover `ready-to-code`) label (or equivalent signal
 that triage is complete), follow "Stopping without a commit" in `agents/code.md`
 to initialize output, set `no_pr_reason`, validate, and stop.
 
