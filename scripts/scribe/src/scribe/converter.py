@@ -3,6 +3,16 @@ import urllib.parse
 from html.parser import HTMLParser
 from typing import List, Tuple, Dict, Any, Optional
 
+
+def _unwrap_google_url(url: str) -> str:
+    """Return the target of a ``google.com/url?q=...`` tracking redirect, or ``url`` unchanged."""
+    if url and "google.com/url?" in url:
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        if 'q' in qs and qs['q']:
+            return qs['q'][0]
+    return url
+
+
 def _table_to_lines(table: Dict[str, Any], scrub_names: bool) -> List[str]:
     """Render a Docs API table as a Markdown table, converting each cell's content recursively."""
     rows = []
@@ -75,14 +85,7 @@ def _elements_to_lines(content: List[Dict[str, Any]], scrub_names: bool) -> List
 
             raw_txt = tr.get("content", "")
             ts = tr.get("textStyle", {})
-            link = ts.get("link", {}).get("url")
-
-            # Unwrap google tracking url
-            if link and "google.com/url?" in link:
-                parsed = urllib.parse.urlparse(link)
-                qs = urllib.parse.parse_qs(parsed.query)
-                if 'q' in qs and qs['q']:
-                    link = qs['q'][0]
+            link = _unwrap_google_url(ts.get("link", {}).get("url"))
 
             # Bold / Italic
             is_bold = ts.get("bold")
@@ -129,6 +132,8 @@ def doc_tab_to_markdown(tab_content: Dict[str, Any], scrub_names: bool = False) 
     return md
 
 class GDocsHTMLToMarkdown(HTMLParser):
+    """HTML parser that turns a Google Docs HTML export into Markdown."""
+
     def __init__(self):
         super().__init__()
         self.result: List[str] = []
@@ -162,12 +167,7 @@ class GDocsHTMLToMarkdown(HTMLParser):
             bullet = "* " if self.list_stack and self.list_stack[-1] == 'ul' else "1. "
             self.result.append(f"\n{indent}{bullet}")
         elif tag == 'a':
-            href = attrs_dict.get('href', '')
-            if "google.com/url?" in href:
-                parsed = urllib.parse.urlparse(href)
-                qs = urllib.parse.parse_qs(parsed.query)
-                if 'q' in qs and qs['q']:
-                    href = qs['q'][0]
+            href = _unwrap_google_url(attrs_dict.get('href', ''))
             self.in_link = True
             self.link_href = href
             self.link_text = []
@@ -215,11 +215,13 @@ class GDocsHTMLToMarkdown(HTMLParser):
         return md
 
 def html_to_markdown(html_content: str) -> str:
+    """Convert a Google Docs HTML export to Markdown."""
     parser = GDocsHTMLToMarkdown()
     parser.feed(html_content)
     return parser.get_markdown()
 
 def format_comments_markdown(comments: List[Dict[str, Any]], scrub_names: bool = False) -> str:
+    """Render Drive comments and replies as a Markdown "Comments" section ("" when there are none)."""
     if not comments:
         return ""
 

@@ -764,5 +764,311 @@ class TestSyncSafety(unittest.TestCase):
         forge_cls.return_value.create_mr.assert_not_called()
 
 
+class MultiDocDrive(SingleDocDrive):
+    def __init__(self, docs, doc_data):
+        super().__init__(None, doc_data)
+        self.docs = docs
+
+    def search_docs(self, query="", lookback_hours=24):
+        return self.docs
+
+
+def _publish_config(tmp, **kw):
+    return ScribeConfig(
+        output_root=Path(tmp), key="{}", forge_host="git.example.com", forge_project="team/archive",
+        forge_token="tok", bot_name="Bot", bot_email="bot@example.com", **kw,
+    )
+
+
+class TestEmailRedaction(unittest.TestCase):
+    CFG = ScribeConfig(email_allowlist=["bob@example.com"])
+
+    def test_allowlist_matches_whole_addresses_only(self):
+        raw = "bob@example.com jimbob@example.com bob@example.com.evil.org x.bob@example.com bob@example.com."
+        cleaned = scrub_text(raw, is_meeting=False, config=self.CFG)
+        self.assertEqual(
+            cleaned, "bob@example.com [REDACTED_EMAIL] [REDACTED_EMAIL] [REDACTED_EMAIL] bob@example.com.")
+
+    def test_allowlist_does_not_shield_address_containing_it_in_notes(self):
+        notes, _ = render_document(
+            _doc(), {"tabs": [_tab("Notes", [_para("Ping jimbob@example.com or bob@example.com")])]}, [],
+            "documents", "T", NOW, self.CFG)
+        self.assertNotIn("jimbob@example.com", notes)
+        self.assertIn(" bob@example.com", notes)
+
+    def test_address_split_by_emphasis_or_link_is_redacted(self):
+        cfg = ScribeConfig()
+        for raw in ("**alice**@example.com tail", "*alice*@example.com tail", "[alice](https://x.example/a)@example.com tail",
+                    "[alice@example.com](mailto:alice@example.com) tail", "mail [x](mailto:alice@example.com) tail"):
+            cleaned = scrub_text(raw, is_meeting=False, config=cfg)
+            self.assertNotIn("alice@example.com", cleaned, raw)
+            self.assertNotIn("@example.com", cleaned, raw)
+            self.assertIn("tail", cleaned)
+
+    def test_split_address_is_redacted_in_generated_notes_and_html_fallback(self):
+        bold = {"textRun": {"content": "alice", "textStyle": {"bold": True}}}
+        plain = {"textRun": {"content": "@example.com\n", "textStyle": {}}}
+        para = {"paragraph": {"elements": [bold, plain], "paragraphStyle": {"namedStyleType": "NORMAL_TEXT"}}}
+        notes, _ = render_document(_doc(), {"tabs": [_tab("Notes", [para])]}, [], "documents", "T", NOW, ScribeConfig())
+        self.assertNotIn("@example.com", notes)
+        notes, _ = render_document(
+            _doc(), {"fallback_html": "<p><b>alice</b>@example.com</p>"}, [], "documents", "T", NOW, ScribeConfig())
+        self.assertNotIn("@example.com", notes)
+
+    def test_allowlisted_address_split_by_emphasis_is_kept(self):
+        self.assertEqual(scrub_text("**bob**@example.com ok", is_meeting=False, config=self.CFG), "**bob**@example.com ok")
+
+
+class TestOutputContainment(unittest.TestCase):
+    def test_symlink_out_of_root_is_rejected_before_any_write(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            root = Path(tmp) / "root"
+            root.mkdir()
+            (root / "documents").symlink_to(outside, target_is_directory=True)
+            doc_data = {"tabs": [_tab("Notes", [_para("body")])]}
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                rc = cli.run(ScribeConfig(output_root=root, key="{}"), drive=SingleDocDrive(_doc(), doc_data))
+            self.assertEqual(rc, 0)
+            self.assertEqual(list(Path(outside).iterdir()), [])
+            self.assertIn("outside the output root", err.getvalue())
+
+    def test_symlinked_file_out_of_root_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            root = Path(tmp)
+            victim = Path(outside) / "victim.md"
+            victim.write_text("keep")
+            (root / "documents").mkdir()
+            (root / "documents" / "design-review_docIDtes.md").symlink_to(victim)
+            doc_data = {"tabs": [_tab("Notes", [_para("body")])]}
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                cli.run(ScribeConfig(output_root=root, key="{}"), drive=SingleDocDrive(_doc(), doc_data))
+            self.assertEqual(victim.read_text(), "keep")
+
+    def test_rejected_path_does_not_stop_other_documents(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            root = Path(tmp)
+            (root / "documents").mkdir()
+            (root / "documents" / "alpha_docIDaaa.md").symlink_to(Path(outside) / "x.md")
+            docs = [_doc("Alpha", "docIDaaa00000001"), _doc("Beta", "docIDbbb00000001")]
+            drive = MultiDocDrive(docs, {"tabs": [_tab("Notes", [_para("body")])]})
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                cli.run(ScribeConfig(output_root=root, key="{}"), drive=drive)
+            self.assertFalse((Path(outside) / "x.md").exists())
+            self.assertTrue((root / "documents" / "beta_docIDbbb.md").is_file())
+
+
+class TestForgeSettingsValidation(unittest.TestCase):
+    def problems(self, **kw):
+        return ScribeConfig(output_root=Path("/tmp/x"), key="{}", forge_token="t", bot_name="B", bot_email="b@x.org", **kw).validate()
+
+    def test_valid_host_and_project(self):
+        self.assertEqual(self.problems(forge_host="gitlab.example.com:8443", forge_project="group/sub.group/my_project-1"), [])
+
+    def test_invalid_hosts_are_rejected(self):
+        for host in ("user:pw@evil.example", "evil.example/x", "evil.example?x=1", "https://evil.example", "evil example",
+                     "evil.example:", "evil.example:port", "-evil.example", "evil.example\n"):
+            problems = self.problems(forge_host=host, forge_project="g/p")
+            self.assertTrue(any("forge host" in p for p in problems), host)
+
+    def test_invalid_projects_are_rejected(self):
+        for project in ("../x", "g/../x", "/g/p", "g/p/", "g//p", "g/./p", "g/p?x", "g/p x", "g/p@x", "g..p", "g/p\n"):
+            problems = self.problems(forge_host="git.example.com", forge_project=project)
+            self.assertTrue(any("forge project" in p for p in problems), project)
+
+    def test_invalid_settings_stop_the_run_before_any_work(self):
+        with mock.patch("subprocess.run") as run_mock, mock.patch("scribe.cli.GitLabClient") as forge_mock, \
+                contextlib.redirect_stderr(io.StringIO()):
+            cfg = _publish_config("/tmp/x")
+            cfg.forge_host = "evil.example/x@y"
+            self.assertEqual(cli.run(cfg, drive=FakeDrive()), 2)
+            run_mock.assert_not_called()
+            forge_mock.assert_not_called()
+
+
+class TestEnvironmentParsing(unittest.TestCase):
+    def test_lookback_must_be_a_whole_in_range_number(self):
+        self.assertEqual(ScribeConfig.from_env({"SCRIBE_LOOKBACK_HOURS": " 48 "}).lookback_hours, 48)
+        for bad in ("abc", "", "1.5", "-1", "8761", "99999999999999999999"):
+            with self.assertRaises(ValueError, msg=bad) as ctx:
+                ScribeConfig.from_env({"SCRIBE_LOOKBACK_HOURS": bad})
+            self.assertIn("SCRIBE_LOOKBACK_HOURS", str(ctx.exception))
+
+    def test_lookback_flag_is_validated_too(self):
+        for bad in (-1, 8761):
+            self.assertTrue(any("lookback" in p for p in ScribeConfig(output_root=Path("/tmp/x"), key="{}", lookback_hours=bad).validate()))
+
+    def test_booleans_accept_known_spellings(self):
+        for val, expected in (("TRUE", True), (" yes ", True), ("on", True), ("1", True), ("False", False), ("off", False), ("0", False), ("no", False)):
+            self.assertIs(ScribeConfig.from_env({"SCRIBE_SCRUB_EMAILS": val}).scrub_emails, expected, val)
+
+    def test_unrecognized_boolean_fails_loudly(self):
+        for name in ("SCRIBE_SCRUB_EMAILS", "SCRIBE_SCRUB_NAMES", "SCRIBE_AUTO_MERGE"):
+            for bad in ("flase", "", "2", "enabled"):
+                with self.assertRaises(ValueError, msg=f"{name}={bad!r}") as ctx:
+                    ScribeConfig.from_env({name: bad})
+                self.assertIn(name, str(ctx.exception))
+
+    def test_unset_boolean_uses_default(self):
+        cfg = ScribeConfig.from_env({})
+        self.assertEqual((cfg.scrub_emails, cfg.scrub_names, cfg.auto_merge), (True, False, True))
+
+    def test_main_reports_bad_environment_and_exits(self):
+        err = io.StringIO()
+        with mock.patch.dict("os.environ", {"SCRIBE_SCRUB_EMAILS": "flase"}), contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as ctx:
+                cli.main([])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("SCRIBE_SCRUB_EMAILS", err.getvalue())
+
+
+class TestShortId(unittest.TestCase):
+    def test_valid_prefix_is_kept(self):
+        _, _, rel, _, _ = get_target_path({"name": "Doc", "id": "abc_-123XYZ"})
+        self.assertEqual(rel, "documents/doc_abc_-123.md")
+
+    def test_unsafe_or_short_ids_fall_back_to_a_stable_safe_digest(self):
+        for bad in ("../../etc", "ab/cd/ef/gh", "short", "", "id with space", "naïve-id-1", "abc.defg1"):
+            _, _, rel, _, tag = get_target_path({"name": "Doc", "id": bad})
+            self.assertRegex(rel, r"^documents/doc_[0-9a-f]{8}\.md$", bad)
+            self.assertRegex(tag, r"^docs-doc_[0-9a-f]{8}$", bad)
+            self.assertEqual(get_target_path({"name": "Doc", "id": bad})[2], rel)
+        self.assertNotEqual(get_target_path({"name": "Doc", "id": "short"})[2], get_target_path({"name": "Doc", "id": "shorter"})[2])
+
+    def test_missing_id_is_safe(self):
+        _, _, rel, _, _ = get_target_path({"name": "Doc"})
+        self.assertRegex(rel, r"^documents/doc_[0-9a-f]{8}\.md$")
+
+
+class TestDriveTimeouts(unittest.TestCase):
+    def _client(self):
+        from scribe.drive import DriveClient
+
+        client = DriveClient("{}")
+        client.access_token, client.token_expiry = "t", 1e12
+        return client
+
+    def test_every_request_has_a_timeout(self):
+        resp = mock.MagicMock()
+        resp.__enter__.return_value.read.return_value = b"{}"
+        client = self._client()
+        with mock.patch("urllib.request.urlopen", return_value=resp) as urlopen:
+            client.search_docs()
+            client.fetch_doc_data("f")
+            client.export_doc_html("f")
+            client.fetch_comments("f")
+        self.assertEqual(urlopen.call_count, 4)
+        for call in urlopen.call_args_list:
+            self.assertGreater(call.kwargs.get("timeout", 0), 0)
+
+    def test_gitlab_requests_have_a_timeout(self):
+        from scribe.gitlab import GitLabClient
+
+        resp = mock.MagicMock()
+        resp.__enter__.return_value.read.return_value = b"[]"
+        with mock.patch("urllib.request.urlopen", return_value=resp) as urlopen:
+            GitLabClient(host="git.example.com", project_path="team/archive", token="tok").mr_exists("b")
+        self.assertGreater(urlopen.call_args.kwargs.get("timeout", 0), 0)
+
+    def test_failed_search_fails_cleanly(self):
+        class BrokenSearch(FakeDrive):
+            def search_docs(self, query="", lookback_hours=24):
+                raise TimeoutError("timed out")
+
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            rc = cli.run(ScribeConfig(output_root=Path(tmp), key="{}"), drive=BrokenSearch())
+            self.assertEqual(list(Path(tmp).rglob("*")), [])
+        self.assertEqual(rc, 1)
+        self.assertIn("timed out", err.getvalue())
+
+    def test_unexpected_fetch_failure_skips_only_that_document(self):
+        class FlakyDrive(MultiDocDrive):
+            def fetch_comments(self, file_id):
+                if file_id.startswith("docIDaaa"):
+                    raise TimeoutError("timed out")
+                return []
+
+        docs = [_doc("Alpha", "docIDaaa00000001"), _doc("Beta", "docIDbbb00000001")]
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            drive = FlakyDrive(docs, {"tabs": [_tab("Notes", [_para("body")])]})
+            self.assertEqual(cli.run(ScribeConfig(output_root=Path(tmp), key="{}"), drive=drive), 0)
+            self.assertEqual([p.name for p in Path(tmp).rglob("*.md")], ["beta_docIDbbb.md"])
+
+
+class TestPerDocumentGitFailure(unittest.TestCase):
+    DOCS = [_doc("Alpha", "docIDaaa00000001"), _doc("Beta", "docIDbbb00000001")]
+
+    def _run(self, failing):
+        commands = []
+
+        def fake_git(cmd, cwd, check=True, secret="", env=None):
+            commands.append(cmd)
+            if failing(cmd):
+                raise RuntimeError("command failed (1): " + " ".join(cmd))
+            return subprocess.CompletedProcess(cmd, 1 if "diff" in cmd else 0, "", "")
+
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("scribe.cli.run_cmd", side_effect=fake_git), \
+                mock.patch("scribe.cli.GitLabClient") as forge_cls, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            forge = forge_cls.return_value
+            forge.mr_exists.return_value = False
+            forge.create_mr.return_value = {"web_url": "https://git.example.com/mr/1", "iid": 1}
+            drive = MultiDocDrive(self.DOCS, {"tabs": [_tab("Notes", [_para("body")])]})
+            rc = cli.run(_publish_config(tmp), drive=drive)
+        return rc, commands, forge, err.getvalue()
+
+    def test_push_failure_is_logged_cleaned_up_and_the_next_document_still_runs(self):
+        alpha = "scribe/archive-docs-alpha_docIDaaa"
+        rc, commands, forge, err = self._run(lambda cmd: "push" in cmd and alpha in cmd)
+        self.assertEqual(rc, 0)
+        self.assertIn("docIDaaa00000001", err)
+        pushes = [c for c in commands if "push" in c]
+        self.assertEqual([c[-2] for c in pushes], [alpha, "scribe/archive-docs-beta_docIDbbb"])
+        # The failed document's local branch is deleted after returning to the default branch.
+        tail = [c[5:] for c in commands[: commands.index(pushes[0]) + 6]]
+        self.assertIn(["checkout", "-f", "main"], tail)
+        self.assertIn(["branch", "-D", alpha], tail)
+        self.assertLess(tail.index(["checkout", "-f", "main"]), tail.index(["branch", "-D", alpha]))
+        self.assertEqual(forge.create_mr.call_count, 1)
+        self.assertEqual(forge.create_mr.call_args.kwargs["source_branch"], "scribe/archive-docs-beta_docIDbbb")
+
+    def test_fetch_failure_does_not_stop_other_documents_or_touch_the_checkout(self):
+        calls = {"n": 0}
+
+        def failing(cmd):
+            if "fetch" in cmd:
+                calls["n"] += 1
+                return calls["n"] == 1
+            return False
+
+        rc, commands, forge, err = self._run(failing)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len([c for c in commands if "push" in c]), 1)
+        # Nothing was branched for the first document, so nothing is reset or deleted.
+        self.assertFalse(any("reset" in c or "-D" in c for c in commands))
+
+    def test_commit_failure_discards_the_branch(self):
+        rc, commands, forge, err = self._run(lambda cmd: "commit" in cmd and "chore(documents): archive Alpha" in cmd)
+        self.assertEqual(rc, 0)
+        self.assertTrue(any(c[5:7] == ["branch", "-D"] and "alpha" in c[-1] for c in commands))
+        self.assertEqual(len([c for c in commands if "push" in c]), 1)
+
+
+class TestUrlUnwrap(unittest.TestCase):
+    def test_unwraps_google_redirect_in_docs_and_html(self):
+        from scribe.converter import _unwrap_google_url
+
+        wrapped = "https://www.google.com/url?q=https://example.org/a&sa=D"
+        self.assertEqual(_unwrap_google_url(wrapped), "https://example.org/a")
+        self.assertEqual(_unwrap_google_url("https://example.org/b"), "https://example.org/b")
+        self.assertIsNone(_unwrap_google_url(None))
+        from scribe.converter import html_to_markdown
+
+        self.assertIn("[x](https://example.org/a)", html_to_markdown(f'<p><a href="{wrapped}">x</a></p>'))
+
+
 if __name__ == "__main__":
     unittest.main()

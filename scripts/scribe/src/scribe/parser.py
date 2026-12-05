@@ -1,5 +1,20 @@
+import hashlib
 import re
 from typing import Tuple, Dict, Any
+
+_SHORT_ID_RE = re.compile(r"[A-Za-z0-9_-]{8}")
+
+
+def _short_id(doc_id: Any) -> str:
+    """First 8 characters of the file id, which become part of paths and branch names.
+
+    An id that is not 8 characters of ``[A-Za-z0-9_-]`` is replaced by a stable
+    digest of it, so a hostile or malformed id cannot reach a path."""
+    prefix = doc_id[:8] if isinstance(doc_id, str) else ""
+    if _SHORT_ID_RE.fullmatch(prefix):
+        return prefix
+    return hashlib.sha256(str(doc_id).encode("utf-8")).hexdigest()[:8]
+
 
 def get_target_path(doc: Dict[str, Any]) -> Tuple[str, str, str, str, str]:
     """
@@ -21,7 +36,7 @@ def get_target_path(doc: Dict[str, Any]) -> Tuple[str, str, str, str, str]:
     """
     raw_name = doc.get("name", "Untitled Document").strip()
     doc_id = doc.get("id", "unknown")
-    short_id = doc_id[:8]
+    short_id = _short_id(doc_id)
     modified_time = doc.get("modifiedTime", "")
 
     is_gemini_meeting = bool(

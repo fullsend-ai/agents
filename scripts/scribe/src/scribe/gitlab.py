@@ -6,7 +6,13 @@ import urllib.parse
 import urllib.request
 from typing import Optional, Dict, Any
 
+# Seconds before a GitLab request is abandoned.
+REQUEST_TIMEOUT = 60
+
+
 class GitLabClient:
+    """Minimal GitLab REST client for opening and merging archive merge requests."""
+
     def __init__(self, host: str, project_path: str, token: str):
         self.host = host.rstrip('/')
         self.project_path = project_path
@@ -24,7 +30,7 @@ class GitLabClient:
 
         req = urllib.request.Request(url, data=encoded_data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req) as resp:
+            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
                 body = resp.read().decode("utf-8")
                 return json.loads(body) if body else {}
         except urllib.error.HTTPError as e:
@@ -33,6 +39,7 @@ class GitLabClient:
             return None
 
     def mr_exists(self, source_branch: str) -> bool:
+        """Return whether an open merge request exists for ``source_branch``; raises ``RuntimeError`` if the lookup fails."""
         endpoint = f"/merge_requests?state=opened&source_branch={urllib.parse.quote(source_branch, safe='')}"
         res = self._api_request("GET", endpoint)
         if not isinstance(res, list):
@@ -42,6 +49,7 @@ class GitLabClient:
         return len(res) > 0
 
     def create_mr(self, source_branch: str, target_branch: str, title: str, description: str) -> Optional[Dict[str, Any]]:
+        """Open a merge request and return the API response, or ``None`` if GitLab rejected it."""
         endpoint = "/merge_requests"
         payload = {
             "source_branch": source_branch,
@@ -53,6 +61,7 @@ class GitLabClient:
         return self._api_request("POST", endpoint, payload)
 
     def merge_mr(self, mr_iid: int, auto_merge: bool = True, retries: int = 5, delay: float = 2.0) -> bool:
+        """Merge a merge request now or arm merge-when-pipeline-succeeds; return whether either took effect."""
         endpoint = f"/merge_requests/{mr_iid}/merge"
 
         for attempt in range(retries):

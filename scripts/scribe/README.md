@@ -50,9 +50,16 @@ are always explicit. Flags override environment variables.
 | Auto-merge MRs | `--[no-]auto-merge` | `SCRIBE_AUTO_MERGE` | `true` |
 | Redact emails | `--[no-]scrub-emails` | `SCRIBE_SCRUB_EMAILS` | `true` |
 | Anonymize speaker names | `--[no-]scrub-names` | `SCRIBE_SCRUB_NAMES` | `false` |
-| Emails never redacted (comma list) | none | `SCRIBE_EMAIL_ALLOWLIST` | empty |
+| Emails never redacted (comma list, whole addresses only) | none | `SCRIBE_EMAIL_ALLOWLIST` | empty |
 
 When publishing, host, project, token, bot name and bot email are all required.
+The forge host must be a bare `hostname[:port]` and the project a `namespace/project`
+path (no `..`, leading `/`, userinfo or other special characters); anything else is
+rejected before it reaches the clone URL or the auth header. The lookback window
+must be a whole number of hours from 0 to 8760, and boolean settings accept only
+`true`/`false`, `yes`/`no`, `on`/`off` or `1`/`0` (anything else, including an
+empty value, is an error). Each run reports a failure on one document and carries
+on with the rest; a failed publish deletes that document's local archive branch.
 The git identity is passed per command (`git -c user.name=...`); the checkout's
 git config is never modified.
 

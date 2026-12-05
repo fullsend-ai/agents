@@ -1,6 +1,9 @@
 import re
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 from scribe.config import ScribeConfig
+
+_EMAIL_RE = re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b')
+
 
 def scrub_text(raw_text: str, is_meeting: bool = True, is_transcript: bool = False, config: Optional[ScribeConfig] = None) -> str:
     """
@@ -50,20 +53,13 @@ def scrub_text(raw_text: str, is_meeting: bool = True, is_transcript: bool = Fal
 
     # 4. Email Scrubbing (config.scrub_emails and config.email_allowlist)
     if cfg.scrub_emails:
-        # Protect allowlisted emails using unique placeholders
-        placeholders = {}
-        for idx, allowed in enumerate(cfg.email_allowlist):
-            if allowed in text:
-                ph = f"___ALLOWLIST_EMAIL_{idx}___"
-                placeholders[ph] = allowed
-                text = text.replace(allowed, ph)
-
-        # Scrub remaining emails
-        text = re.sub(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b', '[REDACTED_EMAIL]', text)
-
-        # Restore allowlisted emails
-        for ph, original in placeholders.items():
-            text = text.replace(ph, original)
+        # Match on the markup-normalized text first, so an address split by
+        # emphasis or link syntax (``**alice**@example.com``) is still seen, then
+        # on the text as written (link destinations such as ``mailto:`` targets).
+        # An address is kept only when the whole address is allowlisted.
+        allowed = set(cfg.email_allowlist)
+        text = _redact_logical(text, _EMAIL_RE, lambda m: None if m.group(0) in allowed else "[REDACTED_EMAIL]")
+        text = _EMAIL_RE.sub(lambda m: m.group(0) if m.group(0) in allowed else "[REDACTED_EMAIL]", text)
 
     # 5. Secret & Credential Scrubbing (always on)
     # Match on the markup-normalized text first (raw-text substitution would
@@ -165,26 +161,36 @@ def _scrub_secrets(text: str) -> str:
     return text
 
 
-def _scrub_logical_secrets(text: str) -> str:
-    """Redact secrets as they read, not as they are written.
+def _redact_logical(text: str, pattern: "re.Pattern[str]", replace: Callable[["re.Match[str]"], Optional[str]]) -> str:
+    """Redact matches of ``pattern`` as they read, not as they are written.
 
     The converters wrap styled runs in ``*``/``**``/``***`` and linked runs in
     ``[text](url)``, so a bold label (``**password**: value``), a linked label
     (``[password:](url) value``) or a partially styled token (``**ghp_**abc...``,
-    ``ghp_abc...**def...**``) is not contiguous in the Markdown. Every pattern is
+    ``ghp_abc...**def...**``) is not contiguous in the Markdown. The pattern is
     therefore matched against the markup-stripped text and each match is mapped
     back to the original span it came from, including the markup interleaved
     with it and the markup removed immediately around it, and replaced there.
-    Because matching happens on the logical text before any raw-text
+    ``replace(match)`` returns the replacement text, or ``None`` to keep the
+    match. Because matching happens on the logical text before any raw-text
     substitution, no substitution can destroy the syntax needed to see where a
-    secret ends."""
+    match ends."""
+    plain, index = _strip_markup(text)
+    for m in reversed(list(pattern.finditer(plain))):
+        new = replace(m)
+        if new is None:
+            continue
+        start, end = m.span()
+        lo = index[start - 1] + 1 if start > 0 else 0
+        hi = index[end] if end < len(plain) else len(text)
+        text = text[:lo] + new + text[hi:]
+    return text
+
+
+def _scrub_logical_secrets(text: str) -> str:
+    """Redact secrets as they read (see ``_redact_logical``)."""
     for pattern, repl in _SECRET_PATTERNS:
-        plain, index = _strip_markup(text)
-        for m in reversed(list(pattern.finditer(plain))):
-            start, end = m.span()
-            lo = index[start - 1] + 1 if start > 0 else 0
-            hi = index[end] if end < len(plain) else len(text)
-            text = text[:lo] + m.expand(repl) + text[hi:]
+        text = _redact_logical(text, pattern, lambda m, repl=repl: m.expand(repl))
     return text
 
 

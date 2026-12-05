@@ -5,7 +5,14 @@ import urllib.request
 import urllib.parse
 from typing import List, Dict, Any, Optional, Tuple
 
+# Seconds before any single Google request is abandoned, so a stalled
+# connection cannot hang the whole run.
+REQUEST_TIMEOUT = 60
+
+
 class DriveClient:
+    """Read-only Google Drive / Docs client authenticated with a service-account key."""
+
     def __init__(self, key_source: str):
         if key_source.strip().startswith("{"):
             self.key_data = json.loads(key_source)
@@ -57,7 +64,7 @@ class DriveClient:
             data=data,
             headers={"Content-Type": "application/x-www-form-urlencoded"}
         )
-        with urllib.request.urlopen(req) as resp:
+        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
             res = json.loads(resp.read().decode("utf-8"))
             self.access_token = res["access_token"]
             self.token_expiry = exp
@@ -104,8 +111,8 @@ class DriveClient:
                 f"{url}?{urllib.parse.urlencode(page_params)}",
                 headers={"Authorization": f"Bearer {token}"},
             )
-            with urllib.request.urlopen(req) as resp:
-                result = json.loads(resp.read().decode("utf-8"))
+            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+                result =json.loads(resp.read().decode("utf-8"))
             items.extend(result.get(items_key, []))
             page_token = result.get("nextPageToken", "")
             if not page_token:
@@ -119,7 +126,7 @@ class DriveClient:
         url = f"https://docs.googleapis.com/v1/documents/{file_id}?includeTabsContent=true"
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
 
-        with urllib.request.urlopen(req) as resp:
+        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def export_doc_html(self, file_id: str) -> str:
@@ -130,7 +137,7 @@ class DriveClient:
         url = f"https://www.googleapis.com/drive/v3/files/{file_id}/export?mimeType=text/html"
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
 
-        with urllib.request.urlopen(req) as resp:
+        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
             return resp.read().decode("utf-8")
 
     def fetch_comments(self, file_id: str) -> List[Dict[str, Any]]:
