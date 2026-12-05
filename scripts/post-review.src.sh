@@ -43,6 +43,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/review-ops.lib.sh
 source "${SCRIPT_DIR}/lib/review-ops.lib.sh"
+# shellcheck source=lib/label-guard.lib.sh
+source "${SCRIPT_DIR}/lib/label-guard.lib.sh"
 
 forge_validate_pr_url
 forge_parse_pr_url
@@ -1092,33 +1094,15 @@ fi
 # (e.g. area/api, priority/high). Validate them here so the label reason
 # appears in the review body. Actual label API calls happen after posting.
 # ---------------------------------------------------------------------------
-REVIEW_CONTROL_LABELS=(
-  "ready-for-merge" "requires-manual-review" "rejected"
-  "ready-for-review" "fullsend-no-fix" "fullsend-fix"
-)
-
 is_control_label() {
-  # Forges match label names case-insensitively, so compare lowercased.
-  local label="${1,,}"
-  for cl in "${REVIEW_CONTROL_LABELS[@]}"; do
-    if [[ "${cl}" == "${label}" ]]; then
-      return 0
-    fi
-  done
-  # Pipeline-managed label prefixes
-  if [[ "${label}" == risk/* ]]; then
-    return 0
-  fi
-  # Maintainer-set per-PR fix budget (issue #1680)
-  if [[ "${label}" == fullsend-fix-budget/* ]]; then
-    return 0
-  fi
-  return 1
+  label_is_reserved_or_legacy_control "$1"
 }
 
 remove_stale_risk_labels() {
   local keep="${1:-}"
-  for stale_risk in "risk/low" "risk/moderate" "risk/elevated" "risk/high" "risk/critical"; do
+  for stale_risk in "risk/low" "risk/moderate" "risk/elevated" "risk/high" "risk/critical" \
+    "fs:review:risk/low" "fs:review:risk/moderate" "fs:review:risk/elevated" \
+    "fs:review:risk/high" "fs:review:risk/critical"; do
     [[ -n "${keep}" && "risk/${keep}" == "${stale_risk}" ]] && continue
     forge_remove_label_edit "${stale_risk}"
   done
@@ -1154,8 +1138,8 @@ if [[ "${HAS_LABEL_ACTIONS}" == "true" ]]; then
     # Leading/trailing whitespace is rejected: forges (notably GitLab) trim
     # it, so " fullsend-fix-budget/2" would evade is_control_label yet still
     # act on the real control label.
-    if [[ "${LA_LABEL}" == *::* || "${LA_LABEL}" == " "* || "${LA_LABEL}" == *" " \
-          || ! "${LA_LABEL}" =~ ^[a-zA-Z0-9._/:\ +\-]+$ ]]; then
+    if label_has_edge_whitespace "${LA_LABEL}" || label_has_double_colon "${LA_LABEL}" \
+        || [[ ! "${LA_LABEL}" =~ ^[a-zA-Z0-9._/:\ +\-]+$ ]]; then
       echo "::warning::Refused label '${LA_LABEL_SHOWN}' -- contains invalid characters, a double colon, or leading/trailing whitespace"
       continue
     fi
@@ -1971,7 +1955,8 @@ fi
 # stale ready-for-merge/requires-manual-review/rejected label from an
 # earlier run whose review did complete, and a failed run must not leave
 # that stale label in place (#1612).
-for stale_label in "ready-for-merge" "requires-manual-review" "rejected"; do
+for stale_label in "ready-for-merge" "requires-manual-review" "rejected" \
+  "fs:review:ready-for-merge" "fs:review:manual-review" "fs:review:rejected"; do
   [ "${stale_label}" = "${OUTCOME_LABEL}" ] && continue
   forge_remove_label_edit "${stale_label}"
 done

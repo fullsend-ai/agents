@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Exercise the Scribe forge boundaries, including allowlisted hostile labels.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=test-lib.sh
+source "${SCRIPT_DIR}/test-lib.sh"
+failures=0
+expect_labels() {
+  local name="$1" expected="$2" actual="$3"
+  if [[ "${expected}" == "${actual}" ]]; then
+    echo "PASS: ${name}"
+  else
+    echo "FAIL: ${name}: expected '${expected}', got '${actual}'"
+    failures=$((failures + 1))
+  fi
+}
+
+attack='["team:platform","area/api","fs:code:ready","FS:unknown:future","ready-for-review","risk/low","fullsend-no-fix","code-agent-failed","bug","meeting-notes","team::platform"," team:platform","area/api ","team:platform,fs:fix:off","team:platform\nfs:fix:off"]'
+for forge in github gitlab jira; do
+  # Each adapter runs in its own shell so its functions and source guards do
+  # not leak into the next forge. The mocks record the actual write payload.
+  payload_log=$(mktemp)
+  actual=$(
+    export JIRA_BASE_URL="https://example.atlassian.net" JIRA_TOKEN="test-token"
+    export SCRIBE_JIRA_PROJECT="PROJ" FULLSEND_DIR="/unused"
+    export SCRIBE_JIRA_LABELS="meeting-notes,fs:scribe:meeting-notes,team:platform,area/api,fs:code:ready,FS:unknown:future,ready-for-review,risk/low,fullsend-no-fix,code-agent-failed,bug,team::platform"
+    export GITHUB_SERVER_URL="https://github.com" CI_SERVER_HOST="gitlab.com"
+    # shellcheck disable=SC1090
+    source "${SCRIPT_DIR}/lib/${forge}-scribe-ops.lib.sh"
+    forge_normalize_labels "${attack}" meeting-notes
+    forge_normalize_labels '["customer requested","équipe","area/api"]'
+    forge_normalize_labels '[]'
+    forge_normalize_labels '[]' fs:scribe:meeting-notes
+    forge_normalize_labels '[]' fs:fix:off
+    if [[ "${forge}" == jira ]]; then
+      fullsend() { cat >/dev/null; echo '{"key":"PROJ-1","url":"https://example.atlassian.net/browse/PROJ-1"}'; }
+      jira_auth_fullsend() { local cmd="$1"; shift 3; "${cmd}" "$@"; }
+      _scribe_jira_api_with_status() { printf '%s\n' "$*" >>"${payload_log}"; }
+    elif [[ "${forge}" == github ]]; then
+      gh() { printf '%s\n' "$*" >>"${payload_log}"; echo 'https://github.com/org/repo/issues/1'; }
+    else
+      _gitlab_api() { printf '%s\n' "$*" >>"${payload_log}"; echo '{"web_url":"https://gitlab.com/org/repo/-/issues/1"}'; }
+    fi
+    printf 'Issue body' | forge_create_issue org/repo Title "${attack}" meeting-notes >/dev/null
+  )
+  # Forge labels retain legitimate spaces and Unicode; Jira keeps its narrower
+  # syntax and configured allowlist.
+  contextual='customer requested,équipe,area/api'
+  [[ "${forge}" == jira ]] && contextual='area/api'
+  expected=$(printf 'meeting-notes,team:platform,area/api\n%s\n\nfs:scribe:meeting-notes\n' "${contextual}")
+  expect_labels "${forge}/normalization" "${expected}" "${actual}"
+  payload=$(cat "${payload_log}")
+  rm -f "${payload_log}"
+  case "${forge}" in
+    github) expected='--label meeting-notes,team:platform,area/api' ;;
+    gitlab) expected='labels=meeting-notes,team:platform,area/api' ;;
+    jira) expected='"add": "meeting-notes"' ;;
+  esac
+  if [[ "${payload}" != *"${expected}"* ]] || [[ "${payload}" == *fs:code:ready* || "${payload}" == *risk/low* || "${payload}" == *fullsend-no-fix* ]]; then
+    echo "FAIL: ${forge}/write boundary: ${payload}"
+    failures=$((failures + 1))
+  else
+    echo "PASS: ${forge}/write boundary"
+  fi
+done
+
+actual=$(
+  export JIRA_BASE_URL="https://example.atlassian.net" JIRA_TOKEN="test-token"
+  export SCRIBE_JIRA_PROJECT="PROJ" SCRIBE_JIRA_LABELS="team:platform,area/api, team-a,team-b "
+  # shellcheck source=lib/jira-scribe-ops.lib.sh
+  source "${SCRIPT_DIR}/lib/jira-scribe-ops.lib.sh"
+  forge_normalize_labels '["team:platform","area/api","team-a","team-b"," team:platform","area/api "]' meeting-notes
+)
+expect_labels 'jira/custom allowlist excludes provenance and malformed entries' 'team:platform,area/api' "${actual}"
+
+actual=$(
+  export RETRO_MODE=summary_only RETRO_JIRA_LABELS="ready-for-triage,team:platform,area/api,team::platform, team-a,team-b "
+  # shellcheck source=lib/jira-retro-ops.lib.sh
+  source "${SCRIPT_DIR}/lib/jira-retro-ops.lib.sh"
+  _retro_jira_filter_labels '["ready-for-triage","fs:triage:ready","team:platform","area/api","team::platform"," team:platform","area/api ","team-a","team-b"]'
+)
+expect_labels 'jira/retro aliases and exact valid names' '["ready-for-triage","fs:triage:ready","team:platform","area/api"]' "${actual}"
+
+[[ "${failures}" -eq 0 ]]

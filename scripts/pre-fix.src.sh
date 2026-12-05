@@ -127,11 +127,11 @@ if is_bot_user "${TRIGGER_SOURCE}"; then
   if PR_LABELS_LIVE="$(forge_get_pr_labels "${PR_NUMBER}")"; then
     FIX_BUDGET="$(fix_budget_from_labels "${PR_LABELS_LIVE}" "${BOT_CAP}")"
   else
-    gha_echo warning "Could not read PR labels — any fullsend-fix-budget/N label is ignored for this run"
+    gha_echo warning "Could not read PR labels — any per-PR fix budget label is ignored for this run"
   fi
   CAP="${FIX_BUDGET:-${BOT_CAP}}"
   if [ -n "${FIX_BUDGET}" ]; then
-    echo "Label fullsend-fix-budget/${FIX_BUDGET} lowers the automatic fix cap from ${BOT_CAP} to ${FIX_BUDGET}"
+    echo "Label budget ${FIX_BUDGET} lowers the automatic fix cap from ${BOT_CAP} to ${FIX_BUDGET}"
   fi
 else
   CAP="${HUMAN_CAP}"
@@ -140,7 +140,7 @@ fi
 if [[ "${ITERATION}" -gt "${CAP}" ]]; then
   if is_bot_user "${TRIGGER_SOURCE}"; then
     if [ -n "${FIX_BUDGET}" ]; then
-      gha_echo error "Fix iteration ${ITERATION} exceeds the per-PR automatic fix budget of ${CAP} set by label fullsend-fix-budget/${FIX_BUDGET}. Escalating to human."
+      gha_echo error "Fix iteration ${ITERATION} exceeds the per-PR automatic fix budget of ${CAP} set by budget labels: ${FIX_BUDGET}. Escalating to human."
     else
       gha_echo error "Fix iteration ${ITERATION} exceeds bot cap of ${CAP}. Escalating to human."
     fi

@@ -1133,7 +1133,7 @@ is_human_history_rewrite_request() {
 }
 
 # fix_budget_from_labels LABELS BOT_CAP — prints the per-PR automatic fix
-# budget N from a maintainer-set `fullsend-fix-budget/N` label when it
+# budget N from a maintainer-set `fullsend-fix-budget/N` or `fs:fix:budget/N` label when it
 # lowers BOT_CAP, or nothing when no label applies (issue #1680). LABELS is
 # newline-separated (forge_get_pr_labels output). A label is ignored when N
 # is not a positive integer without leading zeros, is oversized (more than
@@ -1144,8 +1144,8 @@ fix_budget_from_labels() {
   local labels="${1:-}" bot_cap="${2:-}" label n best=""
   [[ "${bot_cap}" =~ ^[0-9]{1,9}$ ]] || return 0
   while IFS= read -r label; do
-    [[ "${label}" =~ ^fullsend-fix-budget/([1-9][0-9]{0,8})$ ]] || continue
-    n="${BASH_REMATCH[1]}"
+    [[ "${label}" =~ ^(fullsend-fix-budget|fs:fix:budget)/([1-9][0-9]{0,8})$ ]] || continue
+    n="${BASH_REMATCH[2]}"
     [ "${n}" -lt "${bot_cap}" ] || continue
     if [ -z "${best}" ] || [ "${n}" -lt "${best}" ]; then
       best="${n}"
@@ -1306,11 +1306,11 @@ if is_bot_user "${TRIGGER_SOURCE}"; then
   if PR_LABELS_LIVE="$(forge_get_pr_labels "${PR_NUMBER}")"; then
     FIX_BUDGET="$(fix_budget_from_labels "${PR_LABELS_LIVE}" "${BOT_CAP}")"
   else
-    gha_echo warning "Could not read PR labels — any fullsend-fix-budget/N label is ignored for this run"
+    gha_echo warning "Could not read PR labels — any per-PR fix budget label is ignored for this run"
   fi
   CAP="${FIX_BUDGET:-${BOT_CAP}}"
   if [ -n "${FIX_BUDGET}" ]; then
-    echo "Label fullsend-fix-budget/${FIX_BUDGET} lowers the automatic fix cap from ${BOT_CAP} to ${FIX_BUDGET}"
+    echo "Label budget ${FIX_BUDGET} lowers the automatic fix cap from ${BOT_CAP} to ${FIX_BUDGET}"
   fi
 else
   CAP="${HUMAN_CAP}"
@@ -1319,7 +1319,7 @@ fi
 if [[ "${ITERATION}" -gt "${CAP}" ]]; then
   if is_bot_user "${TRIGGER_SOURCE}"; then
     if [ -n "${FIX_BUDGET}" ]; then
-      gha_echo error "Fix iteration ${ITERATION} exceeds the per-PR automatic fix budget of ${CAP} set by label fullsend-fix-budget/${FIX_BUDGET}. Escalating to human."
+      gha_echo error "Fix iteration ${ITERATION} exceeds the per-PR automatic fix budget of ${CAP} set by budget labels: ${FIX_BUDGET}. Escalating to human."
     else
       gha_echo error "Fix iteration ${ITERATION} exceeds bot cap of ${CAP}. Escalating to human."
     fi

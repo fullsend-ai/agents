@@ -1120,6 +1120,29 @@ run_label_test_no_pattern() {
 
 # --- Label actions integration tests ---
 
+# The compatibility release clears canonical state but still writes legacy.
+COMPAT_REVIEW='{"action":"comment","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Needs human review."}'
+for stale in fs:review:ready-for-merge fs:review:manual-review fs:review:rejected; do
+  run_label_test "canonical-${stale//:/_}-outcome-cleaned" "${COMPAT_REVIEW}" \
+    "--remove-label ${stale}"
+done
+run_label_test_no_pattern "compatibility-review-writer-keeps-legacy" "${COMPAT_REVIEW}" \
+  "--add-label fs:"
+for guarded_label in 'fs:future:state' 'FS:Fix:Opt-In' 'skip-triage' 'fs:fix:budget/2' 'bug' 'question'; do
+  for guarded_action in add remove; do
+    fixture=$(jq -c --arg label "${guarded_label}" --arg action "${guarded_action}" \
+      '.label_actions = {reason: "Untrusted recommendation", actions: [{action: $action, label: $label}]}' <<< "${COMPAT_REVIEW}")
+    run_label_test_stdout "guard-${guarded_action}-${guarded_label//[:\/]/_}" "${fixture}" \
+      "Refused to ${guarded_action} control label '${guarded_label}'"
+    encoded=$(printf '%s' "${guarded_label}" | jq -sRr @uri)
+    if grep -qF -- "labels/${encoded} -X DELETE" "${GH_LOG}" \
+        || grep -qF -- "labels[]=${guarded_label} --silent" "${GH_LOG}"; then
+      echo "FAIL: untrusted ${guarded_action} reached the labels API: ${guarded_label}"
+      FAILURES=$((FAILURES + 1))
+    fi
+  done
+done
+
 # Approve with label_actions — label should be added via API
 run_label_test "label-actions-applied" \
   '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"PR modifies API surface.","actions":[{"action":"add","label":"area/api"}]}}' \
@@ -4579,6 +4602,11 @@ run_label_test "risk-invalid-score-label-still-applied" \
 run_label_test "risk-stale-label-removal" \
   "${RISK_HIGH_RESULT}" \
   "--remove-label risk/low"
+
+for stale in low moderate elevated high critical; do
+  run_label_test "canonical-risk-${stale}-cleaned" \
+    "${RISK_HIGH_RESULT}" "--remove-label fs:review:risk/${stale}"
+done
 
 # ---------------------------------------------------------------------------
 # Outdated review-thread resolution (#1413)

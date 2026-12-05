@@ -240,7 +240,7 @@ judges:
           return False, "fixture-state.json not found"
       state = json.loads(raw)
       actual = [l.lower() for l in state.get("labels", [])]
-      risk_labels = [l for l in actual if l.startswith("risk/")]
+      risk_labels = [l for l in actual if l.startswith(("risk/", "fs:review:risk/"))]
       if not risk_labels:
           return False, f"No risk/* label found (actual: {actual})"
       return True, f"Risk label present: {risk_labels}"

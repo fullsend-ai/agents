@@ -8,6 +8,19 @@ Code review specialist that evaluates pull requests and merge requests for corre
 
 No additional setup is required beyond the standard fullsend configuration.
 
+### Label naming compatibility
+
+This release continues to write legacy outcome and risk labels. The harness
+also accepts `fs:review:ready` for `ready-for-review`. Review startup clears
+both `ready-for-merge` and `fs:review:ready-for-merge`; outcome and risk cleanup
+also recognizes both naming generations. Contextual `label_actions` cannot
+modify `fs:*` or legacy agent control labels. Trigger classes, authorization,
+review decisions and merge eligibility are unchanged.
+
+Deploy compatible readers in fullsend and custom consumers before switching
+writers; installing this agents version alone does not update the platform's
+built-in dispatch workflows.
+
 ## How it helps
 
 - Every PR gets a thorough review within minutes, regardless of team availability.

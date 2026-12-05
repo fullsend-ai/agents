@@ -49,6 +49,76 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [[ -n "${SCRIBE_OPS_SH_LOADED:-}" ]] && return 0
 SCRIBE_OPS_SH_LOADED=1
 
+# Source before the forge branches so bundle deduplication cannot leave the
+# shared validation functions inside only the GitHub branch.
+# shellcheck source=scribe-labels.lib.sh
+# BEGIN bundled: lib/scribe-labels.lib.sh
+# shellcheck shell=bash
+# Scribe's host-selected provenance is separate from model-proposed labels.
+
+[[ -n "${SCRIBE_LABELS_SH_LOADED:-}" ]] && return 0
+SCRIBE_LABELS_SH_LOADED=1
+
+# shellcheck source=label-guard.lib.sh
+# BEGIN bundled: lib/label-guard.lib.sh
+# shellcheck shell=bash
+# Shared boundary for model-proposed contextual labels. Deterministic agent
+# writers apply their own labels outside this boundary.
+
+[[ -n "${LABEL_GUARD_SH_LOADED:-}" ]] && return 0
+LABEL_GUARD_SH_LOADED=1
+
+# Keep one inventory for shell callers and JSON label arrays. Prefixes reserve
+# the whole namespace, including unknown fs: owners and malformed budgets.
+LABEL_RESERVED_OR_LEGACY_RE='^(fs:|risk/|fullsend-fix-budget/)|^(ready-for-triage|ready-to-code|ready-for-review|skip-triage|needs-info|duplicate|blocked|triaged|question|not-planned|completed|pr-open|ready-for-merge|requires-manual-review|rejected|fullsend-no-fix|fullsend-fix|needs-human|code-agent-failed|fix-agent-failed|meeting-notes|bug|documentation|feature)$'
+
+label_has_edge_whitespace() {
+  [[ "$1" =~ ^[[:space:]]|[[:space:]]$ ]]
+}
+
+label_has_double_colon() {
+  [[ "$1" == *::* ]]
+}
+
+label_is_reserved_or_legacy_control() {
+  local label="${1,,}"
+  [[ "${label}" =~ ${LABEL_RESERVED_OR_LEGACY_RE} ]]
+}
+
+# Accept a JSON array; preserve names verbatim until after validation. In
+# particular, neither commas nor newlines in one label may become two labels.
+label_filter_untrusted_json() {
+  jq -c --arg reserved "${LABEL_RESERVED_OR_LEGACY_RE}" '
+    [ .[]? | select(type == "string")
+      | select(test("^\\s|\\s$") | not)
+      | select(contains("::") | not)
+      | select(ascii_downcase | test($reserved) | not)
+      | select(length > 0 and (test("[,\\x00-\\x1f\\x7f]") | not))
+    ]
+  ' <<<"$1"
+}
+# END bundled: lib/label-guard.lib.sh
+
+# Return a JSON array. The second argument is supplied only by the post-script,
+# never read from a proposed label list. Both spellings support staged rollout.
+scribe_filter_labels() {
+  local raw="$1" provenance="${2:-}" labels
+  labels=$(jq -cn --arg raw "${raw}" '
+    ($raw | try fromjson catch $raw) |
+    if type == "array" then . elif type == "string" then split(",") else [] end
+  ')
+  labels=$(label_filter_untrusted_json "${labels}")
+  case "${provenance}" in
+    meeting-notes|fs:scribe:meeting-notes) ;;
+    *) provenance="" ;;
+  esac
+  jq -c --arg provenance "${provenance}" '
+    (if $provenance == "" then . else [$provenance] + . end) |
+    reduce .[] as $item ([]; if index($item) then . else . + [$item] end)
+  ' <<<"${labels}"
+}
+# END bundled: lib/scribe-labels.lib.sh
+
 _gha_sanitize() { printf '%s' "$1" | tr -d '\n\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g; s/%/%25/g; s/::/%3A%3A/g'; }
 
 # Strip the characters that let untrusted text (e.g. Drive document titles,
@@ -302,6 +372,9 @@ _github_url_path() {
 }
 # END bundled: lib/github-host.lib.sh
 
+# shellcheck source=scribe-labels.lib.sh
+# (already bundled: lib/scribe-labels.lib.sh)
+
 # --- Pre-script: repo context ---
 
 # Fetch all open items from the issues endpoint (paginated). GitHub's REST
@@ -377,6 +450,7 @@ forge_post_issue_comment() {
 # issue URL. Falls back to label-less creation if labels don't exist.
 forge_create_issue() {
   local repo="$1" title="$2" labels="$3"
+  labels=$(forge_normalize_labels "${labels}" "${4:-}")
   local url body_file
   body_file=$(mktemp)
   cat > "${body_file}"
@@ -400,8 +474,7 @@ forge_issue_url_base() {
 
 # Normalize labels for display and creation. Returns comma-separated string.
 forge_normalize_labels() {
-  local labels="$1"
-  printf '%s' "${labels}"
+  scribe_filter_labels "$1" "${2:-}" | jq -r 'join(",")'
 }
 
 # Return the CI run URL for notifications.
@@ -498,6 +571,9 @@ _validate_gitlab_origin() {
   fi
 }
 # END bundled: lib/gitlab-host-validation.lib.sh
+
+# shellcheck source=scribe-labels.lib.sh
+# (already bundled: lib/scribe-labels.lib.sh)
 
 _gitlab_api() {
   local method="$1"
@@ -657,6 +733,7 @@ forge_post_issue_comment() {
 # issue web URL.
 forge_create_issue() {
   local repo="$1" title="$2" labels="$3"
+  labels=$(forge_normalize_labels "${labels}" "${4:-}")
   local repo_encoded body_file
   repo_encoded=$(printf '%s' "${repo}" | jq -sRr @uri)
   body_file=$(mktemp)
@@ -688,8 +765,7 @@ forge_issue_url_base() {
 
 # Normalize labels for display and creation. Returns comma-separated string.
 forge_normalize_labels() {
-  local labels="$1"
-  printf '%s' "${labels}"
+  scribe_filter_labels "$1" "${2:-}" | jq -r 'join(",")'
 }
 
 # Return the CI run/job URL for notifications.
@@ -1083,6 +1159,9 @@ jira_auth_fullsend() {
   fi
 }
 # END bundled: lib/jira-auth.lib.sh
+
+# shellcheck source=scribe-labels.lib.sh
+# (already bundled: lib/scribe-labels.lib.sh)
 jira_auth_select "${JIRA_TOKEN:-}" FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET || exit 1
 if [[ "${JIRA_AUTH_MODE}" == "none" ]]; then
   echo "ERROR: JIRA_TOKEN must be set, or FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET" >&2
@@ -1314,29 +1393,24 @@ forge_post_issue_comment() {
   return 1
 }
 
-# Filter and sanitize labels for Jira:
+# Filter labels for Jira without repairing invalid input:
 # 1. Accepts either a JSON array or a comma-separated list.
 # 2. Intersects with the operator allowlist SCRIBE_JIRA_LABELS (default: "meeting-notes").
-# 3. Enforces ^[A-Za-z0-9._-]{1,64}$ per label.
+# 3. Allows single colons and slashes, but rejects double colons and whitespace.
 # 4. Caps at 10 labels and deduplicates while preserving order.
 _scribe_jira_filter_labels() {
-  local raw="$1"
+  local labels
+  labels=$(scribe_filter_labels "$1" "${2:-}")
   jq -cn \
-    --arg raw "${raw}" \
+    --argjson labels "${labels}" \
     --arg allowlist "${SCRIBE_JIRA_LABELS:-meeting-notes}" '
-    def parse_list:
-      if (type == "array") then .
-      elif (type == "string") then [split(",")[] | gsub("^\\s+|\\s+$"; "")]
-      else [] end;
-    def parse_raw:
-      ($raw | try fromjson catch $raw) | parse_list;
+    def valid_label:
+      test("^[A-Za-z0-9._:/-]{1,64}$") and (contains("::") | not);
     def parse_allowlist:
-      $allowlist | split(",") | map(gsub("^\\s+|\\s+$"; "") | select(test("^[A-Za-z0-9._-]{1,64}$")));
+      $allowlist | split(",") | map(select(valid_label));
     (parse_allowlist) as $allowed |
-    [parse_raw[]?
-      | select(type == "string")
-      | gsub("^\\s+|\\s+$"; "")
-      | select(test("^[A-Za-z0-9._-]{1,64}$"))
+    [$labels[]
+      | select(valid_label)
       | select(. as $item | $allowed | index($item))
     ] | reduce .[] as $item ([]; if index($item) then . else . + [$item] end) | .[0:10]
   '
@@ -1348,7 +1422,7 @@ _scribe_jira_filter_labels() {
 _scribe_jira_add_labels() {
   local key="$1" labels="$2"
   local labels_json ops
-  labels_json=$(_scribe_jira_filter_labels "${labels}")
+  labels_json=$(_scribe_jira_filter_labels "${labels}" "${3:-}")
   if [[ "$(printf '%s' "${labels_json}" | jq 'length')" -eq 0 ]]; then
     return 0
   fi
@@ -1526,7 +1600,7 @@ forge_create_issue() {
   # labels — surfaced in the step summary and Slack output below.
   local label_failed=false
   if [[ "${SCRIBE_JIRA_LABELS_AVAILABLE:-true}" == "true" ]] && [[ -n "${labels}" ]]; then
-    if ! _scribe_jira_add_labels "${key}" "${labels}"; then
+    if ! _scribe_jira_add_labels "${key}" "${labels}" "${4:-}"; then
       echo "WARNING: forge_create_issue: failed to add labels to ${key} (issue created without labels)" >&2
       label_failed=true
     fi
@@ -1549,8 +1623,7 @@ forge_issue_url_base() {
 # Normalize and filter labels for Jira against allowlist, format, and cap.
 # Returns comma-separated string for display and logging.
 forge_normalize_labels() {
-  local labels="$1"
-  printf '%s' "$(_scribe_jira_filter_labels "${labels}")" | jq -r 'join(",")'
+  _scribe_jira_filter_labels "$1" "${2:-}" | jq -r 'join(",")'
 }
 # END bundled: lib/jira-scribe-ops.lib.sh
     ;;
@@ -2018,23 +2091,33 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
   TITLE=$(jq -r ".new_issues[${i}].title" "${RESULT_FILE}")
   BODY=$(jq -r ".new_issues[${i}].body" "${RESULT_FILE}")
   CONFIDENCE=$(jq -r ".new_issues[${i}].confidence" "${RESULT_FILE}")
-  LABELS=$(jq -r ".new_issues[${i}].labels // [\"meeting-notes\"] | join(\",\")" "${RESULT_FILE}")
+  LABELS=$(jq -c ".new_issues[${i}].labels // [\"meeting-notes\"]" "${RESULT_FILE}")
+  LABEL_TEXT=$(jq -r 'join(",")' <<<"${LABELS}")
 
   # Content gates run before any gate that prints the title, and reject
   # without echoing it.
   # Gate: sensitive content (deterministic PII/secret patterns)
   # Labels are model-produced free text (Jira creates them on the fly), so
   # they pass the same gates as the title and body.
-  if contains_sensitive "${TITLE}" || contains_sensitive "${BODY}" || contains_sensitive "${LABELS}"; then
+  if contains_sensitive "${TITLE}" || contains_sensitive "${BODY}" || contains_sensitive "${LABEL_TEXT}"; then
     gate_reject_content "$((i + 1))" "${NEW_COUNT}" "sensitive content"
     continue
   fi
 
   # Gate: suspicious Unicode (prompt injection defense)
-  if contains_suspicious_unicode "${TITLE}" || contains_suspicious_unicode "${BODY}" || contains_suspicious_unicode "${LABELS}"; then
+  if contains_suspicious_unicode "${TITLE}" || contains_suspicious_unicode "${BODY}" || contains_suspicious_unicode "${LABEL_TEXT}"; then
     gate_reject_content "$((i + 1))" "${NEW_COUNT}" "suspicious Unicode (potential prompt injection)"
     continue
   fi
+
+  # Preserve the legacy provenance/default separately from contextual model
+  # labels. An explicit empty list still requests no labels, and Jira's
+  # operator allowlist still decides whether provenance is applied.
+  PROVENANCE_LABEL=""
+  if jq -e 'index("meeting-notes") != null' <<<"${LABELS}" >/dev/null; then
+    PROVENANCE_LABEL="meeting-notes"
+  fi
+  LABELS=$(jq -c 'map(select(. != "meeting-notes"))' <<<"${LABELS}")
 
   # Gate: confidence
   if ! is_valid_confidence "${CONFIDENCE}"; then
@@ -2079,7 +2162,7 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
 
   if [[ "${DRY_RUN}" == "true" ]]; then
     echo "    [DRY RUN] Would create issue: ${SAFE_TITLE}"
-    DISPLAY_LABELS=$(forge_normalize_labels "${LABELS}")
+    DISPLAY_LABELS=$(forge_normalize_labels "${LABELS}" "${PROVENANCE_LABEL}")
     echo "    [DRY RUN] Labels: $(_gha_sanitize "${DISPLAY_LABELS}")"
     echo "    [DRY RUN] Body length: ${BODY_LEN} chars"
     NEW_ISSUE_URLS+=("")
@@ -2099,7 +2182,7 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
       fi
     fi
     CREATE_RC=0
-    ISSUE_URL=$(printf '%s' "${FULL_BODY}" | forge_create_issue "${SCRIBE_REPO}" "${TITLE}" "${LABELS}") || CREATE_RC=$?
+    ISSUE_URL=$(printf '%s' "${FULL_BODY}" | forge_create_issue "${SCRIBE_REPO}" "${TITLE}" "${LABELS}" "${PROVENANCE_LABEL}") || CREATE_RC=$?
     if [[ ${CREATE_RC} -ne 0 && ${CREATE_RC} -ne 2 ]]; then
       echo "    ERROR: forge_create_issue failed (exit ${CREATE_RC})"
       unset "NEW_ISSUE_TITLES[$((${#NEW_ISSUE_TITLES[@]} - 1))]"

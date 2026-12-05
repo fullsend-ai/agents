@@ -106,7 +106,7 @@ On a tracker that hosts no code (Jira), there is no PR/MR search to run. Check t
 
 ### 2c. Check existing prerequisites
 
-If the issue already has a `blocked` label, check whether the previously identified prerequisites (linked in prior triage comments) are still open. Use your forge skill to fetch the full context of each prerequisite issue or PR/MR to understand its current state.
+If the issue already has a `blocked` or `fs:triage:blocked` label, check whether the previously identified prerequisites (linked in prior triage comments) are still open. Use your forge skill to fetch the full context of each prerequisite issue or PR/MR to understand its current state.
 
 Review the prerequisite's state, recent comments, and labels to determine whether the dependency has been resolved, is making progress, or remains stalled. If the prerequisite has been closed or merged, the dependency may be resolved — proceed with a fresh assessment.
 

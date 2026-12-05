@@ -120,23 +120,65 @@ func runTriggerCases(t *testing.T, harnessFile string, cases []triggerCase) {
 	prg := compileTrigger(t, loadTrigger(t, filepath.Join("..", harnessFile)))
 	dir := fixturesDir(t)
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ev := loadFixture(t, dir, tc.fixture)
-			if tc.edit != nil {
-				tc.edit(t, ev)
+		for _, spelling := range []string{"legacy", "canonical", "mixed"} {
+			t.Run(tc.name+"/"+spelling, func(t *testing.T) {
+				ev := loadFixture(t, dir, tc.fixture)
+				if tc.edit != nil {
+					tc.edit(t, ev)
+				}
+				if spelling != "legacy" {
+					useCanonicalLabels(t, ev, spelling == "mixed")
+				}
+				out, _, err := prg.Eval(map[string]any{"event": ev})
+				if err != nil {
+					t.Fatalf("evaluating trigger: %v", err)
+				}
+				got, ok := out.Value().(bool)
+				if !ok {
+					t.Fatalf("trigger result is %T, not bool", out.Value())
+				}
+				if got != tc.want {
+					t.Errorf("trigger = %v, want %v", got, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// Exercise the same authorization, command and event-shape cases against
+// both naming generations. Mixed state must not alter stop/opt-in precedence.
+func useCanonicalLabels(t *testing.T, ev map[string]any, mixed bool) {
+	t.Helper()
+	aliases := map[string]string{
+		"ready-for-triage": "fs:triage:ready",
+		"skip-triage":      "fs:triage:skip",
+		"ready-to-code":    "fs:code:ready",
+		"ready-for-review": "fs:review:ready",
+		"fullsend-no-fix":  "fs:fix:no-fix",
+		"fullsend-fix":     "fs:fix:opt-in",
+	}
+	state := sub(t, ev, "state")
+	if labels, ok := state["labels"].([]any); ok {
+		converted := make([]any, 0, len(labels)*2)
+		for _, label := range labels {
+			name, _ := label.(string)
+			if canonical, exists := aliases[name]; exists {
+				if mixed {
+					converted = append(converted, name)
+				}
+				converted = append(converted, canonical)
+			} else {
+				converted = append(converted, label)
 			}
-			out, _, err := prg.Eval(map[string]any{"event": ev})
-			if err != nil {
-				t.Fatalf("evaluating trigger: %v", err)
+		}
+		state["labels"] = converted
+	}
+	if label, ok := sub(t, ev, "transition")["label"].(map[string]any); ok {
+		if name, ok := label["name"].(string); ok {
+			if canonical, exists := aliases[name]; exists {
+				label["name"] = canonical
 			}
-			got, ok := out.Value().(bool)
-			if !ok {
-				t.Fatalf("trigger result is %T, not bool", out.Value())
-			}
-			if got != tc.want {
-				t.Errorf("trigger = %v, want %v", got, tc.want)
-			}
-		})
+		}
 	}
 }
 

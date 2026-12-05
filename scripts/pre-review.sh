@@ -1866,16 +1866,18 @@ fi
 READY_FOR_MERGE_CLEARED="true"
 if ! PR_LABELS="$(forge_get_pr_labels)"; then
   echo "::warning::Could not read PR labels — removing ready-for-merge unchecked"
-  PR_LABELS="ready-for-merge"
+  PR_LABELS=$'ready-for-merge\nfs:review:ready-for-merge'
 fi
-if grep -qxF "ready-for-merge" <<< "${PR_LABELS}"; then
-  if forge_remove_label_checked "ready-for-merge"; then
-    echo "::notice::Removed ready-for-merge from PR #${PR_NUMBER} at review start"
-  else
-    echo "::warning::Failed to remove ready-for-merge from PR #${PR_NUMBER}"
-    READY_FOR_MERGE_CLEARED="false"
+for merge_label in "ready-for-merge" "fs:review:ready-for-merge"; do
+  if grep -qxF "${merge_label}" <<< "${PR_LABELS}"; then
+    if forge_remove_label_checked "${merge_label}"; then
+      echo "::notice::Removed ${merge_label} from PR #${PR_NUMBER} at review start"
+    else
+      echo "::warning::Failed to remove ${merge_label} from PR #${PR_NUMBER}"
+      READY_FOR_MERGE_CLEARED="false"
+    fi
   fi
-fi
+done
 
 # ---------------------------------------------------------------------------
 # Check author skip list — exit early if PR author is in REVIEW_SKIP_AUTHORS
