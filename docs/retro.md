@@ -44,7 +44,7 @@ to focus on:
 
 | Label | Meaning |
 |-------|---------|
-| `ready-for-triage` | Applied to proposal issues so they enter the [triage](triage.md) pipeline automatically. |
+| `fs:triage:ready` | Applied to proposal issues so they enter the [triage](triage.md) pipeline automatically. |
 
 ## Configuration
 
@@ -60,7 +60,7 @@ See [Customizing with AGENTS.md](https://fullsend.sh/docs/guides/user/customizin
 | `RETRO_MODE` | Output mode. `all` creates issues and posts summary; `summary_only` disables issue creation and lists proposals in the summary; `issues_only` files issues without posting a summary. | `"all"` | `"all"`, `"summary_only"`, `"issues_only"` |
 | `RETRO_JIRA_PROJECT` | Jira project key where proposal issues are filed when `FULLSEND_TRACKER=jira`. | none (required for Jira issue creation) | Jira project key (e.g. `"PROJ"`) |
 | `RETRO_JIRA_ISSUE_TYPE` | Issue type name for created Jira issues. | `"Task"` | e.g. `"Task"`, `"Improvement"` |
-| `RETRO_JIRA_LABELS` | Comma-separated Jira labels retro applies to created issues. Set empty to create issues without labels. | `"ready-for-triage"` | Label names of 1–64 characters from letters, digits, `.`, `_`, and `-` |
+| `RETRO_JIRA_LABELS` | Comma-separated Jira labels retro applies to created issues. Set empty to create issues without labels. | `"fs:triage:ready"` | Label names of 1–64 characters from letters, digits, `.`, `_`, `-`, single `:`, and `/`; no whitespace or `::` |
 | `JIRA_BASE_URL` | Jira Cloud base URL (`https://<site>.atlassian.net`). Required when `FULLSEND_TRACKER=jira` (except forge summary-only runs). | none | Jira Cloud URL (`https://<site>.atlassian.net`) |
 | `JIRA_TOKEN` | Jira API token. Required when `FULLSEND_TRACKER=jira` (except forge summary-only runs), unless using OAuth client credentials. | none | Secret string |
 | `FULLSEND_JIRA_CLIENT_ID` / `FULLSEND_JIRA_CLIENT_SECRET` | OAuth client credentials alternative to `JIRA_TOKEN`. The access token they mint is sent through the Atlassian API gateway (`tracker.jira.api_url`). | none | Secret credentials |

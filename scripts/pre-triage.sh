@@ -261,9 +261,9 @@ tracker_dispatch_triage() {
   REPO="${target_repo}"
   ISSUE_NUMBER=$(basename "${created_url}")
   # Ensure the label exists in the target repo (needed for cross-repo splits).
-  tracker_create_label "ready-for-triage" "Triggers triage agent dispatch" "0E8A16"
+  tracker_create_label "fs:triage:ready" "Triggers triage agent dispatch" "0E8A16"
   local rc=0
-  if ! tracker_add_label "ready-for-triage"; then
+  if ! tracker_add_label "fs:triage:ready"; then
     echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
     rc=1
   fi
@@ -672,7 +672,7 @@ tracker_dispatch_triage() {
   REPO_ENCODED=$(printf '%s' "${REPO}" | jq -sRr @uri)
   ISSUE_NUMBER=$(basename "${created_url}")
   local rc=0
-  if ! tracker_add_label "ready-for-triage"; then
+  if ! tracker_add_label "fs:triage:ready"; then
     echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
     rc=1
   fi
@@ -1502,7 +1502,7 @@ tracker_dispatch_triage() {
     ISSUE_NUMBER="${parsed_key}"
   fi
   local rc=0
-  if ! tracker_add_label "ready-for-triage"; then
+  if ! tracker_add_label "fs:triage:ready"; then
     echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
     rc=1
   fi
@@ -1750,7 +1750,7 @@ fi
 echo "Resetting triage labels on ${REPO}#${ISSUE_NUMBER}"
 
 TRIAGE_LABELS=(
-  needs-info ready-to-code duplicate feature question not-planned completed pr-open
+  needs-info ready-to-code not-planned completed pr-open
   fs:triage:needs-info fs:code:ready fs:triage:duplicate fs:triage:category/feature
   fs:triage:question fs:triage:not-planned fs:triage:completed fs:code:pr-open
 )

@@ -498,7 +498,7 @@ case "${FULLSEND_TRACKER}" in
 #                            Bearer auth with a service-account token.
 #   RETRO_JIRA_ISSUE_TYPE  — issue type name for created issues (default: "Task")
 #   RETRO_JIRA_LABELS      — comma-separated allowlist of labels that retro may
-#                            apply to Jira issues (default: "ready-for-triage").
+#                            apply to Jira issues (default: "fs:triage:ready").
 #                            Labels are added by an issue update, which Jira
 #                            checks against the issue edit screen, so an issue
 #                            type whose edit screen has no Labels field gets no
@@ -913,7 +913,7 @@ if [[ -n "${RETRO_JIRA_PROJECT}" && ! "${RETRO_JIRA_PROJECT}" =~ ^[A-Z][A-Z0-9_]
 fi
 
 RETRO_JIRA_ISSUE_TYPE="${RETRO_JIRA_ISSUE_TYPE:-Task}"
-RETRO_JIRA_LABELS="${RETRO_JIRA_LABELS-ready-for-triage}"
+RETRO_JIRA_LABELS="${RETRO_JIRA_LABELS-fs:triage:ready}"
 RETRO_JIRA_LABELS_CONFIGURED="${RETRO_JIRA_LABELS}"
 if [[ -z "${RETRO_JIRA_LABELS}" ]]; then
   echo "INFO: RETRO_JIRA_LABELS is empty — Jira issues will be created without labels" >&2
@@ -1599,7 +1599,7 @@ forge_create_issue() {
   # The fourth argument is the label list, which post-retro applies with
   # tracker_apply_labels after the create (labels are an edit-screen field).
   # shellcheck disable=SC2034
-  local _repo="$1" title="$2" body="$3" labels="${4:-ready-for-triage}"
+  local _repo="$1" title="$2" body="$3" labels="${4:-fs:triage:ready}"
   if [[ -z "${body}" || "${body}" == "-" ]]; then
     body=$(cat)
   fi

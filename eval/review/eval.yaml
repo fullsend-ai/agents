@@ -229,7 +229,7 @@ judges:
       return True, f"Finding expectations met: required={required}, required_any={required_any}, forbidden={forbidden}"
 
   - name: risk_label_present
-    description: When risk_label_required is set, at least one risk/* label must be present
+    description: When risk_label_required is set, at least one canonical or legacy risk label must be present
     check: |
       import json
       required = outputs.get("annotations", {}).get("labels", {}).get("risk_label_required", False)
@@ -242,7 +242,7 @@ judges:
       actual = [l.lower() for l in state.get("labels", [])]
       risk_labels = [l for l in actual if l.startswith(("risk/", "fs:review:risk/"))]
       if not risk_labels:
-          return False, f"No risk/* label found (actual: {actual})"
+          return False, f"No review risk label found (actual: {actual})"
       return True, f"Risk label present: {risk_labels}"
 
   - name: expected_state

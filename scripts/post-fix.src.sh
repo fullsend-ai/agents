@@ -1365,9 +1365,9 @@ if [ "${ITERATION}" -ge "${WARN_THRESHOLD}" ] && is_bot_user "${TRIGGER_SOURCE}"
   else
     gha_echo warning "Fix iteration ${ITERATION} is approaching bot cap of ${BOT_CAP}"
   fi
-  forge_create_label "needs-human" "Agent loop needs human intervention" "D93F0B"
+  forge_create_label "fs:fix:needs-human" "Agent loop needs human intervention" "D93F0B"
   # shellcheck disable=SC2153
-  forge_add_pr_label "${PR_NUMBER}" "needs-human"
+  forge_add_pr_label "${PR_NUMBER}" "fs:fix:needs-human"
 fi
 
 # ---------------------------------------------------------------------------

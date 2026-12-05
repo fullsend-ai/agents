@@ -5,12 +5,12 @@ state: closed
 
 labels:
   required:
-    - not-planned
+    - fs:triage:not-planned
   forbidden:
-    - ready-to-code
-    - needs-info
-    - triaged
-    - feature
+    - fs:code:ready
+    - fs:triage:needs-info
+    - fs:triage:triaged
+    - fs:triage:category/feature
 
 max_turns: 35
 max_cost_usd: 0.50

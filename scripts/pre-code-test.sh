@@ -358,7 +358,7 @@ run_test_stdout "no-existing-prs-proceeds" \
 # Human PR exists → should apply label and comment, then exit 0.
 run_test "human-pr-applies-label" \
   "${HUMAN_PR_JSON}" \
-  "gh api repos/test-org/test-repo/issues/42/labels -f labels[]=pr-open --silent" \
+  "gh api repos/test-org/test-repo/issues/42/labels -f labels[]=fs:code:pr-open --silent" \
   0
 
 run_test "human-pr-posts-comment" \
@@ -442,7 +442,7 @@ run_test_stdout "custom-coder-login-blocks-without-app-set" \
 # Multiple human PRs → should block and apply label.
 run_test "multiple-human-prs-block" \
   "${MULTI_HUMAN_PR_JSON}" \
-  "gh api repos/test-org/test-repo/issues/42/labels -f labels[]=pr-open --silent" \
+  "gh api repos/test-org/test-repo/issues/42/labels -f labels[]=fs:code:pr-open --silent" \
   0
 
 run_test_stdout "multiple-human-prs-notice" \
@@ -453,7 +453,7 @@ run_test_stdout "multiple-human-prs-notice" \
 # PR label gets created.
 run_test "pr-label-created" \
   "${HUMAN_PR_JSON}" \
-  "gh label create pr-open --repo test-org/test-repo" \
+  "gh label create fs:code:pr-open --repo test-org/test-repo" \
   0
 
 # --- Regression tests: --force bypasses PR search (issue #1697) ---

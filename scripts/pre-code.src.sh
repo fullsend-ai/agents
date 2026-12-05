@@ -170,8 +170,8 @@ if [[ "${SKIP_EXISTING_CHECKS}" -eq 0 ]]; then
     echo "::notice::Found existing human PR ${_pr_prefix}${FIRST_PR_NUM} by @${FIRST_PR_AUTHOR}"
 
     # Apply pr-open label to signal work is already underway.
-    forge_create_label "pr-open" "An open PR already addresses this issue" "D4C5F9"
-    forge_add_label "pr-open"
+    forge_create_label "fs:code:pr-open" "An open PR already addresses this issue" "D4C5F9"
+    forge_add_label "fs:code:pr-open"
 
     # Build a markdown list of existing PRs.
     PR_LIST_MD=""

@@ -31,7 +31,7 @@ Match by timestamp against the `/fs-triage` comment, then confirm dispatch succe
 
 ### Code dispatch
 
-Code dispatches from issue events when `ready-to-code` is applied.
+Code dispatches from issue events when `fs:code:ready` or legacy `ready-to-code` is applied.
 Confirm `dispatch-code completed/success` in the jobs list.
 
 ### Find the actual agent run

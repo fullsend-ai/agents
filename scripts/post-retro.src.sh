@@ -631,8 +631,8 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
     # Ensure the label exists in the target repo before applying it.
     # Follows the same pattern as post-review.sh for ready-for-merge.
     # --force / idempotent creation makes this safe to repeat.
-    if [[ "${FULLSEND_TRACKER}" != "jira" || ",${RETRO_JIRA_LABELS-ready-for-triage}," == *,ready-for-triage,* ]]; then
-      forge_create_label "${TARGET_REPO}" "ready-for-triage" \
+    if [[ "${FULLSEND_TRACKER}" != "jira" || ",${RETRO_JIRA_LABELS-fs:triage:ready}," == *,fs:triage:ready,* ]]; then
+      forge_create_label "${TARGET_REPO}" "fs:triage:ready" \
         "Triggers triage agent dispatch" "0E8A16"
     fi
 
@@ -647,9 +647,9 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
     # proposals, and report it in the summary comment.
     CREATE_RC=0
     if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
-      ISSUE_LABELS="${RETRO_JIRA_LABELS-ready-for-triage}"
+      ISSUE_LABELS="${RETRO_JIRA_LABELS-fs:triage:ready}"
     else
-      ISSUE_LABELS="ready-for-triage"
+      ISSUE_LABELS="fs:triage:ready"
     fi
     ISSUE_URL=$(forge_create_issue "${TARGET_REPO}" "${TITLE}" "${BODY}" "${ISSUE_LABELS}") || CREATE_RC=$?
     if [[ ${CREATE_RC} -ne 0 ]]; then

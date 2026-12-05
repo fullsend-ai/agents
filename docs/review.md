@@ -10,7 +10,7 @@ No additional setup is required beyond the standard fullsend configuration.
 
 ### Label naming compatibility
 
-This release continues to write legacy outcome and risk labels. The harness
+Default writers now emit canonical outcome and risk labels. The harness
 also accepts `fs:review:ready` for `ready-for-review`. Review startup clears
 both `ready-for-merge` and `fs:review:ready-for-merge`; outcome and risk cleanup
 also recognizes both naming generations. Contextual `label_actions` cannot
@@ -34,13 +34,13 @@ The review agent runs automatically when:
 - New commits are pushed to a PR/MR (synchronized)
 - A PR/MR is moved out of draft
 
-In per-repo installs, it also triggers when the `ready-for-review` label is applied to a PR/MR.
+In per-repo installs, it also triggers when the `fs:review:ready` label is applied to a PR/MR.
 
 All automatic triggers require the actor to have write-level repository permission (admin, maintain, or write).
 
 It can also be triggered manually with the `/fs-review` command.
 
-**Skipped push re-reviews (GitHub):** When commits are pushed to a PR that the review bot already approved with no findings, the review agent skips re-review if the list of changed file paths is unchanged. New code edits in those same files are not reviewed automatically. To keep that from leaving an approval on unreviewed content, the skip dismisses the bot's earlier approval, so the PR has no active bot approval until a review runs. Adding, removing, or renaming files, a push that is not the latest head, an approval that was already dismissed, and any lookup or dismissal error trigger a normal review. A `/fs-review` comment is never skipped. The run logs the skip reason. Because the push also removes `ready-for-merge`, run `/fs-review` to review the new head and restore the label.
+**Skipped push re-reviews (GitHub):** When commits are pushed to a PR that the review bot already approved with no findings, the review agent skips re-review if the list of changed file paths is unchanged. New code edits in those same files are not reviewed automatically. To keep that from leaving an approval on unreviewed content, the skip dismisses the bot's earlier approval, so the PR has no active bot approval until a review runs. Adding, removing, or renaming files, a push that is not the latest head, an approval that was already dismissed, and any lookup or dismissal error trigger a normal review. A `/fs-review` comment is never skipped. The run logs the skip reason. Because the push also removes `fs:review:ready-for-merge`, run `/fs-review` to review the new head and restore the label.
 
 The harness also declares a CEL `trigger:` for fullsend's harness dispatch that selects the same events on GitHub (on GitLab, MR opened and `/fs-review` only). Dispatch does not evaluate it for the built-in review agent yet, so the routing above is what runs today.
 
@@ -60,17 +60,17 @@ These labels reflect the review outcome and are updated after each review.
 
 | Label | Meaning |
 |-------|---------|
-| `ready-for-review` | Workflow state marker on the PR. Applied by the [code agent](code.md) after pushing. In per-repo installs, triggers review when applied to a PR. |
-| `ready-for-merge` | The review agent approved the PR. No blocking findings. |
-| `requires-manual-review` | The review agent found issues that require human judgment — it could not confidently approve or reject. Also applied when the risk verdict gate downgrades an approval. |
-| `rejected` | The review agent rejected the PR, and (by default) closed it. Set `REVIEW_CLOSE_ON_REJECT` to `false` to leave the PR open — see [Reject behavior](#reject-behavior). |
+| `fs:review:ready` | Workflow state marker on the PR. Applied by the [code agent](code.md) after pushing. In per-repo installs, triggers review when applied to a PR. |
+| `fs:review:ready-for-merge` | The review agent approved the PR. No blocking findings. |
+| `fs:review:manual-review` | The review agent found issues that require human judgment — it could not confidently approve or reject. Also applied when the risk verdict gate downgrades an approval. |
+| `fs:review:rejected` | The review agent rejected the PR, and (by default) closed it. Set `REVIEW_CLOSE_ON_REJECT` to `false` to leave the PR open — see [Reject behavior](#reject-behavior). |
 
-Each review run on an open PR removes `ready-for-merge` before the review
+Each review run on an open PR removes `fs:review:ready-for-merge` before the review
 starts, including runs skipped by `REVIEW_SKIP_AUTHORS`. The label comes back
 only when that run approves the current head.
 
 A push re-review that the pre-script skips (see [Triggers](#triggers)) still
-removes `ready-for-merge`, so run `/fs-review` to have the new head approved.
+removes `fs:review:ready-for-merge`, so run `/fs-review` to have the new head approved.
 
 When the review agent requests changes (without rejecting), no outcome label is
 applied — the `pull_request_review` event triggers the [fix agent](fix.md) directly.
@@ -79,15 +79,15 @@ Stale outcome labels from prior review runs are removed before the new one is
 applied.
 
 When risk assessment is enabled (`REVIEW_RISK_ASSESSMENT_ENABLED`), the
-post-script applies a `risk/*` label reflecting the composite risk score:
+post-script applies a `fs:review:risk/*` label reflecting the composite risk score:
 
 | Label | Score | Meaning |
 |-------|-------|---------|
-| `risk/low` | 1 | Minimal risk — small, well-scoped change |
-| `risk/moderate` | 2 | Some complexity or breadth |
-| `risk/elevated` | 3 | Touches sensitive areas or has notable blast radius |
-| `risk/high` | 4 | Security-sensitive, large, or cross-cutting change |
-| `risk/critical` | 5 | Highest risk — auth, RBAC, or critical infrastructure |
+| `fs:review:risk/low` | 1 | Minimal risk — small, well-scoped change |
+| `fs:review:risk/moderate` | 2 | Some complexity or breadth |
+| `fs:review:risk/elevated` | 3 | Touches sensitive areas or has notable blast radius |
+| `fs:review:risk/high` | 4 | Security-sensitive, large, or cross-cutting change |
+| `fs:review:risk/critical` | 5 | Highest risk — auth, RBAC, or critical infrastructure |
 
 Risk score gates the review outcome when risk assessment is enabled:
 - **Score ≥ threshold** (default threshold `4` = high/critical) — the review verdict is downgraded from `approve`
@@ -99,8 +99,8 @@ Risk score gates the review outcome when risk assessment is enabled:
   Invalid thresholds (anything other than an integer 1–6) fail the post-script with an error,
   and no review is posted. Set `6` to disable the gate entirely (informational scoring only).
   Unrecognized `REVIEW_RISK_ASSESSMENT_ENABLED` values also fail closed the same way.
-- **Downgraded reviews** receive the `requires-manual-review` outcome label
-  (not `ready-for-merge`), blocking auto-merge.
+- **Downgraded reviews** receive the `fs:review:manual-review` outcome label
+  (not `fs:review:ready-for-merge`), blocking auto-merge.
 
 The `issue-labels` skill may also apply contextual labels (e.g., `area/api`,
 `priority/high`) but these are informational — they do not control agent
@@ -112,10 +112,10 @@ By default a `reject` verdict closes the PR (`REVIEW_CLOSE_ON_REJECT`,
 default `"true"`). Setting `REVIEW_CLOSE_ON_REJECT` to `"false"` leaves the
 PR open instead, and a human decides its fate.
 
-**Label lifecycle.** The `rejected` label applies to the run that emits the
-verdict. A later review replaces it: `requires-manual-review` when the
+**Label lifecycle.** The `fs:review:rejected` label applies to the run that emits the
+verdict. A later review replaces it: `fs:review:manual-review` when the
 prior-reject hold downgrades the verdict to `comment`, no outcome label
-when the re-review itself requests changes, and `rejected` again only if
+when the re-review itself requests changes, and `fs:review:rejected` again only if
 the new verdict is also `reject`. The hold itself persists in the findings
 ledger — automatic re-review promotion stays withheld — until a human
 acts.
@@ -125,10 +125,10 @@ review, and that post can trigger the [fix agent](fix.md) as a
 request-changes verdict does. Eligibility differs by forge:
 
 - On GitHub, the automatic trigger requires a bot-authored PR or the
-  `fullsend-fix` label, and respects `fullsend-no-fix`.
+  `fs:fix:opt-in` label, and respects `fs:fix:no-fix`.
 - On GitLab, a bot-posted changes-requested note on a same-repo MR
-  triggers fix with only `fullsend-no-fix` as the gate — the
-  `fullsend-fix` opt-in half is not yet implemented there (see the
+  triggers fix with only `fs:fix:no-fix` as the gate — the
+  `fs:fix:opt-in` opt-in half is not yet implemented there (see the
   [GitLab scope note](https://github.com/fullsend-ai/fullsend/blob/main/docs/agents/fix.md)
   in the fullsend repo) — so a rejected human-authored MR can also
   start a fix run.
@@ -136,7 +136,7 @@ request-changes verdict does. Eligibility differs by forge:
 With the close enabled the loop does not continue: the review
 pre-script skips closed PRs, so a fix push cannot start another review
 round. With the PR left open, the fix agent can iterate on the
-rejected approach until the iteration cap. Add the `fullsend-no-fix`
+rejected approach until the iteration cap. Add the `fs:fix:no-fix`
 label to prevent fix runs on a rejected-but-open PR; on GitHub,
 `/fs-fix-stop` applies it for you. On GitLab — where every rejected
 same-repo MR is fix-eligible by default — applying the label
@@ -382,9 +382,9 @@ After the disable example run, the job log showed this warning. It appears only 
 | `FULLSEND_PERSONAS_FILE` | Path to the persona manifest the fullsend runner writes after staging skills, in the sandbox and on the host. Set by the runner, not configured by users. The skill uses the entries whose `skill` is its own directory name. When the manifest is unset, missing (an older runner), or has no such entries, the skill reads the roster from persona frontmatter. When it is unset, missing, or lists no personas, post-review drops nothing. See [Add, replace or disable a review persona](#add-replace-or-disable-a-review-persona). | _(set by runner)_ | A file path |
 | `REVIEW_SKIP_AUTHORS` | Comma-separated list of forge usernames to skip review for. When a PR/MR is opened by a user in this list, the review dispatch exits early without running the agent. Set in `env.runner` in your harness YAML (consumed by the pre-script on the runner). | _(empty — all PRs/MRs are reviewed)_ | Comma-separated logins, e.g. `app/renovate,app/dependabot` |
 | `REVIEW_PROTECTED_PATHS` | Comma-separated list of path prefixes the review agent treats as protected. PRs that modify files under these paths cannot be approved by the agent — only a human can grant approval. Default is set in `harness/review.yaml` (`env.runner` and `env.sandbox`); an unset value is a misconfiguration (fail-closed). Set to an empty string to deliberately disable protected-path enforcement entirely. When set to a value that parses to no valid paths (e.g. stray or consecutive commas), the script aborts (fail-closed) as a likely misconfiguration. | See [`harness/review.yaml`](https://github.com/fullsend-ai/agents/blob/main/harness/review.yaml) | Comma-separated path prefixes (e.g. `.github/,deploy/,manifests/`) |
-| `REVIEW_RISK_ASSESSMENT_ENABLED` | Enables the risk assessment (GitHub only). When `true`, the orchestrator dispatches a risk-assessment sub-agent alongside the review dimensions. The sub-agent computes a composite 1–5 risk score from metadata signals, git history, and linked issue context. The post-script applies a `risk/*` label, posts a sticky risk comment, and gates the review verdict when the score is at or above `REVIEW_RISK_VERDICT_THRESHOLD`. Set in `forge.github.env` in the harness — not in the top-level `env:` block, since the risk assessment scripts depend on the GitHub API and produce fabricated scores on other forges. | `true` (GitHub) | `"true"`, `"false"` |
+| `REVIEW_RISK_ASSESSMENT_ENABLED` | Enables the risk assessment (GitHub only). When `true`, the orchestrator dispatches a risk-assessment sub-agent alongside the review dimensions. The sub-agent computes a composite 1–5 risk score from metadata signals, git history, and linked issue context. The post-script applies a `fs:review:risk/*` label, posts a sticky risk comment, and gates the review verdict when the score is at or above `REVIEW_RISK_VERDICT_THRESHOLD`. Set in `forge.github.env` in the harness — not in the top-level `env:` block, since the risk assessment scripts depend on the GitHub API and produce fabricated scores on other forges. | `true` (GitHub) | `"true"`, `"false"` |
 | `REVIEW_CLOSE_ON_REJECT` | Whether the `reject` verdict closes the PR — see [Reject behavior](#reject-behavior). | `true` | `"true"`, `"false"` |
-| `REVIEW_RISK_VERDICT_THRESHOLD` | Risk score threshold at or above which the review verdict is downgraded from `approve` to `comment`. Only active when `REVIEW_RISK_ASSESSMENT_ENABLED` is `true`. Scores ≥ threshold, missing scores, and degraded assessments all trigger the downgrade (fail-closed). Set in `forge.github.env` in the harness. Set to `6` to disable verdict gating (retains `risk/*` label and comment while keeping informational-only scoring). | `4` | Integer `1`–`6` |
+| `REVIEW_RISK_VERDICT_THRESHOLD` | Risk score threshold at or above which the review verdict is downgraded from `approve` to `comment`. Only active when `REVIEW_RISK_ASSESSMENT_ENABLED` is `true`. Scores ≥ threshold, missing scores, and degraded assessments all trigger the downgrade (fail-closed). Set in `forge.github.env` in the harness. Set to `6` to disable verdict gating (retains `fs:review:risk/*` label and comment while keeping informational-only scoring). | `4` | Integer `1`–`6` |
 | `REVIEW_GIT_FETCH_DEPTH` | Controls clone deepening for git history analysis (risk assessment Tier 2). When set to `"0"`, the pre-script unshallows the target repo clone so the risk-assessment sub-agent can access full commit history. When unset and `REVIEW_RISK_ASSESSMENT_ENABLED` is `true`, defaults to `"0"` automatically — the Tier 2 sub-agent requires full git history. Set explicitly to any other value (e.g., `"1"`) to disable deepening even with risk assessment enabled (opts out of deepening). Not forwarded to the sandbox, so the post-script re-checks the checkout: a clone still shallow after a failed deepen is a degraded risk assessment and withholds auto-approval. Set in `env.runner` in harness YAML (consumed by the pre-script on the runner). | _(auto: `"0"` when risk assessment enabled, no deepening otherwise)_ | `"0"` to fully unshallow |
 | `TIMEOUT_SECONDS` | Mirror of the harness `timeout_minutes`, in seconds, read by the `pr-review` skill to skip the challenger pass and write a result before the deadline (see [Time budget](#time-budget)). Set in `env.sandbox`; change it together with `timeout_minutes`. | `2700` | Seconds, equal to `timeout_minutes × 60` |
 | `ANTHROPIC_DEFAULT_SONNET_MODEL` | Fleet-wide base pin for the `sonnet` alias on the Claude Code runtime, exported by [`env/gcp-vertex.env`](../env/gcp-vertex.env) (mounted by every harness). Claude Code resolves the alias itself — for the main model, the Agent tool's `model:` argument and sub-agent frontmatter — and a pinned alias is used as written with no startup fallback. Override it when your Vertex project does not serve the pinned id. With `opus` unpinned, a run that reaches the CLI with no `--model` defaults to this id; every harness here sets `model:`. | `claude-sonnet-5-5` | A Claude model id your Vertex project serves, set via `env.sandbox` in a `base:` overlay |
@@ -392,7 +392,7 @@ After the disable example run, the job log showed this warning. It appears only 
 Override any variable by extending the harness file via a `base` reference and setting `env.runner` / `env.sandbox` in your custom harness YAML. `base` composition merges `env.runner`/`env.sandbox` per-key — child values override, everything else inherits from the base (ADR 0045, ADR 0055). Per ADR 0080 and ADR 0081, this harness-level override is the correct path; the CI workflow `env:` block is reserved for infrastructure plumbing, not agent behavior knobs like these.
 
 When severity filtering removes all findings from a negative review verdict, the
-verdict is downgraded to a comment (applying the `requires-manual-review` label).
+verdict is downgraded to a comment (applying the `fs:review:manual-review` label).
 The severity threshold is absolute — it applies to all findings regardless of
 the `actionable` flag, respecting the user's configured threshold throughout.
 

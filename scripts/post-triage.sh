@@ -248,9 +248,9 @@ tracker_dispatch_triage() {
   REPO="${target_repo}"
   ISSUE_NUMBER=$(basename "${created_url}")
   # Ensure the label exists in the target repo (needed for cross-repo splits).
-  tracker_create_label "ready-for-triage" "Triggers triage agent dispatch" "0E8A16"
+  tracker_create_label "fs:triage:ready" "Triggers triage agent dispatch" "0E8A16"
   local rc=0
-  if ! tracker_add_label "ready-for-triage"; then
+  if ! tracker_add_label "fs:triage:ready"; then
     echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
     rc=1
   fi
@@ -659,7 +659,7 @@ tracker_dispatch_triage() {
   REPO_ENCODED=$(printf '%s' "${REPO}" | jq -sRr @uri)
   ISSUE_NUMBER=$(basename "${created_url}")
   local rc=0
-  if ! tracker_add_label "ready-for-triage"; then
+  if ! tracker_add_label "fs:triage:ready"; then
     echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
     rc=1
   fi
@@ -1489,7 +1489,7 @@ tracker_dispatch_triage() {
     ISSUE_NUMBER="${parsed_key}"
   fi
   local rc=0
-  if ! tracker_add_label "ready-for-triage"; then
+  if ! tracker_add_label "fs:triage:ready"; then
     echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
     rc=1
   fi
@@ -1697,7 +1697,7 @@ is_control_label() {
 }
 
 # Compatibility readers must clear both spellings before canonical writers
-# roll out. Keep the existing branch-specific reset sets and legacy writes.
+# roll out. Keep the existing branch-specific reset sets; bare taxonomy is operator-owned.
 triage_remove_control_label() {
   local label="$1" canonical
   case "${label}" in
@@ -1706,7 +1706,11 @@ triage_remove_control_label() {
     bug|documentation|feature) canonical="fs:triage:category/${label}" ;;
     *) canonical="fs:triage:${label}" ;;
   esac
-  tracker_remove_label "${label}"
+  # Bare taxonomy may belong to humans; only the operator can migrate it.
+  case "${label}" in
+    bug|documentation|feature|question|duplicate) ;;
+    *) tracker_remove_label "${label}" ;;
+  esac
   tracker_remove_label "${canonical}"
 }
 
@@ -1842,7 +1846,7 @@ case "${ACTION}" in
     fi
     triage_remove_control_label "blocked"
     triage_remove_control_label "pr-open"
-    tracker_add_label "needs-info"
+    tracker_add_label "fs:triage:needs-info"
     ;;
 
   duplicate)
@@ -1857,7 +1861,7 @@ case "${ACTION}" in
     fi
     triage_remove_control_label "blocked"
     triage_remove_control_label "pr-open"
-    tracker_add_label "duplicate"
+    tracker_add_label "fs:triage:duplicate"
     ;;
 
   prerequisites)
@@ -1937,7 +1941,7 @@ ${FAILED_CREATES}"
     triage_remove_control_label "ready-to-code"
     triage_remove_control_label "needs-info"
     triage_remove_control_label "pr-open"
-    tracker_add_label "blocked"
+    tracker_add_label "fs:triage:blocked"
     ;;
 
   in-progress)
@@ -1984,8 +1988,8 @@ ${FAILED_CREATES}"
     triage_remove_control_label "blocked"
     triage_remove_control_label "ready-to-code"
     triage_remove_control_label "needs-info"
-    tracker_create_label "pr-open" "An open PR already addresses this issue" "D4C5F9"
-    tracker_add_label "pr-open"
+    tracker_create_label "fs:code:pr-open" "An open PR already addresses this issue" "D4C5F9"
+    tracker_add_label "fs:code:pr-open"
     ;;
 
   sufficient)
@@ -2134,10 +2138,10 @@ ${FAILED_CREATES}"
       skip_rc=0
       SKIP_LABEL="$(triage_find_skip_label)" || skip_rc=$?
       if [[ "${skip_rc}" -eq 0 ]]; then
-        echo "::notice::Issue carries skip label '$(_gha_sanitize "${SKIP_LABEL}")' — not promoting to ready-to-code"
+        echo "::notice::Issue carries skip label '$(_gha_sanitize "${SKIP_LABEL}")' — not promoting to fs:code:ready"
         AUTO_CODE_ALLOWED=false
       elif [[ "${skip_rc}" -ne 1 ]]; then
-        echo "::warning::Cannot read the issue labels to check for skip labels — not promoting to ready-to-code"
+        echo "::warning::Cannot read the issue labels to check for skip labels — not promoting to fs:code:ready"
         AUTO_CODE_ALLOWED=false
       fi
     fi
@@ -2150,8 +2154,8 @@ ${FAILED_CREATES}"
     if [[ "${REQUIRES_WORKFLOW}" == "true" ]]; then
       echo "::warning::Triage detected workflow file changes required (#325)"
       if [[ "${AUTO_CODE_ALLOWED}" == "true" ]]; then
-        echo "Applying triaged label (workflow changes required)..."
-        tracker_add_label "triaged"
+        echo "Applying fs:triage:triaged label (workflow changes required)..."
+        tracker_add_label "fs:triage:triaged"
         WORKFLOW_BLOCKED=true
       fi
     fi
@@ -2166,44 +2170,44 @@ ${FAILED_CREATES}"
     done
     case "${CATEGORY}" in
       bug)
-        echo "Applying bug label..."
-        tracker_add_label "bug"
+        echo "Applying fs:triage:category/bug label..."
+        tracker_add_label "fs:triage:category/bug"
         if [[ "${WORKFLOW_BLOCKED}" != "true" ]] && [[ "${AUTO_CODE_ALLOWED}" == "true" ]]; then
-          echo "Deferring ready-to-code label (${CATEGORY}) until after label_actions..."
-          DEFERRED_LABEL="ready-to-code"
+          echo "Deferring fs:code:ready label (${CATEGORY}) until after label_actions..."
+          DEFERRED_LABEL="fs:code:ready"
         elif [[ "${WORKFLOW_BLOCKED}" != "true" ]]; then
-          echo "Applying triaged label (auto-code disabled for ${CATEGORY})..."
-          tracker_add_label "triaged"
+          echo "Applying fs:triage:triaged label (auto-code disabled for ${CATEGORY})..."
+          tracker_add_label "fs:triage:triaged"
         fi
         ;;
       documentation)
-        echo "Applying documentation label..."
-        tracker_add_label "documentation"
+        echo "Applying fs:triage:category/documentation label..."
+        tracker_add_label "fs:triage:category/documentation"
         if [[ "${WORKFLOW_BLOCKED}" != "true" ]] && [[ "${AUTO_CODE_ALLOWED}" == "true" ]]; then
-          echo "Deferring ready-to-code label (${CATEGORY}) until after label_actions..."
-          DEFERRED_LABEL="ready-to-code"
+          echo "Deferring fs:code:ready label (${CATEGORY}) until after label_actions..."
+          DEFERRED_LABEL="fs:code:ready"
         elif [[ "${WORKFLOW_BLOCKED}" != "true" ]]; then
-          echo "Applying triaged label (auto-code disabled for ${CATEGORY})..."
-          tracker_add_label "triaged"
+          echo "Applying fs:triage:triaged label (auto-code disabled for ${CATEGORY})..."
+          tracker_add_label "fs:triage:triaged"
         fi
         ;;
       performance)
         if [[ "${WORKFLOW_BLOCKED}" != "true" ]] && [[ "${AUTO_CODE_ALLOWED}" == "true" ]]; then
-          echo "Deferring ready-to-code label (${CATEGORY}) until after label_actions..."
-          DEFERRED_LABEL="ready-to-code"
+          echo "Deferring fs:code:ready label (${CATEGORY}) until after label_actions..."
+          DEFERRED_LABEL="fs:code:ready"
         elif [[ "${WORKFLOW_BLOCKED}" != "true" ]]; then
-          echo "Applying triaged label (auto-code disabled for ${CATEGORY})..."
-          tracker_add_label "triaged"
+          echo "Applying fs:triage:triaged label (auto-code disabled for ${CATEGORY})..."
+          tracker_add_label "fs:triage:triaged"
         fi
         ;;
       feature)
-        echo "Applying feature + triaged labels..."
-        tracker_add_label "feature"
-        tracker_add_label "triaged"
+        echo "Applying fs:triage:category/feature + fs:triage:triaged labels..."
+        tracker_add_label "fs:triage:category/feature"
+        tracker_add_label "fs:triage:triaged"
         ;;
       *)
-        echo "Applying triaged label (${CATEGORY})..."
-        tracker_add_label "triaged"
+        echo "Applying fs:triage:triaged label (${CATEGORY})..."
+        tracker_add_label "fs:triage:triaged"
         ;;
     esac
     ;;
@@ -2308,7 +2312,7 @@ ${FAILED_DISPATCHES}"
     triage_remove_control_label "blocked"
     triage_remove_control_label "needs-info"
     triage_remove_control_label "pr-open"
-    tracker_add_label "question"
+    tracker_add_label "fs:triage:question"
     ;;
 
   not-planned)
@@ -2319,7 +2323,7 @@ ${FAILED_DISPATCHES}"
     triage_remove_control_label "blocked"
     triage_remove_control_label "needs-info"
     triage_remove_control_label "pr-open"
-    tracker_add_label "not-planned"
+    tracker_add_label "fs:triage:not-planned"
     ;;
 
   completed)
@@ -2330,7 +2334,7 @@ ${FAILED_DISPATCHES}"
     triage_remove_control_label "blocked"
     triage_remove_control_label "needs-info"
     triage_remove_control_label "pr-open"
-    tracker_add_label "completed"
+    tracker_add_label "fs:triage:completed"
     ;;
 
   *)
@@ -2472,18 +2476,18 @@ fi
 
 # --- Apply deferred label (must be last label mutation) ---
 
-if [[ "${DEFERRED_LABEL}" == "ready-to-code" ]]; then
+if [[ "${DEFERRED_LABEL}" == "fs:code:ready" ]]; then
   # Re-check skip labels (#2076): label_actions may have added one since the
   # earlier guard ran. A skip label, or labels that cannot be read, withhold
   # promotion; the issue still gets triaged.
   skip_rc=0
   SKIP_LABEL="$(triage_find_skip_label)" || skip_rc=$?
   if [[ "${skip_rc}" -eq 0 ]]; then
-    echo "::notice::Issue carries skip label '$(_gha_sanitize "${SKIP_LABEL}")' after label_actions — not promoting to ready-to-code"
-    DEFERRED_LABEL="triaged"
+    echo "::notice::Issue carries skip label '$(_gha_sanitize "${SKIP_LABEL}")' after label_actions — not promoting to fs:code:ready"
+    DEFERRED_LABEL="fs:triage:triaged"
   elif [[ "${skip_rc}" -ne 1 ]]; then
-    echo "::warning::Cannot read the issue labels to re-check skip labels — not promoting to ready-to-code"
-    DEFERRED_LABEL="triaged"
+    echo "::warning::Cannot read the issue labels to re-check skip labels — not promoting to fs:code:ready"
+    DEFERRED_LABEL="fs:triage:triaged"
   fi
 fi
 

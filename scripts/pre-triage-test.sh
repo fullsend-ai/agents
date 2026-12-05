@@ -258,6 +258,24 @@ run_skip_test "jira-configured-skip-label-skips" "${JIRA_TEST_URL}" skip "--requ
 unset TRIAGE_SKIP_LABELS
 run_skip_test "jira-unconfigured-label-runs" "${JIRA_TEST_URL}" run '"remove":"needs-info"'
 
+# Re-triage removes canonical state without deleting ambiguous human taxonomy.
+for label in bug documentation feature question duplicate; do
+  if grep -qF "\"remove\":\"${label}\"" "${CURL_LOG}"; then
+    echo "FAIL: jira-reset-preserves-bare-${label}"
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "PASS: jira-reset-preserves-bare-${label}"
+  fi
+done
+for label in fs:triage:duplicate fs:triage:question fs:triage:category/feature; do
+  if grep -qF "\"remove\":\"${label}\"" "${CURL_LOG}"; then
+    echo "PASS: jira-reset-clears-${label}"
+  else
+    echo "FAIL: jira-reset-clears-${label}"
+    FAILURES=$((FAILURES + 1))
+  fi
+done
+
 echo '["skip-triage"]' > "${MOCK_LABELS_FILE}"
 export TRIAGE_SKIP_LABEL_OVERRIDE="true"
 run_skip_test "jira-fs-triage-override-runs" "${JIRA_TEST_URL}" run '"remove":"needs-info"'

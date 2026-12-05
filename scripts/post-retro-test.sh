@@ -307,7 +307,7 @@ fi
 
 # Label creation — succeed silently
 if [[ "${URL}" == *"/labels" ]] && [[ " $* " == *" POST "* || " $* " == *" -X POST "* ]]; then
-  echo '{"id": 1, "name": "ready-for-triage"}'
+  echo '{"id": 1, "name": "fs:triage:ready"}'
   exit 0
 fi
 
@@ -1290,15 +1290,15 @@ run_test "happy-path-issue-created" \
   "${FIXTURE_ONE_PROPOSAL}" \
   "gh issue create"
 
-# Verify that the happy-path applied the ready-for-triage label.
+# Verify that the happy-path applied the fs:triage:ready label.
 run_test "happy-path-triage-label" \
   "${FIXTURE_ONE_PROPOSAL}" \
-  "ready-for-triage"
+  "fs:triage:ready"
 
 # Verify that gh label create is called before gh issue create.
 run_test "label-created-before-issue" \
   "${FIXTURE_ONE_PROPOSAL}" \
-  "gh label create ready-for-triage"
+  "gh label create fs:triage:ready"
 
 # Happy path: no proposals, comment posted successfully.
 run_test "happy-path-no-proposals" \
@@ -3615,7 +3615,7 @@ run_test_stdout "jira/issues-only-skipped-exits-error" \
 export RETRO_MODE="all"
 
 # RETRO_JIRA_LABELS is the applied-label allowlist; it can replace or suppress
-# the default ready-for-triage label for Jira without changing forge labels.
+# the default fs:triage:ready label for Jira without changing forge labels.
 export RETRO_JIRA_LABELS="retro"
 cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
 version: "1"

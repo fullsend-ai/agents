@@ -10,18 +10,26 @@ No additional setup is required beyond the standard fullsend configuration.
 
 ### Label naming compatibility
 
-This release continues to write legacy labels. The harness also accepts
+Default writers now emit canonical `fs:*` labels. The harness also accepts
 `fs:triage:ready` for `ready-for-triage`, and recognizes `fs:triage:skip`
 alongside `skip-triage` and configured `TRIAGE_SKIP_LABELS`. Both built-in skip
 spellings have the same behavior: a human `/fs-triage` can request triage, but
 the issue is still withheld from automatic code promotion. Existing label
-reset operations clear both naming generations; category selection and
-promotion policy are unchanged. Labels suggested through `label_actions`
+reset operations clear both naming generations of managed state. Bare `bug`,
+`documentation`, `feature`, `question`, and `duplicate` labels are left for an
+operator ownership decision; their canonical counterparts remain managed by
+triage. Category selection and promotion policy are unchanged. Labels suggested through `label_actions`
 cannot modify the reserved `fs:*` namespace or legacy agent control labels.
 
 Deploy compatible readers in fullsend and any custom consumers before
 switching label writers. Updating this agents version alone does not update
 the platform's built-in dispatch workflows.
+
+Before deploying canonical writers, provision the canonical label definitions
+in each GitHub target repository. Triage adds names through the issue-labels
+API; it does not create every state or category definition first. Use the
+[migration inventory](https://github.com/fullsend-ai/fullsend/blob/main/docs/guides/user/migrating-agent-labels.md)
+and review existing bare taxonomy before cleanup.
 
 ## How it helps
 
@@ -35,13 +43,13 @@ The triage agent runs automatically when:
 
 - A new issue is opened
 - An existing issue is edited
-- The `ready-for-triage` label is added to an issue
+- The `fs:triage:ready` label is added to an issue
 
 It can also be triggered manually with the `/fs-triage` command.
 
 An issue that carries a [skip label](#skip-labels) is not triaged automatically.
 
-The harness also declares a CEL `trigger:` for fullsend's harness dispatch: an issue opened or edited by a human, the `ready-for-triage` label added to an issue (both unless the issue carries `skip-triage`), or `/fs-triage` from a human on an issue, a PR or an MR. Dispatch does not evaluate it for the built-in triage agent yet, so the routing above is what runs today.
+The harness also declares a CEL `trigger:` for fullsend's harness dispatch: an issue opened or edited by a human, the `fs:triage:ready` label added to an issue (both unless the issue carries `fs:triage:skip`), or `/fs-triage` from a human on an issue, a PR or an MR. Dispatch does not evaluate it for the built-in triage agent yet, so the routing above is what runs today.
 
 ## Commands
 
@@ -58,20 +66,20 @@ These labels are managed by the triage agent based on its assessment of the issu
 
 | Label | Meaning |
 |-------|---------|
-| `needs-info` | The issue lacks sufficient information. The agent posted clarifying questions. |
-| `ready-to-code` | The issue is fully specified and low-risk (bug, documentation, performance). Bug and documentation categories also receive their eponymous labels (`bug`, `documentation`) automatically. Triggers the [code agent](code.md). This behavior is configurable via [Variables](#variables). Exception: `triaged` is applied instead when `requires_workflow_changes` is set, when `TRIAGE_AUTO_CODE` is `off`/`never`, or when `TRIAGE_AUTO_CODE` is `discretionary` and the agent withholds promotion. |
-| `triaged` | The issue is fully specified but requires human prioritization before coding — a feature or other category, auto-promotion disabled, or a discretionary withhold. |
-| `duplicate` | The issue duplicates an existing open issue (closed issues are never duplicate targets). The agent identified the original and the issue is closed automatically. |
-| `blocked` | The issue depends on another issue or external condition. The agent identified the blocker. |
-| `feature` | The issue is a feature request. Applied alongside `triaged` so humans can prioritize before coding begins. |
-| `question` | The issue is a question rather than a bug or feature request. |
-| `bug` | The issue is a confirmed bug. Applied alongside `ready-to-code` or `triaged` (see the `ready-to-code` exceptions above) to categorize the issue. |
-| `documentation` | The issue concerns documentation improvements or additions. Applied alongside `ready-to-code` or `triaged` (see the `ready-to-code` exceptions above) to categorize the issue. |
-| `not-planned` | The issue is out of scope, invalid, or spam. The issue is closed with reason "not planned". |
-| `completed` | The work described in the issue is done (all child issues closed, addressing PRs/MRs merged, acceptance criteria met). The issue is closed with reason "completed". Distinct from `not-planned` (rejected) and from `in-progress` (open PR/MR still in flight). |
-| `pr-open` | An open PR or merge request already addresses this issue. Applied either by the triage agent's `in-progress` action — used when a PR/MR *fixes* the issue, as opposed to `prerequisites`/`blocked` when a PR/MR must merely land first — or by the code agent's pre-check when it finds a human PR before dispatching. No automation clears this label when the linked PR/MR is closed without merging: nothing re-triages on PR/MR close, so the issue keeps `pr-open` — and the in-progress comment stays on the issue — until triage runs again, via an issue edit or a manual `/fs-triage`. |
+| `fs:triage:needs-info` | The issue lacks sufficient information. The agent posted clarifying questions. |
+| `fs:code:ready` | The issue is fully specified and low-risk (bug, documentation, performance). Bug and documentation categories also receive their eponymous labels (`fs:triage:category/bug`, `fs:triage:category/documentation`) automatically. Triggers the [code agent](code.md). This behavior is configurable via [Variables](#variables). Exception: `fs:triage:triaged` is applied instead when `requires_workflow_changes` is set, when `TRIAGE_AUTO_CODE` is `off`/`never`, or when `TRIAGE_AUTO_CODE` is `discretionary` and the agent withholds promotion. |
+| `fs:triage:triaged` | The issue is fully specified but requires human prioritization before coding — a feature or other category, auto-promotion disabled, or a discretionary withhold. |
+| `fs:triage:duplicate` | The issue duplicates an existing open issue (closed issues are never duplicate targets). The agent identified the original and the issue is closed automatically. |
+| `fs:triage:blocked` | The issue depends on another issue or external condition. The agent identified the blocker. |
+| `fs:triage:category/feature` | The issue is a feature request. Applied alongside `fs:triage:triaged` so humans can prioritize before coding begins. |
+| `fs:triage:question` | The issue is a question rather than a bug or feature request. |
+| `fs:triage:category/bug` | The issue is a confirmed bug. Applied alongside `fs:code:ready` or `fs:triage:triaged` (see the `fs:code:ready` exceptions above) to categorize the issue. |
+| `fs:triage:category/documentation` | The issue concerns documentation improvements or additions. Applied alongside `fs:code:ready` or `fs:triage:triaged` (see the `fs:code:ready` exceptions above) to categorize the issue. |
+| `fs:triage:not-planned` | The issue is out of scope, invalid, or spam. The issue is closed with reason "not planned". |
+| `fs:triage:completed` | The work described in the issue is done (all child issues closed, addressing PRs/MRs merged, acceptance criteria met). The issue is closed with reason "completed". Distinct from `fs:triage:not-planned` (rejected) and from `in-progress` (open PR/MR still in flight). |
+| `fs:code:pr-open` | An open PR or merge request already addresses this issue. Applied either by the triage agent's `in-progress` action — used when a PR/MR *fixes* the issue, as opposed to `prerequisites`/`fs:triage:blocked` when a PR/MR must merely land first — or by the code agent's pre-check when it finds a human PR before dispatching. No automation clears this label when the linked PR/MR is closed without merging: nothing re-triages on PR/MR close, so the issue keeps `fs:code:pr-open` — and the in-progress comment stays on the issue — until triage runs again, via an issue edit or a manual `/fs-triage`. |
 
-The `split` action decomposes an issue that bundles multiple independent concerns into separate sub-issues. The agent creates one sub-issue per independent item (in the source repo by default, or in a cross-repo target if allowed by `tracker.<provider>.allowed_targets` in config.yaml), posts a comment listing the new sub-issues, cleans up stale labels (`blocked`, `needs-info`, `ready-to-code`, `pr-open`), and closes the original issue with reason "completed". Each sub-issue is then triaged independently.
+The `split` action decomposes an issue that bundles multiple independent concerns into separate sub-issues. The agent creates one sub-issue per independent item (in the source repo by default, or in a cross-repo target if allowed by `tracker.<provider>.allowed_targets` in config.yaml), posts a comment listing the new sub-issues, cleans up stale labels (`fs:triage:blocked`, `fs:triage:needs-info`, `fs:code:ready`, `fs:code:pr-open`), and closes the original issue with reason "completed". Each sub-issue is then triaged independently.
 
 The `issue-labels` skill may also apply contextual labels (e.g., `area/api`,
 `kind/bug`) but these are informational — they do not control agent behavior.
@@ -121,7 +129,7 @@ invent labels or apply labels not listed here.
 ## Control labels (never recommend these)
 
 These are managed by the triage pipeline. Never include them in `label_actions`:
-`needs-info`, `ready-to-code`, `duplicate`, `feature`, `blocked`, `triaged`, `question`, `bug`, `documentation`, `not-planned`, `completed`, `pr-open`, `ready-for-triage`.
+`fs:triage:needs-info`, `fs:code:ready`, `fs:triage:duplicate`, `fs:triage:category/feature`, `fs:triage:blocked`, `fs:triage:triaged`, `fs:triage:question`, `fs:triage:category/bug`, `fs:triage:category/documentation`, `fs:triage:not-planned`, `fs:triage:completed`, `fs:code:pr-open`, `fs:triage:ready`.
 
 ## Area labels
 
@@ -146,7 +154,7 @@ These are managed by the triage pipeline. Never include them in `label_actions`:
 ## Special labels
 
 - `needs/design` — the issue describes a desired outcome but the approach is
-  unclear. When applying this label, do NOT also label `ready-to-code`.
+  unclear. When applying this label, do NOT also label `fs:code:ready`.
 
 ## Output
 
@@ -185,9 +193,9 @@ post-script applies the actions via `PUT /rest/api/3/issue/{key}` with
 
 | Variable | Description | Default | Valid values |
 |----------|-------------|---------|--------------|
-| `TRIAGE_AUTO_CODE` | Controls whether triage auto-applies `ready-to-code`. See [Ready-to-code promotion](#ready-to-code-promotion). | `on` | `on`/`always`, `off`/`never`, `discretionary` |
+| `TRIAGE_AUTO_CODE` | Controls whether triage auto-applies `fs:code:ready`. See [Ready-to-code promotion](#ready-to-code-promotion). | `on` | `on`/`always`, `off`/`never`, `discretionary` |
 | `TRIAGE_AUTO_CODE_CATEGORIES` | Comma-separated list of categories eligible for auto-promotion when `TRIAGE_AUTO_CODE` is `on`/`always` or `discretionary`. | `bug,documentation,performance` | `bug`, `documentation`, `performance` |
-| `TRIAGE_SKIP_LABELS` | Comma-separated labels that act like the built-in `skip-triage` label. Set it in `env.runner`. See [Skip labels](#skip-labels). | empty | Any label names |
+| `TRIAGE_SKIP_LABELS` | Comma-separated labels that act like the built-in `fs:triage:skip` label. Set it in `env.runner`. See [Skip labels](#skip-labels). | empty | Any label names |
 | `TRIAGE_PARENT_CONTEXT_MAX_HOPS` | How many parent levels the agent reads for context, counting the direct parent as hop 1. See [Parent issue context](#parent-issue-context). Sandbox only. | `5` | Positive integer; anything else falls back to `5` |
 
 To override these defaults per repo or org, create a custom harness for the
@@ -200,15 +208,15 @@ and `env.sandbox` values, referenced from `.fullsend/config.yaml`.
 
 `TRIAGE_AUTO_CODE` has three modes:
 
-- `on` / `always` — auto-apply `ready-to-code` for categories listed in
+- `on` / `always` — auto-apply `fs:code:ready` for categories listed in
   `TRIAGE_AUTO_CODE_CATEGORIES`. This is the default. `on` is the supported
   alias for `always`.
-- `off` / `never` — never auto-apply `ready-to-code`; always apply `triaged`.
+- `off` / `never` — never auto-apply `fs:code:ready`; always apply `fs:triage:triaged`.
   A human must run `/fs-code` or apply the label. `off` is the supported
   alias for `never`.
 - `discretionary` — the triage agent decides per issue. On a `sufficient`
   result it sets `triage_summary.promote_to_ready_to_code` to `true` (promote)
-  or `false` (leave `triaged` for human prioritization). The post-script
+  or `false` (leave `fs:triage:triaged` for human prioritization). The post-script
   honors that field only in this mode, and only when the category is in
   `TRIAGE_AUTO_CODE_CATEGORIES` and `requires_workflow_changes` is not set.
   If the field is omitted, the post-script withholds promotion.
@@ -218,12 +226,12 @@ triage should still classify issues but must not flood the coding queue.
 
 #### Skip labels
 
-The `skip-triage` label keeps an issue with a planning process, such as a
+The `fs:triage:skip` label keeps an issue with a planning process, such as a
 top-level spec or decision map whose child issues are still being refined.
 `TRIAGE_SKIP_LABELS` adds more labels with the same behavior, for example
 `needs-design`, without changing the agent prompt or scripts. Do not list
-labels that the triage pipeline manages itself, such as `needs-info`,
-`ready-to-code`, or `triaged`: a human `/fs-triage` resets those labels, and
+labels that the triage pipeline manages itself, such as `fs:triage:needs-info`,
+`fs:code:ready`, or `fs:triage:triaged`: a human `/fs-triage` resets those labels, and
 the skip check would then fight the pipeline.
 
 While an issue carries a skip label:
@@ -231,19 +239,19 @@ While an issue carries a skip label:
 - Automatic triage skips it. The pre-script reads the labels from the
   tracker and stops the run before the agent starts. It changes no labels
   and posts no comment, and the run is reported as skipped. This applies to
-  issue opened and edited events and to the `ready-for-triage` label.
+  issue opened and edited events and to the `fs:triage:ready` label.
 - A human `/fs-triage` comment still runs triage on purpose. The harness
   detects that comment from the run's normalized event. If a run has no
   normalized event, the skip holds, and you must remove the label to
   triage the issue.
-- Triage never promotes the issue to `ready-to-code`, even when a human
-  `/fs-triage` runs it. It applies `triaged` instead, so the code agent is
+- Triage never promotes the issue to `fs:code:ready`, even when a human
+  `/fs-triage` runs it. It applies `fs:triage:triaged` instead, so the code agent is
   not dispatched automatically. A human can still run `/fs-code` or apply
-  `ready-to-code`.
+  `fs:code:ready`.
 
 Apply the label when the issue is created: adding it later does not stop a
 triage run that has already started. Planning skills should apply
-`skip-triage` to the top-level issue and to planning-only child issues they
+`fs:triage:skip` to the top-level issue and to planning-only child issues they
 own, and not to child issues meant for implementation.
 
 ### Issue filing allowlist

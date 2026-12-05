@@ -59,7 +59,7 @@
         "labels": {
           "type": "array",
           "items": { "type": "string" },
-          "default": ["meeting-notes"]
+          "default": ["fs:scribe:meeting-notes"]
         }
       },
       "additionalProperties": false

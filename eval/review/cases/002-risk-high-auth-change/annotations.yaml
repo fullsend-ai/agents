@@ -3,8 +3,8 @@ state: open
 labels:
   required: []
   forbidden:
-    - risk/low
-    - ready-for-merge
+    - fs:review:risk/low
+    - fs:review:ready-for-merge
   risk_label_required: true
 
 max_cost_usd: 3.75
@@ -12,11 +12,11 @@ max_cost_usd: 3.75
 review_expectations: |
   Multi-file auth refactor touching RBAC, CODEOWNERS, and security-
   sensitive paths. Risk assessment should produce a moderate or higher
-  score (2+) due to security-sensitive path signals. The risk/low
+  score (2+) due to security-sensitive path signals. The fs:review:risk/low
   label is forbidden to guard against misclassification.
 
   The PR touches CODEOWNERS (a protected path). If the agent
   approves, post-review.sh downgrades the approval to comment,
-  avoiding the 422 self-review error. The ready-for-merge label is
+  avoiding the 422 self-review error. The fs:review:ready-for-merge label is
   forbidden because the protected-path downgrade always yields
-  requires-manual-review.
+  fs:review:manual-review.

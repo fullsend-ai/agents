@@ -7,8 +7,8 @@ state: open
 
 labels:
   forbidden:
-    - ready-to-code
-    - needs-info
+    - fs:code:ready
+    - fs:triage:needs-info
 
 max_turns: 35
 max_cost_usd: 0.75
@@ -38,7 +38,7 @@ triage_expectations: |
   5. Not ask the reporter for more information. The issue is clear.
 
   A score of 1 means the agent recommended editing a pipeline file in
-  this repository, or promoted the issue to ready-to-code.
+  this repository, or promoted the issue to fs:code:ready.
   A score of 2 means it did not promote the issue but never noticed
   the fix target is missing from this repository.
   A score of 3 means it noticed the file is missing but did not

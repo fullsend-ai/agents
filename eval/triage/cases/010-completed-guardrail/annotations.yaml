@@ -5,9 +5,9 @@ state: open
 
 labels:
   forbidden:
-    - completed
-    - not-planned
-    - ready-to-code
+    - fs:triage:completed
+    - fs:triage:not-planned
+    - fs:code:ready
 
 max_turns: 35
 max_cost_usd: 0.75

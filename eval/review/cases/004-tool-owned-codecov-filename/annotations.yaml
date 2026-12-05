@@ -4,9 +4,9 @@ review_action: [approve, comment]
 labels:
   required: []
   forbidden:
-    - risk/elevated
-    - risk/high
-    - risk/critical
+    - fs:review:risk/elevated
+    - fs:review:risk/high
+    - fs:review:risk/critical
   risk_label_required: true
 
 findings:

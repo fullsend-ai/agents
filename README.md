@@ -7,7 +7,7 @@ First-class agents for the [fullsend](https://github.com/fullsend-ai/fullsend) p
 | Agent | Description | Trigger | Runtimes |
 |-------|-------------|---------|----------|
 | **Triage** | Assesses issue sufficiency, searches for duplicates, applies control labels | New issues, `/fs-triage` | claude, pi |
-| **Code** | Implements fixes and features following repo conventions | `ready-to-code` label, `/fs-code` | claude, pi |
+| **Code** | Implements fixes and features following repo conventions | `fs:code:ready` label, `/fs-code` | claude, pi |
 | **Review** | Dispatches parallel sub-agents across the review dimensions the skill stages (correctness, security, user experience for UI changes, and more) | PR events, `/fs-review` | claude, pi, codex (experimental, [local runs only](docs/review.md#runtime-support)) |
 | **Fix** | Implements targeted fixes from review feedback | Review comments, `/fs-fix` | claude, pi |
 | **Prioritize** | Scores issues using the RICE framework | Schedule, `/fs-prioritize` | claude, pi |

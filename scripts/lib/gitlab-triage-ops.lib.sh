@@ -329,7 +329,7 @@ tracker_dispatch_triage() {
   REPO_ENCODED=$(printf '%s' "${REPO}" | jq -sRr @uri)
   ISSUE_NUMBER=$(basename "${created_url}")
   local rc=0
-  if ! tracker_add_label "ready-for-triage"; then
+  if ! tracker_add_label "fs:triage:ready"; then
     echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
     rc=1
   fi

@@ -23,7 +23,7 @@ DISPATCH_REPO="${ORG}/.fullsend"
 
 1. Find triage dispatches triggered by commands or label responses.
 2. Find the corresponding agent runs in the dispatch repo.
-3. If the issue reached `ready-to-code`, find code dispatches.
+3. Find Code dispatches after `fs:code:ready` or legacy `ready-to-code`.
 
 ### From a PR
 

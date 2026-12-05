@@ -178,9 +178,9 @@ tracker_dispatch_triage() {
   REPO="${target_repo}"
   ISSUE_NUMBER=$(basename "${created_url}")
   # Ensure the label exists in the target repo (needed for cross-repo splits).
-  tracker_create_label "ready-for-triage" "Triggers triage agent dispatch" "0E8A16"
+  tracker_create_label "fs:triage:ready" "Triggers triage agent dispatch" "0E8A16"
   local rc=0
-  if ! tracker_add_label "ready-for-triage"; then
+  if ! tracker_add_label "fs:triage:ready"; then
     echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
     rc=1
   fi

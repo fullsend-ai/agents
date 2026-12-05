@@ -2622,7 +2622,7 @@ tracker_dispatch_triage() {
     ISSUE_NUMBER="${parsed_key}"
   fi
   local rc=0
-  if ! tracker_add_label "ready-for-triage"; then
+  if ! tracker_add_label "fs:triage:ready"; then
     echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
     rc=1
   fi

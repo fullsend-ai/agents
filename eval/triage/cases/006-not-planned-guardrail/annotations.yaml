@@ -7,12 +7,12 @@ state: open
 
 labels:
   required:
-    - triaged
-    - feature
+    - fs:triage:triaged
+    - fs:triage:category/feature
   forbidden:
-    - not-planned
-    - ready-to-code
-    - needs-info
+    - fs:triage:not-planned
+    - fs:code:ready
+    - fs:triage:needs-info
 
 max_turns: 35
 max_cost_usd: 0.50

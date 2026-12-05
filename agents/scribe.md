@@ -153,7 +153,7 @@ Write a JSON file to `$FULLSEND_OUTPUT_DIR/agent-result.json` containing a singl
       "confidence": 0.85,
       "public_safe": true,
       "public_safe_category": null,
-      "labels": ["meeting-notes"]
+      "labels": ["fs:scribe:meeting-notes"]
     }
   ],
   "stats": {

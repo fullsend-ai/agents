@@ -8168,7 +8168,7 @@ MOCK
 }
 run_prefix_budget_gitlab_test
 
-# --- post-fix needs-human label and summary ---
+# --- post-fix fs:fix:needs-human label and summary ---
 # A repo left on main makes post-fix take the NO_PUSH path, which still
 # reaches the iteration-cap warning and summary.
 # run_postfix_budget_test NAME TRIGGER ITERATION LABELS EXPECT_SUMMARY EXPECT_NEEDS_HUMAN
@@ -8224,11 +8224,11 @@ run_postfix_budget_test() {
     return
   fi
   local labelled="no"
-  if grep -q -- '--add-label needs-human' "${gh_log}"; then
+  if grep -q -- '--add-label fs:fix:needs-human' "${gh_log}"; then
     labelled="yes"
   fi
   if [ "${labelled}" != "${expect_needs_human}" ]; then
-    echo "FAIL: ${test_name} — needs-human applied: ${labelled}, expected: ${expect_needs_human}"
+    echo "FAIL: ${test_name} — fs:fix:needs-human applied: ${labelled}, expected: ${expect_needs_human}"
     cat "${gh_log}"
     FAILURES=$((FAILURES + 1))
     return

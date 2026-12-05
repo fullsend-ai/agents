@@ -4,11 +4,11 @@ state: closed
 
 labels:
   required:
-    - duplicate
+    - fs:triage:duplicate
   forbidden:
-    - ready-to-code
-    - needs-info
-    - triaged
+    - fs:code:ready
+    - fs:triage:needs-info
+    - fs:triage:triaged
 
 max_turns: 35
 max_cost_usd: 0.50

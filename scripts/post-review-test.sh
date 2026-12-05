@@ -28,14 +28,14 @@ determine_outcome_label() {
   local is_draft="${3:-false}"
 
   if [ "${action}" = "approve" ] && [ "${downgraded}" = "false" ] && [ "${is_draft}" != "true" ]; then
-    echo "ready-for-merge"
+    echo "fs:review:ready-for-merge"
   elif { [ "${action}" = "approve" ] && { [ "${downgraded}" = "true" ] || [ "${is_draft}" = "true" ]; }; } || \
        [ "${action}" = "comment" ]; then
-    echo "requires-manual-review"
+    echo "fs:review:manual-review"
   elif [ "${action}" = "request-changes" ]; then
     echo "none"
   elif [ "${action}" = "reject" ]; then
-    echo "rejected"
+    echo "fs:review:rejected"
   else
     echo "none"
   fi
@@ -67,30 +67,30 @@ run_test() {
 
 # --- Test cases ---
 
-# Approve without protected-path downgrade → ready-for-merge
+# Approve without protected-path downgrade → fs:review:ready-for-merge
 run_test "approve-no-downgrade" \
-  "approve" "false" "ready-for-merge"
+  "approve" "false" "fs:review:ready-for-merge"
 
-# Approve with protected-path downgrade → requires-manual-review
+# Approve with protected-path downgrade → fs:review:manual-review
 run_test "approve-with-downgrade" \
-  "approve" "true" "requires-manual-review"
+  "approve" "true" "fs:review:manual-review"
 
-# Comment (split/conflicting review) → requires-manual-review
+# Comment (split/conflicting review) → fs:review:manual-review
 run_test "comment-split-review" \
-  "comment" "false" "requires-manual-review"
+  "comment" "false" "fs:review:manual-review"
 
 # request-changes → no outcome label
 run_test "request-changes-no-label" \
   "request-changes" "false" "none"
 
-# reject → rejected
+# reject → fs:review:rejected
 run_test "reject-label" \
-  "reject" "false" "rejected"
+  "reject" "false" "fs:review:rejected"
 
 # Defensive: comment + downgraded=true can't occur in production (DOWNGRADED is
 # only set inside the approve branch), but verify the label logic handles it.
 run_test "comment-with-downgrade-flag" \
-  "comment" "true" "requires-manual-review"
+  "comment" "true" "fs:review:manual-review"
 
 # Edge cases: ensure unknown/empty actions produce no label
 run_test "empty-action-no-label" \
@@ -102,23 +102,23 @@ run_test "failure-action-no-label" \
 run_test "unknown-action-no-label" \
   "banana" "false" "none"
 
-# Draft PR tests: approve on a draft must not produce ready-for-merge
+# Draft PR tests: approve on a draft must not produce fs:review:ready-for-merge
 run_test "approve-draft-no-ready-for-merge" \
-  "approve" "false" "requires-manual-review" "true"
+  "approve" "false" "fs:review:manual-review" "true"
 
-# Draft + downgraded is redundant but must still yield requires-manual-review
+# Draft + downgraded is redundant but must still yield fs:review:manual-review
 run_test "approve-draft-with-downgrade" \
-  "approve" "true" "requires-manual-review" "true"
+  "approve" "true" "fs:review:manual-review" "true"
 
 # Non-approve actions on drafts are unaffected
 run_test "comment-draft-unchanged" \
-  "comment" "false" "requires-manual-review" "true"
+  "comment" "false" "fs:review:manual-review" "true"
 
 run_test "request-changes-draft-unchanged" \
   "request-changes" "false" "none" "true"
 
 run_test "reject-draft-unchanged" \
-  "reject" "false" "rejected" "true"
+  "reject" "false" "fs:review:rejected" "true"
 
 # ---------------------------------------------------------------------------
 # Severity-threshold filtering logic
@@ -344,7 +344,7 @@ run_downgrade_test "reject-actionable-filtered-downgraded" \
 # ---------------------------------------------------------------------------
 
 REVIEW_CONTROL_LABELS=(
-  "ready-for-merge" "requires-manual-review" "rejected"
+  "fs:review:ready-for-merge" "fs:review:manual-review" "fs:review:rejected"
   "ready-for-review" "fullsend-no-fix" "fullsend-fix"
 )
 
@@ -391,19 +391,19 @@ run_control_label_test() {
 }
 
 # Control labels should be recognized
-run_control_label_test "ready-for-merge-is-control" "ready-for-merge" "true"
-run_control_label_test "requires-manual-review-is-control" "requires-manual-review" "true"
-run_control_label_test "rejected-is-control" "rejected" "true"
+run_control_label_test "ready-for-merge-is-control" "fs:review:ready-for-merge" "true"
+run_control_label_test "requires-manual-review-is-control" "fs:review:manual-review" "true"
+run_control_label_test "rejected-is-control" "fs:review:rejected" "true"
 run_control_label_test "ready-for-review-is-control" "ready-for-review" "true"
 run_control_label_test "fullsend-no-fix-is-control" "fullsend-no-fix" "true"
 run_control_label_test "fullsend-fix-is-control" "fullsend-fix" "true"
 
 # Pipeline-managed risk labels should be control labels
-run_control_label_test "risk-low-is-control" "risk/low" "true"
-run_control_label_test "risk-moderate-is-control" "risk/moderate" "true"
-run_control_label_test "risk-elevated-is-control" "risk/elevated" "true"
-run_control_label_test "risk-high-is-control" "risk/high" "true"
-run_control_label_test "risk-critical-is-control" "risk/critical" "true"
+run_control_label_test "risk-low-is-control" "fs:review:risk/low" "true"
+run_control_label_test "risk-moderate-is-control" "fs:review:risk/moderate" "true"
+run_control_label_test "risk-elevated-is-control" "fs:review:risk/elevated" "true"
+run_control_label_test "risk-high-is-control" "fs:review:risk/high" "true"
+run_control_label_test "risk-critical-is-control" "fs:review:risk/critical" "true"
 
 # Maintainer-set fix-budget labels should be control labels (issue #1680)
 run_control_label_test "fix-budget-is-control" "fullsend-fix-budget/2" "true"
@@ -944,8 +944,8 @@ run_gitlab_label_test_stdout "gitlab-label-actions-applied" \
 
 # GitLab: control label refused
 run_gitlab_label_test_stdout "gitlab-control-label-refused" \
-  '{"action":"approve","pr_number":99,"repo":"test-group/test-project","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"Tried to set control label.","actions":[{"action":"add","label":"ready-for-merge"}]}}' \
-  "::warning::Refused to add control label 'ready-for-merge'"
+  '{"action":"approve","pr_number":99,"repo":"test-group/test-project","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"Tried to set control label.","actions":[{"action":"add","label":"fs:review:ready-for-merge"}]}}' \
+  "::warning::Refused to add control label 'fs:review:ready-for-merge'"
 
 # GitLab: no label_actions field works without errors
 run_gitlab_label_test "gitlab-no-label-actions-still-posts" \
@@ -1120,14 +1120,18 @@ run_label_test_no_pattern() {
 
 # --- Label actions integration tests ---
 
-# The compatibility release clears canonical state but still writes legacy.
+# Canonical writers clear legacy outcomes and other canonical outcomes.
 COMPAT_REVIEW='{"action":"comment","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Needs human review."}'
-for stale in fs:review:ready-for-merge fs:review:manual-review fs:review:rejected; do
+for stale in ready-for-merge requires-manual-review rejected fs:review:ready-for-merge fs:review:rejected; do
   run_label_test "canonical-${stale//:/_}-outcome-cleaned" "${COMPAT_REVIEW}" \
     "--remove-label ${stale}"
 done
-run_label_test_no_pattern "compatibility-review-writer-keeps-legacy" "${COMPAT_REVIEW}" \
-  "--add-label fs:"
+run_label_test "canonical-review-writer" "${COMPAT_REVIEW}" \
+  "--add-label fs:review:manual-review"
+run_label_test_no_pattern "canonical-review-outcome-not-removed" "${COMPAT_REVIEW}" \
+  "--remove-label fs:review:manual-review"
+run_label_test_no_pattern "canonical-review-writer-no-legacy-output" "${COMPAT_REVIEW}" \
+  "--add-label requires-manual-review"
 for guarded_label in 'fs:future:state' 'FS:Fix:Opt-In' 'skip-triage' 'fs:fix:budget/2' 'bug' 'question'; do
   for guarded_action in add remove; do
     fixture=$(jq -c --arg label "${guarded_label}" --arg action "${guarded_action}" \
@@ -1150,8 +1154,8 @@ run_label_test "label-actions-applied" \
 
 # Control label refused — should NOT call the labels API for it
 run_label_test_stdout "label-actions-control-label-refused" \
-  '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"Tried to set control label.","actions":[{"action":"add","label":"ready-for-merge"}]}}' \
-  "::warning::Refused to add control label 'ready-for-merge'"
+  '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"Tried to set control label.","actions":[{"action":"add","label":"fs:review:ready-for-merge"}]}}' \
+  "::warning::Refused to add control label 'fs:review:ready-for-merge'"
 
 # Fix-budget label is maintainer-controlled (issue #1680): the review agent
 # can neither add nor remove it, and no label API call is made for it.
@@ -1229,8 +1233,8 @@ run_label_test "label-actions-multiple-second-label" \
 
 # When all label actions are refused, reason should NOT appear in the review body
 run_label_test_no_pattern "label-actions-all-refused-no-body-append" \
-  '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"Should not appear.","actions":[{"action":"add","label":"ready-for-merge"}]}}' \
-  "labels[]=ready-for-merge"
+  '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"Should not appear.","actions":[{"action":"add","label":"fs:review:ready-for-merge"}]}}' \
+  "labels[]=fs:review:ready-for-merge"
 
 # No label_actions field — should still post review without errors
 run_label_test "label-actions-absent-still-posts" \
@@ -1263,8 +1267,8 @@ run_label_test_stdout "label-actions-triple-colon-action" \
 
 # '%' is encoded first, so ':%:' cannot become '::'.
 run_label_test_stdout "label-actions-percent-between-colons-action" \
-  '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"Test.","actions":[{"action":":%:add","label":"ready-for-merge"}]}}' \
-  "::warning::Refused to :%25:add control label 'ready-for-merge'"
+  '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"Test.","actions":[{"action":":%:add","label":"fs:review:ready-for-merge"}]}}' \
+  "::warning::Refused to :%25:add control label 'fs:review:ready-for-merge'"
 
 # A label is never rewritten into a different, existing one.
 run_label_test_no_pattern "label-actions-colon-run-not-rewritten" \
@@ -1413,7 +1417,7 @@ run_label_test_with_env() {
 
 run_label_test_with_env "severity-filter-downgrade-integration" \
   '{"action":"request-changes","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Issues found","findings":[{"severity":"low","category":"style","file":"a.go","description":"minor"}]}' \
-  "requires-manual-review" \
+  "fs:review:manual-review" \
   "REVIEW_FINDING_SEVERITY_THRESHOLD" "medium"
 
 # Verify stdout mentions the downgrade
@@ -1555,12 +1559,12 @@ run_severity_sanitize_test "severity-threshold-percent-adjacent-fragment-reassem
 
 # --- Draft PR integration tests ---
 # These invoke the real post-review.sh with MOCK_PR_IS_DRAFT=true to verify
-# that draft PRs never receive the ready-for-merge label.
+# that draft PRs never receive the fs:review:ready-for-merge label.
 
-# Approve on a draft PR → requires-manual-review, NOT ready-for-merge
+# Approve on a draft PR → fs:review:manual-review, NOT fs:review:ready-for-merge
 run_label_test_with_env "draft-approve-gets-manual-review" \
   '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM"}' \
-  "requires-manual-review" \
+  "fs:review:manual-review" \
   "MOCK_PR_IS_DRAFT" "true"
 
 # Approve on a draft PR → stdout should mention draft skip
@@ -1677,11 +1681,11 @@ run_validated_dir_test "validated-dir-neither-filename" \
 
 # --- No-op label cycle tests ---
 # Verify the stale-label loop skips the label we are about to apply.
-# When approve disposition is chosen, ready-for-merge must NOT appear in
+# When approve disposition is chosen, fs:review:ready-for-merge must NOT appear in
 # a --remove-label call.
 run_label_test_no_pattern "no-op-skip-ready-for-merge-removal" \
   '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM"}' \
-  "--remove-label ready-for-merge"
+  "--remove-label fs:review:ready-for-merge"
 
 # ---------------------------------------------------------------------------
 # Body-content tests: verify the assembled body passed to fullsend post-review
@@ -3890,10 +3894,10 @@ run_failure_action_test() {
   fi
 
   # Regression guard (#1612): a stale ready-for-merge/requires-manual-review/
-  # rejected label from an earlier, completed run must still be cleaned up
+  # fs:review:rejected label from an earlier, completed run must still be cleaned up
   # even though this run ends with a failed task outcome. The failure exit
   # must not bypass the stale-outcome-label removal loop.
-  for stale_label in "ready-for-merge" "requires-manual-review" "rejected"; do
+  for stale_label in "fs:review:ready-for-merge" "fs:review:manual-review" "fs:review:rejected"; do
     if ! grep -qF -- "--remove-label ${stale_label}" "${GH_LOG}"; then
       echo "FAIL: ${test_name} — stale label '${stale_label}' was not removed after failure propagation"
       echo "Actual calls:"
@@ -3914,7 +3918,7 @@ done
 # Regression guard: ordinary substantive verdicts must remain successful
 # executions when publication succeeds — the failure-propagation check only
 # fires for action="failure", not "reject" (which has its own disposition:
-# close the PR and apply the "rejected" label).
+# close the PR and apply the "fs:review:rejected" label).
 run_label_test "reject-still-succeeds-after-failure-propagation-fix" \
   '{"action":"reject","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Fundamentally wrong approach","findings":[{"severity":"critical","category":"design-direction","file":"main.go","description":"wrong approach"}]}' \
   "fullsend post-review"
@@ -4501,7 +4505,7 @@ RISK_HIGH_RESULT='{"action":"approve","pr_number":99,"repo":"test-org/test-repo"
 
 run_label_test "risk-label-high-applied" \
   "${RISK_HIGH_RESULT}" \
-  "gh label create risk/high"
+  "gh label create fs:review:risk/high"
 
 # Result with risk_assessment → sticky comment posted
 run_label_test "risk-comment-posted" \
@@ -4549,32 +4553,32 @@ run_risk_comment_body_test
 # Stdout should mention risk label
 run_label_test_stdout "risk-label-log-message" \
   "${RISK_HIGH_RESULT}" \
-  "Applying risk/high label"
+  "Applying fs:review:risk/high label"
 
 # Result WITHOUT risk_assessment → stale risk labels removed
 APPROVE_NO_RISK='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2","body":"LGTM"}'
 
 run_label_test "risk-absent-stale-removal" \
   "${APPROVE_NO_RISK}" \
-  "--remove-label risk/low"
+  "--remove-label fs:review:risk/low"
 
 run_label_test_no_pattern "risk-absent-no-create" \
   "${APPROVE_NO_RISK}" \
   "gh label create risk/"
 
-# Result with risk_assessment level=low → risk/low label
+# Result with risk_assessment level=low → fs:review:risk/low label
 RISK_LOW_RESULT='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2","body":"LGTM","risk_assessment":{"score":1,"level":"low","rationale":"Typo fix."}}'
 
 run_label_test "risk-label-low-applied" \
   "${RISK_LOW_RESULT}" \
-  "gh label create risk/low"
+  "gh label create fs:review:risk/low"
 
 # Risk labels work with request-changes too
 RISK_RC_RESULT='{"action":"request-changes","pr_number":99,"repo":"test-org/test-repo","head_sha":"a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2","body":"Issues","findings":[{"severity":"high","category":"bug","file":"main.go","description":"nil deref"}],"risk_assessment":{"score":3,"level":"elevated","rationale":"Medium change."}}'
 
 run_label_test "risk-label-with-request-changes" \
   "${RISK_RC_RESULT}" \
-  "gh label create risk/elevated"
+  "gh label create fs:review:risk/elevated"
 
 # Invalid risk level → warning, no risk label applied
 RISK_INVALID_LEVEL='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2","body":"LGTM","risk_assessment":{"score":3,"level":"bogus","rationale":"Bad level."}}'
@@ -4596,12 +4600,12 @@ run_label_test_stdout "risk-invalid-score-warning" \
 
 run_label_test "risk-invalid-score-label-still-applied" \
   "${RISK_INVALID_SCORE}" \
-  "gh label create risk/high"
+  "gh label create fs:review:risk/high"
 
 # Stale risk label removal — high result should remove other risk labels
 run_label_test "risk-stale-label-removal" \
   "${RISK_HIGH_RESULT}" \
-  "--remove-label risk/low"
+  "--remove-label fs:review:risk/low"
 
 for stale in low moderate elevated high critical; do
   run_label_test "canonical-risk-${stale}-cleaned" \
@@ -5196,12 +5200,12 @@ run_close_on_reject_test() {
     return
   fi
 
-  # The rejected label applies in both dispositions — verify it was
+  # The fs:review:rejected label applies in both dispositions — verify it was
   # actually requested, not just logged about. Anchor to end of line:
-  # the label is the final argument, so "--add-label rejected" must not
+  # the label is the final argument, so "--add-label fs:review:rejected" must not
   # match a longer label like "rejected-by-bot".
-  if ! grep -qE -- ' --add-label rejected$' "${GH_LOG}"; then
-    echo "FAIL: ${test_name} — expected rejected label application, none found"
+  if ! grep -qE -- ' --add-label fs:review:rejected$' "${GH_LOG}"; then
+    echo "FAIL: ${test_name} — expected fs:review:rejected label application, none found"
     cat "${GH_LOG}"
     FAILURES=$((FAILURES + 1))
     return
@@ -5229,7 +5233,7 @@ run_close_on_reject_test() {
 # Default (unset) keeps the historic close-on-reject behavior.
 run_close_on_reject_test "reject-closes-by-default" "UNSET" "true"
 run_close_on_reject_test "reject-closes-when-true" "true" "true"
-# "false" applies the rejected label but leaves the PR open.
+# "false" applies the fs:review:rejected label but leaves the PR open.
 run_close_on_reject_test "reject-label-only-when-false" "false" "false"
 
 run_close_on_reject_invalid_test() {
@@ -5355,7 +5359,7 @@ run_risk_sanitization_test "risk-sanitize-threshold-ansi-escape" \
 run_risk_sanitization_test "risk-sanitize-enabled-percent-encoding" \
   "enabled" "%0Ainjection" "is unrecognized"
 
-# --- Enabled value contract: 1/yes/0/no rejected ---
+# --- Enabled value contract: 1/yes/0/no fs:review:rejected ---
 run_risk_sanitization_test "risk-enabled-rejects-numeric-1" \
   "enabled" "1" "is unrecognized"
 
@@ -5419,7 +5423,7 @@ run_risk_verdict_test "risk-verdict-unset-enabled-skips-gate" \
   "${RISK_SCORE_4_RESULT}" "" "4" "false" \
   "" "downgrading approve to comment"
 
-# --- Risk assessment enabled=FALSE is rejected (exact match required) ---
+# --- Risk assessment enabled=FALSE is fs:review:rejected (exact match required) ---
 run_risk_sanitization_test "risk-verdict-false-enabled-rejected" \
   "enabled" "FALSE" "is unrecognized"
 

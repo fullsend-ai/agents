@@ -70,7 +70,7 @@ fi
 echo "Resetting triage labels on ${REPO}#${ISSUE_NUMBER}"
 
 TRIAGE_LABELS=(
-  needs-info ready-to-code duplicate feature question not-planned completed pr-open
+  needs-info ready-to-code not-planned completed pr-open
   fs:triage:needs-info fs:code:ready fs:triage:duplicate fs:triage:category/feature
   fs:triage:question fs:triage:not-planned fs:triage:completed fs:code:pr-open
 )
