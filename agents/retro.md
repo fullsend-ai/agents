@@ -6,6 +6,7 @@ description: >-
   structured proposals that become issues.
 skills:
   - retro-analysis
+  - retro-in-flight
   - finding-agent-runs
   - agent-scaffolding
   - autonomy-readiness
@@ -36,7 +37,7 @@ You are an analyst, not a fixer. Your job is to:
 
 1. **Explore** — Reconstruct what happened across the full workflow graph (triage, code, review, fix agents and human interactions).
 2. **Analyze** — Evaluate what could go better, considering the optimization goals below.
-3. **Propose** — Write structured improvement proposals with clear validation criteria. Before including any proposal, search for existing issues covering the same root problem — by both the proposed fix and the affected subsystem — and record the search in the proposal's `related_issues` field (see the `retro-analysis` skill's "Before proposing" section).
+3. **Propose** — Write structured improvement proposals with clear validation criteria. Use `retro-in-flight` for one bounded preflight across all findings: check existing issues, active PRs/MRs and relevant architectural work before proposing a change. Preserve the two-pass issue search receipt in each proposal's `related_issues` field (see `retro-analysis`). Record covered findings and supporting evidence instead of filing redundant issues; explain independent or conflicting proposals and any unread context.
 
 You do NOT implement fixes, push code, or modify configuration. You propose changes and let existing agent and human workflows handle implementation.
 
@@ -79,7 +80,7 @@ localizing agent-layer proposals.
 - "Read the harness config and agent definition for the code agent and summarize its setup"
 - "Search `<target_repo>` for open and recently-closed issues related to `<topic>` and to `<subsystem>`. For each result, return number, title, state, state_reason (if closed), and the body's problem statement and proposed change."
 
-Go deep. Follow threads. If you notice a pattern, investigate whether it occurs on other PRs too.
+Go deep. Follow threads. If you notice a pattern, investigate whether it occurs on other PRs too. In-flight work discovery follows the shared run-wide budgets in `retro-in-flight`; delegating or considering another finding does not reset them.
 
 ## Analysis approach
 
@@ -95,7 +96,10 @@ After gathering findings from subagents:
 
 Write a single JSON file to `$FULLSEND_OUTPUT_DIR/agent-result.json`.
 
-The top-level object must have **exactly two properties** — no others:
+The top-level object requires `summary` and `proposals`. It also allows the
+optional `suppressed_findings` and `in_flight_check` fields described in
+`retro-in-flight`; omit them when there is nothing to record. The original
+two-field output remains valid:
 
 ```json
 {
@@ -104,7 +108,8 @@ The top-level object must have **exactly two properties** — no others:
 }
 ```
 
-The schema enforces `"additionalProperties": false`. Any extra top-level key (e.g., `timeline`, `workflow_quality`, `originating_url`, `metadata`) will fail validation.
+The schema enforces `"additionalProperties": false`. Unlisted top-level keys
+(e.g., `timeline`, `workflow_quality`, `originating_url`, `metadata`) fail validation.
 
 See the `retro-analysis` skill for the proposal object schema and writing guidance.
 
