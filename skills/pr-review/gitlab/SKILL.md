@@ -57,7 +57,8 @@ OLDMASK=$(umask); umask 077; printf 'header = "PRIVATE-TOKEN: %s"\n' "${GITLAB_T
 
 # MR metadata: title, description, author, labels, draft status, head SHA.
 # Saved to a file, not captured in a variable and piped inside $( ), so
-# the field reads below stay in the scanner's accepted dialect.
+# the field reads below stay in the scanner's accepted dialect. Steps 3d
+# and 6e read these files.
 curl --fail --silent --show-error \
   -K /tmp/gitlab-api.curlrc \
   "https://<GITLAB_HOST>/api/v4/projects/<REPO_ENCODED>/merge_requests/<MR_IID>" \

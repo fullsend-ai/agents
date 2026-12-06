@@ -200,6 +200,10 @@ assert_contains "orchestrator links re-review reference" "${SKILL}" \
   "[the re-review procedure](references/re-review.md)"
 assert_contains "skill materializes incremental diff" "${SKILL}" \
   "/sandbox/workspace/pr-incremental-diff.txt"
+assert_contains "dispatch context passes the PR body as a path" "${SKILL}" \
+  "<title, author, labels, is_draft, pr_body_path>"
+assert_not_contains "dispatch context does not inline the PR body" "${SKILL}" \
+  "<title, body, author"
 assert_contains "GitHub comparison writes incremental diff" "${GITHUB_FORGE}" \
   "pr-incremental-diff.txt"
 assert_contains "GitLab comparison writes incremental diff" "${GITLAB_FORGE}" \
