@@ -200,10 +200,18 @@ assert_contains "orchestrator links re-review reference" "${SKILL}" \
   "[the re-review procedure](references/re-review.md)"
 assert_contains "skill materializes incremental diff" "${SKILL}" \
   "/sandbox/workspace/pr-incremental-diff.txt"
+assert_contains "dispatch context passes the PR body as a path" "${SKILL}" \
+  "<title, author, labels, is_draft, pr_body_path>"
+assert_not_contains "dispatch context does not inline the PR body" "${SKILL}" \
+  "<title, body, author"
 assert_contains "GitHub comparison writes incremental diff" "${GITHUB_FORGE}" \
   "pr-incremental-diff.txt"
 assert_contains "GitLab comparison writes incremental diff" "${GITLAB_FORGE}" \
   "pr-incremental-diff.txt"
+assert_contains "GitLab MR data fetching persists the description body" "${GITLAB_FORGE}" \
+  'jq -r '"'"'.description // ""'"'"' /sandbox/workspace/mr-data.json > /sandbox/workspace/mr-body.txt'
+assert_contains "GitLab MR data fetching fails closed on empty metadata" "${GITLAB_FORGE}" \
+  'jq -e '"'"'.sha | strings | length > 0'"'"' /sandbox/workspace/mr-data.json > /dev/null || { : > /tmp/gitlab-api.curlrc; echo "MR metadata unavailable — produce a failure result (reason tool-failure)"; exit 1; }'
 assert_contains "candidate matching uses structured file fields" "${REREVIEW}" \
   'prior structured `file`'
 assert_not_contains "candidate matching rejects free-text targets" "${REREVIEW}" \
