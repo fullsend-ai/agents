@@ -347,6 +347,11 @@ vars. Key differences from single-forge setup:
     `JIRA_USER_EMAIL` reach the sandbox through the expanded
     `env/jira/code.env` host file, so an unset value is empty instead of
     failing the run.
+  - It loads the `jira-forge` skill. The agent uses its Parent Issue
+    recipe to read the work item's immediate parent (`fields.parent`) as
+    context, one level only. A failed parent read is reported as
+    unavailable context. Parent-only details stay out of commits and the
+    PR description.
   - The overlay composes with the target-forge overlay (GitHub or GitLab)
     via merge-all-matching.
 - **External work-item identity** — when the source tracker differs from the

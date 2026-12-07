@@ -753,8 +753,8 @@ _jira_auth_mint_now() {
   fi
   # ::add-mask:: is a GitHub Actions workflow command. On any other runner
   # the line is ordinary log output and would print the token, so the mask
-  # is emitted only when GITHUB_ACTIONS is set.
-  if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+  # is emitted only when GITHUB_ACTIONS is "true".
+  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
     # In the script's own shell the mask goes to stdout. In a subshell, such
     # as a command substitution, stdout may be captured, so it goes to the
     # main shell's current stdout through /proc when that is a pipe or a
@@ -1705,37 +1705,6 @@ forge_parse_originating_url() {
   fi
 }
 
-# `fullsend issues post-comment` updates a marked comment in place. Older
-# CLIs keep the replaced text as a collapsed "Previous run" block unless
-# --keep-history=false is passed, which would stack a copy of the previous
-# summary on every rerun. fullsend-ai/fullsend#9399, still open, proposes
-# deprecating the flag and posting every result as a new comment; once that
-# merges, passing the flag prints a warning and has no effect, and each rerun
-# adds another summary comment instead of replacing the previous one. The
-# flag is therefore passed only when the CLI's flag table lists it without
-# "deprecated", which covers a released CLI either way.
-# Sets _RETRO_JIRA_KEEP_HISTORY_ARGS in the caller's shell.
-_RETRO_JIRA_KEEP_HISTORY_ARGS=()
-_retro_jira_keep_history_args() {
-  _RETRO_JIRA_KEEP_HISTORY_ARGS=()
-  local help_text line has_flag=0 deprecated=0
-  if ! help_text=$(fullsend issues post-comment --help 2>&1); then
-    # A broken CLI fails the post itself, with its own error.
-    return 0
-  fi
-  help_text=$(printf '%s\n' "${help_text}" | tr '[:upper:]' '[:lower:]')
-  while IFS= read -r line; do
-    [[ "${line}" =~ ^[[:space:]]+--keep-history([=[:space:]]|$) ]] || continue
-    has_flag=1
-    if [[ "${line}" == *deprecated* ]]; then
-      deprecated=1
-    fi
-  done <<< "${help_text}"
-  if [[ "${has_flag}" -eq 1 && "${deprecated}" -eq 0 ]]; then
-    _RETRO_JIRA_KEEP_HISTORY_ARGS=(--keep-history=false)
-  fi
-}
-
 _retro_jira_post_comment() {
   local repo="$1" number="$2" body="$3"
   if [[ -z "${FULLSEND_DIR:-}" ]]; then
@@ -1749,13 +1718,11 @@ _retro_jira_post_comment() {
   # Jira issue keys are <PROJECT>-<NUMBER>; fullsend's --number expects the numeric suffix.
   local num="${number##*-}"
   local rc=0
-  _retro_jira_keep_history_args
   _retro_jira_xtrace_off
   printf '%s' "${body}" | jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
     issues post-comment --tracker jira --fullsend-dir "${FULLSEND_DIR}" \
     --project "${repo}" --number "${num}" \
     --marker "<!-- fullsend:retro-agent -->" \
-    ${_RETRO_JIRA_KEEP_HISTORY_ARGS[@]+"${_RETRO_JIRA_KEEP_HISTORY_ARGS[@]}"} \
     --result - 2>&1 || rc=$?
   _retro_jira_xtrace_restore
   return "${rc}"
