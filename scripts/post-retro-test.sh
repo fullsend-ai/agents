@@ -1831,6 +1831,17 @@ run_test_no_gh_call "connections-wrong-kind-fails-closed" \
   "${FIXTURE_BACKEND_TARGET}" \
   "gh issue create" \
   "::warning::connections.github is invalid: kind must be github"
+layered_workspace "conn-kind-false" "" 'version: "1"
+connections:
+  github:
+    kind: false
+    allowed_targets:
+      repos:
+        - example/backend'
+run_test_no_gh_call "connections-kind-false-fails-closed" \
+  "${FIXTURE_BACKEND_TARGET}" \
+  "gh issue create" \
+  "::warning::connections.github is invalid: kind must be github"
 
 # A non-mapping connections or entity_sources value in any layer is invalid:
 # it must not be coerced to empty and let the base grant through.

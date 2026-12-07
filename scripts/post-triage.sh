@@ -1622,8 +1622,11 @@ resolve_connection_targets() {
   resolution=$(jq -c --arg provider "${provider}" --argjson tracker "${TRACKER_JSON}" '
     def merged($key): map(.[$key] | if type == "object" then . else {} end) | reverse | add // {};
     def kind($name):
-      (if type == "object" then (.kind // "") else "" end) as $k
-      | if $k == "" and ($name | IN("github", "gitlab", "forgejo")) then $name else $k end;
+      (if type == "object" then .kind else null end) as $k
+      | if $k == null or $k == "" then
+          (if $name | IN("github", "gitlab", "forgejo") then $name else "" end)
+        elif ($k | type) == "string" then $k
+        else "invalid" end;
     def malformed: any(.[]; any(.connections, .entity_sources; type | IN("null", "object") | not));
     if malformed then
       {status: "invalid", detail: "connections and entity_sources must be mappings in every layer"}

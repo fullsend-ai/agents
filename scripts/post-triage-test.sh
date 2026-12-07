@@ -1969,6 +1969,19 @@ run_test_stdout "connections-wrong-kind-warns" \
 run_test_stdout "connections-wrong-kind-fails-closed" \
   "${PREREQ_BACKEND_TARGET}" \
   "::warning::Skipping issue creation in 'example/backend'"
+layered_workspace "conn-kind-false" "" 'version: "1"
+connections:
+  github:
+    kind: false
+    allowed_targets:
+      repos:
+        - example/backend'
+run_test_stdout "connections-kind-false-warns" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "::warning::connections.github is invalid: kind must be github"
+run_test_stdout "connections-kind-false-fails-closed" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "::warning::Skipping issue creation in 'example/backend'"
 layered_workspace "conn-wrong-field" "" 'version: "1"
 connections:
   github:
