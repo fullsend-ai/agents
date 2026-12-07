@@ -626,9 +626,11 @@ ${FAILED_CREATES}"
 
     if [[ -n "${FAILED_DISPATCHES}" ]]; then
       DISPATCH_RETRY_HINT="run \`/fs-triage\` manually on these issues"
-      # Comments do not start agents on Jira (fullsend ADR 0096).
+      # Comments do not start agents on Jira (fullsend ADR 0096). A failed
+      # dispatch may still have added the label, and the poller ignores
+      # fullsend's own label changes, so a person removes it first.
       if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
-        DISPATCH_RETRY_HINT="add the \`ready-for-triage\` label to these issues"
+        DISPATCH_RETRY_HINT="add the \`ready-for-triage\` label to these issues; if an issue already has it, remove it first"
       fi
       COMMENT="${COMMENT}
 

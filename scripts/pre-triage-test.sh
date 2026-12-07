@@ -321,6 +321,36 @@ export TRIAGE_SKIP_LABELS="needs-design"
 run_skip_test "jira-two-skip-labels-skip" "${JIRA_TEST_URL}" skip "--request PUT"
 check_skip_reason "jira-skip-reason-names-every-label" \
   "issue carries skip labels; to triage it, remove all of them (and ready-for-triage if present), then add ready-for-triage. Skip labels: 'needs-design', 'skip-triage'"
+# The Jira reason names the labels as they are on the issue: the person
+# removes them by name, and nothing decodes the GitHub-log escaping.
+echo '["team::review","50%done"]' > "${MOCK_LABELS_FILE}"
+export TRIAGE_SKIP_LABELS="team::review,50%done"
+run_skip_test "jira-skip-labels-with-symbols-skip" "${JIRA_TEST_URL}" skip "--request PUT"
+check_skip_reason "jira-skip-reason-names-labels-as-set" \
+  "issue carries skip labels; to triage it, remove all of them (and ready-for-triage if present), then add ready-for-triage. Skip labels: 'team::review', '50%done'"
+echo '["team::review"]' > "${MOCK_LABELS_FILE}"
+run_skip_test "jira-skip-label-with-symbols-skips" "${JIRA_TEST_URL}" skip "--request PUT"
+check_skip_reason "jira-skip-reason-names-label-as-set" \
+  "issue carries skip label 'team::review'; to triage it, remove that label (and ready-for-triage if present), then add ready-for-triage"
+# fullsend turns the reason from Markdown into Jira's ADF, so \ ` * _ & get
+# a backslash; [ and < none, since fullsend escapes them itself.
+printf '%s\n' '["_wip_","*urgent*","R&D","a\\b","a`b","[wip]","<x>"]' > "${MOCK_LABELS_FILE}"
+export TRIAGE_SKIP_LABELS='_wip_,*urgent*,R&D,a\b,a`b,[wip],<x>'
+run_skip_test "jira-skip-labels-with-markdown-skip" "${JIRA_TEST_URL}" skip "--request PUT"
+check_skip_reason "jira-skip-reason-escapes-markdown" \
+  "issue carries skip labels; to triage it, remove all of them (and ready-for-triage if present), then add ready-for-triage. Skip labels: '\\_wip\\_', '\\*urgent\\*', 'R\\&D', 'a\\\\b', 'a\\\`b', '[wip]', '<x>'"
+echo '["_wip_"]' > "${MOCK_LABELS_FILE}"
+run_skip_test "jira-skip-label-with-markdown-skips" "${JIRA_TEST_URL}" skip "--request PUT"
+check_skip_reason "jira-skip-reason-escapes-markdown-label" \
+  "issue carries skip label '\\_wip\\_'; to triage it, remove that label (and ready-for-triage if present), then add ready-for-triage"
+# Only the Jira reason gets the backslashes: the log line keeps the name.
+if grep -qF "::notice::Issue carries skip label '_wip_'" "${TMPDIR}/stdout.log"; then
+  echo "PASS: jira-skip-notice-keeps-label"
+else
+  echo "FAIL: jira-skip-notice-keeps-label"
+  cat "${TMPDIR}/stdout.log"
+  FAILURES=$((FAILURES + 1))
+fi
 # A skip label listed twice is still one label on the issue.
 echo '["skip-triage"]' > "${MOCK_LABELS_FILE}"
 export TRIAGE_SKIP_LABELS="skip-triage"

@@ -69,6 +69,11 @@ else
     SKIP_WHAT="skip label '${SAFE_SKIP_LABEL}'"
     SKIP_HINT="comment /fs-triage to triage it anyway"
     if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+      # The person removes the labels by name, so they skip the log escaping.
+      # fullsend turns this reason from Markdown into Jira's ADF, so \ ` * _ &
+      # get a backslash; [ and < none, since its sanitizeDetail escapes them.
+      SKIP_LABELS="$(sed 's/[\\`*_&]/\\&/g' <<< "${SKIP_LABELS}")"
+      SKIP_WHAT="skip label '${SKIP_LABELS%%$'\n'*}'"
       SKIP_HINT="to triage it, remove that label (and ready-for-triage if present), then add ready-for-triage"
       # Name every skip label: while one stays on the issue, adding
       # ready-for-triage again does not triage it. The names go last,
@@ -76,7 +81,7 @@ else
       if [[ "${SKIP_LABELS}" == *$'\n'* ]]; then
         SKIP_NAMES=""
         while IFS= read -r label; do
-          SKIP_NAMES+="${SKIP_NAMES:+, }'$(_gha_sanitize "${label}")'"
+          SKIP_NAMES+="${SKIP_NAMES:+, }'${label}'"
         done <<< "${SKIP_LABELS}"
         SKIP_WHAT="skip labels"
         SKIP_HINT="to triage it, remove all of them (and ready-for-triage if present), then add ready-for-triage. Skip labels: ${SKIP_NAMES}"

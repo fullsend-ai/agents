@@ -2575,7 +2575,7 @@ run_jira_test_stdout "jira-split-dispatch-logged" \
 echo "2" > "${TMPDIR}/mock-dispatch-fail-remaining"
 run_jira_test "jira-split-dispatch-failure-asks-for-label" \
   '{"action":"split","reasoning":"bundles two independent features","sub_issues":[{"title":"Feature A","body":"Do A"},{"title":"Feature B","body":"Do B"}],"comment":"Splitting into two sub-issues."}' \
-  '**Triage dispatch failed** (add the `ready-for-triage` label to these issues):'
+  '**Triage dispatch failed** (add the `ready-for-triage` label to these issues; if an issue already has it, remove it first):'
 rm -f "${TMPDIR}/mock-dispatch-fail-remaining"
 if grep -qF -- "/fs-triage" "${GH_LOG}"; then
   echo "FAIL: jira-split-dispatch-failure-omits-fs-triage — /fs-triage found in Jira comment"
