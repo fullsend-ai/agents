@@ -289,6 +289,57 @@ class TestBuildSummaryBody(unittest.TestCase):
         self.assertIn("**unit-tests** (passing)", body)
         self.assertNotIn("`passing`)", body)
 
+    def test_plain_text_html_tags_escaped(self):
+        data = {
+            "summary": "Tests compare headings (HTML <h2>, PDF H2 flowables).",
+            "tests_passed": True,
+            "actions": [
+                {"type": "fix", "finding": "<h2> elements", "description": "the <th> cells of <thead>"},
+                {"type": "disagree", "finding": "use <table>", "reason": "a <div> is enough"},
+            ],
+            "decision_points": [
+                {"description": "Kept <h2>", "alternatives": ["<h3>"], "rationale": "<th> stays"}
+            ],
+            "ci_inspections": [
+                {"job": "lint", "classification": "pr-related", "diagnosis": "<td> broke",
+                 "remediation": "removed <tr>"}
+            ],
+            "conflict_update": {"outcome": "merged <b>"},
+            "strategy_change": "moved to <section>",
+        }
+        body = build_summary_body(data)
+        for tag in ("h2", "th", "thead", "table", "div", "h3", "td", "tr", "b", "section"):
+            self.assertNotIn(f"<{tag}>", body)
+            self.assertIn(f"&lt;{tag}>", body)
+        self.assertIn("(HTML &lt;h2>, PDF H2 flowables)", body)
+        # The script's own markup still renders.
+        self.assertIn("<details>\n<summary>Decision points</summary>", body)
+        self.assertIn("</details>", body)
+
+    def test_html_tags_in_code_left_as_is(self):
+        data = {
+            "summary": "Compare `<h2>` text.\n\n```html\n<thead><th>x</th></thead>\n```",
+            "tests_passed": True,
+            "actions": [{"type": "fix", "finding": "`<th>` cells", "description": "Checked `<thead>`"}],
+            "decision_points": [{"description": "Kept `<h2>`", "rationale": "r"}],
+        }
+        body = build_summary_body(data)
+        self.assertIn("Compare `<h2>` text.", body)
+        self.assertIn("```html\n<thead><th>x</th></thead>\n```", body)
+        self.assertIn("**`<th>` cells**: Checked `<thead>`", body)
+        self.assertIn("- Kept `<h2>`", body)
+        self.assertNotIn("&lt;", body)
+
+    def test_escape_edge_cases(self):
+        escape = mod._escape_live_html
+        self.assertEqual(escape("a < b"), "a &lt; b")
+        self.assertEqual(escape("already &lt;h2>"), "already &lt;h2>")
+        self.assertEqual(escape("unbalanced ` <h2>"), "unbalanced ` &lt;h2>")
+        self.assertEqual(escape("<!-- hidden --> x"), "&lt;!-- hidden --> x")
+        self.assertEqual(escape("<pre>\nx"), "&lt;pre>\nx")
+        # Escaping a tag can re-pair backticks; no tag is left live outside code.
+        self.assertEqual(escape('<a title="`">` foo `<b>`'), '&lt;a title="`">` foo `&lt;b>`')
+
 
 post_summary = mod.post_summary
 MAX_COMMENT_LENGTH = mod.MAX_COMMENT_LENGTH

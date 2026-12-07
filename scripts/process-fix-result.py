@@ -61,8 +61,28 @@ def _finding_tag(action):
     return f" [`{finding_id}`, {disposition}]" if disposition else f" [`{finding_id}`]"
 
 
+def _escape_live_html(text):
+    """Escape "<" as "&lt;" outside Markdown code, so agent prose that names a
+    tag (<h2>, <th>) renders as text instead of live HTML. Code is found with
+    _mask_code; HTML comments are escaped too. Escaping can change how
+    backticks pair up, so it repeats until the text is stable."""
+    text = _normalize_newlines(text)
+    while True:
+        masked = _mask_code(text, comment_fill=_COMMENT_FILL)
+        escaped = "".join(
+            "&lt;" if c == "<" and masked[i] != _MASK_CHAR else c for i, c in enumerate(text)
+        )
+        if escaped == text:
+            return text
+        text = escaped
+
+
 def build_summary_body(data):
-    """Build the markdown summary comment body."""
+    """Build the markdown summary comment body.
+
+    Agent-supplied text is escaped with _escape_live_html before the script
+    adds its own markup (the decision-points <details> block).
+    """
     summary = data.get("summary", "Fix agent completed.")
     decision_points = data.get("decision_points", [])
     tests_passed = data.get("tests_passed", False)
@@ -104,7 +124,7 @@ def build_summary_body(data):
             dp_items.append(f"- {desc} (alternatives: {alt_text}; rationale: {rationale})")
         dp_text = (
             "\n<details>\n<summary>Decision points</summary>\n\n"
-            + "\n".join(dp_items)
+            + _escape_live_html("\n".join(dp_items))
             + "\n</details>\n"
         )
 
@@ -168,10 +188,11 @@ def build_summary_body(data):
     if strategy_change:
         sections.append(f"\n> **Strategy change:** {strategy_change}")
 
+    body = _escape_live_html("\n".join(sections))
     if dp_text:
-        sections.append(dp_text)
+        body += "\n" + dp_text
 
-    return "\n".join(sections)
+    return body
 
 
 # GitHub API limit is 65536 chars; buffer for byte/char encoding discrepancies

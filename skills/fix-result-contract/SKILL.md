@@ -67,6 +67,11 @@ human instructions and CI fixes. The post-script posts the action's
 `description` (fixed) or `reason` (declined) as a reply in the finding's
 thread, so write it for that reader. See the `finding-ids` skill.
 
+The post-script renders the text fields as Markdown in the summary
+comment. Put tag names, identifiers and file paths in backticks
+(`` `<h2>` ``, `` `build_summary_body` ``). It escapes `<` outside code
+so a bare tag shows as text, but backticks keep the comment readable.
+
 ## Propose PR/MR metadata
 
 Optional `pr_title` and `pr_body` let the post-script replace the PR/MR
