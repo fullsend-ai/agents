@@ -1999,6 +1999,25 @@ run_test_stdout "connections-malformed-entity-sources-fails-closed" \
   "${PREREQ_BACKEND_TARGET}" \
   "::warning::connections.github is invalid: connections and entity_sources must be mappings in every layer"
 
+# A non-mapping tracker is invalid: it must not be treated as an absent
+# tracker and let a connection grant through.
+layered_workspace "conn-tracker-scalar" "${CONN_BACKEND}" 'version: "1"
+tracker: invalid'
+run_test_stdout "connections-tracker-scalar" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "::warning::connections.github is invalid: tracker must be a mapping"
+run_test_stdout "connections-tracker-scalar-fails-closed" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "::warning::Skipping issue creation in 'example/backend'"
+layered_workspace "conn-tracker-scalar-base" 'version: "1"
+tracker: invalid' "${CONN_BACKEND}"
+run_test_stdout "connections-tracker-scalar-base" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "::warning::connections.github is invalid: tracker must be a mapping"
+run_test_stdout "connections-tracker-scalar-base-fails-closed" \
+  "${PREREQ_BACKEND_TARGET}" \
+  "::warning::Skipping issue creation in 'example/backend'"
+
 export GITHUB_WORKSPACE="${WORKSPACE}"
 
 # ---------------------------------------------------------------------------

@@ -1830,7 +1830,8 @@ CONNECTION_TARGETS_SH_LOADED=1
 # - fullsend rejects a configuration that combines tracker with entity
 #   connections or entity_sources, even across layers, and rejects a
 #   malformed provider connection or a non-mapping connections or
-#   entity_sources value in any layer. All grant no cross-repo targets.
+#   entity_sources value in any layer, or a non-mapping tracker. All grant no
+#   cross-repo targets.
 # shellcheck disable=SC2034 # ALLOW_TARGETS_KEY is read by the calling post-script
 resolve_connection_targets() {
   local provider="$1" resolution status detail
@@ -1842,6 +1843,8 @@ resolve_connection_targets() {
     def malformed: any(.[]; any(.connections, .entity_sources; type | IN("null", "object") | not));
     if malformed then
       {status: "invalid", detail: "connections and entity_sources must be mappings in every layer"}
+    elif ($tracker | type | IN("null", "object") | not) then
+      {status: "invalid", detail: "tracker must be a mapping"}
     else
     merged("connections") as $conns
     | merged("entity_sources") as $sources

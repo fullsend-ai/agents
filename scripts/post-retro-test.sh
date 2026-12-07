@@ -1853,6 +1853,21 @@ run_test_no_gh_call "connections-malformed-entity-sources-fails-closed" \
   "gh issue create" \
   "::warning::connections.github is invalid: connections and entity_sources must be mappings in every layer"
 
+# A non-mapping tracker is invalid: it must not be treated as an absent
+# tracker and let a connection grant through.
+layered_workspace "conn-tracker-scalar" "${CONN_BACKEND}" 'version: "1"
+tracker: invalid'
+run_test_no_gh_call "connections-tracker-scalar-fails-closed" \
+  "${FIXTURE_BACKEND_TARGET}" \
+  "gh issue create" \
+  "::warning::connections.github is invalid: tracker must be a mapping"
+layered_workspace "conn-tracker-scalar-base" 'version: "1"
+tracker: invalid' "${CONN_BACKEND}"
+run_test_no_gh_call "connections-tracker-scalar-base-fails-closed" \
+  "${FIXTURE_BACKEND_TARGET}" \
+  "gh issue create" \
+  "::warning::connections.github is invalid: tracker must be a mapping"
+
 # shellcheck disable=SC2031 # GITHUB_WORKSPACE exported for subshell test run
 export GITHUB_WORKSPACE="${WORKSPACE}"
 
