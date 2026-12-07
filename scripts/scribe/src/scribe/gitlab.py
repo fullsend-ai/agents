@@ -60,23 +60,21 @@ class GitLabClient:
         }
         return self._api_request("POST", endpoint, payload)
 
-    def merge_mr(self, mr_iid: int, auto_merge: bool = True, retries: int = 5, delay: float = 2.0) -> bool:
-        """Merge a merge request now or arm merge-when-pipeline-succeeds; return whether either took effect."""
+    def merge_mr(self, mr_iid: int, sha: str, retries: int = 5, delay: float = 2.0) -> bool:
+        """Ask GitLab to merge a merge request once its pipeline succeeds; return whether that took effect.
+
+        Sends ``auto_merge`` (merge when checks pass, or at once if there is
+        nothing to wait for) with ``sha``, the head the request was made for, so
+        GitLab refuses to merge a head that has since moved. The request is
+        retried while GitLab is still computing the merge status."""
         endpoint = f"/merge_requests/{mr_iid}/merge"
+        payload = {"auto_merge": "true", "sha": sha}
 
-        for attempt in range(retries):
-            # 1. Attempt immediate merge
-            res = self._api_request("PUT", endpoint)
-            if res and res.get("state") == "merged":
+        for _ in range(retries):
+            res = self._api_request("PUT", endpoint, payload)
+            if res and (res.get("state") == "merged" or res.get("auto_merge_enabled") is True
+                        or res.get("merge_when_pipeline_succeeds") is True):
                 return True
-
-            # 2. If immediate merge failed (e.g. 405 because branch checking or pipeline unsettled), try arming
-            if auto_merge:
-                payload = {"merge_when_pipeline_succeeds": "true"}
-                res = self._api_request("PUT", endpoint, payload)
-                if res and (res.get("merge_when_pipeline_succeeds") is True or res.get("state") == "merged"):
-                    return True
-
             time.sleep(delay)
 
         return False

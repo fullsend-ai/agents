@@ -28,6 +28,13 @@ pip install -e scripts/scribe && scribe --help
 | Publish | `--forge-host` / `--forge-project` set | Per document: branch from the remote default branch, commit, push, open a GitLab merge request, optionally auto-merge. The output root must be a git checkout. |
 | Dry run | `--dry-run` | Fetches and renders, prints what it would write. Writes no files, runs no git commands, contacts no forge. |
 
+With auto-merge on, Scribe sends one `PUT /merge_requests/:iid/merge` with
+`auto_merge=true` and `sha=<pushed HEAD>`: GitLab merges when the pipeline
+succeeds (or at once if the project has nothing to wait for) and refuses a head
+that has moved. Scribe never sends a plain, unconditional merge. This needs a
+GitLab version that supports the `auto_merge` merge parameter (17.11 or later);
+on older versions the request is rejected and the MR is left open ("Pending").
+
 Documents whose `gdrive_modified` frontmatter already matches Drive are skipped.
 
 ## Configuration
@@ -65,17 +72,29 @@ git config is never modified.
 
 ## Scrubbing
 
-Invisible and bidirectional Unicode characters and secrets (cloud keys, forge
-tokens, webhooks, private keys, JWTs, `key=value` credentials) are **always**
-removed. There is no setting to turn this off. Email and speaker-name scrubbing
-are configurable as above.
+All invisible Unicode characters (every format character, including
+zero-width, bidirectional marks and overrides, word joiner, soft hyphen and the
+Tag block, plus variation selectors) and secrets are **always** removed. There
+is no setting to turn this off. Email and speaker-name scrubbing are
+configurable as above.
 
-Secret scrubbing is pattern-based. Explicitly labeled credentials (for example
-`password: ...`, `api_key=...`, `token: ...`) are redacted whatever the length or
-characters of the value (quoted values may contain spaces). Credentials that are
-not labeled, or whose label is not one of `api_key`, `secret`, `password`,
-`bearer` or `token`, are only caught if they match a known token format, so do
-not rely on scrubbing alone for documents that contain secrets.
+Secret scrubbing is pattern-based. These formats are covered:
+
+- AWS access key IDs; GitHub and GitLab tokens; Slack incoming webhooks and
+  Slack `xox[abposr]-` tokens; Google API keys (`AIza...`) and OAuth access
+  tokens (`ya29....`); JWTs; PEM private keys (unencrypted `PRIVATE KEY`
+  blocks).
+- `Bearer <token>` and `Basic <credentials>` values (the value must contain a
+  digit or symbol, so prose such as "basic understanding" is left alone).
+- The password in URL userinfo (`scheme://user:password@host`).
+- Explicitly labeled credentials: a label containing `api_key`, `secret`,
+  `password`, `passwd`, `pwd`, `bearer` or `token`, including inside a longer
+  identifier (`aws_secret_access_key`, `client_secret`), followed by `:` or `=`.
+  The value is redacted whatever its length or characters (quoted values may
+  contain spaces).
+
+Credentials that match none of these are not caught, so do not rely on
+scrubbing alone for documents that contain secrets.
 
 ## Reference test
 

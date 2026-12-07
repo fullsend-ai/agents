@@ -219,7 +219,8 @@ def _publish_document(ctx: _Context, plan: _Plan, archived: _Archived) -> None:
     if mr and "web_url" in mr:
         print(f"Successfully created MR: {mr['web_url']}")
         if config.auto_merge:
-            merged = gitlab.merge_mr(mr["iid"], auto_merge=True)
+            head_sha = git("rev-parse", "HEAD").stdout.strip()
+            merged = gitlab.merge_mr(mr["iid"], sha=head_sha)
             print(f"Merge status: {'Merged/Armed' if merged else 'Pending'}")
     else:
         print(f"Warning: Could not create MR: {mr}", file=sys.stderr)

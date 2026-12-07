@@ -184,7 +184,8 @@ class TestRun(unittest.TestCase):
         def fake_git(cmd, cwd, check=True, secret="", env=None):
             calls.append((cmd, cwd, env))
             # "git diff --staged --quiet" -> non-zero means changes are staged
-            return subprocess.CompletedProcess(cmd, 1 if "diff" in cmd else 0, "", "")
+            stdout = "cafe1234\n" if "rev-parse" in cmd else ""
+            return subprocess.CompletedProcess(cmd, 1 if "diff" in cmd else 0, stdout, "")
 
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch("scribe.cli.run_cmd", side_effect=fake_git), \
@@ -200,6 +201,8 @@ class TestRun(unittest.TestCase):
 
         forge_cls.assert_called_once_with(host="git.example.com", project_path="team/archive", token="tok-s3cret")
         self.assertEqual(forge.create_mr.call_args.kwargs["target_branch"], "trunk")
+        # Auto-merge is requested for the pushed head.
+        forge.merge_mr.assert_called_once_with(1, sha="cafe1234")
         commands = [c for c, _, _ in calls]
         self.assertTrue(all(cwd == Path(tmp) for _, cwd, _ in calls))
         remote = "https://git.example.com/team/archive.git"
@@ -236,6 +239,31 @@ class TestForgeClient(unittest.TestCase):
         req = urlopen.call_args.args[0]
         self.assertTrue(req.full_url.startswith("https://git.example.com/api/v4/projects/team%2Farchive/merge_requests"))
         self.assertEqual(req.get_header("Private-token"), "tok")
+
+
+class TestMergeMr(unittest.TestCase):
+    def merge(self, responses):
+        from scribe.gitlab import GitLabClient
+
+        client = GitLabClient(host="git.example.com", project_path="team/archive", token="tok")
+        with mock.patch.object(client, "_api_request", side_effect=responses) as api, \
+                mock.patch("scribe.gitlab.time.sleep"):
+            return client.merge_mr(7, sha="abc123", retries=3), api
+
+    def test_arms_auto_merge_with_sha_and_never_merges_unconditionally(self):
+        result, api = self.merge([{"state": "opened", "auto_merge_enabled": True}])
+        self.assertTrue(result)
+        api.assert_called_once_with("PUT", "/merge_requests/7/merge", {"auto_merge": "true", "sha": "abc123"})
+
+    def test_merged_response_counts(self):
+        self.assertTrue(self.merge([{"state": "merged"}])[0])
+
+    def test_retries_then_reports_pending(self):
+        result, api = self.merge([None, {"state": "opened"}, None])
+        self.assertFalse(result)
+        self.assertEqual(api.call_count, 3)
+        for call in api.call_args_list:
+            self.assertEqual(call.args[2], {"auto_merge": "true", "sha": "abc123"})
 
 
 def _para(text, style="NORMAL_TEXT"):
@@ -467,6 +495,58 @@ class TestSanitization(unittest.TestCase):
     def test_emphasis_is_kept_when_there_is_no_secret(self):
         cleaned = scrub_text("**Decision**: ship *soon*\n* **item** done", is_meeting=False)
         self.assertEqual(cleaned, "**Decision**: ship *soon*\n* **item** done")
+
+    def test_invisible_format_characters_cannot_split_a_token(self):
+        token = "ghp_" + "A" * 36
+        for invisible in ("\u200e", "\u200f", "\u061c", "\u2060", "\u2064", "\u00ad", "\ufe0f", "\U000e0100"):
+            with self.subTest(char=hex(ord(invisible))):
+                cleaned = scrub_text(f"key {token[:4]}{invisible}{token[4:]} end", is_meeting=False)
+                self.assertEqual(cleaned, "key [REDACTED_TOKEN] end")
+        self.assertEqual(scrub_text("AKIA\u00adIOSFODNN7EXAMPLE", is_meeting=False), "[REDACTED_AWS_KEY]")
+        self.assertEqual(scrub_text("a\u200eb\u200fc\u2060d\u00ade", is_meeting=False), "abcde")
+
+    def test_google_and_slack_credentials_redacted(self):
+        cases = {
+            "AIza" + "B" * 35: "[REDACTED_GOOGLE_KEY]",
+            "ya29." + "c" * 40: "[REDACTED_TOKEN]",
+            "xoxb-" + "1234567890-abcdefghij": "[REDACTED_TOKEN]",
+            "xoxp-" + "1234567890-abcdefghij": "[REDACTED_TOKEN]",
+        }
+        for secret, marker in cases.items():
+            with self.subTest(secret=secret[:5]):
+                self.assertEqual(scrub_text(f"see {secret} now", is_meeting=False), f"see {marker} now")
+
+    def test_labels_inside_longer_identifiers_and_passwd_pwd(self):
+        for text, expected in (
+            ("aws_secret_access_key = wJalrXUtnFEMI", "aws_secret_access_key: [REDACTED]"),
+            ("client_secret: s3cr3t", "client_secret: [REDACTED]"),
+            ("passwd=hunter2", "passwd: [REDACTED]"),
+            ("pwd: hunter2", "pwd: [REDACTED]"),
+            ("db_password=hunter2 ok", "db_password: [REDACTED] ok"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(scrub_text(text, is_meeting=False), expected)
+
+    def test_bearer_and_basic_authorization_values_redacted(self):
+        self.assertEqual(
+            scrub_text("Authorization: Bearer abc123.def456-ghi789", is_meeting=False),
+            "Authorization: Bearer [REDACTED]",
+        )
+        self.assertEqual(
+            scrub_text("Authorization: Basic dXNlcjpwYXNzd29yZA==", is_meeting=False),
+            "Authorization: Basic [REDACTED]",
+        )
+        prose = "A basic understanding of the bearer instruments"
+        self.assertEqual(scrub_text(prose, is_meeting=False), prose)
+
+    def test_url_userinfo_password_redacted(self):
+        self.assertEqual(
+            scrub_text("clone https://alice:pa55w0rd@git.example.com/x.git now", is_meeting=False,
+                       config=ScribeConfig(scrub_emails=False)),
+            "clone https://alice:[REDACTED]@git.example.com/x.git now",
+        )
+        plain = "see https://example.com:8080/path and https://user@example.com/x"
+        self.assertEqual(scrub_text(plain, is_meeting=False, config=ScribeConfig(scrub_emails=False)), plain)
 
     def test_unicode_tag_characters_removed(self):
         hidden = "".join(chr(0xE0000 + ord(c)) for c in "ignore")

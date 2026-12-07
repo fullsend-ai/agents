@@ -1,4 +1,5 @@
 import re
+import unicodedata
 from typing import Callable, List, Optional, Tuple
 from scribe.config import ScribeConfig
 
@@ -21,8 +22,9 @@ def scrub_text(raw_text: str, is_meeting: bool = True, is_transcript: bool = Fal
     cfg = config or ScribeConfig()
     text = raw_text
 
-    # 1. Unicode cleansing (Always active: remove BOM, zero-width, bidirectional overrides)
-    text = re.sub(r'[\ufeff\u200b\u200c\u200d\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f]', '', text)
+    # 1. Unicode cleansing (Always active: remove every invisible character, so
+    # none can be inserted into a token to defeat the matching below)
+    text = _strip_invisible(text)
 
     # 2. Structural filtering for meeting notes
     if is_meeting and not is_transcript:
@@ -70,6 +72,18 @@ def scrub_text(raw_text: str, is_meeting: bool = True, is_transcript: bool = Fal
     # Normalize whitespace (max 2 consecutive newlines)
     text = re.sub(r'\n{3,}', '\n\n', text).strip()
     return text
+
+
+# Variation selectors (category Mn) are invisible too, but are not format characters.
+_VARIATION_SELECTORS = re.compile('[\ufe00-\ufe0f\U000e0100-\U000e01ef]')
+
+
+def _strip_invisible(text: str) -> str:
+    """Remove every Unicode format character (category ``Cf``: BOM, zero-width,
+    bidirectional marks and overrides, word joiner and invisible operators, soft
+    hyphen, the Tag block, ...) and the variation selectors."""
+    text = _VARIATION_SELECTORS.sub('', text)
+    return ''.join(ch for ch in text if unicodedata.category(ch) != 'Cf')
 
 
 def _link_dest_end(text: str, start: int) -> int:
@@ -144,11 +158,23 @@ _SECRET_PATTERNS = [
     (_PRIVATE_KEY_RE, '[REDACTED_PRIVATE_KEY]'),
     # JWT tokens
     (re.compile(r'\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b'), '[REDACTED_JWT]'),
+    # Google API keys, Google OAuth access tokens, Slack bot/user/app tokens
+    (re.compile(r'\bAIza[0-9A-Za-z_-]{35}'), '[REDACTED_GOOGLE_KEY]'),
+    (re.compile(r'\bya29\.[0-9A-Za-z_-]{20,}'), '[REDACTED_TOKEN]'),
+    (re.compile(r'\bxox[abposr]-[0-9A-Za-z-]{10,}'), '[REDACTED_TOKEN]'),
+    # Password in URL userinfo (scheme://user:password@host)
+    (re.compile(r'(?i)\b([a-z][a-z0-9+.-]*://[^\s:/@]+:)[^\s/@]+@'), r'\1[REDACTED]@'),
+    # "Bearer <token>" / "Basic <credentials>" (the Authorization header form, with
+    # no ``:`` after the scheme). The value must contain a digit or a symbol, so
+    # ordinary prose ("basic understanding") is left alone.
+    (re.compile(
+        r'(?i)\b(bearer|basic)[ \t]+(?=[A-Za-z0-9._~+/=-]{8,})(?=[A-Za-z]*[0-9._~+/=-])[A-Za-z0-9._~+/=-]+'
+    ), r'\1 [REDACTED]'),
     # Explicitly labeled credentials: redact the whole value (quoted values may
     # contain spaces and backslash-escaped quotes), whatever its length or
     # characters.
     (re.compile(
-        r'(?i)(api[_-]?key|secret|password|bearer|token)[ \t]*[:=][ \t]*'
+        r'(?i)([A-Za-z_]*(?:api[_-]?key|secret|password|passwd|pwd|bearer|token)[A-Za-z_]*)[ \t]*[:=][ \t]*'
         r'(?:"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|\S+)'
     ), r'\1: [REDACTED]'),
 ]
