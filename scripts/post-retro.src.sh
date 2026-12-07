@@ -378,7 +378,7 @@ ALLOWLIST_COUNT=0
 RECEIPT_COUNT=0
 INFLIGHT_COUNT=0
 FILTERED_COUNT=0
-trap 'status=$?; retro_outcome_metrics "$status"; _cleanup_retro_jira_context' EXIT
+trap 'retro_outcome_metrics "$?"; _cleanup_retro_jira_context' EXIT
 retro_inflight_report "${RESULT_FILE}"
 INFLIGHT_SUMMARY=$(cat retro-inflight-summary.md)
 UNVERIFIED_COUNT=$(jq '[.unverified[] | .count // 1] | add // 0' retro-inflight-report.json)
