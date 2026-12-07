@@ -24,6 +24,9 @@ if Path(sys.argv[0]).name == "gh":
     assert len(args) == 4, args
 else:
     assert "--request" not in args and "--location" not in args, args
+    # Token must ride in a -K config file, never as a PRIVATE-TOKEN argv header.
+    assert "-K" in args, args
+    assert not any(arg.startswith("PRIVATE-TOKEN:") for arg in args), args
     endpoint = args[-1].split("https://gitlab.com/api/v4/", 1)[1]
 with Path("api-calls.jsonl").open("a") as stream:
     stream.write(json.dumps(endpoint) + "\n")

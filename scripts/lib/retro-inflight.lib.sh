@@ -67,12 +67,23 @@ def api(endpoint):
     requests += 1
     if forge == "github":
         command = ["gh", "api", "--hostname", urlsplit(origin).netloc, endpoint]
+        curl_config = None
     else:
-        command = ["curl", "--fail", "--silent", "--show-error",
-                   "--connect-timeout", "5", "--max-time", "10",
-                   "--max-filesize", "262144", "--header",
-                   "PRIVATE-TOKEN: " + os.environ.get("GITLAB_TOKEN", ""),
-                   origin + "/api/v4/" + endpoint]
+        # Keep GITLAB_TOKEN out of argv (readable in /proc). File-based curl
+        # config matches the gitlab skill recipe: header never lands in ps.
+        curl_config = tempfile.NamedTemporaryFile("w", delete=False)
+        try:
+            curl_config.write('header = "PRIVATE-TOKEN: '
+                              + os.environ.get("GITLAB_TOKEN", "").replace("\\", "\\\\").replace('"', '\\"')
+                              + '"\n')
+            curl_config.close()
+            command = ["curl", "--fail", "--silent", "--show-error",
+                       "--connect-timeout", "5", "--max-time", "10",
+                       "--max-filesize", "262144", "-K", curl_config.name,
+                       origin + "/api/v4/" + endpoint]
+        except Exception:
+            Path(curl_config.name).unlink(missing_ok=True)
+            raise
     # Never follow a model-provided URL with host credentials. Endpoints are
     # constructed below from validated repository, number and pinned path.
     with tempfile.TemporaryFile() as output:
@@ -88,6 +99,9 @@ def api(endpoint):
                 raise ValueError("unexpected forge response")
         except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as error:
             raise ValueError("governing link could not be verified") from error
+        finally:
+            if curl_config is not None:
+                Path(curl_config.name).unlink(missing_ok=True)
     cache[endpoint] = value
     return value
 
