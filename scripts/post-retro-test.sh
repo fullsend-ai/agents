@@ -1913,6 +1913,13 @@ assert_file_contains "github-summary-only-in-summary" "${GH_STDIN_LOG}" \
   "### Proposals (issue creation disabled)"
 assert_file_contains "github-summary-only-proposal-listed" "${GH_STDIN_LOG}" \
   "- **Improve error handling in widget service** (\`test-org/target-repo\`)"
+if ! jq -e '.proposals_summary_only == 1 and .proposals_filed == 0 and .proposals_skipped_receipt == 0 and .proposals_skipped_inflight == 0' \
+  "${TMPDIR}/run-github-summary-only-no-issue/retro-outcome-metrics.json" >/dev/null; then
+  echo "FAIL: github-summary-only-metrics"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: github-summary-only-metrics"
+fi
 
 # issues_only: the issue is filed and no summary comment is posted.
 export RETRO_MODE="issues_only"
@@ -4151,6 +4158,13 @@ fi
 export RETRO_MODE="summary_only"
 run_test_no_gh_call "inflight/summary-only-no-issue" "${INFLIGHT_FIXTURE}" "issue create" \
   "Mode is summary_only"
+if ! jq -e '.proposals_summary_only == 1 and .proposals_filed == 0' \
+  "${TMPDIR}/run-inflight/summary-only-no-issue/retro-outcome-metrics.json" >/dev/null; then
+  echo "FAIL: inflight/summary-only-metrics"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: inflight/summary-only-metrics"
+fi
 unset RETRO_MODE
 run_test_stdin "inflight/large-summary-keeps-disposition" \
   "$(jq '.summary = ("narrative " * 8000)' <<<"${INFLIGHT_FIXTURE}")" \

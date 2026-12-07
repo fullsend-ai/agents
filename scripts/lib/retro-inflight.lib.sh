@@ -325,7 +325,8 @@ retro_outcome_metrics() {
   # run output + logs, not part of fullsend's metadata-only artifact allowlist.
   python3 - "${exit_status}" "${PROPOSAL_COUNT:-0}" "${FILED_COUNT:-0}" \
     "${FILTERED_COUNT:-0}" "${EXISTING_COUNT:-0}" "${FAILED_COUNT:-0}" \
-    "${ALLOWLIST_COUNT:-0}" "${RECEIPT_COUNT:-0}" "${INFLIGHT_COUNT:-0}" <<'PY' || true
+    "${ALLOWLIST_COUNT:-0}" "${RECEIPT_COUNT:-0}" "${INFLIGHT_COUNT:-0}" \
+    "${SUMMARY_ONLY_COUNT:-0}" <<'PY' || true
 import json
 from pathlib import Path
 import sys
@@ -344,7 +345,8 @@ metrics = read_object("metrics.json")
 outcome = dict(zip(("post_exit_status", "proposals_emitted", "proposals_filed",
                     "proposals_filtered_evidence_title", "proposals_existing",
                     "proposals_failed", "proposals_skipped_allowlist",
-                    "proposals_skipped_receipt", "proposals_skipped_inflight"),
+                    "proposals_skipped_receipt", "proposals_skipped_inflight",
+                    "proposals_summary_only"),
                    map(int, sys.argv[1:])))
 for key in ("covered", "supporting_evidence", "unverified"):
     outcome["suppressed_" + key] = sum(entry.get("count", 1) for entry in report.get(key, []))
