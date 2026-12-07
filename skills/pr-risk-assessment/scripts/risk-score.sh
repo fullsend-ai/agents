@@ -255,6 +255,18 @@ contains_control_char() {
   return 1
 }
 
+# `read` silently drops NUL bytes before contains_control_char can see them,
+# so `rollback_safety=1<NUL>` reads as `1` and `1<NUL>0` as `10`. Reject a NUL
+# anywhere in an input file before line parsing starts (RSS-FR-004).
+reject_nul_bytes() {
+  local file="$1" label="$2" nul_count
+  nul_count=$(LC_ALL=C tr -cd '\000' < "$file" | wc -c) || return 1
+  if [ "${nul_count//[[:space:]]/}" -ne 0 ]; then
+    echo "risk-score.sh: NUL byte in ${label} file '${file}'" >&2
+    return 1
+  fi
+}
+
 # Canonical numeric formats per RSS-FR-004: plain integers and decimals,
 # no exponents, no leading +, no thousands separators. Allows optional
 # leading minus for negative values (domain validation rejects negatives
@@ -420,6 +432,7 @@ validate_tier1_file() {
     echo "risk-score.sh: cannot read tier1 file: '${file}'" >&2
     return 1
   fi
+  reject_nul_bytes "$file" tier1 || return 1
 
   declare -A seen=()
   local valid_count=0
@@ -530,6 +543,7 @@ validate_tier2_file() {
     echo "risk-score.sh: cannot read tier2 file: '${file}'" >&2
     return 1
   fi
+  reject_nul_bytes "$file" tier2 || return 1
 
   declare -A seen=()
   local valid_count=0
@@ -656,6 +670,7 @@ validate_tier3_file() {
     echo "risk-score.sh: cannot read tier3 file: '${file}'" >&2
     return 1
   fi
+  reject_nul_bytes "$file" tier3 || return 1
 
   declare -A seen=()
   local valid_count=0
@@ -1033,13 +1048,15 @@ band_fix_revert_commits_90d() {
   fi
 }
 
-# Code age: [0,6]→1, [7,30]→2, [31,90]→3, [91,180]→4, [181,∞)→5
+# Code age: [0,7)→1, [7,31)→2, [31,91)→3, [91,181)→4, [181,∞)→5
+# Half-open bounds band a fractional per-file average by its whole days, so
+# 6.5 stays in band 1 and 30.5 in band 2 (SKILL.md: "<7 days" is lowest).
 band_code_age_days() {
   local val="$1"
-  if awk -v v="$val" 'BEGIN { exit !(v <= 6) }'; then echo 1
-  elif awk -v v="$val" 'BEGIN { exit !(v <= 30) }'; then echo 2
-  elif awk -v v="$val" 'BEGIN { exit !(v <= 90) }'; then echo 3
-  elif awk -v v="$val" 'BEGIN { exit !(v <= 180) }'; then echo 4
+  if awk -v v="$val" 'BEGIN { exit !(v < 7) }'; then echo 1
+  elif awk -v v="$val" 'BEGIN { exit !(v < 31) }'; then echo 2
+  elif awk -v v="$val" 'BEGIN { exit !(v < 91) }'; then echo 3
+  elif awk -v v="$val" 'BEGIN { exit !(v < 181) }'; then echo 4
   else echo 5
   fi
 }
@@ -1551,6 +1568,7 @@ sample_mode() {
     echo "risk-score.sh: cannot read sample file: '${file}'" >&2
     return 1
   fi
+  reject_nul_bytes "$file" sample || return 1
 
   declare -A seen=()
   local -a entries=()

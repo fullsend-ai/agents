@@ -445,6 +445,15 @@ EOF
   printf 'FILES_CHANGED=5\nLINES_CHANGED=64\nBLAST_RADIUS=medium\nPROTECTED_PATH_COUNT=1\nSECURITY_SENSITIVE_COUNT=2\nCI_WORKFLOW_CHANGED=true\nDEPENDENCY_FILES_CHANGED=go.mod\nTEST_FILE_RATIO=0.20\nAUTHOR_IS_BOT=false\nAUTHOR_IS_FIRST_TIME=fa\tlse\n' > "${tmpdir}/tier1_ctrl.txt"
   validation_test "tier1-reject-control-character" 1 --tier1 "${tmpdir}/tier1_ctrl.txt"
 
+  # NUL byte: `read` would drop it and turn FILES_CHANGED=1<NUL>0 into 10
+  printf 'FILES_CHANGED=1\x000\nLINES_CHANGED=64\nBLAST_RADIUS=medium\nPROTECTED_PATH_COUNT=1\nSECURITY_SENSITIVE_COUNT=2\nCI_WORKFLOW_CHANGED=true\nDEPENDENCY_FILES_CHANGED=go.mod\nTEST_FILE_RATIO=0.20\nAUTHOR_IS_BOT=false\nAUTHOR_IS_FIRST_TIME=false\n' > "${tmpdir}/tier1_nul.txt"
+  validation_test "tier1-reject-nul-byte" 1 --tier1 "${tmpdir}/tier1_nul.txt"
+
+  # NUL byte in a comment line is rejected too (checked before line parsing)
+  write_tier1_valid "${tmpdir}/tier1_nul_body.txt"
+  { printf '# note\x00\n'; cat "${tmpdir}/tier1_nul_body.txt"; } > "${tmpdir}/tier1_nul_comment.txt"
+  validation_test "tier1-reject-nul-byte-in-comment" 1 --tier1 "${tmpdir}/tier1_nul_comment.txt"
+
   # Non-canonical: exponent
   cat > "${tmpdir}/tier1_exp.txt" <<'EOF'
 FILES_CHANGED=1e3
@@ -626,6 +635,10 @@ EOF
   printf 'recent_commit_frequency_30d=1\t\n' > "${tmpdir}/tier2_ctrl.txt"
   validation_test "tier2-reject-control-character" 1 --tier2 "${tmpdir}/tier2_ctrl.txt"
 
+  # NUL byte: rollback_safety=1<NUL> would otherwise read as 1
+  printf 'rollback_safety=1\x00\n' > "${tmpdir}/tier2_nul.txt"
+  validation_test "tier2-reject-nul-byte" 1 --tier2 "${tmpdir}/tier2_nul.txt"
+
   # Non-canonical: exponent
   cat > "${tmpdir}/tier2_exp.txt" <<'EOF'
 recent_commit_frequency_30d=1e3
@@ -747,6 +760,10 @@ EOF
   # Control character
   printf 'issue_labels=3\t\n' > "${tmpdir}/tier3_ctrl.txt"
   validation_test "tier3-reject-control-character" 1 --tier3 "${tmpdir}/tier3_ctrl.txt"
+
+  # NUL byte: issue_labels=3<NUL>0 would otherwise read as 30
+  printf 'issue_labels=3\x000\n' > "${tmpdir}/tier3_nul.txt"
+  validation_test "tier3-reject-nul-byte" 1 --tier3 "${tmpdir}/tier3_nul.txt"
 
   # Non-canonical: exponent
   cat > "${tmpdir}/tier3_exp.txt" <<'EOF'
@@ -1221,7 +1238,7 @@ tier2_banding_tests() {
   run_test "tier2-band-fix-revert-7" "$(band_fix_revert_commits_90d 7)" "5"
   run_test "tier2-band-fix-revert-20" "$(band_fix_revert_commits_90d 20)" "5"
 
-  # Code age (code_age_days): [0,6]→1, [7,30]→2, [31,90]→3, [91,180]→4, [181,∞)→5
+  # Code age (code_age_days): [0,7)→1, [7,31)→2, [31,91)→3, [91,181)→4, [181,∞)→5
   run_test "tier2-band-code-age-6" "$(band_code_age_days 6)" "1"
   run_test "tier2-band-code-age-7" "$(band_code_age_days 7)" "2"
   run_test "tier2-band-code-age-30" "$(band_code_age_days 30)" "2"
@@ -1232,6 +1249,11 @@ tier2_banding_tests() {
   run_test "tier2-band-code-age-181" "$(band_code_age_days 181)" "5"
   run_test "tier2-band-code-age-0" "$(band_code_age_days 0)" "1"
   run_test "tier2-band-code-age-500" "$(band_code_age_days 500)" "5"
+  # Fractional per-file averages band by whole days
+  run_test "tier2-band-code-age-6.5" "$(band_code_age_days 6.5)" "1"
+  run_test "tier2-band-code-age-30.5" "$(band_code_age_days 30.5)" "2"
+  run_test "tier2-band-code-age-90.5" "$(band_code_age_days 90.5)" "3"
+  run_test "tier2-band-code-age-180.5" "$(band_code_age_days 180.5)" "4"
 
   # Change coupling (change_coupling_count): [0,0]→1, [1,1]→2, [2,3]→3, [4,6]→4, [7,∞)→5
   run_test "tier2-band-coupling-0" "$(band_change_coupling_count 0)" "1"
@@ -2330,7 +2352,18 @@ EOF
     run_test "sample-reject-control-char-cr" "exit=${rc} stdout_empty=${stdout_empty} stderr_empty=${stderr_empty}" "exit=1 stdout_empty=yes stderr_empty=no"
   }
 
-  # Control character in path (newline would split lines, so NUL cannot be in file; tab and CR cover Cc category)
+  # NUL byte: `read` would drop it, so a.go=1<NUL>0 must be rejected, not read as 10
+  {
+    printf 'a.go=1\x000\n' > "${tmpdir}/sample_nul.txt"
+    local rc=0 out err
+    out=$(bash "${SCRIPT_PATH}" --sample "${tmpdir}/sample_nul.txt" 2>"${err_file}") || rc=$?
+    err=$(cat "${err_file}")
+    local stdout_empty stderr_empty
+    if [ -z "$out" ]; then stdout_empty="yes"; else stdout_empty="no"; fi
+    if [ -z "$err" ]; then stderr_empty="yes"; else stderr_empty="no"; fi
+    run_test "sample-reject-nul-byte" "exit=${rc} stdout_empty=${stdout_empty} stderr_empty=${stderr_empty}" "exit=1 stdout_empty=yes stderr_empty=no"
+  }
+
   # Over-length path >4096
   {
     local long_path
