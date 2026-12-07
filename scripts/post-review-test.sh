@@ -456,8 +456,9 @@ cat > "${MOCK_BIN}/gh" <<MOCKEOF
 # MOCK_REVIEW_THREADS_FAIL / MOCK_RESOLVE_THREAD_FAIL simulate errors.
 # MOCK_RESOLVE_THREAD_FAIL picks how a resolve fails: graphql (a GraphQL error
 # in a successful response), transport (no response, an error on stderr),
-# secret (credentials on stderr), anything else a GraphQL FORBIDDEN error the
-# way gh reports one. MOCK_RESOLVE_THREAD_FAIL_ID limits it to one thread.
+# secret (credentials on stderr), secret-start / secret-punct (a Bearer or
+# token keyword at the start or after punctuation), anything else a GraphQL
+# FORBIDDEN error the way gh reports one. MOCK_RESOLVE_THREAD_FAIL_ID limits it to one thread.
 if [[ "\$1" == "api" && "\$2" == "graphql" ]]; then
   echo "gh \$*" >> "${GH_LOG}"
   if [[ "\$*" == *"resolveReviewThread"* ]]; then
@@ -475,6 +476,14 @@ if [[ "\$1" == "api" && "\$2" == "graphql" ]]; then
           printf '%s\n' "HTTP 401: Bad credentials" "Authorization: Bearer abc.def.ghi" \
             "token ghs_\$(printf '%036d' 0) x-access-token:\${GH_TOKEN}@github.com \${GH_TOKEN}" \
             "see https://alice:opaque-password@example.com/x" >&2
+          exit 1
+          ;;
+        secret-start)
+          echo 'Bearer x.y.z' >&2
+          exit 1
+          ;;
+        secret-punct)
+          echo '(Bearer x.y.z) (token abcdefghij0123456789klm)' >&2
           exit 1
           ;;
         *)
@@ -1264,6 +1273,70 @@ run_label_test_stdout "label-actions-url-encoded-newline" \
 run_label_test_stdout "label-actions-percent-adjacent-fragment-reassembly" \
   '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"Test.","actions":[{"action":"add","label":"%0%0aA"}]}}' \
   "::warning::Refused label '%250%250aA'"
+
+# --- Token masking (issue #2192) ---
+# ::add-mask:: is a GitHub Actions workflow command. On any other runner
+# the line is printed verbatim, token included, so post-review must emit
+# it only when GITHUB_ACTIONS is "true".
+
+run_review_token_mask_test() {
+  local test_name="$1"
+  local github_actions="$2"
+  local expect_mask="$3"
+  local token="review-token-mask-sentinel-2192"
+
+  local run_dir="${TMPDIR}/run-${test_name}"
+  mkdir -p "${run_dir}/iteration-1/output"
+  echo '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM"}' \
+    > "${run_dir}/iteration-1/output/agent-result.json"
+  : > "${GH_LOG}"
+
+  local exit_code=0
+  # shellcheck disable=SC2030,SC2031
+  (
+    cd "${run_dir}"
+    export PATH="${MOCK_BIN}:${PATH}"
+    export REVIEW_TOKEN="${token}"
+    export PR_NUMBER="99"
+    export REPO_FULL_NAME="test-org/test-repo"
+    export PR_URL="https://github.com/test-org/test-repo/pull/99"
+    export FULLSEND_FORGE="github"
+    export REVIEW_FINDING_SEVERITY_THRESHOLD="low"
+    if [[ -n "${github_actions}" ]]; then
+      export GITHUB_ACTIONS="${github_actions}"
+    else
+      unset GITHUB_ACTIONS
+    fi
+    bash "${POST_SCRIPT}"
+  ) > "${TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
+
+  if [[ ${exit_code} -ne 0 ]]; then
+    echo "FAIL: ${test_name} — exit code ${exit_code}"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  if [[ "${expect_mask}" == "true" ]]; then
+    if ! grep -qxF -- "::add-mask::${token}" "${TMPDIR}/stdout-${test_name}.log"; then
+      echo "FAIL: ${test_name} — expected '::add-mask::' line for REVIEW_TOKEN"
+      cat "${TMPDIR}/stdout-${test_name}.log"
+      FAILURES=$((FAILURES + 1))
+      return
+    fi
+  elif grep -qF -- "${token}" "${TMPDIR}/stdout-${test_name}.log"; then
+    echo "FAIL: ${test_name} — REVIEW_TOKEN printed outside GitHub Actions"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  echo "PASS: ${test_name}"
+}
+
+run_review_token_mask_test "review-token-not-printed-without-gha" "" "false"
+run_review_token_mask_test "review-token-not-printed-gha-false" "false" "false"
+run_review_token_mask_test "review-token-masked-on-gha" "true" "true"
 
 # --- Severity filtering integration tests ---
 # These invoke the real post-review.sh with REVIEW_FINDING_SEVERITY_THRESHOLD
@@ -5042,6 +5115,146 @@ run_risk_invalid_threshold_test() {
 }
 run_risk_invalid_threshold_test
 
+# --- REVIEW_CLOSE_ON_REJECT: reject disposition close behavior ---
+# Runs the full post-review.sh with a reject result and asserts whether
+# the mock gh received a `pr close` call. Mirrors the reject disposition
+# branch in post-review.sh — keep in sync.
+REJECT_CLOSE_RESULT='{"version":2,"action":"reject","findings":[{"severity":"medium","category":"design-direction","file":"old.go","line":1,"id":"f_close_reject_1","actionable":false}]}'
+
+run_close_on_reject_test() {
+  local test_name="$1"
+  local close_value="$2"    # "UNSET" leaves the variable unset (default)
+  local expect_close="$3"   # "true" | "false"
+
+  local run_dir="${TMPDIR}/run-close-${test_name}"
+  mkdir -p "${run_dir}/iteration-1/output"
+  echo "${REJECT_CLOSE_RESULT}" > "${run_dir}/iteration-1/output/agent-result.json"
+  : > "${GH_LOG}"
+
+  local exit_code=0
+  (
+    # shellcheck disable=SC2030,SC2031
+    cd "${run_dir}"
+    export PATH="${MOCK_BIN}:${PATH}"
+    export REVIEW_TOKEN="fake-token"
+    export PR_NUMBER="99"
+    export REPO_FULL_NAME="test-org/test-repo"
+    export PR_URL="https://github.com/test-org/test-repo/pull/99"
+    export FULLSEND_FORGE="github"
+    export REVIEW_FINDING_SEVERITY_THRESHOLD="low"
+    export REVIEW_RISK_ASSESSMENT_ENABLED="false"
+    export MOCK_PR_FILES="README.md"
+    if [ "${close_value}" != "UNSET" ]; then
+      export REVIEW_CLOSE_ON_REJECT="${close_value}"
+    else
+      # Explicitly unset: an inherited value from the caller's environment
+      # would otherwise silently change what the default case tests.
+      unset REVIEW_CLOSE_ON_REJECT
+    fi
+    bash "${POST_SCRIPT}"
+  ) > "${TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
+
+  if [[ ${exit_code} -ne 0 ]]; then
+    echo "FAIL: ${test_name} — exit code ${exit_code}"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  if ! grep -qF "Reject disposition" "${TMPDIR}/stdout-${test_name}.log"; then
+    echo "FAIL: ${test_name} — expected reject disposition not reached"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  # The rejected label applies in both dispositions — verify it was
+  # actually requested, not just logged about. Anchor to end of line:
+  # the label is the final argument, so "--add-label rejected" must not
+  # match a longer label like "rejected-by-bot".
+  if ! grep -qE -- ' --add-label rejected$' "${GH_LOG}"; then
+    echo "FAIL: ${test_name} — expected rejected label application, none found"
+    cat "${GH_LOG}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  local close_calls
+  close_calls=$(grep -cF "pr close" "${GH_LOG}" || true)
+
+  if [ "${expect_close}" = "true" ] && [ "${close_calls}" -eq 0 ]; then
+    echo "FAIL: ${test_name} — expected gh pr close call, none found"
+    cat "${GH_LOG}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  if [ "${expect_close}" = "false" ] && [ "${close_calls}" -ne 0 ]; then
+    echo "FAIL: ${test_name} — unexpected gh pr close call"
+    cat "${GH_LOG}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  echo "PASS: ${test_name}"
+}
+
+# Default (unset) keeps the historic close-on-reject behavior.
+run_close_on_reject_test "reject-closes-by-default" "UNSET" "true"
+run_close_on_reject_test "reject-closes-when-true" "true" "true"
+# "false" applies the rejected label but leaves the PR open.
+run_close_on_reject_test "reject-label-only-when-false" "false" "false"
+
+run_close_on_reject_invalid_test() {
+  local test_name="$1"
+  local invalid_value="$2"   # "banana" (unrecognized) or "EMPTY" (explicitly empty)
+  local close_value="${invalid_value}"
+  if [ "${invalid_value}" = "EMPTY" ]; then
+    close_value=""
+  fi
+  local run_dir="${TMPDIR}/run-close-${test_name}"
+  mkdir -p "${run_dir}/iteration-1/output"
+  echo "${REJECT_CLOSE_RESULT}" > "${run_dir}/iteration-1/output/agent-result.json"
+  : > "${GH_LOG}"
+
+  local exit_code=0
+  (
+    # shellcheck disable=SC2030,SC2031
+    cd "${run_dir}"
+    export PATH="${MOCK_BIN}:${PATH}"
+    export REVIEW_TOKEN="fake-token"
+    export PR_NUMBER="99"
+    export REPO_FULL_NAME="test-org/test-repo"
+    export PR_URL="https://github.com/test-org/test-repo/pull/99"
+    export FULLSEND_FORGE="github"
+    export REVIEW_FINDING_SEVERITY_THRESHOLD="low"
+    export REVIEW_RISK_ASSESSMENT_ENABLED="false"
+    export MOCK_PR_FILES="README.md"
+    export REVIEW_CLOSE_ON_REJECT="${close_value}"
+    bash "${POST_SCRIPT}"
+  ) > "${TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
+
+  if [[ ${exit_code} -ne 1 ]]; then
+    echo "FAIL: ${test_name} — expected exit code 1, got ${exit_code}"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  if ! grep -qF "REVIEW_CLOSE_ON_REJECT='${close_value}' is invalid" "${TMPDIR}/stdout-${test_name}.log"; then
+    echo "FAIL: ${test_name} — expected invalid value error not found"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  echo "PASS: ${test_name}"
+}
+# Unrecognized value fails closed.
+run_close_on_reject_invalid_test "reject-invalid-close-value-fails-closed" "banana"
+# An explicitly empty value fails closed too (unset-only default; an empty
+# override must not silently enable closing).
+run_close_on_reject_invalid_test "reject-empty-close-value-fails-closed" "EMPTY"
+
 # --- Injection-vuln: sanitization strips workflow delimiters ---
 run_risk_sanitization_test() {
   local test_name="$1"
@@ -6259,6 +6472,22 @@ for ft_secret in "ghs_000000" "abc.def.ghi" "fake-token" "opaque-password"; do
   # post-review masks its own token first; that line is the only expected copy.
   ft_check "finding-thread-github-resolve-reason-redacted" "no ${ft_secret} in the log" \
     bash -c '! grep -v "^::add-mask::" "$2" | grep -qF -- "$1"' _ "${ft_secret}" "${TMPDIR}/stdout-finding-thread-github-resolve-reason-redacted.log"
+done
+# The keyword boundary must be portable (no GNU-only \b): a keyword that starts
+# the reason or follows punctuation is still redacted.
+export MOCK_RESOLVE_THREAD_FAIL=secret-start
+ft_github_case "finding-thread-github-resolve-reason-redacted-start" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-resolve-reason-redacted-start" "keyword at the start is redacted" \
+  ft_notice_has "**Reason:** \`Bearer [REDACTED]\`."
+ft_check "finding-thread-github-resolve-reason-redacted-start" "no x.y.z in the notice" \
+  bash -c '! grep -qF -- "x.y.z" "$1"' _ "${TMPDIR}/last-thread-notice.txt"
+export MOCK_RESOLVE_THREAD_FAIL=secret-punct
+ft_github_case "finding-thread-github-resolve-reason-redacted-punct" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-resolve-reason-redacted-punct" "keywords after punctuation are redacted" \
+  ft_notice_has "**Reason:** \`(Bearer [REDACTED] (token [REDACTED])\`."
+for ft_secret in "x.y.z" "abcdefghij0123456789klm"; do
+  ft_check "finding-thread-github-resolve-reason-redacted-punct" "no ${ft_secret} in the notice" \
+    bash -c '! grep -qF -- "$1" "$2"' _ "${ft_secret}" "${TMPDIR}/last-thread-notice.txt"
 done
 unset MOCK_RESOLVE_THREAD_FAIL
 
