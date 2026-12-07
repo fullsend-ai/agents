@@ -77,6 +77,10 @@ NON_ENV_TOKENS=(
   IFS OLDMASK
   # Field names / parameter names in risk assessment
   AUTHOR_IS_BOT AUTHOR_IS_FIRST_TIME
+  # Tier-file format placeholders in the pr-risk-assessment procedure
+  DIMENSION ALL_FILES_NEW
+  # mktemp template suffix in pr-risk-assessment procedure snippets
+  XXXXXX
   # GitHub Actions env var name referenced in prose
   ACTIONS_ALLOW_UNSECURE_COMMANDS
   # Retry-limit env var referenced in prose only; harnesses whose skills
@@ -117,8 +121,9 @@ SKILL_LOCAL_VARS=(
   PID PR_COMMIT_COUNT PR_COMMIT_COUNT_FILE PR_HEAD
   PR_NUMBER_OR_URL PROJECT_KEY PROTECTED_PATH_COUNT
   REMAINING REPO REPO_ENCODED REVIEW_BODY_FILE REVIEW_COMMENT
-  REVIEW_SUB_AGENT_TRUE RUN_FALLBACK RUN_ID
+  REVIEW_SUB_AGENT_TRUE RUN_FALLBACK RUN_ID SAMPLE_FILE
   SECURITY_SENSITIVE_COUNT SHAPE SKIP STATE TARGET_ENCODED TEST_FILE_RATIO
+  TIER1_FILE TIER2_FILE TIER3_FILE
 )
 
 # ---------------------------------------------------------------------------
