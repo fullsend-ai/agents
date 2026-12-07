@@ -811,6 +811,18 @@ JIRA_SCRIBE_OPS_SH_LOADED=1
 [[ -n "${JIRA_AUTH_SH_LOADED:-}" ]] && return 0
 JIRA_AUTH_SH_LOADED=1
 
+# Emit a GitHub Actions masking command for a secret. Defined here rather
+# than in a caller's library so every bundle that sources Jira auth can mask
+# a minted token, whatever the agent. Percent signs, CR and LF are escaped
+# because an unescaped line break would end the workflow command.
+_jira_auth_gha_mask() {
+  local value="$1"
+  value="${value//%/%25}"
+  value="${value//$'\r'/%0D}"
+  value="${value//$'\n'/%0A}"
+  printf '::add-mask::%s\n' "${value}"
+}
+
 # Selected mode: "token", "client", or "none". Empty until jira_auth_select.
 JIRA_AUTH_MODE=""
 _JIRA_AUTH_CLIENT_ID=""
@@ -967,24 +979,29 @@ _jira_auth_mint_now() {
   token="$(printf '%s' "${body}" | jq -r '.access_token // empty' 2>/dev/null)" || token=""
   expires_in="$(printf '%s' "${body}" | jq -r '.expires_in // empty' 2>/dev/null)" || expires_in=""
   # Atlassian access tokens are JWTs. Anything outside this charset could
-  # break or inject into the ::add-mask:: line, so it is refused unprinted.
+  # break or inject into the workflow command, so it is refused unprinted.
   if [[ ! "${token}" =~ ^[A-Za-z0-9._~+/=-]+$ ]]; then
     echo "ERROR: Jira OAuth token response has no usable access_token" >&2
     return 1
   fi
-  # In the script's own shell the mask goes to stdout. In a subshell, such
-  # as a command substitution, stdout may be captured, so it goes to the
-  # main shell's current stdout through /proc when that is a pipe or a
-  # terminal (the runner log), else to stderr. A file or /dev/null there
-  # means the caller redirected stdout around the call.
-  local main_out="/proc/$$/fd/1"
-  if (( BASH_SUBSHELL == 0 )); then
-    printf '::add-mask::%s\n' "${token}"
-  elif [[ -w "${main_out}" ]] && [[ -p "${main_out}" || -c "${main_out}" ]] \
-    && ! [[ "${main_out}" -ef /dev/null ]]; then
-    printf '::add-mask::%s\n' "${token}" >> "${main_out}"
-  else
-    printf '::add-mask::%s\n' "${token}" >&2
+  # ::add-mask:: is a GitHub Actions workflow command. On any other runner
+  # the line is ordinary log output and would print the token, so the mask
+  # is emitted only when GITHUB_ACTIONS is "true".
+  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    # In the script's own shell the mask goes to stdout. In a subshell, such
+    # as a command substitution, stdout may be captured, so it goes to the
+    # main shell's current stdout through /proc when that is a pipe or a
+    # terminal (the runner log), else to stderr. A file or /dev/null there
+    # means the caller redirected stdout around the call.
+    local main_out="/proc/$$/fd/1"
+    if (( BASH_SUBSHELL == 0 )); then
+      _jira_auth_gha_mask "${token}"
+    elif [[ -w "${main_out}" ]] && [[ -p "${main_out}" || -c "${main_out}" ]] \
+      && ! [[ "${main_out}" -ef /dev/null ]]; then
+      _jira_auth_gha_mask "${token}" >> "${main_out}"
+    else
+      _jira_auth_gha_mask "${token}" >&2
+    fi
   fi
   [[ "${expires_in}" =~ ^[0-9]+$ ]] || expires_in=3600
   _JIRA_AUTH_ACCESS_TOKEN="${token}"
@@ -1550,20 +1567,23 @@ if [[ "${FULLSEND_TRACKER}" == "jira" && -z "${FULLSEND_DIR:-}" ]]; then
   exit 1
 fi
 
-if [[ -n "${GH_TOKEN:-}" ]]; then
-  echo "::add-mask::${GH_TOKEN}"
-fi
-if [[ -n "${GITLAB_TOKEN:-}" ]]; then
-  echo "::add-mask::${GITLAB_TOKEN}"
-fi
-# With FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET there is no
-# token to mask here: jira-auth.lib.sh masks the access token it mints, the
-# client secret is never printed, and a missing JIRA_API_URL has already
-# failed the load of jira-scribe-ops.lib.sh.
-if [[ -n "${JIRA_TOKEN:-}" ]]; then
-  # Sanitize workflow-command delimiters before interpolating into ::add-mask::
-  # so a crafted token cannot inject additional workflow commands.
-  printf '::add-mask::%s\n' "$(printf '%s' "${JIRA_TOKEN}" | tr -d '\n\r')"
+# ::add-mask:: is GHA-only; on other runners the echo would print the token.
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+  if [[ -n "${GH_TOKEN:-}" ]]; then
+    echo "::add-mask::${GH_TOKEN}"
+  fi
+  if [[ -n "${GITLAB_TOKEN:-}" ]]; then
+    echo "::add-mask::${GITLAB_TOKEN}"
+  fi
+  # With FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET there is no
+  # token to mask here: jira-auth.lib.sh masks the access token it mints, the
+  # client secret is never printed, and a missing JIRA_API_URL has already
+  # failed the load of jira-scribe-ops.lib.sh.
+  if [[ -n "${JIRA_TOKEN:-}" ]]; then
+    # Sanitize workflow-command delimiters before interpolating into ::add-mask::
+    # so a crafted token cannot inject additional workflow commands.
+    printf '::add-mask::%s\n' "$(printf '%s' "${JIRA_TOKEN}" | tr -d '\n\r')"
+  fi
 fi
 
 WORK_DIR="${RUNNER_TEMP:-/tmp}/scribe-workspace"
@@ -1692,7 +1712,9 @@ if [[ -z "${SA_KEY_FILE}" || ! -f "${SA_KEY_FILE}" ]]; then
 fi
 
 SA_EMAIL=$(jq -r '.client_email' "${SA_KEY_FILE}" | tr -d '\n')
-echo "::add-mask::${SA_EMAIL}"
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+  echo "::add-mask::${SA_EMAIL}"
+fi
 NOW=$(date +%s)
 EXP=$((NOW + 3600))
 
@@ -1704,7 +1726,9 @@ JWT_SIGNATURE=$(printf '%s.%s' "${JWT_HEADER}" "${JWT_CLAIMS}" \
   | openssl base64 -e -A | tr '+/' '-_' | tr -d '=')
 
 JWT_ASSERTION="${JWT_HEADER}.${JWT_CLAIMS}.${JWT_SIGNATURE}"
-echo "::add-mask::${JWT_ASSERTION}"
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+  echo "::add-mask::${JWT_ASSERTION}"
+fi
 
 set +e
 TOKEN_RESPONSE=$(printf 'grant_type=urn%%3Aietf%%3Aparams%%3Aoauth%%3Agrant-type%%3Ajwt-bearer&assertion=%s' "${JWT_ASSERTION}" \
@@ -1724,7 +1748,9 @@ if [[ ${TOKEN_CURL_RC} -ne 0 ]] || [[ -z "${ACCESS_TOKEN}" ]]; then
   unset TOKEN_RESPONSE
   exit 1
 fi
-echo "::add-mask::${ACCESS_TOKEN}"
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+  echo "::add-mask::${ACCESS_TOKEN}"
+fi
 unset TOKEN_RESPONSE
 echo "Obtained Drive-scoped access token"
 

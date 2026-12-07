@@ -18,7 +18,7 @@ model: opus
 # effort is unset (internal/runtime/pi_run.go piDefaultThinking). Revisit
 # when the model: above moves to a generation with a different default.
 effort: high
-image: ghcr.io/fullsend-ai/fullsend-code@sha256:c9c384db0f2790226364788a1504c6e49fa7e857c03b74b11f0c931835d7ae50
+image: ghcr.io/fullsend-ai/fullsend-code@sha256:0548bcd89b448bfa00ccaba9e63700791b22d2e57b9f86da9bb310ee9e8087ef
 policy: policies/base.yaml
 providers:
   - vertex-ai
@@ -58,9 +58,6 @@ host_files:
   - src: env/gcp-vertex.env
     dest: /sandbox/workspace/.env.d/gcp-vertex.env
     expand: true
-  - src: env/ssl-cainfo.env
-    dest: /sandbox/workspace/.env.d/ssl-cainfo.env
-    expand: true
   - src: ${GOOGLE_APPLICATION_CREDENTIALS}
     dest: /tmp/.gcp-credentials.json
     optional: true
@@ -87,6 +84,8 @@ validation_loop:
 # Environment variables for runner pre/post scripts and sandbox sessions.
 env:
   runner:
+    CODE_JIRA_STARTED_TRANSITION: "off"
+    CODE_JIRA_PR_READY_TRANSITION: "off"
     TARGET_REPO_DIR: "${TARGET_REPO_DIR}"
     PUSH_TOKEN: "${PUSH_TOKEN}"
     PUSH_TOKEN_SOURCE: "${PUSH_TOKEN_SOURCE}"
@@ -178,6 +177,9 @@ overlays:
   - when: 'has(event.source) && event.source.system == "jira"'
     providers:
       - jira
+    # Parent Issue recipe for code-implementation's Jira parent read.
+    skills:
+      - skills/jira-forge
     pre_script: scripts/pre-code-jira.sh
     # JIRA_API_URL and JIRA_USER_EMAIL reach the sandbox through an
     # expanded host file, not env.sandbox: a ${VAR} in env.sandbox fails the
@@ -195,9 +197,11 @@ overlays:
     env:
       runner:
         JIRA_BASE_URL: "${JIRA_BASE_URL}"
-        # Runner-only Jira credentials: post-code writes the code-stage
-        # update and PR/MR URL to the Jira issue. The sandbox never gets the
-        # real credential (the jira provider supplies a placeholder). They
+        # Runner-only Jira credentials: pre-code can apply the configured
+        # started transition; post-code writes the stage update, PR/MR URL,
+        # no-op reason and failure details, and optional PR-ready transition.
+        # The sandbox never gets the real credential
+        # (the jira provider supplies a placeholder). They
         # come from the FULLSEND_JIRA_TOKEN and optional FULLSEND_JIRA_EMAIL
         # repository secrets (fullsend#9079). An absent email expands empty
         # here, and post-code then uses service-account Bearer auth.

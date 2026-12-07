@@ -18,7 +18,7 @@ model: opus
 # effort is unset (internal/runtime/pi_run.go piDefaultThinking). Revisit
 # when the model: above moves to a generation with a different default.
 effort: high
-image: ghcr.io/fullsend-ai/fullsend-code@sha256:c9c384db0f2790226364788a1504c6e49fa7e857c03b74b11f0c931835d7ae50
+image: ghcr.io/fullsend-ai/fullsend-code@sha256:0548bcd89b448bfa00ccaba9e63700791b22d2e57b9f86da9bb310ee9e8087ef
 policy: policies/base.yaml
 providers:
   - vertex-ai
@@ -82,9 +82,6 @@ host_files:
   - src: env/gcp-vertex.env
     dest: /sandbox/workspace/.env.d/gcp-vertex.env
     expand: true
-  - src: env/ssl-cainfo.env
-    dest: /sandbox/workspace/.env.d/ssl-cainfo.env
-    expand: true
   - src: ${GOOGLE_APPLICATION_CREDENTIALS}
     dest: /tmp/.gcp-credentials.json
     optional: true
@@ -100,6 +97,7 @@ skills:
   - skills/fix-ci-inspection
   - skills/fix-verification
   - skills/fix-result-contract
+  - skills/finding-ids
 
 env:
   runner:
@@ -151,6 +149,15 @@ overlays:
       - src: env/github/fix.env
         dest: /sandbox/workspace/.env.d/forge-fix.env
         expand: true
+      # Open review-bot finding threads with their stable f_... ids, links
+      # and full comment context (issue #2187; skills/finding-ids). Written
+      # by pre-fix (forge_write_finding_threads_manifest) and read back by
+      # post-fix. The src is ${VAR}-expanded because fullsend refuses a
+      # literal absolute path in a harness loaded from a URL or used as a
+      # `base:`. Without RUNNER_TEMP no file exists and the slot is skipped.
+      - src: ${RUNNER_TEMP}/fullsend-fix-finding-threads.json
+        dest: /sandbox/workspace/finding-threads.json
+        optional: true
     env:
       runner:
         PR_NUMBER: "${PR_NUMBER}"

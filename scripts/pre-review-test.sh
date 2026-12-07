@@ -63,6 +63,12 @@ if [[ "$1" == "pr" && "$2" == "view" ]]; then
     author)
       RESPONSE="{\"author\":{\"login\":\"${PR_AUTHOR}\"}}"
       ;;
+    headRefOid)
+      RESPONSE="{\"headRefOid\":\"${MOCK_HEAD_SHA:-}\"}"
+      ;;
+    baseRefOid)
+      RESPONSE="{\"baseRefOid\":\"${MOCK_BASE_SHA:-}\"}"
+      ;;
     labels)
       [[ -n "${MOCK_PR_LABELS_FAIL:-}" ]] && exit 1
       # MOCK_PR_LABELS: comma-separated label names on the PR.
@@ -82,6 +88,27 @@ if [[ "$1" == "pr" && "$2" == "view" ]]; then
   exit 0
 elif [[ "$1" == "issue" && "$2" == "comment" ]]; then
   cat > /dev/null
+  exit 0
+elif [[ "$1" == "api" && "$2" == */compare/*...* ]]; then
+  [[ -n "${MOCK_COMPARE_FAIL:-}" ]] && exit 1
+  # MOCK_HEAD_FILES / MOCK_PRIOR_FILES: comma-separated paths changed at the
+  # current head / at any other compared SHA. A literal \n in a path is a
+  # newline, so a test can model a filename containing one.
+  FILES="${MOCK_PRIOR_FILES:-}"
+  [[ "${2##*...}" == "${MOCK_HEAD_SHA:-}" ]] && FILES="${MOCK_HEAD_FILES:-}"
+  jq -cn --arg f "${FILES}" '{files: [$f | split(",")[] | select(. != "") | {filename: gsub("\\\\n"; "\n")}]}'
+  exit 0
+elif [[ "$1" == "api" && " $* " == *" --slurp "* && "$*" == */pulls/*/reviews* ]]; then
+  # MOCK_APPROVAL_SHA / MOCK_APPROVAL_STATE: commit and state of the review
+  # bot's one formal review (a human APPROVED review precedes it).
+  jq -cn --arg sha "${MOCK_APPROVAL_SHA:-}" --arg state "${MOCK_APPROVAL_STATE:-APPROVED}" '
+    [[ {id: 700, user: {login: "alice"}, state: "APPROVED", commit_id: $sha,
+        submitted_at: "2026-01-01T00:00:00Z"},
+       {id: 777, user: {login: "test-org-review[bot]"}, state: $state, commit_id: $sha,
+        submitted_at: "2026-01-02T00:00:00Z"} ]]'
+  exit 0
+elif [[ "$1" == "api" && "$*" == *"-X PUT"* && "$*" == */reviews/*/dismissals* ]]; then
+  [[ -n "${MOCK_DISMISS_FAIL:-}" ]] && exit 1
   exit 0
 elif [[ "$1" == "api" && " $* " == *" -X DELETE "* && -n "${MOCK_LABEL_DELETE_ERR:-}" ]]; then
   echo "${MOCK_LABEL_DELETE_ERR}" >&2
@@ -933,6 +960,201 @@ for unset_case in "closed-pr|CLOSED|some-human|" "skip-author|OPEN|app/renovate|
     echo "PASS: ${unset_name}"
   fi
 done
+
+# --- Push re-review skip after a clean approval (#2102) ---
+# A push-triggered re-review is skipped only when the verified prior review
+# approved with no findings and the changed file set is unchanged.
+
+RR_PRIOR_SHA="1111111111111111111111111111111111111111"
+RR_HEAD_SHA="2222222222222222222222222222222222222222"
+RR_BASE_SHA="3333333333333333333333333333333333333333"
+RR_PUSH_EVENT="${TMPDIR}/event-synchronize.json"
+RR_OPENED_EVENT="${TMPDIR}/event-opened.json"
+RR_STALE_EVENT="${TMPDIR}/event-stale-synchronize.json"
+printf '%s\n' "{\"action\":\"synchronize\",\"pull_request\":{\"head\":{\"sha\":\"${RR_HEAD_SHA}\"}}}" > "${RR_PUSH_EVENT}"
+printf '%s\n' '{"action":"opened"}' > "${RR_OPENED_EVENT}"
+# A run dispatched for an older push than the live PR head.
+printf '%s\n' "{\"action\":\"synchronize\",\"pull_request\":{\"head\":{\"sha\":\"${RR_PRIOR_SHA}\"}}}" > "${RR_STALE_EVENT}"
+RR_APPROVED='{"version":2,"action":"approve","findings":[]}'
+RR_SKIP_OUT="skipped=true${NL}reason=prior review approved with no findings and the changed file set is unchanged${NL}"
+
+# Args: name, prior projection ("" = no prior review), prior files, head
+# files, expected protocol output, extra env lines (override defaults).
+run_rereview_skip_test() {
+  local test_name="$1"
+  local projection="$2"
+  local prior_files="$3"
+  local head_files="$4"
+  local expected="$5"
+  local extra_env="${6:-}"
+  local prior_file="${TMPDIR}/rereview-${test_name}.txt"
+  local provenance="app-verified"
+  local prior_sha="${RR_PRIOR_SHA}"
+
+  if [[ -n "${projection}" ]]; then
+    projection_marker "${projection}" > "${prior_file}"
+  else
+    : > "${prior_file}"
+    provenance="none"
+    prior_sha=""
+  fi
+
+  run_test_prescript_output "${test_name}" "OPEN" "app/renovate" "${expected}" 0 \
+    "GITHUB_EVENT_NAME=pull_request_target
+GITHUB_EVENT_PATH=${RR_PUSH_EVENT}
+PRIOR_REVIEW_FILE=${prior_file}
+PRIOR_REVIEW_PROVENANCE=${provenance}
+PRIOR_REVIEW_SHA=${prior_sha}
+MOCK_APPROVAL_SHA=${prior_sha}
+MOCK_HEAD_SHA=${RR_HEAD_SHA}
+MOCK_BASE_SHA=${RR_BASE_SHA}
+MOCK_PRIOR_FILES=${prior_files}
+MOCK_HEAD_FILES=${head_files}
+${extra_env}"
+}
+
+run_rereview_skip_test "rereview-skip-same-file-set" \
+  "${RR_APPROVED}" "Dockerfile,go.mod" "go.mod,Dockerfile" "${RR_SKIP_OUT}"
+
+run_rereview_skip_test "rereview-skip-pull-request-event" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "${RR_SKIP_OUT}" \
+  "GITHUB_EVENT_NAME=pull_request"
+
+run_rereview_skip_test "rereview-added-file-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile,new.go" ""
+
+run_rereview_skip_test "rereview-removed-file-reviews" \
+  "${RR_APPROVED}" "Dockerfile,go.mod" "Dockerfile" ""
+
+# A prior path "a\nb" must not equal the two current paths "a" and "b".
+run_rereview_skip_test "rereview-newline-path-reviews" \
+  "${RR_APPROVED}" 'a\nb' "a,b" ""
+
+run_rereview_skip_test "rereview-different-file-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Containerfile" ""
+
+run_rereview_skip_test "rereview-prior-findings-reviews" \
+  '{"version":2,"action":"approve","findings":[{"severity":"low","category":"logic-error","file":"Dockerfile","line":3}]}' \
+  "Dockerfile" "Dockerfile" ""
+
+run_rereview_skip_test "rereview-prior-comment-reviews" \
+  '{"version":2,"action":"comment","findings":[]}' "Dockerfile" "Dockerfile" ""
+
+run_rereview_skip_test "rereview-prior-without-action-reviews" \
+  '{"version":2,"findings":[]}' "Dockerfile" "Dockerfile" ""
+
+run_rereview_skip_test "rereview-no-prior-review-reviews" \
+  "" "Dockerfile" "Dockerfile" ""
+
+run_rereview_skip_test "rereview-unverified-prior-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "" \
+  "PRIOR_REVIEW_PROVENANCE=unverifiable-no-app"
+
+run_rereview_skip_test "rereview-missing-prior-sha-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "" \
+  "PRIOR_REVIEW_SHA="
+
+run_rereview_skip_test "rereview-fs-review-comment-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "" \
+  "GITHUB_EVENT_NAME=issue_comment"
+
+run_rereview_skip_test "rereview-opened-event-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "" \
+  "GITHUB_EVENT_PATH=${RR_OPENED_EVENT}"
+
+run_rereview_skip_test "rereview-compare-failure-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "" \
+  "MOCK_COMPARE_FAIL=1"
+
+run_rereview_skip_test "rereview-empty-file-set-reviews" \
+  "${RR_APPROVED}" "" "" ""
+
+# A run dispatched for an older push than the live head never skips on the
+# newer head's behalf.
+run_rereview_skip_test "rereview-stale-event-head-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "" \
+  "GITHUB_EVENT_PATH=${RR_STALE_EVENT}"
+
+run_rereview_skip_test "rereview-missing-event-head-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "" \
+  "GITHUB_EVENT_PATH=${RR_OPENED_EVENT}
+GITHUB_EVENT_NAME=pull_request_target"
+
+# The baseline must be a full SHA, not an abbreviated prefix.
+run_rereview_skip_test "rereview-short-prior-sha-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "" \
+  "PRIOR_REVIEW_SHA=1111111
+MOCK_APPROVAL_SHA=1111111"
+
+# The bot's latest formal review must still be an APPROVED review at the
+# prior SHA: a dismissed approval or one on another commit is no baseline.
+run_rereview_skip_test "rereview-dismissed-approval-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "" \
+  "MOCK_APPROVAL_STATE=DISMISSED"
+
+run_rereview_skip_test "rereview-approval-on-other-commit-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "" \
+  "MOCK_APPROVAL_SHA=${RR_BASE_SHA}"
+
+# A failed dismissal must not skip: the review path dismisses stale approvals.
+run_rereview_skip_test "rereview-dismiss-failure-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "" \
+  "MOCK_DISMISS_FAIL=1"
+
+RR_MANY_FILES="$(seq -f 'f%g.txt' 1 300 | paste -sd, -)"
+run_rereview_skip_test "rereview-truncated-file-list-reviews" \
+  "${RR_APPROVED}" "${RR_MANY_FILES}" "${RR_MANY_FILES}" ""
+
+# A failed ready-for-merge removal must not skip: the review path's
+# post-review backstop clears the stale label.
+run_rereview_skip_test "rereview-label-removal-failure-reviews" \
+  "${RR_APPROVED}" "Dockerfile" "Dockerfile" "" \
+  "MOCK_PR_LABELS=ready-for-merge
+MOCK_LABEL_DELETE_ERR=HTTP 500"
+
+# A skipped push re-review still clears a stale ready-for-merge first.
+rr_label_prior="${TMPDIR}/rereview-label.txt"
+projection_marker "${RR_APPROVED}" > "${rr_label_prior}"
+run_test_gh_call "rereview-skip-still-removes-ready-for-merge" \
+  "OPEN" "app/renovate" \
+  "gh api repos/test-org/test-repo/issues/42/labels/ready-for-merge -X DELETE" \
+  0 \
+  "MOCK_PR_LABELS=ready-for-merge
+GITHUB_EVENT_NAME=pull_request_target
+GITHUB_EVENT_PATH=${RR_PUSH_EVENT}
+PRIOR_REVIEW_FILE=${rr_label_prior}
+PRIOR_REVIEW_PROVENANCE=app-verified
+PRIOR_REVIEW_SHA=${RR_PRIOR_SHA}
+MOCK_APPROVAL_SHA=${RR_PRIOR_SHA}
+MOCK_HEAD_SHA=${RR_HEAD_SHA}
+MOCK_BASE_SHA=${RR_BASE_SHA}
+MOCK_PRIOR_FILES=Dockerfile
+MOCK_HEAD_FILES=Dockerfile"
+if grep -qF -- "push re-review skipped" "${TMPDIR}/stdout.log"; then
+  echo "PASS: rereview-skip-logs-reason"
+else
+  echo "FAIL: rereview-skip-logs-reason — skip notice not found"
+  cat "${TMPDIR}/stdout.log"
+  FAILURES=$((FAILURES + 1))
+fi
+
+# A skip leaves no active bot approval: it dismisses the one it relied on.
+rr_dismiss_prior="${TMPDIR}/rereview-dismiss.txt"
+projection_marker "${RR_APPROVED}" > "${rr_dismiss_prior}"
+run_test_gh_call "rereview-skip-dismisses-bot-approval" \
+  "OPEN" "app/renovate" \
+  "gh api -X PUT repos/test-org/test-repo/pulls/42/reviews/777/dismissals" \
+  0 \
+  "GITHUB_EVENT_NAME=pull_request_target
+GITHUB_EVENT_PATH=${RR_PUSH_EVENT}
+PRIOR_REVIEW_FILE=${rr_dismiss_prior}
+PRIOR_REVIEW_PROVENANCE=app-verified
+PRIOR_REVIEW_SHA=${RR_PRIOR_SHA}
+MOCK_APPROVAL_SHA=${RR_PRIOR_SHA}
+MOCK_HEAD_SHA=${RR_HEAD_SHA}
+MOCK_BASE_SHA=${RR_BASE_SHA}
+MOCK_PRIOR_FILES=Dockerfile
+MOCK_HEAD_FILES=Dockerfile"
 
 # ---------------------------------------------------------------------------
 # GitLab forge pre-review tests
