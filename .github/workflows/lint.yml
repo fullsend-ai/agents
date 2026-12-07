@@ -25,6 +25,37 @@ jobs:
         with:
           strict: true
 
+  # ADR 0128 Decision 2: harness publication CI blocks on Harness.Lint()
+  # SeverityError findings. `fullsend lint` exits non-zero on error-level
+  # diagnostics only (no --strict), so deprecation warnings stay advisory.
+  fullsend-lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      # The fullsend version comes from go.mod, so the lint tracks the same
+      # pin Renovate bumps for the Go tests.
+      - name: Install pinned fullsend
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(awk '$1 == "require" && $2 == "github.com/fullsend-ai/fullsend" {print $3}' go.mod)"
+          test -n "${version}"
+          asset="fullsend_${version#v}_linux_amd64.tar.gz"
+          dir="${RUNNER_TEMP}/fullsend"
+          mkdir -p "${dir}"
+          gh release download "${version}" -R fullsend-ai/fullsend -D "${dir}" -p "${asset}" -p checksums.txt
+          (cd "${dir}" && sha256sum -c --ignore-missing checksums.txt)
+          tar xzf "${dir}/${asset}" -C "${dir}" fullsend
+          echo "${dir}" >> "${GITHUB_PATH}"
+          "${dir}/fullsend" --version
+
+      - name: Lint harnesses
+        run: fullsend lint --fullsend-dir . --offline
+
   test:
     runs-on: ubuntu-24.04
     steps:
