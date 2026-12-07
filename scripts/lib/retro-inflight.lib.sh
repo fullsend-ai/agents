@@ -4,6 +4,9 @@
 # API checks establish identity and freshness, not semantic overlap: that
 # judgment remains the agent's, with its evidence preserved for review.
 
+[[ -n "${RETRO_INFLIGHT_SH_LOADED:-}" ]] && return 0
+RETRO_INFLIGHT_SH_LOADED=1
+
 retro_inflight_report() {
   local origin
   if [[ "${FULLSEND_FORGE}" == "github" ]]; then
@@ -96,6 +99,40 @@ def text_field(item, name, limit):
     return value.strip()
 
 
+def default_port(scheme):
+    scheme = (scheme or "").lower()
+    if scheme == "https":
+        return 443
+    if scheme == "http":
+        return 80
+    return None
+
+
+def origin_key(value):
+    parsed = urlsplit(value)
+    scheme = (parsed.scheme or "").lower()
+    return scheme, parsed.hostname or "", parsed.port or default_port(scheme)
+
+
+def same_origin(left, right):
+    return origin_key(left) == origin_key(right)
+
+
+def same_resource_url(left, right):
+    a, b = urlsplit(left), urlsplit(right)
+    return same_origin(left, right) and a.path == b.path and a.query == b.query
+
+
+def repo_relative_path(url, trusted_origin, repo):
+    parsed = urlsplit(url)
+    if not same_origin(url, trusted_origin):
+        raise ValueError("governing link host or repository does not match target_repo")
+    prefix = "/" + repo + "/"
+    if not parsed.path.startswith(prefix):
+        raise ValueError("governing link host or repository does not match target_repo")
+    return parsed.path[len(prefix):]
+
+
 def check_link(link, finding):
     if not isinstance(link, dict):
         raise ValueError("invalid governing link")
@@ -104,9 +141,7 @@ def check_link(link, finding):
         raise ValueError("governing URL exceeds the report link budget")
     kind = link.get("kind")
     repo = finding["target_repo"]
-    if not url.startswith(origin + "/" + repo + "/"):
-        raise ValueError("governing link host or repository does not match target_repo")
-    path = url[len(origin + "/" + repo + "/"):]
+    path = repo_relative_path(url, origin, repo)
     prefix = "" if forge == "github" else "-/"
     pr_path = "pull" if forge == "github" else "merge_requests"
     resource = "issues" if kind == "issue" else pr_path
@@ -120,7 +155,8 @@ def check_link(link, finding):
         else:
             endpoint = f"projects/{quote(repo, safe='')}/{resource}/{number}"
         data = api(endpoint)
-        if data.get("html_url" if forge == "github" else "web_url") != url:
+        returned = data.get("html_url" if forge == "github" else "web_url")
+        if not isinstance(returned, str) or not same_resource_url(returned, url):
             raise ValueError("forge response identity does not match governing link")
         if kind == "issue" and "pull_request" in data:
             raise ValueError("issue link resolves to a pull request")
@@ -289,7 +325,7 @@ retro_outcome_metrics() {
   # run output + logs, not part of fullsend's metadata-only artifact allowlist.
   python3 - "${exit_status}" "${PROPOSAL_COUNT:-0}" "${FILED_COUNT:-0}" \
     "${FILTERED_COUNT:-0}" "${EXISTING_COUNT:-0}" "${FAILED_COUNT:-0}" \
-    "${ALLOWLIST_COUNT:-0}" "${RECEIPT_COUNT:-0}" <<'PY' || true
+    "${ALLOWLIST_COUNT:-0}" "${RECEIPT_COUNT:-0}" "${INFLIGHT_COUNT:-0}" <<'PY' || true
 import json
 from pathlib import Path
 import sys
@@ -308,7 +344,8 @@ metrics = read_object("metrics.json")
 outcome = dict(zip(("post_exit_status", "proposals_emitted", "proposals_filed",
                     "proposals_filtered_evidence_title", "proposals_existing",
                     "proposals_failed", "proposals_skipped_allowlist",
-                    "proposals_skipped_receipt"), map(int, sys.argv[1:])))
+                    "proposals_skipped_receipt", "proposals_skipped_inflight"),
+                   map(int, sys.argv[1:])))
 for key in ("covered", "supporting_evidence", "unverified"):
     outcome["suppressed_" + key] = sum(entry.get("count", 1) for entry in report.get(key, []))
 outcome["verification_requests"] = report.get("verification_requests", 0)

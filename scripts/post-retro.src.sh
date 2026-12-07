@@ -35,6 +35,16 @@ source "${SCRIPT_DIR}/lib/retro-ops.lib.sh"
 # shellcheck source=lib/retro-inflight.lib.sh
 source "${SCRIPT_DIR}/lib/retro-inflight.lib.sh"
 
+# The context file carries originating Jira issue text. Remove it on every
+# exit so a reused runner does not keep Jira content between runs. pre-retro
+# also drops any stale file at the start of the next run.
+_cleanup_retro_jira_context() {
+  if [[ -n "${RETRO_JIRA_CONTEXT_FILE:-}" ]]; then
+    rm -f "${RETRO_JIRA_CONTEXT_FILE}" || true
+  fi
+}
+trap '_cleanup_retro_jira_context' EXIT
+
 forge_validate_originating_url
 forge_parse_originating_url
 
@@ -366,8 +376,9 @@ EXISTING_COUNT=0
 FAILED_COUNT=0
 ALLOWLIST_COUNT=0
 RECEIPT_COUNT=0
+INFLIGHT_COUNT=0
 FILTERED_COUNT=0
-trap 'retro_outcome_metrics "$?"' EXIT
+trap 'status=$?; retro_outcome_metrics "$status"; _cleanup_retro_jira_context' EXIT
 retro_inflight_report "${RESULT_FILE}"
 INFLIGHT_SUMMARY=$(cat retro-inflight-summary.md)
 UNVERIFIED_COUNT=$(jq '[.unverified[] | .count // 1] | add // 0' retro-inflight-report.json)
@@ -452,6 +463,7 @@ EVIDENCE_NOTES=""
 FILTERED_COUNT=0
 SKIPPED_TARGETS=""
 RECEIPT_SKIPPED=""
+INFLIGHT_SKIPPED=""
 FAILED_PROPOSALS=""
 SUMMARY_ONLY_PROPOSALS=""
 if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
@@ -562,9 +574,9 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
           (.orthogonal_rationale | type == "string" and length >= 10))))
     ' "${RESULT_FILE}" >/dev/null 2>&1; then
       echo "::warning::proposal[$i] not filed — invalid in-flight context or missing orthogonal rationale"
-      RECEIPT_SKIPPED="${RECEIPT_SKIPPED}
+      INFLIGHT_SKIPPED="${INFLIGHT_SKIPPED}
 - **${TITLE}** (${TARGET_REPO}): invalid in-flight context; review agent-result.json"
-      RECEIPT_COUNT=$((RECEIPT_COUNT + 1))
+      INFLIGHT_COUNT=$((INFLIGHT_COUNT + 1))
       continue
     fi
 
@@ -777,6 +789,9 @@ fi
 if [[ -n "${RECEIPT_SKIPPED}" ]]; then
   COMMENT=$(printf '%s\n\n### Proposals skipped (no dedup receipt)\n\nNot filed because they did not record a valid duplicate search (`related_issues`). Re-run retro, or search for duplicates and file manually:\n%s' "${COMMENT}" "${RECEIPT_SKIPPED}")
 fi
+if [[ -n "${INFLIGHT_SKIPPED}" ]]; then
+  COMMENT=$(printf '%s\n\n### Proposals skipped (invalid in-flight context)\n\nNot filed because related in-flight links were missing an orthogonal rationale or were malformed. Re-run retro after recording why the active work does not cover this finding:\n%s' "${COMMENT}" "${INFLIGHT_SKIPPED}")
+fi
 
 if [[ -n "${INFLIGHT_SUMMARY}" ]]; then
   # The helper budgets each entry in bytes. Put dispositions first so even
@@ -849,7 +864,7 @@ else
   if [[ -n "${INFLIGHT_SUMMARY}" ]]; then
     echo "In-flight findings retained in retro-summary.md, retro-inflight-report.json and RETRO_INFLIGHT_REPORT logs (issues_only does not publish comments)"
   fi
-  if [[ -n "${FAILED_PROPOSALS}" || -n "${SKIPPED_TARGETS}" || -n "${RECEIPT_SKIPPED}" ]]; then
+  if [[ -n "${FAILED_PROPOSALS}" || -n "${SKIPPED_TARGETS}" || -n "${RECEIPT_SKIPPED}" || -n "${INFLIGHT_SKIPPED}" ]]; then
     echo "ERROR: issues_only mode encountered proposal failures or skipped targets without summary report" >&2
     exit 1
   fi
@@ -858,14 +873,6 @@ fi
 if [[ "${UNVERIFIED_COUNT}" -gt 0 ]]; then
   echo "ERROR: ${UNVERIFIED_COUNT} unverified suppression(s) need review; re-run retro or inspect the preserved findings" >&2
   exit 1
-fi
-
-# The context file carries the originating Jira issue text, and the harness only
-# needs it while the sandbox runs. Remove it so a reused runner does not keep
-# Jira content on disk between runs; pre-retro also removes any stale file at
-# the start of every run.
-if [[ -n "${RETRO_JIRA_CONTEXT_FILE:-}" ]]; then
-  rm -f "${RETRO_JIRA_CONTEXT_FILE}" || true
 fi
 
 echo "Post-retro complete."

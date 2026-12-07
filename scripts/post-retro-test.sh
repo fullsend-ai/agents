@@ -4086,13 +4086,60 @@ fi
 run_test_no_gh_call "inflight/bad-orthogonal-receipt" \
   "$(jq 'del(.proposals[0].orthogonal_rationale)' <<<"${INFLIGHT_FIXTURE}")" \
   "issue create" "invalid in-flight context"
+run_test_stdin "inflight/bad-orthogonal-in-summary" \
+  "$(jq 'del(.proposals[0].orthogonal_rationale)' <<<"${INFLIGHT_FIXTURE}")" \
+  "Proposals skipped (invalid in-flight context)"
+if grep -qF "Proposals skipped (no dedup receipt)" \
+  "${TMPDIR}/run-inflight/bad-orthogonal-in-summary/retro-summary.md"; then
+  echo "FAIL: inflight/bad-orthogonal-not-receipt-skip"
+  FAILURES=$((FAILURES + 1))
+elif ! jq -e '.proposals_skipped_inflight == 1 and .proposals_skipped_receipt == 0 and .proposals_filed == 0' \
+  "${TMPDIR}/run-inflight/bad-orthogonal-in-summary/retro-outcome-metrics.json" >/dev/null; then
+  echo "FAIL: inflight/bad-orthogonal-metrics"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: inflight/bad-orthogonal-metrics"
+fi
+
+seed_jira_context() {
+  local path="$1"
+  printf '%s\n' '{"issue":"PROJ-1","description":"originating Jira text that must not remain"}' > "${path}"
+  export RETRO_JIRA_CONTEXT_FILE="${path}"
+}
+
+assert_jira_context_removed() {
+  local test_name="$1"
+  local path="$2"
+  if [[ -e "${path}" ]]; then
+    echo "FAIL: ${test_name} — Jira context file still present after post-retro"
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "PASS: ${test_name}"
+  fi
+}
+
+JIRA_CONTEXT_UNVERIFIED="${TMPDIR}/jira-context-unverified.json"
+seed_jira_context "${JIRA_CONTEXT_UNVERIFIED}"
 run_test_stdout "inflight/comment-denied-reported" "${INFLIGHT_FIXTURE}" \
   "findings were not published" true 403
+assert_jira_context_removed "inflight/comment-denied-clears-jira-context" \
+  "${JIRA_CONTEXT_UNVERIFIED}"
 if ! jq -e '.post_exit_status == 1 and .proposals_filed == 1' \
   "${TMPDIR}/run-inflight/comment-denied-reported/retro-outcome-metrics.json" >/dev/null; then
   echo "FAIL: inflight/comment-denied-retains-metrics"
   FAILURES=$((FAILURES + 1))
 fi
+
+JIRA_CONTEXT_BAD_ITEM="${TMPDIR}/jira-context-unverified-item.json"
+seed_jira_context "${JIRA_CONTEXT_BAD_ITEM}"
+# Re-run the already-covered unverified-sibling path with a context file so
+# the EXIT trap is the thing that deletes it, not a later success path.
+run_test_stdout "inflight/bad-item-clears-jira-context" \
+  "$(jq '.suppressed_findings += [false]' <<<"${INFLIGHT_FIXTURE}")" \
+  "unverified suppression(s) need review" true
+assert_jira_context_removed "inflight/unverified-clears-jira-context" \
+  "${JIRA_CONTEXT_BAD_ITEM}"
+unset RETRO_JIRA_CONTEXT_FILE
 
 export RETRO_MODE="issues_only"
 run_test_no_gh_call "inflight/issues-only-retained" "${INFLIGHT_FIXTURE}" "/comments" \

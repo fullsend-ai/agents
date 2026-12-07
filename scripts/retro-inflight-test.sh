@@ -260,6 +260,10 @@ gitlab["suppressed_findings"][0]["governing_links"][0]["url"] = gitlab_url
 gitlab_api = {"projects/group%2Fsubgroup%2Frepo/merge_requests/42":
               {"web_url": gitlab_url, "state": "opened", "updated_at": stamp(1)}}
 case("gitlab-nested-project", gitlab, gitlab_api, covered=1, requests=1, forge="gitlab")
+gitlab_host = copy.deepcopy(gitlab)
+gitlab_host["suppressed_findings"][0]["governing_links"][0]["url"] = (
+    "https://GitLab.com/group/subgroup/repo/-/merge_requests/42")
+case("gitlab-host-case", gitlab_host, gitlab_api, covered=1, requests=1, forge="gitlab")
 gitlab_api["projects/group%2Fsubgroup%2Frepo/merge_requests/42"]["updated_at"] = stamp(40)
 case("gitlab-stale", gitlab, gitlab_api, unverified=1, requests=1, forge="gitlab", reason="stale")
 gitlab_arch = copy.deepcopy(gitlab)
@@ -351,7 +355,7 @@ for metrics_case in missing malformed nonobject empty valid; do
       valid) printf '%s\n' '{"total_cost_usd":0.25,"num_turns":3,"token_usage":{"input_tokens":123},"tool_calls":4,"per_model_usage":{"model":{"cost_usd":0.25}}}' > metrics.json ;;
     esac
     PROPOSAL_COUNT=3 FILED_COUNT=1 FILTERED_COUNT=1 EXISTING_COUNT=1 FAILED_COUNT=2 \
-      ALLOWLIST_COUNT=3 RECEIPT_COUNT=4 retro_outcome_metrics 1 > metrics.log
+      ALLOWLIST_COUNT=3 RECEIPT_COUNT=4 INFLIGHT_COUNT=5 retro_outcome_metrics 1 > metrics.log
     python3 - "${metrics_case}" <<'PY'
 import json
 from pathlib import Path
@@ -361,7 +365,8 @@ result = json.loads(Path("retro-outcome-metrics.json").read_text())
 assert result["post_exit_status"] == 1 and result["suppressed_covered"] == 1, result
 assert [result[key] for key in ("proposals_emitted", "proposals_filed", "proposals_filtered_evidence_title",
                                "proposals_existing", "proposals_failed", "proposals_skipped_allowlist",
-                               "proposals_skipped_receipt")] == [3, 1, 1, 1, 2, 3, 4], result
+                               "proposals_skipped_receipt", "proposals_skipped_inflight")] == [
+    3, 1, 1, 1, 2, 3, 4, 5], result
 assert result["run_metrics"]["present"] == (sys.argv[1] == "valid"), result
 if sys.argv[1] == "valid":
     assert result["run_metrics"]["total_cost_usd"] == 0.25, result

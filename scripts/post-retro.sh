@@ -1807,6 +1807,9 @@ esac
 # API checks establish identity and freshness, not semantic overlap: that
 # judgment remains the agent's, with its evidence preserved for review.
 
+[[ -n "${RETRO_INFLIGHT_SH_LOADED:-}" ]] && return 0
+RETRO_INFLIGHT_SH_LOADED=1
+
 retro_inflight_report() {
   local origin
   if [[ "${FULLSEND_FORGE}" == "github" ]]; then
@@ -1899,6 +1902,40 @@ def text_field(item, name, limit):
     return value.strip()
 
 
+def default_port(scheme):
+    scheme = (scheme or "").lower()
+    if scheme == "https":
+        return 443
+    if scheme == "http":
+        return 80
+    return None
+
+
+def origin_key(value):
+    parsed = urlsplit(value)
+    scheme = (parsed.scheme or "").lower()
+    return scheme, parsed.hostname or "", parsed.port or default_port(scheme)
+
+
+def same_origin(left, right):
+    return origin_key(left) == origin_key(right)
+
+
+def same_resource_url(left, right):
+    a, b = urlsplit(left), urlsplit(right)
+    return same_origin(left, right) and a.path == b.path and a.query == b.query
+
+
+def repo_relative_path(url, trusted_origin, repo):
+    parsed = urlsplit(url)
+    if not same_origin(url, trusted_origin):
+        raise ValueError("governing link host or repository does not match target_repo")
+    prefix = "/" + repo + "/"
+    if not parsed.path.startswith(prefix):
+        raise ValueError("governing link host or repository does not match target_repo")
+    return parsed.path[len(prefix):]
+
+
 def check_link(link, finding):
     if not isinstance(link, dict):
         raise ValueError("invalid governing link")
@@ -1907,9 +1944,7 @@ def check_link(link, finding):
         raise ValueError("governing URL exceeds the report link budget")
     kind = link.get("kind")
     repo = finding["target_repo"]
-    if not url.startswith(origin + "/" + repo + "/"):
-        raise ValueError("governing link host or repository does not match target_repo")
-    path = url[len(origin + "/" + repo + "/"):]
+    path = repo_relative_path(url, origin, repo)
     prefix = "" if forge == "github" else "-/"
     pr_path = "pull" if forge == "github" else "merge_requests"
     resource = "issues" if kind == "issue" else pr_path
@@ -1923,7 +1958,8 @@ def check_link(link, finding):
         else:
             endpoint = f"projects/{quote(repo, safe='')}/{resource}/{number}"
         data = api(endpoint)
-        if data.get("html_url" if forge == "github" else "web_url") != url:
+        returned = data.get("html_url" if forge == "github" else "web_url")
+        if not isinstance(returned, str) or not same_resource_url(returned, url):
             raise ValueError("forge response identity does not match governing link")
         if kind == "issue" and "pull_request" in data:
             raise ValueError("issue link resolves to a pull request")
@@ -2092,7 +2128,7 @@ retro_outcome_metrics() {
   # run output + logs, not part of fullsend's metadata-only artifact allowlist.
   python3 - "${exit_status}" "${PROPOSAL_COUNT:-0}" "${FILED_COUNT:-0}" \
     "${FILTERED_COUNT:-0}" "${EXISTING_COUNT:-0}" "${FAILED_COUNT:-0}" \
-    "${ALLOWLIST_COUNT:-0}" "${RECEIPT_COUNT:-0}" <<'PY' || true
+    "${ALLOWLIST_COUNT:-0}" "${RECEIPT_COUNT:-0}" "${INFLIGHT_COUNT:-0}" <<'PY' || true
 import json
 from pathlib import Path
 import sys
@@ -2111,7 +2147,8 @@ metrics = read_object("metrics.json")
 outcome = dict(zip(("post_exit_status", "proposals_emitted", "proposals_filed",
                     "proposals_filtered_evidence_title", "proposals_existing",
                     "proposals_failed", "proposals_skipped_allowlist",
-                    "proposals_skipped_receipt"), map(int, sys.argv[1:])))
+                    "proposals_skipped_receipt", "proposals_skipped_inflight"),
+                   map(int, sys.argv[1:])))
 for key in ("covered", "supporting_evidence", "unverified"):
     outcome["suppressed_" + key] = sum(entry.get("count", 1) for entry in report.get(key, []))
 outcome["verification_requests"] = report.get("verification_requests", 0)
@@ -2127,6 +2164,16 @@ print("RETRO_OUTCOME_METRICS=" + json.dumps(outcome, separators=(",", ":")))
 PY
 }
 # END bundled: lib/retro-inflight.lib.sh
+
+# The context file carries originating Jira issue text. Remove it on every
+# exit so a reused runner does not keep Jira content between runs. pre-retro
+# also drops any stale file at the start of the next run.
+_cleanup_retro_jira_context() {
+  if [[ -n "${RETRO_JIRA_CONTEXT_FILE:-}" ]]; then
+    rm -f "${RETRO_JIRA_CONTEXT_FILE}" || true
+  fi
+}
+trap '_cleanup_retro_jira_context' EXIT
 
 forge_validate_originating_url
 forge_parse_originating_url
@@ -2459,8 +2506,9 @@ EXISTING_COUNT=0
 FAILED_COUNT=0
 ALLOWLIST_COUNT=0
 RECEIPT_COUNT=0
+INFLIGHT_COUNT=0
 FILTERED_COUNT=0
-trap 'retro_outcome_metrics "$?"' EXIT
+trap 'status=$?; retro_outcome_metrics "$status"; _cleanup_retro_jira_context' EXIT
 retro_inflight_report "${RESULT_FILE}"
 INFLIGHT_SUMMARY=$(cat retro-inflight-summary.md)
 UNVERIFIED_COUNT=$(jq '[.unverified[] | .count // 1] | add // 0' retro-inflight-report.json)
@@ -2545,6 +2593,7 @@ EVIDENCE_NOTES=""
 FILTERED_COUNT=0
 SKIPPED_TARGETS=""
 RECEIPT_SKIPPED=""
+INFLIGHT_SKIPPED=""
 FAILED_PROPOSALS=""
 SUMMARY_ONLY_PROPOSALS=""
 if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
@@ -2655,9 +2704,9 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
           (.orthogonal_rationale | type == "string" and length >= 10))))
     ' "${RESULT_FILE}" >/dev/null 2>&1; then
       echo "::warning::proposal[$i] not filed — invalid in-flight context or missing orthogonal rationale"
-      RECEIPT_SKIPPED="${RECEIPT_SKIPPED}
+      INFLIGHT_SKIPPED="${INFLIGHT_SKIPPED}
 - **${TITLE}** (${TARGET_REPO}): invalid in-flight context; review agent-result.json"
-      RECEIPT_COUNT=$((RECEIPT_COUNT + 1))
+      INFLIGHT_COUNT=$((INFLIGHT_COUNT + 1))
       continue
     fi
 
@@ -2870,6 +2919,9 @@ fi
 if [[ -n "${RECEIPT_SKIPPED}" ]]; then
   COMMENT=$(printf '%s\n\n### Proposals skipped (no dedup receipt)\n\nNot filed because they did not record a valid duplicate search (`related_issues`). Re-run retro, or search for duplicates and file manually:\n%s' "${COMMENT}" "${RECEIPT_SKIPPED}")
 fi
+if [[ -n "${INFLIGHT_SKIPPED}" ]]; then
+  COMMENT=$(printf '%s\n\n### Proposals skipped (invalid in-flight context)\n\nNot filed because related in-flight links were missing an orthogonal rationale or were malformed. Re-run retro after recording why the active work does not cover this finding:\n%s' "${COMMENT}" "${INFLIGHT_SKIPPED}")
+fi
 
 if [[ -n "${INFLIGHT_SUMMARY}" ]]; then
   # The helper budgets each entry in bytes. Put dispositions first so even
@@ -2942,7 +2994,7 @@ else
   if [[ -n "${INFLIGHT_SUMMARY}" ]]; then
     echo "In-flight findings retained in retro-summary.md, retro-inflight-report.json and RETRO_INFLIGHT_REPORT logs (issues_only does not publish comments)"
   fi
-  if [[ -n "${FAILED_PROPOSALS}" || -n "${SKIPPED_TARGETS}" || -n "${RECEIPT_SKIPPED}" ]]; then
+  if [[ -n "${FAILED_PROPOSALS}" || -n "${SKIPPED_TARGETS}" || -n "${RECEIPT_SKIPPED}" || -n "${INFLIGHT_SKIPPED}" ]]; then
     echo "ERROR: issues_only mode encountered proposal failures or skipped targets without summary report" >&2
     exit 1
   fi
@@ -2951,14 +3003,6 @@ fi
 if [[ "${UNVERIFIED_COUNT}" -gt 0 ]]; then
   echo "ERROR: ${UNVERIFIED_COUNT} unverified suppression(s) need review; re-run retro or inspect the preserved findings" >&2
   exit 1
-fi
-
-# The context file carries the originating Jira issue text, and the harness only
-# needs it while the sandbox runs. Remove it so a reused runner does not keep
-# Jira content on disk between runs; pre-retro also removes any stale file at
-# the start of every run.
-if [[ -n "${RETRO_JIRA_CONTEXT_FILE:-}" ]]; then
-  rm -f "${RETRO_JIRA_CONTEXT_FILE}" || true
 fi
 
 echo "Post-retro complete."
