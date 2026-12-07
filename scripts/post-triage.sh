@@ -16,11 +16,16 @@
 # The agent writes its decision to output/agent-result.json (relative to
 # the iteration directory). This script finds the most recent iteration's output.
 #
-# IMPORTANT: Label mutations use the labels API directly instead of issue edit
-# commands. On GitHub, gh issue edit uses PATCH /issues/{number} which fires
-# issues.edited, re-triggering the triage dispatch in the shim workflow.
-# The labels API (POST/DELETE /issues/{number}/labels) only fires
-# issues.labeled/issues.unlabeled, avoiding the re-triage loop.
+# Issue creation and label changes go through `fullsend issues create`,
+# `add-label` and `remove-label`, which enforce the effective allowed_targets
+# policy (see lib/issues-cli.lib.sh). A refused destination is reported and
+# the run continues; other failures stay visible.
+#
+# IMPORTANT: Label changes must not use issue edit commands. On GitHub,
+# gh issue edit uses PATCH /issues/{number} which fires issues.edited,
+# re-triggering the triage dispatch in the shim workflow. The CLI label
+# commands use the labels API (POST/DELETE /issues/{number}/labels), which
+# only fires issues.labeled/issues.unlabeled, avoiding the re-triage loop.
 
 set -euo pipefail
 
@@ -73,7 +78,8 @@ case "${FULLSEND_TRACKER:-}" in
 # github-triage-ops.lib.sh — GitHub forge operations for triage scripts.
 #
 # Bundled into pre-triage.sh and post-triage.sh via triage-ops.lib.sh.
-# All functions use the gh CLI and the GitHub REST API.
+# All functions use the gh CLI and the GitHub REST API. Issue creation and
+# label changes on issues go through the fullsend CLI (triage-ops.lib.sh).
 #
 # Expected globals (set by tracker_parse_issue_url):
 #   REPO         — owner/repo (e.g., "org/repo")
@@ -121,24 +127,6 @@ tracker_parse_issue_url() {
 }
 
 # --- Labels ---
-
-tracker_add_label() {
-  local label="$1"
-  local endpoint="repos/${REPO}/issues/${ISSUE_NUMBER}/labels"
-  local err_output
-  if ! err_output=$(gh api "${endpoint}" -f "labels[]=${label}" --silent 2>&1); then
-    echo "ERROR: failed to add label '${label}' to issue #${ISSUE_NUMBER} (POST ${endpoint})" >&2
-    [[ -n "${err_output}" ]] && echo "ERROR: ${err_output}" >&2
-    return 1
-  fi
-}
-
-tracker_remove_label() {
-  local label="$1"
-  local encoded
-  encoded=$(printf '%s' "${label}" | jq -sRr @uri)
-  gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/labels/${encoded}" -X DELETE --silent 2>/dev/null || true
-}
 
 tracker_strip_labels() {
   local labels=("$@")
@@ -212,52 +200,6 @@ tracker_close_issue() {
   local reason="$1"
   gh issue close "${ISSUE_NUMBER}" --repo "${REPO}" --reason "${reason}"
 }
-
-tracker_create_issue() {
-  local target_repo="$1"
-  local title="$2"
-  local body="$3"
-  local err_file
-  err_file=$(mktemp)
-  local url
-  if ! url=$(gh issue create --repo "${target_repo}" --title "${title}" --body "${body}" 2>"${err_file}"); then
-    local err_msg
-    err_msg=$(cat "${err_file}")
-    rm -f "${err_file}"
-    echo "GitHub API error: failed to create issue in ${target_repo}: ${err_msg}" >&2
-    return 1
-  fi
-  rm -f "${err_file}"
-  echo "${url}"
-}
-
-# Apply ready-for-triage to a newly created issue so the dispatch shim
-# picks it up. issues.opened from a workflow-driven create may not start
-# a new run; issues.labeled does. Failures are non-fatal for the caller.
-#
-# target_repo must be the same already-allowlisted repo (checked via
-# is_target_allowed) that created_url's issue was created in. Mutating
-# against target_repo directly — rather than re-deriving the repo by
-# parsing created_url — avoids trusting an unvalidated/unanchored parse
-# of forge-returned text to pick which repo gets a label mutation.
-tracker_dispatch_triage() {
-  local created_url="$1"
-  local target_repo="$2"
-  local saved_repo="${REPO}"
-  local saved_number="${ISSUE_NUMBER}"
-  REPO="${target_repo}"
-  ISSUE_NUMBER=$(basename "${created_url}")
-  # Ensure the label exists in the target repo (needed for cross-repo splits).
-  tracker_create_label "ready-for-triage" "Triggers triage agent dispatch" "0E8A16"
-  local rc=0
-  if ! tracker_add_label "ready-for-triage"; then
-    echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
-    rc=1
-  fi
-  REPO="${saved_repo}"
-  ISSUE_NUMBER="${saved_number}"
-  return "${rc}"
-}
 # END bundled: lib/github-triage-ops.lib.sh
     ;;
   gitlab)
@@ -266,7 +208,8 @@ tracker_dispatch_triage() {
 # gitlab-triage-ops.lib.sh — GitLab forge operations for triage scripts.
 #
 # Bundled into pre-triage.sh and post-triage.sh via triage-ops.lib.sh.
-# All functions use curl against the GitLab REST API.
+# All functions use curl against the GitLab REST API. Issue creation and
+# label changes on issues go through the fullsend CLI (triage-ops.lib.sh).
 #
 # Expected globals (set by tracker_parse_issue_url):
 #   REPO           — plain project path (e.g., "group/project")
@@ -386,44 +329,6 @@ _gitlab_api() {
     "$@"
 }
 
-_gitlab_api_with_status() {
-  local method="$1"
-  shift
-  local endpoint="$1"
-  shift
-  if [[ -z "${GITLAB_HOST:-}" ]]; then
-    echo "ERROR: GITLAB_HOST is not set — call tracker_parse_issue_url first" >&2
-    return 1
-  fi
-  _validate_gitlab_host "${GITLAB_HOST}" || return 1
-  local origin
-  origin=$(_gitlab_trusted_origin) || return 1
-  local err_file
-  err_file=$(mktemp)
-  local raw
-  raw=$(curl --silent --show-error \
-    --connect-timeout 10 --max-time 30 \
-    --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
-    --request "${method}" \
-    --write-out '\n%{http_code}' \
-    "${origin}/api/v4${endpoint}" \
-    "$@" 2>"${err_file}") || {
-    echo "GitLab API error: curl failed — $(cat "${err_file}")" >&2
-    rm -f "${err_file}"
-    return 1
-  }
-  rm -f "${err_file}"
-  local http_code
-  http_code=$(echo "${raw}" | tail -1)
-  local body
-  body=$(echo "${raw}" | sed '$d')
-  if [[ "${http_code}" -lt 200 || "${http_code}" -ge 300 ]]; then
-    echo "GitLab API error (HTTP ${http_code}): ${body}" >&2
-    return 1
-  fi
-  echo "${body}"
-}
-
 # --- URL handling ---
 
 tracker_validate_issue_url() {
@@ -447,21 +352,6 @@ tracker_parse_issue_url() {
 }
 
 # --- Labels ---
-
-tracker_add_label() {
-  local label="$1"
-  if ! _gitlab_api PUT "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}" \
-    --data-urlencode "add_labels=${label}" > /dev/null; then
-    echo "ERROR: failed to add label '${label}' to issue #${ISSUE_NUMBER} via PUT /projects/${REPO}/issues/${ISSUE_NUMBER}" >&2
-    return 1
-  fi
-}
-
-tracker_remove_label() {
-  local label="$1"
-  _gitlab_api PUT "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}" \
-    --data-urlencode "remove_labels=${label}" > /dev/null 2>/dev/null || true
-}
 
 tracker_strip_labels() {
   local labels=("$@")
@@ -626,48 +516,6 @@ tracker_close_issue() {
     return 1
   fi
 }
-
-tracker_create_issue() {
-  local target_repo="$1"
-  local title="$2"
-  local body="$3"
-  local encoded_target
-  encoded_target=$(printf '%s' "${target_repo}" | jq -sRr @uri)
-  local response
-  response=$(_gitlab_api_with_status POST "/projects/${encoded_target}/issues" \
-    --data-urlencode "title=${title}" \
-    --data-urlencode "description=${body}") || {
-    echo "GitLab API error: failed to create issue in ${target_repo}" >&2
-    return 1
-  }
-  echo "${response}" | jq -r '.web_url'
-}
-
-# Apply ready-for-triage to a newly created issue so GitLab dispatch
-# picks it up. Uses _gitlab_api (host-allowlisted) against target_repo —
-# the same already-allowlisted project (checked via is_target_allowed)
-# that created_url's issue was created in — rather than re-deriving the
-# project by parsing created_url, which would trust an unvalidated parse
-# of forge-returned text to pick which project gets a label mutation.
-tracker_dispatch_triage() {
-  local created_url="$1"
-  local target_repo="$2"
-  local saved_repo="${REPO}"
-  local saved_encoded="${REPO_ENCODED}"
-  local saved_number="${ISSUE_NUMBER}"
-  REPO="${target_repo}"
-  REPO_ENCODED=$(printf '%s' "${REPO}" | jq -sRr @uri)
-  ISSUE_NUMBER=$(basename "${created_url}")
-  local rc=0
-  if ! tracker_add_label "ready-for-triage"; then
-    echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
-    rc=1
-  fi
-  REPO="${saved_repo}"
-  REPO_ENCODED="${saved_encoded}"
-  ISSUE_NUMBER="${saved_number}"
-  return "${rc}"
-}
 # END bundled: lib/gitlab-triage-ops.lib.sh
     ;;
   jira)
@@ -676,11 +524,12 @@ tracker_dispatch_triage() {
 # jira-triage-ops.lib.sh — Jira Cloud tracker operations for triage scripts.
 #
 # Bundled into pre-triage.sh and post-triage.sh via triage-ops.lib.sh.
-# Labels, transitions, and cross-project issue creation use curl against
-# the Jira Cloud REST API v3. Comment posting shells out to
+# Label reads, transitions, and components use curl against the Jira Cloud
+# REST API v3. Comment posting shells out to
 # `fullsend issues post-comment --tracker jira`, which handles Jira's
 # markdown-to-ADF conversion and marker-based find-and-update semantics
-# that raw REST calls would otherwise have to reimplement.
+# that raw REST calls would otherwise have to reimplement. Issue creation
+# and label changes go through the fullsend CLI (triage-ops.lib.sh).
 #
 # Jira Cloud only (v1): the issue host must match *.atlassian.net. Jira
 # Server/Data Center is not supported.
@@ -1172,26 +1021,6 @@ tracker_parse_issue_url() {
 
 # --- Labels ---
 
-tracker_add_label() {
-  local label="$1"
-  if ! _jira_api PUT "/issue/${ISSUE_NUMBER}" \
-    --data "$(jq -cn --arg l "${label}" '{update:{labels:[{add:$l}]}}')" > /dev/null; then
-    echo "ERROR: failed to add label '${label}' to issue ${ISSUE_NUMBER} via PUT /issue/${ISSUE_NUMBER}" >&2
-    return 1
-  fi
-}
-
-tracker_remove_label() {
-  local label="$1"
-  # Jira treats removing an absent label as a no-op, so an error here is a
-  # real write failure. Fail the step instead of reporting success.
-  if ! _jira_api PUT "/issue/${ISSUE_NUMBER}" \
-    --data "$(jq -cn --arg l "${label}" '{update:{labels:[{remove:$l}]}}')" > /dev/null; then
-    echo "ERROR: failed to remove label '${label}' from issue ${ISSUE_NUMBER} via PUT /issue/${ISSUE_NUMBER}" >&2
-    return 1
-  fi
-}
-
 tracker_strip_labels() {
   local labels=("$@")
   for label in "${labels[@]}"; do
@@ -1396,106 +1225,6 @@ tracker_close_issue() {
     return 1
   fi
 }
-
-_text_to_adf() {
-  # Convert plain text to Atlassian Document Format (ADF) JSON.
-  # Splits on blank lines into separate paragraphs; within a paragraph,
-  # single newlines become hardBreak nodes.
-  local text="$1"
-  jq -cn --arg text "${text}" '
-    # Split into paragraphs on blank lines (two or more consecutive newlines).
-    ($text | split("\n\n")) as $paragraphs |
-    {
-      type: "doc",
-      version: 1,
-      content: [
-        $paragraphs[] |
-        select(length > 0) |
-        # Split each paragraph on single newlines and interleave hardBreak nodes.
-        (split("\n") | map(select(length > 0))) as $lines |
-        select(($lines | length) > 0) |
-        {
-          type: "paragraph",
-          content: (
-            reduce $lines[] as $line (
-              {idx: 0, nodes: []};
-              if .idx > 0 then
-                .nodes += [{type: "hardBreak"}, {type: "text", text: $line}]
-              else
-                .nodes += [{type: "text", text: $line}]
-              end | .idx += 1
-            ) | .nodes
-          )
-        }
-      ]
-    }
-  '
-}
-
-tracker_create_issue() {
-  local target_repo="$1"
-  local title="$2"
-  local body="$3"
-  local issue_type="${JIRA_CREATE_ISSUE_TYPE:-Task}"
-  # Jira Cloud REST v3 requires the description as Atlassian Document
-  # Format, not plain text/markdown. Multi-line bodies are split into
-  # ADF paragraphs (on blank lines) with hardBreak nodes for single
-  # newlines within a paragraph.
-  local description_adf
-  description_adf=$(_text_to_adf "${body}")
-  local response
-  response=$(_jira_api_with_status POST "/issue" \
-    --data "$(jq -cn --arg proj "${target_repo}" --arg title "${title}" \
-      --arg itype "${issue_type}" --argjson desc "${description_adf}" \
-      '{fields:{project:{key:$proj},summary:$title,description:$desc,issuetype:{name:$itype}}}')") || {
-    echo "Jira API error: failed to create issue in ${target_repo}" >&2
-    return 1
-  }
-  local key
-  key=$(echo "${response}" | jq -r '.key // empty' 2>/dev/null)
-  if [[ -z "${key}" ]]; then
-    echo "ERROR: Jira create-issue response for ${target_repo} contained no issue key" >&2
-    return 1
-  fi
-  echo "${JIRA_BASE_URL}/browse/${key}"
-}
-
-# Apply ready-for-triage to a newly created issue so Jira dispatch can
-# pick it up. Failures are non-fatal for the caller.
-#
-# target_project must be the same already-allowlisted project key (checked
-# via is_target_allowed) that created_url's issue was created in. Unlike
-# GitHub/GitLab, the issue key used to address the label PUT (not just a
-# REPO global) has to be derived from created_url, so this validates the
-# URL against the same anchored pattern tracker_validate_issue_url uses and
-# then rebuilds the issue key from target_project plus only the numeric
-# suffix of created_url — rather than trusting the project name parsed out
-# of created_url — before mutating.
-tracker_dispatch_triage() {
-  local created_url="$1"
-  local target_project="$2"
-  local saved_number="${ISSUE_NUMBER}"
-  if [[ ! "${created_url}" =~ ^https://[a-zA-Z0-9.-]+/browse/[A-Z][A-Z0-9]*-[0-9]+$ ]]; then
-    echo "ERROR: created_url does not match expected Jira pattern: $(_gha_sanitize "${created_url}")" >&2
-    return 1
-  fi
-  local parsed_key="${created_url##*/browse/}"
-  if [[ -n "${target_project}" ]]; then
-    # Rebuild the issue key from the already-allowlisted target project
-    # plus only the numeric suffix from created_url, rather than trusting
-    # the project name parsed out of created_url.
-    ISSUE_NUMBER="${target_project}-${parsed_key##*-}"
-  else
-    ISSUE_NUMBER="${parsed_key}"
-  fi
-  local rc=0
-  if ! tracker_add_label "ready-for-triage"; then
-    echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
-    rc=1
-  fi
-  ISSUE_NUMBER="${saved_number}"
-  return "${rc}"
-}
 # END bundled: lib/jira-triage-ops.lib.sh
     ;;
   *)
@@ -1503,6 +1232,195 @@ tracker_dispatch_triage() {
     exit 1
     ;;
 esac
+
+# shellcheck source=issues-cli.lib.sh
+# BEGIN bundled: lib/issues-cli.lib.sh
+# shellcheck shell=bash
+# issues-cli.lib.sh — Issue creation and label changes through the fullsend CLI.
+#
+# Bundled into the triage and retro scripts. The `fullsend issues create`,
+# `add-label` and `remove-label` commands check the destination against the
+# effective allowed_targets policy at the point of the write: a
+# connections.<name> entry or the legacy tracker.<provider> block, layered
+# over config.base.yaml. The scripts do not read that policy themselves.
+#
+# A destination the policy or the tracker refuses exits with
+# ISSUES_CLI_DENIED_RC (12). Every other failure (validation, credentials,
+# API, transport) exits with status 1.
+#
+# Expected globals:
+#   FULLSEND_TRACKER       — github, gitlab, or jira
+#   ISSUES_CLI_SOURCE_REPO — GitHub/GitLab repository the run is for. The CLI
+#                            always allows its source repository, which it
+#                            reads from GITHUB_REPOSITORY or CI_PROJECT_PATH.
+#                            Agent jobs run in the .fullsend config
+#                            repository, so those name that repository; each
+#                            call sets them to this value instead.
+#
+# Optional env vars:
+#   FULLSEND_DIR           — .fullsend directory holding config.yaml
+#   JIRA_TOKEN, JIRA_USER_EMAIL — Jira credentials (see jira-auth.lib.sh)
+
+[[ -n "${ISSUES_CLI_SH_LOADED:-}" ]] && return 0
+ISSUES_CLI_SH_LOADED=1
+
+# shellcheck disable=SC2034 # read by the scripts that source this file
+ISSUES_CLI_DENIED_RC=12
+
+# Print the directory to pass as --fullsend-dir: FULLSEND_DIR when set,
+# otherwise the config checkout in the CI workspace (the workspace itself for
+# an org config repository, its .fullsend/ directory for a per-repo config).
+# Prints nothing when no config is found; the CLI then allows only the source
+# repository.
+issues_cli_fullsend_dir() {
+  if [[ -n "${FULLSEND_DIR:-}" ]]; then
+    printf '%s\n' "${FULLSEND_DIR}"
+    return 0
+  fi
+  local workspace="${GITHUB_WORKSPACE:-${CI_PROJECT_DIR:-/tmp}}" dir
+  for dir in "${workspace}" "${workspace}/.fullsend"; do
+    if [[ -f "${dir}/config.yaml" || -f "${dir}/config.base.yaml" ]]; then
+      printf '%s\n' "${dir}"
+      return 0
+    fi
+  done
+}
+
+# issues_cli SUBCOMMAND [ARGS...] — run `fullsend issues SUBCOMMAND` against
+# FULLSEND_TRACKER and return its exit status. Tokens come from the
+# environment (GH_TOKEN, GITLAB_TOKEN, or the Jira credentials), never argv.
+issues_cli() {
+  local subcommand="$1"
+  shift
+  local args=(issues "${subcommand}" --tracker "${FULLSEND_TRACKER}" "$@")
+  local dir
+  dir=$(issues_cli_fullsend_dir)
+  if [[ -n "${dir}" ]]; then
+    args+=(--fullsend-dir "${dir}")
+  fi
+  case "${FULLSEND_TRACKER}" in
+    jira)
+      jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" "${args[@]}"
+      ;;
+    github)
+      GITHUB_REPOSITORY="${ISSUES_CLI_SOURCE_REPO:-${GITHUB_REPOSITORY:-}}" fullsend "${args[@]}"
+      ;;
+    gitlab)
+      CI_PROJECT_PATH="${ISSUES_CLI_SOURCE_REPO:-${CI_PROJECT_PATH:-}}" fullsend "${args[@]}"
+      ;;
+    *)
+      echo "ERROR: issues_cli: unsupported tracker '${FULLSEND_TRACKER}'" >&2
+      return 1
+      ;;
+  esac
+}
+# END bundled: lib/issues-cli.lib.sh
+
+# --- Issue creation and label changes (fullsend CLI) ---
+#
+# The CLI checks every destination against the effective allowed_targets
+# policy. A refused change is reported and the run continues; any other
+# failure stays fatal for label changes and is returned to the caller for
+# issue creation. Call after tracker_parse_issue_url, with
+# ISSUES_CLI_SOURCE_REPO set to REPO.
+
+# Label changes the CLI refused on the triaged issue, one "- ..." line each.
+TRIAGE_DENIED_LABELS=""
+# "true" when the last tracker_add_label or tracker_remove_label was refused.
+TRIAGE_LABEL_DENIED=false
+
+# Print the CLI --number of the triaged issue: the numeric suffix of the Jira
+# key, or the GitHub/GitLab issue number.
+_triage_cli_number() {
+  if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+    printf '%s\n' "${JIRA_ISSUE_NUM}"
+  else
+    printf '%s\n' "${ISSUE_NUMBER}"
+  fi
+}
+
+# _triage_label_change add|remove LABEL — change LABEL on the triaged issue.
+# Returns 0 when the change was made or refused (a refusal is logged and
+# recorded in TRIAGE_DENIED_LABELS), 1 on any other failure. Adding a label
+# the issue has, or removing one it lacks, succeeds without an update.
+_triage_label_change() {
+  local verb="$1" label="$2" rc=0
+  TRIAGE_LABEL_DENIED=false
+  issues_cli "${verb}-label" --project "${REPO}" --number "$(_triage_cli_number)" \
+    --label "${label}" > /dev/null || rc=$?
+  if [[ ${rc} -eq 0 ]]; then
+    return 0
+  fi
+  if [[ ${rc} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
+    # shellcheck disable=SC2034 # read by post-triage after a label change
+    TRIAGE_LABEL_DENIED=true
+    echo "::warning::Did not ${verb} label '$(_gha_sanitize "${label}")' on issue $(_gha_sanitize "${ISSUE_NUMBER}"): refused by allowed_targets or the tracker (see stderr for details)"
+    TRIAGE_DENIED_LABELS="${TRIAGE_DENIED_LABELS}
+- \`${label}\` (${verb})"
+    return 0
+  fi
+  echo "ERROR: failed to ${verb} label '${label}' on issue ${ISSUE_NUMBER} (fullsend issues ${verb}-label exited ${rc})" >&2
+  return 1
+}
+
+tracker_add_label() {
+  _triage_label_change add "$1"
+}
+
+tracker_remove_label() {
+  _triage_label_change remove "$1"
+}
+
+# tracker_create_issue TARGET TITLE BODY — create an issue in TARGET (an
+# owner/repo, GitLab project path, or Jira project key) and print the CLI's
+# JSON result, which carries the new issue's number and url. Returns
+# ISSUES_CLI_DENIED_RC when the destination is refused, non-zero otherwise
+# on failure.
+tracker_create_issue() {
+  local target="$1" title="$2" body="$3" response rc=0
+  local type_args=()
+  if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+    type_args=(--type "${JIRA_CREATE_ISSUE_TYPE:-Task}")
+  fi
+  response=$(printf '%s' "${body}" | issues_cli create --project "${target}" \
+    ${type_args[@]+"${type_args[@]}"} --title "${title}" --body -) || rc=$?
+  if [[ ${rc} -ne 0 ]]; then
+    return "${rc}"
+  fi
+  if ! jq -e '(.number | type == "number") and (.url | type == "string" and length > 0)' \
+      <<<"${response}" > /dev/null 2>&1; then
+    echo "ERROR: fullsend issues create returned no issue number and URL for ${target}" >&2
+    return 1
+  fi
+  printf '%s\n' "${response}"
+}
+
+# tracker_dispatch_triage TARGET NUMBER CREATED_URL — apply ready-for-triage
+# to an issue this run created, so the dispatch shim picks it up:
+# issues.opened from a workflow-driven create may not start a new run, while
+# issues.labeled does. TARGET and NUMBER are the create's destination and the
+# number the CLI returned, not values parsed from CREATED_URL, which is used
+# only in messages. Failures are non-fatal for the caller.
+tracker_dispatch_triage() {
+  local target="$1" number="$2" created_url="$3"
+  local saved_repo="${REPO}" saved_encoded="${REPO_ENCODED:-}" rc=0
+  # Give the label its dispatch description and color in the target repo
+  # (needed for cross-repo splits); the label change creates it otherwise.
+  REPO="${target}"
+  REPO_ENCODED=$(printf '%s' "${target}" | jq -sRr @uri)
+  tracker_create_label "ready-for-triage" "Triggers triage agent dispatch" "0E8A16"
+  REPO="${saved_repo}"
+  REPO_ENCODED="${saved_encoded}"
+  issues_cli add-label --project "${target}" --number "${number}" \
+    --label "ready-for-triage" > /dev/null || rc=$?
+  if [[ ${rc} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
+    echo "::warning::ready-for-triage was not added to $(_gha_sanitize "${created_url}"): refused by allowed_targets or the tracker" >&2
+    return 1
+  elif [[ ${rc} -ne 0 ]]; then
+    echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
+    return 1
+  fi
+}
 
 # triage_find_skip_label — print the first skip label on the issue (#2076).
 # A skip label keeps an issue with a planning process: the built-in
@@ -1634,6 +1552,11 @@ if [[ "${FULLSEND_TRACKER}" == "jira" && -n "${FULLSEND_WORK_ITEM_KEY:-}" \
   exit 1
 fi
 
+# The triaged issue's repository is the source repository the CLI always
+# allows (lib/issues-cli.lib.sh).
+# shellcheck disable=SC2034 # read by issues_cli
+ISSUES_CLI_SOURCE_REPO="${REPO}"
+
 echo "Action: ${ACTION}"
 echo "Repo: ${REPO}"
 echo "Issue: #${ISSUE_NUMBER}"
@@ -1682,105 +1605,16 @@ note_jira_unapplied() {
 - $1"
 }
 
-# --- Cross-repo issue creation allowlist ---
-# Used by prerequisites and split actions. Read once before the case
-# statement so both handlers share the same config and helper.
+# --- Issues that could not be created (prerequisites and split) ---
 
-WORKSPACE="${GITHUB_WORKSPACE:-${CI_PROJECT_DIR:-/tmp}}"
-CONFIG_FILE="${WORKSPACE}/config.yaml"
-if [[ ! -f "${CONFIG_FILE}" && ! -f "${WORKSPACE}/config.base.yaml" ]]; then
-  CONFIG_FILE="${WORKSPACE}/.fullsend/config.yaml"
-fi
-# A configuration preset (config.base.yaml) sits beside the overlay. As in
-# fullsend's layered config, an overlay that sets tracker replaces the base
-# tracker as a whole object (an explicit empty target policy included);
-# otherwise tracker is inherited from the base. A null or bare `tracker:` in
-# the overlay counts as unset (it inherits the base), matching that merge.
-BASE_CONFIG_FILE="$(dirname "${CONFIG_FILE}")/config.base.yaml"
-ALLOW_TARGETS_KEY="tracker.${FULLSEND_TRACKER}.allowed_targets"
+# Hints shown above the collapsed entries for issues that were not created.
+DENIED_CREATES_HINT="**Not created: destination not allowed** (file manually, or add the destination to the \`allowed_targets\` of the tracker connection in config.yaml):"
+FAILED_CREATES_HINT="**Could not create automatically** (file manually; see the post-triage logs for the error):"
 
-# ALLOWED_SCOPES holds GitHub orgs or GitLab groups (a scope admits every
-# repository under it, including GitLab subgroups); ALLOWED_TARGETS holds
-# repositories or Jira project keys allowed by exact match.
-ALLOWED_SCOPES=""
-ALLOWED_TARGETS=""
-if [[ -f "${CONFIG_FILE}" || -f "${BASE_CONFIG_FILE}" ]] && ! command -v yq &>/dev/null; then
-  echo "::warning::yq not found — cannot read ${ALLOW_TARGETS_KEY} from config; cross-repo issue creation disabled"
-fi
-if command -v yq &>/dev/null; then
-  TRACKER_JSON="null"
-  OVERLAY_TRACKER_NULL="false"
-  for layer_file in "${CONFIG_FILE}" "${BASE_CONFIG_FILE}"; do
-    [[ -f "${layer_file}" ]] || continue
-    # Fail closed: an unparseable layer disables cross-repo issue creation.
-    if ! layer_tracker=$(yq -o=json '.tracker' "${layer_file}" 2>/dev/null); then
-      echo "::warning::cannot parse $(basename "${layer_file}") — cross-repo issue creation disabled"
-      TRACKER_JSON="null"
-      break
-    fi
-    # The old create_issues.allow_targets key is no longer read.
-    if yq -e '.create_issues.allow_targets' "${layer_file}" &>/dev/null; then
-      echo "::warning::$(basename "${layer_file}") sets create_issues.allow_targets, which is no longer read — move its targets to ${ALLOW_TARGETS_KEY}"
-    fi
-    if [[ "${TRACKER_JSON}" == "null" ]]; then
-      # An overlay that sets tracker to null inherits the base targets; say so
-      # when that keeps cross-repo grants the operator may have meant to clear.
-      if [[ "${OVERLAY_TRACKER_NULL}" == "true" ]] && jq -e '[.. | arrays | select(length > 0)] | length > 0' <<<"${layer_tracker}" &>/dev/null; then
-        echo "::warning::config.yaml sets tracker to null, so cross-repo targets from $(basename "${layer_file}") are inherited — set an empty ${ALLOW_TARGETS_KEY} in config.yaml to revoke them"
-      fi
-      TRACKER_JSON="${layer_tracker}"
-    fi
-    if [[ "${layer_file}" == "${CONFIG_FILE}" && "${layer_tracker}" == "null" && "$(yq 'has("tracker")' "${layer_file}" 2>/dev/null)" == "true" ]]; then
-      OVERLAY_TRACKER_NULL="true"
-    fi
-  done
-  # Warn when a tracker mapping selects other or several providers, since it
-  # then grants no cross-repo targets.
-  TRACKER_PROVIDERS=$(jq -r '
-    (if type == "object" then . else {} end) as $t
-    | [("github", "gitlab", "jira") | select($t[.] != null)] | join(",")
-  ' <<<"${TRACKER_JSON}" 2>/dev/null || true)
-  if [[ -n "${TRACKER_PROVIDERS}" && "${TRACKER_PROVIDERS}" != "${FULLSEND_TRACKER}" ]]; then
-    echo "::warning::tracker mapping selects provider(s) '${TRACKER_PROVIDERS}' but FULLSEND_TRACKER requires only '${FULLSEND_TRACKER}' — no cross-repo targets granted"
-  fi
-  # Honor targets only when the tracker selects exactly one provider and it
-  # is the tracker issues are created in; otherwise nothing is granted.
-  ALLOWED_TARGETS_JSON=$(jq -c --arg provider "${FULLSEND_TRACKER}" '
-    (if type == "object" then . else {} end) as $t
-    | [("github", "gitlab", "jira") | select($t[.] != null)] as $providers
-    | if $providers == [$provider] then ($t[$provider].allowed_targets // {}) else {} end
-    | if type == "object" then . else {} end
-  ' <<<"${TRACKER_JSON}" 2>/dev/null || echo '{}')
-  ALLOWED_SCOPES=$(jq -r --arg provider "${FULLSEND_TRACKER}" '
-    (if $provider == "github" then .orgs elif $provider == "gitlab" then .groups else null end)
-    | if type == "array" then .[] | strings else empty end
-  ' <<<"${ALLOWED_TARGETS_JSON}" 2>/dev/null || true)
-  ALLOWED_TARGETS=$(jq -r --arg provider "${FULLSEND_TRACKER}" '
-    (if $provider == "jira" then .projects else .repos end)
-    | if type == "array" then .[] | strings else empty end
-  ' <<<"${ALLOWED_TARGETS_JSON}" 2>/dev/null || true)
-fi
-
-is_target_allowed() {
-  local target_repo="$1"
-  local scope
-
-  if [[ "${target_repo}" == "${REPO}" ]]; then
-    return 0
-  fi
-
-  # Org/group allowlist (a group also covers its subgroups' projects).
-  while IFS= read -r scope; do
-    if [[ -n "${scope}" && "${target_repo}" == "${scope}/"* ]]; then
-      return 0
-    fi
-  done <<<"${ALLOWED_SCOPES}"
-
-  if [[ -n "${ALLOWED_TARGETS}" ]] && echo "${ALLOWED_TARGETS}" | grep -qFx "${target_repo}"; then
-    return 0
-  fi
-
-  return 1
+# not_created_entry KIND TARGET TITLE BODY — print a collapsed comment entry
+# for an issue that was not created, so a human can file it.
+not_created_entry() {
+  printf '\n<details>\n<summary>%s: %s — %s</summary>\n\n%s\n\n</details>' "$1" "$2" "$3" "$4"
 }
 
 case "${ACTION}" in
@@ -1818,6 +1652,7 @@ case "${ACTION}" in
     # Process create entries: create issues, collect URLs.
     CREATE_COUNT=$(jq '.prerequisites.create // [] | length' "${RESULT_FILE}")
     CREATED_URLS=""
+    DENIED_CREATES=""
     FAILED_CREATES=""
 
     for i in $(seq 0 $((CREATE_COUNT - 1))); do
@@ -1825,30 +1660,19 @@ case "${ACTION}" in
       ISSUE_TITLE=$(jq -r ".prerequisites.create[${i}].title" "${RESULT_FILE}")
       ISSUE_BODY=$(jq -r ".prerequisites.create[${i}].body" "${RESULT_FILE}")
 
-      if ! is_target_allowed "${TARGET_REPO}"; then
-        echo "::warning::Skipping issue creation in '$(_gha_sanitize "${TARGET_REPO}")' — not in ${ALLOW_TARGETS_KEY}"
-        FAILED_CREATES="${FAILED_CREATES}
-<details>
-<summary>Prerequisite: ${TARGET_REPO} — ${ISSUE_TITLE}</summary>
-
-${ISSUE_BODY}
-
-</details>"
+      echo "Creating prerequisite issue in $(_gha_sanitize "${TARGET_REPO}")..."
+      CREATE_RC=0
+      CREATED_JSON=$(tracker_create_issue "${TARGET_REPO}" "${ISSUE_TITLE}" "${ISSUE_BODY}") || CREATE_RC=$?
+      if [[ ${CREATE_RC} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
+        echo "::warning::Did not create issue in '$(_gha_sanitize "${TARGET_REPO}")' — destination not allowed (see stderr for details)"
+        DENIED_CREATES="${DENIED_CREATES}$(not_created_entry "Prerequisite" "${TARGET_REPO}" "${ISSUE_TITLE}" "${ISSUE_BODY}")"
+        continue
+      elif [[ ${CREATE_RC} -ne 0 ]]; then
+        echo "::warning::Failed to create issue in '$(_gha_sanitize "${TARGET_REPO}")' (see stderr for details)"
+        FAILED_CREATES="${FAILED_CREATES}$(not_created_entry "Prerequisite" "${TARGET_REPO}" "${ISSUE_TITLE}" "${ISSUE_BODY}")"
         continue
       fi
-
-      echo "Creating prerequisite issue in $(_gha_sanitize "${TARGET_REPO}")..."
-      CREATED_URL=$(tracker_create_issue "${TARGET_REPO}" "${ISSUE_TITLE}" "${ISSUE_BODY}") || {
-        echo "::warning::Failed to create issue in '$(_gha_sanitize "${TARGET_REPO}")' (see stderr for details)"
-        FAILED_CREATES="${FAILED_CREATES}
-<details>
-<summary>Prerequisite: ${TARGET_REPO} — ${ISSUE_TITLE}</summary>
-
-${ISSUE_BODY}
-
-</details>"
-        continue
-      }
+      CREATED_URL=$(jq -r '.url' <<<"${CREATED_JSON}")
       echo "Created: ${CREATED_URL}"
       CREATED_URLS="${CREATED_URLS} ${CREATED_URL}"
     done
@@ -1876,10 +1700,17 @@ ${ISSUE_BODY}
 **Blocked by:**${BLOCKER_LIST}"
     fi
 
+    if [[ -n "${DENIED_CREATES}" ]]; then
+      COMMENT="${COMMENT}
+
+${DENIED_CREATES_HINT}
+${DENIED_CREATES}"
+    fi
+
     if [[ -n "${FAILED_CREATES}" ]]; then
       COMMENT="${COMMENT}
 
-**Could not create automatically** (file manually or update \`${ALLOW_TARGETS_KEY}\` in config.yaml):
+${FAILED_CREATES_HINT}
 ${FAILED_CREATES}"
     fi
 
@@ -2170,6 +2001,7 @@ ${FAILED_CREATES}"
     fi
 
     CREATED_URLS=""
+    DENIED_CREATES=""
     FAILED_CREATES=""
     FAILED_DISPATCHES=""
     for i in $(seq 0 $((SUB_ISSUE_COUNT - 1))); do
@@ -2181,58 +2013,59 @@ ${FAILED_CREATES}"
       SAFE_TITLE="${SUB_TITLE//$'\n'/ }"
       SAFE_TITLE="${SAFE_TITLE//::/-}"
 
-      if ! is_target_allowed "${TARGET_REPO}"; then
-        echo "::warning::Skipping sub-issue creation in '$(_gha_sanitize "${TARGET_REPO}")' — not in ${ALLOW_TARGETS_KEY}"
-        FAILED_CREATES="${FAILED_CREATES}
-<details>
-<summary>Sub-issue: ${TARGET_REPO} — ${SUB_TITLE}</summary>
-
-${SUB_BODY}
-
-</details>"
+      echo "Creating sub-issue ${i}: $(_gha_sanitize "${SAFE_TITLE}") (repo: $(_gha_sanitize "${TARGET_REPO}"))..."
+      CREATE_RC=0
+      CREATED_JSON=$(tracker_create_issue "${TARGET_REPO}" "${SUB_TITLE}" "${SUB_BODY}") || CREATE_RC=$?
+      if [[ ${CREATE_RC} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
+        echo "::warning::Did not create sub-issue '$(_gha_sanitize "${SAFE_TITLE}")' in '$(_gha_sanitize "${TARGET_REPO}")' — destination not allowed (see stderr for details)"
+        DENIED_CREATES="${DENIED_CREATES}$(not_created_entry "Sub-issue" "${TARGET_REPO}" "${SUB_TITLE}" "${SUB_BODY}")"
+        continue
+      elif [[ ${CREATE_RC} -ne 0 ]]; then
+        echo "::warning::Failed to create sub-issue '$(_gha_sanitize "${SAFE_TITLE}")' (see stderr for details)"
+        FAILED_CREATES="${FAILED_CREATES}$(not_created_entry "Sub-issue" "${TARGET_REPO}" "${SUB_TITLE}" "${SUB_BODY}")"
         continue
       fi
-
-      echo "Creating sub-issue ${i}: $(_gha_sanitize "${SAFE_TITLE}") (repo: $(_gha_sanitize "${TARGET_REPO}"))..."
-      CREATED_URL=$(tracker_create_issue "${TARGET_REPO}" "${SUB_TITLE}" "${SUB_BODY}") || {
-        echo "::warning::Failed to create sub-issue '$(_gha_sanitize "${SAFE_TITLE}")' (see stderr for details)"
-        FAILED_CREATES="${FAILED_CREATES}
-<details>
-<summary>Sub-issue: ${TARGET_REPO} — ${SUB_TITLE}</summary>
-
-${SUB_BODY}
-
-</details>"
-        continue
-      }
+      CREATED_URL=$(jq -r '.url' <<<"${CREATED_JSON}")
+      CREATED_NUMBER=$(jq -r '.number' <<<"${CREATED_JSON}")
       echo "Created: ${CREATED_URL}"
       CREATED_URLS="${CREATED_URLS}
 - ${CREATED_URL}"
 
-      # Queue the sub-issue for triage. A dispatch failure must not
-      # prevent other sub-issues from being created or dispatched (#1123).
+      # Queue the sub-issue for triage, after the create so the label event
+      # starts the run. A dispatch failure must not prevent other sub-issues
+      # from being created or dispatched (#1123).
       echo "Dispatching triage for sub-issue: $(_gha_sanitize "${CREATED_URL}")"
-      if ! tracker_dispatch_triage "${CREATED_URL}" "${TARGET_REPO}"; then
+      if ! tracker_dispatch_triage "${TARGET_REPO}" "${CREATED_NUMBER}" "${CREATED_URL}"; then
         FAILED_DISPATCHES="${FAILED_DISPATCHES}
 - ${CREATED_URL}"
       fi
     done
 
-    if [[ -z "${CREATED_URLS}" ]] && [[ -n "${FAILED_CREATES}" ]]; then
-      echo "ERROR: all sub-issue creations failed — not closing the original issue" >&2
-      exit 1
-    fi
+    # When no sub-issue was created the issue was not actually split: report
+    # the refused/failed entries and finish the remaining post-processing, but
+    # keep the original issue open (see the close step below).
+    if [[ -z "${CREATED_URLS}" ]]; then
+      echo "::warning::No sub-issue was created — not closing the original issue"
+      COMMENT="${COMMENT}
 
-    if [[ -n "${CREATED_URLS}" ]]; then
+**Not split: no sub-issue could be created.** The original issue stays open."
+    else
       COMMENT="${COMMENT}
 
 **Split into:**${CREATED_URLS}"
     fi
 
+    if [[ -n "${DENIED_CREATES}" ]]; then
+      COMMENT="${COMMENT}
+
+${DENIED_CREATES_HINT}
+${DENIED_CREATES}"
+    fi
+
     if [[ -n "${FAILED_CREATES}" ]]; then
       COMMENT="${COMMENT}
 
-**Could not create automatically** (file manually or update \`${ALLOW_TARGETS_KEY}\` in config.yaml):
+${FAILED_CREATES_HINT}
 ${FAILED_CREATES}"
     fi
 
@@ -2243,10 +2076,14 @@ ${FAILED_CREATES}"
 ${FAILED_DISPATCHES}"
     fi
 
-    tracker_remove_label "blocked"
-    tracker_remove_label "needs-info"
-    tracker_remove_label "ready-to-code"
-    tracker_remove_label "pr-open"
+    # Only clear workflow labels when the split really happened; otherwise the
+    # issue keeps its current state.
+    if [[ -n "${CREATED_URLS}" ]]; then
+      tracker_remove_label "blocked"
+      tracker_remove_label "needs-info"
+      tracker_remove_label "ready-to-code"
+      tracker_remove_label "pr-open"
+    fi
     ;;
 
   question)
@@ -2329,12 +2166,12 @@ if [[ "${HAS_LABEL_ACTIONS}" == "true" ]]; then
         fi
         echo "Adding label '$(_gha_sanitize "${LA_LABEL}")'..."
         tracker_add_label "${LA_LABEL}"
-        LABELS_APPLIED=$((LABELS_APPLIED + 1))
+        [[ "${TRIAGE_LABEL_DENIED}" == "true" ]] || LABELS_APPLIED=$((LABELS_APPLIED + 1))
         ;;
       remove)
         echo "Removing label '$(_gha_sanitize "${LA_LABEL}")'..."
         tracker_remove_label "${LA_LABEL}"
-        LABELS_APPLIED=$((LABELS_APPLIED + 1))
+        [[ "${TRIAGE_LABEL_DENIED}" == "true" ]] || LABELS_APPLIED=$((LABELS_APPLIED + 1))
         ;;
       *)
         echo "::warning::Unknown label action '$(_gha_sanitize "${LA_ACTION}")' for label '$(_gha_sanitize "${LA_LABEL}")'"
@@ -2444,6 +2281,17 @@ if [[ -n "${DEFERRED_LABEL}" ]]; then
     forge_ensure_label "${DEFERRED_LABEL}"
   fi
   tracker_add_label "${DEFERRED_LABEL}"
+  # A refused label was not applied, so the footer must not claim it was.
+  if [[ "${TRIAGE_LABEL_DENIED}" == "true" ]]; then
+    DEFERRED_LABEL=""
+  fi
+fi
+
+if [[ -n "${TRIAGE_DENIED_LABELS}" ]]; then
+  COMMENT="${COMMENT}
+
+---
+**Label changes not made** (refused by the tracker connection's \`allowed_targets\` or by the tracker):${TRIAGE_DENIED_LABELS}"
 fi
 
 if [[ -n "${JIRA_UNAPPLIED}" ]]; then
@@ -2495,7 +2343,7 @@ if [[ "${ACTION}" == "completed" ]]; then
   tracker_close_issue "completed"
 fi
 
-if [[ "${ACTION}" == "split" ]]; then
+if [[ "${ACTION}" == "split" && -n "${CREATED_URLS}" ]]; then
   tracker_close_issue "completed"
 fi
 

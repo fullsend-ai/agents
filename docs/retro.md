@@ -313,46 +313,41 @@ requires a forge token before the pre-script runs. Treat forge-originated Jira
 filing as unverified until dispatch passes those credentials and this path has
 run once against a test repository.
 
-Cross-project issue creation in Jira is governed by `tracker.jira.allowed_targets.projects` in `config.yaml`. The `tracker.jira` configuration in `config.yaml` (under `FULLSEND_DIR`) is required by the `fullsend` CLI for Jira issue operations; `RETRO_JIRA_PROJECT` must match `tracker.jira.project` or one of the allowed targets (case-insensitively). The configured primary project is always permitted; explicit allowed targets add other projects. When `allowed_targets.projects` is omitted, only the configured primary project is permitted. An explicit empty list (`projects: []`) therefore permits the primary project but no other projects. Missing config or a missing primary project denies issue creation.
+Cross-project issue creation in Jira is checked by the `fullsend` CLI against the Jira connection's `allowed_targets.projects` in `config.yaml` under `FULLSEND_DIR`, which the CLI also needs for its `tracker.jira` (or `connections.jira`) settings. The configured primary project is allowed too, so `RETRO_JIRA_PROJECT` must be the primary project or a listed target (case-insensitively). Labels from `RETRO_JIRA_LABELS` are added with `fullsend issues add-label`, which checks the same policy.
 
 ### Issue filing allowlist
 
-Cross-repo issue creation is governed by `tracker.<provider>.allowed_targets`
-in `config.yaml` — the same allowlist used by the [triage agent](triage.md)
-for prerequisite issues. The post-script honors the targets of the
-`tracker` provider block that matches `FULLSEND_TRACKER` (falling back to
-`FULLSEND_FORGE`): `tracker.github.allowed_targets.orgs` and `repos` on GitHub,
-`tracker.gitlab.allowed_targets.groups` and `repos` on GitLab (a group
-also covers its subgroups' projects), or `tracker.jira.allowed_targets.projects`
-on Jira. A `tracker` mapping for another provider, or one with more than one
-provider block, grants no cross-repo targets (the post-script logs a warning
-naming the providers it found). For a Jira tracker, the configured primary
-project is still permitted, because it is not a cross-project grant. The former
-`create_issues.allow_targets` key is no longer read and logs a
-warning if present; move `orgs` and `repos` to
-`tracker.github.allowed_targets`, `repos` to
-`tracker.gitlab.allowed_targets` (with `groups` for group-wide access), or
-`projects` to `tracker.jira.allowed_targets`. Proposals targeting repos or
-projects outside the allowlist are skipped with a warning and surfaced in the
-summary comment so they can be filed manually.
+The post-script files proposals with `fullsend issues create` and applies
+`ready-for-triage` afterwards with `fullsend issues add-label`, so the label
+event dispatches triage for the new issue. The CLI checks every destination
+against the effective `allowed_targets` policy of the tracker connection
+when it writes; the post-script does not read the policy itself. This is the
+same policy the [triage agent](triage.md#issue-filing-allowlist) uses: the
+policy comes from `connections.<provider>.allowed_targets` or the legacy
+`tracker.<provider>.allowed_targets` in `config.yaml`, layered over a
+`config.base.yaml` preset (see fullsend's
+[allowed destinations](https://github.com/fullsend-ai/fullsend/blob/main/docs/guides/user/issues-commands.md#allowed-destinations)).
+GitHub allows listed `orgs` and `repos`, GitLab listed `groups` (with their
+subgroups) and `repos`, and Jira listed `projects` plus the primary project.
 
-For a Jira tracker the policy is read from `FULLSEND_DIR`'s config, the same
-file the `fullsend` CLI reads, so the destination that passes this gate is the
-destination the CLI honors. The primary project and the target policy are
-taken from the merged `tracker` block only; a base-layer project is never
-re-added when the overlay replaces `tracker`.
+On GitHub and GitLab the post-script passes the config checkout as
+`--fullsend-dir` (`FULLSEND_DIR` when set, otherwise the workspace or its
+`.fullsend/` directory). The originating repo (where the PR that triggered
+the retro lives) is always allowed there: the agent job runs in the config
+repository, so the post-script passes the originating repo to the CLI as its
+source repository (`GITHUB_REPOSITORY` or `CI_PROJECT_PATH`).
 
-A configuration preset (`config.base.yaml`, beside `config.yaml`) is
-composed beneath the overlay with fullsend's whole-object `tracker` merge:
-an overlay without `tracker` (or with a null or bare `tracker:`) inherits
-the base's targets, and an overlay that sets `tracker` (including an
-explicit empty target policy) replaces them. A null or bare `tracker:` that
-inherits base targets prints a warning; to revoke them, set an explicit empty
-`allowed_targets` instead. If either file cannot be parsed, cross-repo issue
-creation is disabled with a warning.
+A proposal whose destination the CLI refuses (exit code 12) is not filed. It
+is listed in the summary comment under "Proposals skipped (target repo not
+allowed)" so it can be filed manually, and the remaining proposals are still
+filed. Other failures (validation, credentials, API or transport errors) are
+listed separately under "Proposals not filed (issue creation failed)". In
+`issues_only` mode, which posts no summary, either outcome fails the step.
 
-The originating repo (where the PR that triggered the retro lives) is
-always implicitly allowed.
+This needs a fullsend release with the authorized `issues add-label` command
+and `allowed_targets` checks for every tracker in `issues create`
+([fullsend#10131](https://github.com/fullsend-ai/fullsend/issues/10131),
+[fullsend#10132](https://github.com/fullsend-ai/fullsend/issues/10132)).
 
 ## Multi-forge support
 

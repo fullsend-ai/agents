@@ -3,7 +3,8 @@
 # gitlab-triage-ops.lib.sh — GitLab forge operations for triage scripts.
 #
 # Bundled into pre-triage.sh and post-triage.sh via triage-ops.lib.sh.
-# All functions use curl against the GitLab REST API.
+# All functions use curl against the GitLab REST API. Issue creation and
+# label changes on issues go through the fullsend CLI (triage-ops.lib.sh).
 #
 # Expected globals (set by tracker_parse_issue_url):
 #   REPO           — plain project path (e.g., "group/project")
@@ -56,44 +57,6 @@ _gitlab_api() {
     "$@"
 }
 
-_gitlab_api_with_status() {
-  local method="$1"
-  shift
-  local endpoint="$1"
-  shift
-  if [[ -z "${GITLAB_HOST:-}" ]]; then
-    echo "ERROR: GITLAB_HOST is not set — call tracker_parse_issue_url first" >&2
-    return 1
-  fi
-  _validate_gitlab_host "${GITLAB_HOST}" || return 1
-  local origin
-  origin=$(_gitlab_trusted_origin) || return 1
-  local err_file
-  err_file=$(mktemp)
-  local raw
-  raw=$(curl --silent --show-error \
-    --connect-timeout 10 --max-time 30 \
-    --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
-    --request "${method}" \
-    --write-out '\n%{http_code}' \
-    "${origin}/api/v4${endpoint}" \
-    "$@" 2>"${err_file}") || {
-    echo "GitLab API error: curl failed — $(cat "${err_file}")" >&2
-    rm -f "${err_file}"
-    return 1
-  }
-  rm -f "${err_file}"
-  local http_code
-  http_code=$(echo "${raw}" | tail -1)
-  local body
-  body=$(echo "${raw}" | sed '$d')
-  if [[ "${http_code}" -lt 200 || "${http_code}" -ge 300 ]]; then
-    echo "GitLab API error (HTTP ${http_code}): ${body}" >&2
-    return 1
-  fi
-  echo "${body}"
-}
-
 # --- URL handling ---
 
 tracker_validate_issue_url() {
@@ -117,21 +80,6 @@ tracker_parse_issue_url() {
 }
 
 # --- Labels ---
-
-tracker_add_label() {
-  local label="$1"
-  if ! _gitlab_api PUT "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}" \
-    --data-urlencode "add_labels=${label}" > /dev/null; then
-    echo "ERROR: failed to add label '${label}' to issue #${ISSUE_NUMBER} via PUT /projects/${REPO}/issues/${ISSUE_NUMBER}" >&2
-    return 1
-  fi
-}
-
-tracker_remove_label() {
-  local label="$1"
-  _gitlab_api PUT "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}" \
-    --data-urlencode "remove_labels=${label}" > /dev/null 2>/dev/null || true
-}
 
 tracker_strip_labels() {
   local labels=("$@")
@@ -295,46 +243,4 @@ tracker_close_issue() {
     echo "ERROR: failed to close issue #${ISSUE_NUMBER} in ${REPO}" >&2
     return 1
   fi
-}
-
-tracker_create_issue() {
-  local target_repo="$1"
-  local title="$2"
-  local body="$3"
-  local encoded_target
-  encoded_target=$(printf '%s' "${target_repo}" | jq -sRr @uri)
-  local response
-  response=$(_gitlab_api_with_status POST "/projects/${encoded_target}/issues" \
-    --data-urlencode "title=${title}" \
-    --data-urlencode "description=${body}") || {
-    echo "GitLab API error: failed to create issue in ${target_repo}" >&2
-    return 1
-  }
-  echo "${response}" | jq -r '.web_url'
-}
-
-# Apply ready-for-triage to a newly created issue so GitLab dispatch
-# picks it up. Uses _gitlab_api (host-allowlisted) against target_repo —
-# the same already-allowlisted project (checked via is_target_allowed)
-# that created_url's issue was created in — rather than re-deriving the
-# project by parsing created_url, which would trust an unvalidated parse
-# of forge-returned text to pick which project gets a label mutation.
-tracker_dispatch_triage() {
-  local created_url="$1"
-  local target_repo="$2"
-  local saved_repo="${REPO}"
-  local saved_encoded="${REPO_ENCODED}"
-  local saved_number="${ISSUE_NUMBER}"
-  REPO="${target_repo}"
-  REPO_ENCODED=$(printf '%s' "${REPO}" | jq -sRr @uri)
-  ISSUE_NUMBER=$(basename "${created_url}")
-  local rc=0
-  if ! tracker_add_label "ready-for-triage"; then
-    echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
-    rc=1
-  fi
-  REPO="${saved_repo}"
-  REPO_ENCODED="${saved_encoded}"
-  ISSUE_NUMBER="${saved_number}"
-  return "${rc}"
 }

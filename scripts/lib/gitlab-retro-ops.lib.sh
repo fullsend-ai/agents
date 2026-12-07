@@ -60,7 +60,7 @@ _forge_parse_originating_url() {
   # e.g., https://gitlab.com/group/project/-/merge_requests/10
   # shellcheck disable=SC2034 # GITLAB_HOST consumed by _gitlab_api and callers
   GITLAB_HOST=$(echo "${ORIGINATING_URL}" | sed -E 's#^https://([^/:]+)/.*#\1#')
-  # shellcheck disable=SC2034 # ORIGINATING_REPO consumed by callers and is_target_allowed
+  # shellcheck disable=SC2034 # ORIGINATING_REPO consumed by callers after function returns
   ORIGINATING_REPO=$(echo "${ORIGINATING_URL}" | sed -E 's#^https://[^/]+/(.+)/-/(issues|merge_requests)/[0-9]+$#\1#')
   # shellcheck disable=SC2034 # ORIGINATING_NUMBER consumed by callers after function returns
   ORIGINATING_NUMBER=$(basename "${ORIGINATING_URL}")
@@ -96,12 +96,6 @@ forge_require_token() {
   _forge_require_token
 }
 
-# --- Config workspace ---
-
-forge_get_config_workspace() {
-  echo "${CI_PROJECT_DIR:-/tmp}"
-}
-
 # --- Comment limits ---
 
 _forge_get_comment_max_len() {
@@ -121,33 +115,6 @@ forge_create_label() {
     --data-urlencode "name=${name}" \
     --data-urlencode "description=${description}" \
     --data-urlencode "color=#${color}" > /dev/null 2>/dev/null || true
-}
-
-# --- Issues ---
-
-forge_create_issue() {
-  local repo="$1" title="$2" body="$3" label="$4"
-  local repo_encoded body_file
-  repo_encoded=$(printf '%s' "${repo}" | jq -sRr @uri)
-  body_file=$(mktemp)
-  printf '%s' "${body}" > "${body_file}"
-  local response
-  response=$(_gitlab_api POST "/projects/${repo_encoded}/issues" \
-    --data-urlencode "title=${title}" \
-    --data-urlencode "description@${body_file}" \
-    --data-urlencode "labels=${label}" 2>&1) || {
-    rm -f "${body_file}"
-    echo "GitLab API error: issue creation failed in ${repo}: $(_gha_sanitize "${response}")"
-    return 1
-  }
-  rm -f "${body_file}"
-  local url
-  url=$(echo "${response}" | jq -r '.web_url')
-  if [[ -z "${url}" || "${url}" == "null" ]]; then
-    echo "GitLab API error: unexpected response from issue creation in ${repo}"
-    return 1
-  fi
-  echo "${url}"
 }
 
 # --- Comments ---
