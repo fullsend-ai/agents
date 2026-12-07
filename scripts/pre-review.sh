@@ -1640,7 +1640,9 @@ forge_reconcile_finding_threads() {
 # Every other unresolved thread whose first comment is a review-bot comment
 # with one finding stamp gets a short reply saying the approval left it open
 # as advisory. The reply carries a hidden marker, so a thread that already
-# has one is not replied to again. The reply is attempted and its response
+# has one is not replied to again. A thread whose comments were not read
+# completely is skipped, because a marker on a later page could not be seen
+# (the same rule as thread_status). The reply is attempted and its response
 # decides the outcome.
 #
 # Prints a JSON array of {url, status}: status is advisory when the thread
@@ -1681,6 +1683,7 @@ forge_account_open_finding_threads() {
     .threads[]
     | select((.resolved | not) and (.comments[0].review_bot // false))
     | select(((.comments[0].body // "") | [ scan("<!--[[:space:]]+finding:(f_[A-Za-z0-9]+)[[:space:]]+-->") ] | length) == 1)
+    | select(.comments_complete)
     | select((.url // "") | IN($listed[]) | not)
     | {id, url: (.url // ""), replied: any(.comments[]; .own and ((.body // "") | contains($marker)))}
   ' <<< "${listing}")

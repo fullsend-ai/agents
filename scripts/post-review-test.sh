@@ -6760,6 +6760,15 @@ ft_check "finding-thread-github-approve-advisory-human-owned" "no advisory reply
 ft_check "finding-thread-github-approve-advisory-human-owned" "no approval line" \
   bash -c '! grep -qF "Approved with" "$1" 2>/dev/null' _ "${TMPDIR}/last-thread-notice.txt"
 
+# A thread whose comments were not read completely (more than one page) is
+# skipped: a marker on a later page could not be seen, so a reply could repeat.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads "$(jq -c '.comments.pageInfo.hasNextPage = true' <<< "${FT_ADV_T2}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-approve-advisory-incomplete-comments" "${FT_ADV_REVIEW}" "${FT_ADV_PRIOR}" "${FT_ADV_LEDGER}"
+ft_check "finding-thread-github-approve-advisory-incomplete-comments" "no advisory reply" ft_log_lacks "threadId=T2 -f body=${FT_ADV_MARKER}"
+ft_check "finding-thread-github-approve-advisory-incomplete-comments" "no approval line" \
+  bash -c '! grep -qF "Approved with" "$1" 2>/dev/null' _ "${TMPDIR}/last-thread-notice.txt"
+
 # The same concern on a non-approving review gets no advisory reply.
 MOCK_REVIEW_THREADS_JSON="$(ft_threads "${FT_ADV_T2}")"
 export MOCK_REVIEW_THREADS_JSON
