@@ -21,6 +21,7 @@ fetching to these commands when `FULLSEND_FORGE=github`.
 gh api "repos/$REPO_FULL_NAME/pulls/$PR_NUMBER" > /sandbox/workspace/pr-data.json \
   && jq -e '.head.sha | strings | length > 0' /sandbox/workspace/pr-data.json > /dev/null \
   || { echo "PR metadata unavailable — produce a failure result (reason tool-failure)"; exit 1; }
+# jq -r emits a newline, so an empty description is whitespace-only, not zero bytes.
 jq -r '.body // ""' /sandbox/workspace/pr-data.json > /sandbox/workspace/pr-body.txt
 HEAD_SHA=$(jq -r '.head.sha' /sandbox/workspace/pr-data.json)
 # Total commit count, used by "Commit messages" below to detect the

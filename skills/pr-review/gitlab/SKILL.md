@@ -64,6 +64,7 @@ curl --fail --silent --show-error \
   "https://<GITLAB_HOST>/api/v4/projects/<REPO_ENCODED>/merge_requests/<MR_IID>" \
   > /sandbox/workspace/mr-data.json
 jq -e '.sha | strings | length > 0' /sandbox/workspace/mr-data.json > /dev/null || { : > /tmp/gitlab-api.curlrc; echo "MR metadata unavailable — produce a failure result (reason tool-failure)"; exit 1; }
+# jq -r emits a newline, so an empty description is whitespace-only, not zero bytes.
 jq -r '.description // ""' /sandbox/workspace/mr-data.json > /sandbox/workspace/mr-body.txt
 HEAD_SHA=$(jq -r '.sha' /sandbox/workspace/mr-data.json)
 

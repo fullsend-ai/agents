@@ -11,6 +11,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 SKILL="${REPO_ROOT}/skills/pr-review/SKILL.md"
 REREVIEW="${REPO_ROOT}/skills/pr-review/references/re-review.md"
 INTENT="${REPO_ROOT}/skills/pr-review/sub-agents/intent-coherence.md"
+CHALLENGER="${REPO_ROOT}/skills/pr-review/sub-agents/challenger.md"
 REVIEW_AGENT="${REPO_ROOT}/agents/review.md"
 CODE_REVIEW="${REPO_ROOT}/skills/code-review/SKILL.md"
 GITHUB_FORGE="${REPO_ROOT}/skills/pr-review/github/SKILL.md"
@@ -204,6 +205,12 @@ assert_contains "dispatch context passes the PR body as a path" "${SKILL}" \
   "<title, author, labels, is_draft, pr_body_path>"
 assert_not_contains "dispatch context does not inline the PR body" "${SKILL}" \
   "<title, body, author"
+assert_contains "challenger reads the PR body path for description-backed findings" "${CHALLENGER}" \
+  'Read `pr_body_path`'
+assert_contains "protected-path tool failure stops the run" "${SKILL}" \
+  "stop and produce a failure result (reason tool-failure)"
+assert_contains "protected-path tool failure suppresses the finding" "${SKILL}" \
+  "emit the protected-path finding"
 assert_contains "GitHub comparison writes incremental diff" "${GITHUB_FORGE}" \
   "pr-incremental-diff.txt"
 assert_contains "GitLab comparison writes incremental diff" "${GITLAB_FORGE}" \
