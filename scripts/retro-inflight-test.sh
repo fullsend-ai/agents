@@ -154,7 +154,7 @@ arch_api = {f"repos/org/repo/contents/docs/ADRs/0098.md?ref={sha}":
 case("supporting-adr", architecture, arch_api, supporting=1, requests=2)
 for name, path_setting in (("absolute", "/docs/ADRs"), ("parent", "docs/../ADRs"),
                            ("empty-segment", "docs//ADRs")):
-    case("invalid-path-" + name, architecture, arch_api, supporting=1, requests=2, gaps=1,
+    case("invalid-path-" + name, architecture, arch_api, unverified=1, gaps=1, reason="runner policy",
          settings={"RETRO_ARCH_DOC_PATHS": path_setting})
 disabled = copy.deepcopy(architecture)
 disabled["in_flight_check"]["policy"]["arch_doc_paths"] = []
@@ -174,11 +174,14 @@ case("matched-custom-policy", custom, custom_api, supporting=1, requests=2,
      settings=custom_settings, expected_policy=custom_policy)
 for setting, value in (("RETRO_INFLIGHT_PR_FRESHNESS_DAYS", "0"),
                        ("RETRO_ARCH_DOC_WINDOW_DAYS", "bad"),
-                       ("RETRO_INFLIGHT_MAX_CANDIDATES", "13")):
-    case("fallback-" + setting.lower(), covered=1, requests=1, gaps=1, settings={setting: value})
+                       ("RETRO_INFLIGHT_MAX_CANDIDATES", "13"),
+                       ("RETRO_INFLIGHT_PR_FRESHNESS_DAYS", ""),
+                       ("RETRO_ARCH_DOC_WINDOW_DAYS", " 5")):
+    case("invalid-" + setting.lower() + "-" + (value.strip() or "empty"), unverified=1, gaps=1,
+         reason="runner policy", settings={setting: value})
 per_setting = copy.deepcopy(base)
 per_setting["in_flight_check"]["policy"] = {**custom_policy, "pr_freshness_days": 30}
-case("fallback-keeps-valid-settings", per_setting, covered=1, requests=1, gaps=1,
+case("invalid-setting-keeps-valid-settings", per_setting, unverified=1, gaps=1, reason="runner policy",
      settings={**custom_settings, "RETRO_INFLIGHT_PR_FRESHNESS_DAYS": "3651"},
      expected_policy=per_setting["in_flight_check"]["policy"])
 upper = copy.deepcopy(base)

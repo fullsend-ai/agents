@@ -35,12 +35,17 @@ started = time.monotonic()
 cache = {}
 requests = 0
 config_gaps = []
+policy_error = ""
 
 
 def integer(name, default, maximum):
+    # Absent settings use the default. A present but empty, malformed or
+    # out-of-range value fails closed: suppressions stay unverified.
+    global policy_error
     value = os.environ.get(name, str(default))
     if not re.fullmatch(r"[0-9]+", value) or not 1 <= int(value) <= maximum:
-        config_gaps.append(f"{name} must be between 1 and {maximum}; using {default}")
+        config_gaps.append(f"{name} must be between 1 and {maximum}; using {default} for the report")
+        policy_error = policy_error or f"Invalid {name} runner policy; suppressions cannot be verified"
         return default
     return int(value)
 
@@ -205,7 +210,6 @@ def check_link(link, finding):
 
 
 report = {"covered": [], "supporting_evidence": [], "unverified": [], "read_gaps": []}
-policy_error = ""
 pr_days = integer("RETRO_INFLIGHT_PR_FRESHNESS_DAYS", 30, 3650)
 doc_days = integer("RETRO_ARCH_DOC_WINDOW_DAYS", 90, 3650)
 max_candidates = integer("RETRO_INFLIGHT_MAX_CANDIDATES", 6, 12)
@@ -213,7 +217,8 @@ doc_paths = [part.strip().rstrip("/") for part in os.environ.get(
     "RETRO_ARCH_DOC_PATHS", "docs/ADRs,docs/problems").split(",") if part.strip()]
 if any(not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", root) or
        any(part in (".", "..") for part in root.split("/")) for root in doc_paths):
-    config_gaps.append("Invalid RETRO_ARCH_DOC_PATHS; using docs/ADRs,docs/problems")
+    config_gaps.append("Invalid RETRO_ARCH_DOC_PATHS; using docs/ADRs,docs/problems for the report")
+    policy_error = policy_error or "Invalid RETRO_ARCH_DOC_PATHS runner policy; suppressions cannot be verified"
     doc_paths = ["docs/ADRs", "docs/problems"]
 report["read_gaps"].extend(config_gaps)
 report["policy"] = {"pr_freshness_days": pr_days, "arch_doc_window_days": doc_days,
@@ -236,7 +241,7 @@ if receipt is not None:
             "candidates_scanned", "candidates_inspected", "requests")
             if type(receipt.get(key)) is int and 0 <= receipt[key] <= 10000}
         if json.dumps(receipt.get("policy"), sort_keys=True) != json.dumps(report["policy"], sort_keys=True):
-            policy_error = "Sandbox policy receipt is missing or differs from runner policy; configure both env sections identically"
+            policy_error = policy_error or "Sandbox policy receipt is missing or differs from runner policy; configure both env sections identically"
 findings = result.get("suppressed_findings", [])
 if not isinstance(findings, list):
     report["unverified"].append({"title": "suppressed_findings", "reason": "Expected an array; inspect agent-result.json"})

@@ -136,11 +136,12 @@ agents:
 ```
 
 Runner and sandbox are separate configuration sections: changing one does not
-change the other. Keep their values identical. Invalid numeric settings,
-including values outside the documented ranges, fall back to the defaults
-and are reported as read gaps.
+change the other. Keep their values identical. Absent settings use the
+defaults. A present but empty or malformed numeric setting, including a value
+outside the documented range, fails closed: the host reports it as a read gap
+and leaves every suppression unverified.
 An empty `RETRO_ARCH_DOC_PATHS` disables document discovery; malformed nonempty
-paths fall back to the default and are reported. Explicitly linked documents
+paths fail closed the same way. Explicitly linked documents
 can still provide context when directory discovery is disabled.
 
 The agent records its resolved settings in `in_flight_check.policy`:
