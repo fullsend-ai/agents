@@ -73,6 +73,8 @@ NON_ENV_TOKENS=(
   SYSTEM HARD CURLRC FILES WORK MESSAGES
   # Ruff / linter rule codes
   SIM401 UP038
+  # POSIX errno names cited in sandbox-denial guidance
+  EACCES EPERM
   # Bash special variables
   IFS OLDMASK
   # Field names / parameter names in risk assessment

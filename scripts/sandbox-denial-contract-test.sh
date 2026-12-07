@@ -25,12 +25,20 @@ normalize() {
 
 # extract_section FILE START END — print FILE from the first line matching
 # START up to (not including) the first later line matching END.
+# Patterns travel through ARGV, not -v: gawk's -v processes C escapes, so
+# `\*` in -v becomes `*` and `^\*\*9b\. ` never matches a `**9b. ` heading.
 extract_section() {
-  awk -v start="$2" -v end="$3" '
+  awk '
+    BEGIN {
+      start = ARGV[2]
+      end = ARGV[3]
+      ARGV[2] = ""
+      ARGV[3] = ""
+    }
     $0 ~ start { found = 1 }
     found && $0 ~ end { exit }
     found { print }
-  ' "$1"
+  ' "$1" "$2" "$3"
 }
 
 assert_contains() {
