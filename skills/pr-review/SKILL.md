@@ -556,7 +556,7 @@ batch. If it is `false` or empty, skip this step — the
    # GitHub — authenticate against the expected bot identity to prevent
    # a contributor forging a low-score comment with the risk marker:
    PRIOR_RISK_COMMENT=$(gh api --paginate \
-     "repos/${REPO_FULL_NAME}/issues/${PR_NUMBER}/comments" \
+     "repos/$REPO_FULL_NAME/issues/$PR_NUMBER/comments" \
      --jq '[.[] | select(.body | contains("<!-- fullsend:risk-assessment -->")) | select(.performed_via_github_app.slug == "fullsend-ai-review" or .user.login == "fullsend-ai-review[bot]")] | last // empty')
    ```
 

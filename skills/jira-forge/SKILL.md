@@ -10,9 +10,12 @@ description: >-
 
 Use `curl` with the Jira Cloud REST API (v3). The environment provides
 `JIRA_TOKEN`, `JIRA_BASE_URL`, and, when set, `JIRA_USER_EMAIL` and
-`JIRA_API_URL`. `JIRA_TOKEN` inside
-the sandbox is the opaque placeholder supplied by the `jira-ro` provider —
-the real API token never enters the sandbox. Send API requests to
+`JIRA_API_URL`. The token inside the sandbox is an opaque placeholder
+supplied by the built-in `jira` provider — the real credential never enters
+the sandbox. When fullsend mints the token from OAuth client credentials it
+refreshes the placeholder in `/sandbox/fullsend-jira/token` during the run,
+so read that file on every command (falling back to `JIRA_TOKEN` when it is
+absent or empty) and never cache the value. Send API requests to
 `JIRA_API_URL` (the Atlassian API gateway for the site), falling back to
 `JIRA_BASE_URL` when it is empty; build browse links for humans from
 `JIRA_BASE_URL`.
@@ -21,13 +24,14 @@ The auth mode depends on the account. A bot user has an email and uses
 Basic auth with `email:token`. A service account has no email
 (`JIRA_USER_EMAIL` is unset, empty, or only whitespace) and uses Bearer auth with the token.
 Never send Basic auth with an empty email. Shell variables do not carry over
-between commands, so start every command that calls Jira with the line that
-sets `JIRA_AUTH_FLAG` and `JIRA_AUTH`:
+between commands, so start every command that calls Jira with the lines that
+read the token and set `JIRA_AUTH_FLAG` and `JIRA_AUTH`:
 
 ```bash
 JIRA_EMAIL="${JIRA_USER_EMAIL:-}"; JIRA_EMAIL="${JIRA_EMAIL//[[:space:]]/}"
 JIRA_AUTH_FLAG=--oauth2-bearer; test -n "${JIRA_EMAIL}" && JIRA_AUTH_FLAG=--user
-JIRA_AUTH="${JIRA_EMAIL:+${JIRA_EMAIL}:}${JIRA_TOKEN}"
+JIRA_TOKEN_NOW="$(cat /sandbox/fullsend-jira/token 2>/dev/null)"; JIRA_TOKEN_NOW="${JIRA_TOKEN_NOW:-${JIRA_TOKEN}}"
+JIRA_AUTH="${JIRA_EMAIL:+${JIRA_EMAIL}:}${JIRA_TOKEN_NOW}"
 curl --silent "${JIRA_AUTH_FLAG}" "${JIRA_AUTH}" \
   --header "Content-Type: application/json" \
   "${JIRA_API_URL:-${JIRA_BASE_URL}}/rest/api/3/..."
@@ -54,7 +58,8 @@ Server/Data Center is not supported.
 ```bash
 JIRA_EMAIL="${JIRA_USER_EMAIL:-}"; JIRA_EMAIL="${JIRA_EMAIL//[[:space:]]/}"
 JIRA_AUTH_FLAG=--oauth2-bearer; test -n "${JIRA_EMAIL}" && JIRA_AUTH_FLAG=--user
-JIRA_AUTH="${JIRA_EMAIL:+${JIRA_EMAIL}:}${JIRA_TOKEN}"
+JIRA_TOKEN_NOW="$(cat /sandbox/fullsend-jira/token 2>/dev/null)"; JIRA_TOKEN_NOW="${JIRA_TOKEN_NOW:-${JIRA_TOKEN}}"
+JIRA_AUTH="${JIRA_EMAIL:+${JIRA_EMAIL}:}${JIRA_TOKEN_NOW}"
 ISSUE_KEY="${ISSUE_URL##*/browse/}"
 
 # View an issue with full details
@@ -90,12 +95,55 @@ so use `orderBy=-created` when you only need the latest replies.
 Gone) cause curl to exit non-zero instead of silently returning an error body
 that could be mistaken for an empty result set.
 
+## Parent Issue
+
+Jira records an issue's parent in its `parent` field: a sub-task's parent
+issue, or the epic a story or task belongs to. The parent can be in another
+project. Read the parent's key first; empty output means the issue has no
+parent. Then fetch the parent's summary, description, and status. The same
+response carries the parent's own `parent` field, which names the next
+ancestor. Replace `<parent-key>` with the key printed by the first command.
+Run each command as its own call; shell options do not carry over between
+calls, so each block sets `pipefail` itself. `pipefail` makes a failed request
+exit non-zero instead of looking like an issue with no parent; treat a non-zero
+exit as a failed read.
+
+```bash
+set -o pipefail
+JIRA_EMAIL="${JIRA_USER_EMAIL:-}"; JIRA_EMAIL="${JIRA_EMAIL//[[:space:]]/}"
+JIRA_AUTH_FLAG=--oauth2-bearer; test -n "${JIRA_EMAIL}" && JIRA_AUTH_FLAG=--user
+JIRA_TOKEN_NOW="$(cat /sandbox/fullsend-jira/token 2>/dev/null)"; JIRA_TOKEN_NOW="${JIRA_TOKEN_NOW:-${JIRA_TOKEN}}"
+JIRA_AUTH="${JIRA_EMAIL:+${JIRA_EMAIL}:}${JIRA_TOKEN_NOW}"
+ISSUE_KEY="${ISSUE_URL##*/browse/}"
+
+# Key of the issue's parent (empty when it has none)
+curl --fail-with-body --silent "${JIRA_AUTH_FLAG}" "${JIRA_AUTH}" \
+  "${JIRA_API_URL:-${JIRA_BASE_URL}}/rest/api/3/issue/${ISSUE_KEY}?fields=parent" \
+  | jq -r '.fields.parent.key // empty'
+```
+
+```bash
+set -o pipefail
+JIRA_EMAIL="${JIRA_USER_EMAIL:-}"; JIRA_EMAIL="${JIRA_EMAIL//[[:space:]]/}"
+JIRA_AUTH_FLAG=--oauth2-bearer; test -n "${JIRA_EMAIL}" && JIRA_AUTH_FLAG=--user
+JIRA_TOKEN_NOW="$(cat /sandbox/fullsend-jira/token 2>/dev/null)"; JIRA_TOKEN_NOW="${JIRA_TOKEN_NOW:-${JIRA_TOKEN}}"
+JIRA_AUTH="${JIRA_EMAIL:+${JIRA_EMAIL}:}${JIRA_TOKEN_NOW}"
+
+# The parent's content, plus its own parent's key for the next hop
+curl --fail-with-body --silent "${JIRA_AUTH_FLAG}" "${JIRA_AUTH}" \
+  "${JIRA_API_URL:-${JIRA_BASE_URL}}/rest/api/3/issue/<parent-key>?fields=summary,description,status,issuetype,parent" \
+  | jq '{key, summary: .fields.summary, status: .fields.status.name,
+      type: .fields.issuetype.name, next_parent: .fields.parent.key,
+      description: ([.fields.description | .. | .text? // empty] | join(" "))}'
+```
+
 ## Searching for Duplicates and Related Issues
 
 ```bash
 JIRA_EMAIL="${JIRA_USER_EMAIL:-}"; JIRA_EMAIL="${JIRA_EMAIL//[[:space:]]/}"
 JIRA_AUTH_FLAG=--oauth2-bearer; test -n "${JIRA_EMAIL}" && JIRA_AUTH_FLAG=--user
-JIRA_AUTH="${JIRA_EMAIL:+${JIRA_EMAIL}:}${JIRA_TOKEN}"
+JIRA_TOKEN_NOW="$(cat /sandbox/fullsend-jira/token 2>/dev/null)"; JIRA_TOKEN_NOW="${JIRA_TOKEN_NOW:-${JIRA_TOKEN}}"
+JIRA_AUTH="${JIRA_EMAIL:+${JIRA_EMAIL}:}${JIRA_TOKEN_NOW}"
 
 # Search issues by keyword (JQL text search)
 curl --fail-with-body --silent "${JIRA_AUTH_FLAG}" "${JIRA_AUTH}" \
@@ -117,7 +165,8 @@ curl --fail-with-body --silent "${JIRA_AUTH_FLAG}" "${JIRA_AUTH}" \
 ```bash
 JIRA_EMAIL="${JIRA_USER_EMAIL:-}"; JIRA_EMAIL="${JIRA_EMAIL//[[:space:]]/}"
 JIRA_AUTH_FLAG=--oauth2-bearer; test -n "${JIRA_EMAIL}" && JIRA_AUTH_FLAG=--user
-JIRA_AUTH="${JIRA_EMAIL:+${JIRA_EMAIL}:}${JIRA_TOKEN}"
+JIRA_TOKEN_NOW="$(cat /sandbox/fullsend-jira/token 2>/dev/null)"; JIRA_TOKEN_NOW="${JIRA_TOKEN_NOW:-${JIRA_TOKEN}}"
+JIRA_AUTH="${JIRA_EMAIL:+${JIRA_EMAIL}:}${JIRA_TOKEN_NOW}"
 
 # Search issues in another project (use its project key)
 curl --fail-with-body --silent "${JIRA_AUTH_FLAG}" "${JIRA_AUTH}" \
@@ -135,7 +184,8 @@ issue as a web link shows up as a remote link:
 ```bash
 JIRA_EMAIL="${JIRA_USER_EMAIL:-}"; JIRA_EMAIL="${JIRA_EMAIL//[[:space:]]/}"
 JIRA_AUTH_FLAG=--oauth2-bearer; test -n "${JIRA_EMAIL}" && JIRA_AUTH_FLAG=--user
-JIRA_AUTH="${JIRA_EMAIL:+${JIRA_EMAIL}:}${JIRA_TOKEN}"
+JIRA_TOKEN_NOW="$(cat /sandbox/fullsend-jira/token 2>/dev/null)"; JIRA_TOKEN_NOW="${JIRA_TOKEN_NOW:-${JIRA_TOKEN}}"
+JIRA_AUTH="${JIRA_EMAIL:+${JIRA_EMAIL}:}${JIRA_TOKEN_NOW}"
 ISSUE_KEY="${ISSUE_URL##*/browse/}"
 
 # List remote links on an issue (may include manually linked PRs/MRs)
