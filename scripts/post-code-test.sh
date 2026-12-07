@@ -3327,6 +3327,34 @@ else
   echo "PASS: ${_rec_name}"
 fi
 
+# --- Required filter is neutralized so recovery can still snapshot ----------
+# Emptying filter.<name>.clean without filter.<name>.required=false makes
+# Git treat the empty command as a hard failure (`clean filter 'evil'
+# failed`), so recovery's `git add -A` would abort and drop the patch.
+_rec_name="recovery-required-filter-not-run"
+_rec_dir="${SEC_CODE_TMPDIR}/run-${_rec_name}"
+_rec_log="${SEC_CODE_TMPDIR}/stdout-${_rec_name}.log"
+setup_sec_code_repo "${_rec_dir}" "agent/99-recover-required-filter"
+_rec_marker="${_rec_dir}/filter-ran"
+${REAL_GIT} -C "${_rec_dir}/repo" config --local filter.evil.clean "touch ${_rec_marker}; cat"
+${REAL_GIT} -C "${_rec_dir}/repo" config --local filter.evil.required true
+echo "*.evil filter=evil" > "${_rec_dir}/repo/.gitattributes"
+echo "payload" > "${_rec_dir}/repo/payload.evil"
+_rec_rc=0
+run_recovery_post_code "${_rec_dir}" "${_rec_log}" "MOCK_PUSH_FAIL=fatal: repository not found" || _rec_rc=$?
+if [ "${_rec_rc}" -eq 0 ]; then
+  recovery_fail "${_rec_name}" "expected non-zero exit" "${_rec_log}"
+elif [ -e "${_rec_marker}" ]; then
+  recovery_fail "${_rec_name}" "required filter driver ran during recovery" "${_rec_log}"
+elif grep -q "could not snapshot the working tree" "${_rec_log}"; then
+  recovery_fail "${_rec_name}" "required filter made recovery unavailable" "${_rec_log}"
+elif [ ! -s "${_rec_dir}/recovery/agent-work.patch" ] \
+     || ! grep -q "^+++ b/payload.evil" "${_rec_dir}/recovery/agent-work.patch"; then
+  recovery_fail "${_rec_name}" "recovery patch missing the filtered file" "${_rec_log}"
+else
+  echo "PASS: ${_rec_name}"
+fi
+
 # --- Committed work, no resolvable starting commit: not silently omitted -----
 # The invalid-branch failure runs before DEFAULT_BRANCH/TARGET_BRANCH are set,
 # so only origin/HEAD is tried, and this checkout has none. A patch against

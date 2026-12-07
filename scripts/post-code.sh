@@ -4191,8 +4191,13 @@ trusted_git() {
   # execute them, only invoking the filter does. Without
   # extensions.worktreeConfig, --worktree behaves like --local. Overrides go
   # through GIT_CONFIG_KEY_n/VALUE_n rather than -c so a driver name
-  # containing "=" cannot split the key. Fail closed when discovery itself
-  # fails in either scope (exit 1 only means no filter is configured).
+  # containing "=" cannot split the key. Emptying clean/smudge/process is
+  # not enough: filter.<name>.required=true (git lfs install --local sets
+  # this) then makes Git treat the empty command as a hard failure, so
+  # `git add -A` on the recovery path would abort and drop the patch.
+  # Set required=false for each neutralized driver. Fail closed when
+  # discovery itself fails in either scope (exit 1 only means no filter
+  # is configured).
   local filter_names="" scope_names scope scope_rc filter_key
   for scope in --local --worktree; do
     scope_rc=0
@@ -4206,11 +4211,22 @@ trusted_git() {
   done
   local cfg_count="${GIT_CONFIG_COUNT:-0}"
   [[ "${cfg_count}" =~ ^[0-9]+$ ]] || cfg_count=0
-  local cfg_env=()
+  local cfg_env=() required_seen="" req_key
   while IFS= read -r filter_key; do
     [ -z "${filter_key}" ] && continue
     cfg_env+=("GIT_CONFIG_KEY_${cfg_count}=${filter_key}" "GIT_CONFIG_VALUE_${cfg_count}=")
     cfg_count=$((cfg_count + 1))
+    if [[ "${filter_key}" =~ ^filter\.(.+)\.(clean|smudge|process)$ ]]; then
+      req_key="filter.${BASH_REMATCH[1]}.required"
+      case $'\n'"${required_seen}"$'\n' in
+        *$'\n'"${req_key}"$'\n'*) ;;
+        *)
+          required_seen="${required_seen}${required_seen:+$'\n'}${req_key}"
+          cfg_env+=("GIT_CONFIG_KEY_${cfg_count}=${req_key}" "GIT_CONFIG_VALUE_${cfg_count}=false")
+          cfg_count=$((cfg_count + 1))
+          ;;
+      esac
+    fi
   done <<< "${filter_names}"
   env "GIT_CONFIG_COUNT=${cfg_count}" ${cfg_env[@]+"${cfg_env[@]}"} git "${trust_cfg[@]}" "$@"
 }
