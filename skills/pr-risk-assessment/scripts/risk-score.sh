@@ -709,18 +709,11 @@ validate_tier3_file() {
       return 1
     fi
 
-    # Domain: integer 1-5
+    # Domain: a single digit 1-5 (no sign, decimal point or leading zero).
     if ! is_canonical_integer "$value"; then
       echo "risk-score.sh: invalid integer value for ${key} at line ${line_num} in tier3 file '${file}': '${value}' (non-canonical or non-integer)" >&2
       return 1
     fi
-    # Check 1-5 inclusive; also ensure no decimal (already integer check)
-    if ! awk -v v="$value" 'BEGIN { exit !(v >= 1 && v <= 5) }' 2>/dev/null; then
-      echo "risk-score.sh: out-of-domain value for ${key} at line ${line_num} in tier3 file '${file}': '${value}' (must be integer 1-5)" >&2
-      return 1
-    fi
-    # Additional check: must be exactly integer 1-5 with no decimal point (canonical integer already ensures)
-    # Ensure value matches ^[1-5]$ without leading zeros like 01? We allow canonical integer but check range; 01 would be 1 but is it allowed? Spec says integers 1-5, so 01 might be considered out-of-domain or non-canonical? We'll treat 01 as 1 via numeric comparison, but to be strict we could require ^[1-5]$ exactly. Use explicit regex for strictness:
     if ! [[ "$value" =~ ^[1-5]$ ]]; then
       echo "risk-score.sh: out-of-domain value for ${key} at line ${line_num} in tier3 file '${file}': '${value}' (must be integer 1-5)" >&2
       return 1
@@ -1009,97 +1002,97 @@ compute_tier1_banding() {
 # Bands apply to the transmitted unrounded value with no pre-rounding (design §7).
 # Uses awk for floating-point comparison so decimals like 1.9 / 5.9 are handled precisely.
 band_recent_commit_frequency_30d() {
-	local val="$1"
-	if awk -v v="$val" 'BEGIN { exit !(v < 2) }'; then echo 1
-	elif awk -v v="$val" 'BEGIN { exit !(v < 6) }'; then echo 2
-	elif awk -v v="$val" 'BEGIN { exit !(v < 11) }'; then echo 3
-	elif awk -v v="$val" 'BEGIN { exit !(v < 21) }'; then echo 4
-	else echo 5
-	fi
+  local val="$1"
+  if awk -v v="$val" 'BEGIN { exit !(v < 2) }'; then echo 1
+  elif awk -v v="$val" 'BEGIN { exit !(v < 6) }'; then echo 2
+  elif awk -v v="$val" 'BEGIN { exit !(v < 11) }'; then echo 3
+  elif awk -v v="$val" 'BEGIN { exit !(v < 21) }'; then echo 4
+  else echo 5
+  fi
 }
 
 # Distinct authors: [0,1]→1, [2,2]→2, [3,4]→3, [5,7]→4, [8,∞)→5
 band_distinct_authors_90d() {
-	local val="$1"
-	if awk -v v="$val" 'BEGIN { exit !(v <= 1) }'; then echo 1
-	elif awk -v v="$val" 'BEGIN { exit !(v <= 2) }'; then echo 2
-	elif awk -v v="$val" 'BEGIN { exit !(v <= 4) }'; then echo 3
-	elif awk -v v="$val" 'BEGIN { exit !(v <= 7) }'; then echo 4
-	else echo 5
-	fi
+  local val="$1"
+  if awk -v v="$val" 'BEGIN { exit !(v <= 1) }'; then echo 1
+  elif awk -v v="$val" 'BEGIN { exit !(v <= 2) }'; then echo 2
+  elif awk -v v="$val" 'BEGIN { exit !(v <= 4) }'; then echo 3
+  elif awk -v v="$val" 'BEGIN { exit !(v <= 7) }'; then echo 4
+  else echo 5
+  fi
 }
 
 # Fix/revert commits: [0,0]→1, [1,1]→2, [2,3]→3, [4,6]→4, [7,∞)→5
 band_fix_revert_commits_90d() {
-	local val="$1"
-	if awk -v v="$val" 'BEGIN { exit !(v <= 0) }'; then echo 1
-	elif awk -v v="$val" 'BEGIN { exit !(v <= 1) }'; then echo 2
-	elif awk -v v="$val" 'BEGIN { exit !(v <= 3) }'; then echo 3
-	elif awk -v v="$val" 'BEGIN { exit !(v <= 6) }'; then echo 4
-	else echo 5
-	fi
+  local val="$1"
+  if awk -v v="$val" 'BEGIN { exit !(v <= 0) }'; then echo 1
+  elif awk -v v="$val" 'BEGIN { exit !(v <= 1) }'; then echo 2
+  elif awk -v v="$val" 'BEGIN { exit !(v <= 3) }'; then echo 3
+  elif awk -v v="$val" 'BEGIN { exit !(v <= 6) }'; then echo 4
+  else echo 5
+  fi
 }
 
 # Code age: [0,6]→1, [7,30]→2, [31,90]→3, [91,180]→4, [181,∞)→5
 band_code_age_days() {
-	local val="$1"
-	if awk -v v="$val" 'BEGIN { exit !(v <= 6) }'; then echo 1
-	elif awk -v v="$val" 'BEGIN { exit !(v <= 30) }'; then echo 2
-	elif awk -v v="$val" 'BEGIN { exit !(v <= 90) }'; then echo 3
-	elif awk -v v="$val" 'BEGIN { exit !(v <= 180) }'; then echo 4
-	else echo 5
-	fi
+  local val="$1"
+  if awk -v v="$val" 'BEGIN { exit !(v <= 6) }'; then echo 1
+  elif awk -v v="$val" 'BEGIN { exit !(v <= 30) }'; then echo 2
+  elif awk -v v="$val" 'BEGIN { exit !(v <= 90) }'; then echo 3
+  elif awk -v v="$val" 'BEGIN { exit !(v <= 180) }'; then echo 4
+  else echo 5
+  fi
 }
 
 # Change coupling: [0,0]→1, [1,1]→2, [2,3]→3, [4,6]→4, [7,∞)→5
 band_change_coupling_count() {
-	local val="$1"
-	if awk -v v="$val" 'BEGIN { exit !(v <= 0) }'; then echo 1
-	elif awk -v v="$val" 'BEGIN { exit !(v <= 1) }'; then echo 2
-	elif awk -v v="$val" 'BEGIN { exit !(v <= 3) }'; then echo 3
-	elif awk -v v="$val" 'BEGIN { exit !(v <= 6) }'; then echo 4
-	else echo 5
-	fi
+  local val="$1"
+  if awk -v v="$val" 'BEGIN { exit !(v <= 0) }'; then echo 1
+  elif awk -v v="$val" 'BEGIN { exit !(v <= 1) }'; then echo 2
+  elif awk -v v="$val" 'BEGIN { exit !(v <= 3) }'; then echo 3
+  elif awk -v v="$val" 'BEGIN { exit !(v <= 6) }'; then echo 4
+  else echo 5
+  fi
 }
 
 # Revert frequency: [0,0]→1, [1,1]→2, [2,3]→3, [4,6]→4, [7,∞)→5
 band_revert_frequency() {
-	local val="$1"
-	if awk -v v="$val" 'BEGIN { exit !(v <= 0) }'; then echo 1
-	elif awk -v v="$val" 'BEGIN { exit !(v <= 1) }'; then echo 2
-	elif awk -v v="$val" 'BEGIN { exit !(v <= 3) }'; then echo 3
-	elif awk -v v="$val" 'BEGIN { exit !(v <= 6) }'; then echo 4
-	else echo 5
-	fi
+  local val="$1"
+  if awk -v v="$val" 'BEGIN { exit !(v <= 0) }'; then echo 1
+  elif awk -v v="$val" 'BEGIN { exit !(v <= 1) }'; then echo 2
+  elif awk -v v="$val" 'BEGIN { exit !(v <= 3) }'; then echo 3
+  elif awk -v v="$val" 'BEGIN { exit !(v <= 6) }'; then echo 4
+  else echo 5
+  fi
 }
 
 # Sentiment commits: [0,0]→1, [1,1]→2, [2,3]→3, [4,6]→4, [7,∞)→5
 band_sentiment_commits_90d() {
-	local val="$1"
-	if awk -v v="$val" 'BEGIN { exit !(v <= 0) }'; then echo 1
-	elif awk -v v="$val" 'BEGIN { exit !(v <= 1) }'; then echo 2
-	elif awk -v v="$val" 'BEGIN { exit !(v <= 3) }'; then echo 3
-	elif awk -v v="$val" 'BEGIN { exit !(v <= 6) }'; then echo 4
-	else echo 5
-	fi
+  local val="$1"
+  if awk -v v="$val" 'BEGIN { exit !(v <= 0) }'; then echo 1
+  elif awk -v v="$val" 'BEGIN { exit !(v <= 1) }'; then echo 2
+  elif awk -v v="$val" 'BEGIN { exit !(v <= 3) }'; then echo 3
+  elif awk -v v="$val" 'BEGIN { exit !(v <= 6) }'; then echo 4
+  else echo 5
+  fi
 }
 
 # Dispatch: band a single Tier 2 dimension value and store in TIER2_BANDED.
 band_tier2_dimension() {
-	local key="$1"
-	local val="$2"
-	local score=""
-	case "$key" in
-		recent_commit_frequency_30d) score=$(band_recent_commit_frequency_30d "$val") ;;
-		distinct_authors_90d) score=$(band_distinct_authors_90d "$val") ;;
-		fix_revert_commits_90d) score=$(band_fix_revert_commits_90d "$val") ;;
-		code_age_days) score=$(band_code_age_days "$val") ;;
-		change_coupling_count) score=$(band_change_coupling_count "$val") ;;
-		revert_frequency) score=$(band_revert_frequency "$val") ;;
-		sentiment_commits_90d) score=$(band_sentiment_commits_90d "$val") ;;
-		*) echo "risk-score.sh: unknown tier2 dimension: $key" >&2; return 1 ;;
-	esac
-	TIER2_BANDED["$key"]="$score"
+  local key="$1"
+  local val="$2"
+  local score=""
+  case "$key" in
+    recent_commit_frequency_30d) score=$(band_recent_commit_frequency_30d "$val") ;;
+    distinct_authors_90d) score=$(band_distinct_authors_90d "$val") ;;
+    fix_revert_commits_90d) score=$(band_fix_revert_commits_90d "$val") ;;
+    code_age_days) score=$(band_code_age_days "$val") ;;
+    change_coupling_count) score=$(band_change_coupling_count "$val") ;;
+    revert_frequency) score=$(band_revert_frequency "$val") ;;
+    sentiment_commits_90d) score=$(band_sentiment_commits_90d "$val") ;;
+    *) echo "risk-score.sh: unknown tier2 dimension: $key" >&2; return 1 ;;
+  esac
+  TIER2_BANDED["$key"]="$score"
 }
 
 # ---------------------------------------------------------------------------
@@ -1110,81 +1103,81 @@ band_tier2_dimension() {
 # ALL_FILES_NEW=true short-circuits to composite 2 (the all-new-files baseline).
 # Populates TIER2_BANDED, TIER2_COMPOSITE, TIER2_AVAILABLE, TIER2_DIM_COUNT.
 compute_tier2_banding() {
-	TIER2_BANDED=()
-	TIER2_COMPOSITE=""
-	TIER2_AVAILABLE="false"
-	TIER2_DIM_COUNT=0
+  TIER2_BANDED=()
+  TIER2_COMPOSITE=""
+  TIER2_AVAILABLE="false"
+  TIER2_DIM_COUNT=0
 
-	if [[ "${TIER2_ALL_NEW:-false}" == "true" ]]; then
-		TIER2_AVAILABLE="true"
-		TIER2_DIM_COUNT=0
-		TIER2_COMPOSITE="2"
-		return 0
-	fi
+  if [[ "${TIER2_ALL_NEW:-false}" == "true" ]]; then
+    TIER2_AVAILABLE="true"
+    TIER2_DIM_COUNT=0
+    TIER2_COMPOSITE="2"
+    return 0
+  fi
 
-	local key val
-	local scores=()
-	for key in "${TIER2_DIMENSIONS[@]}"; do
-		val="${TIER2_VALUES[$key]:-}"
-		if [[ -z "$val" ]]; then
-			continue
-		fi
-		band_tier2_dimension "$key" "$val"
-		scores+=("${TIER2_BANDED[$key]}")
-	done
+  local key val
+  local scores=()
+  for key in "${TIER2_DIMENSIONS[@]}"; do
+    val="${TIER2_VALUES[$key]:-}"
+    if [[ -z "$val" ]]; then
+      continue
+    fi
+    band_tier2_dimension "$key" "$val"
+    scores+=("${TIER2_BANDED[$key]}")
+  done
 
-	if (( ${#scores[@]} == 0 )); then
-		TIER2_AVAILABLE="false"
-		TIER2_DIM_COUNT=0
-		TIER2_COMPOSITE=""
-		return 0
-	fi
+  if (( ${#scores[@]} == 0 )); then
+    TIER2_AVAILABLE="false"
+    TIER2_DIM_COUNT=0
+    TIER2_COMPOSITE=""
+    return 0
+  fi
 
-	TIER2_AVAILABLE="true"
-	TIER2_DIM_COUNT=${#scores[@]}
-	local sum=0
-	for val in "${scores[@]}"; do
-		sum=$((sum + val))
-	done
-	TIER2_COMPOSITE=$(awk -v s="$sum" -v c="${#scores[@]}" 'BEGIN { printf "%.10f", s/c }')
-	TIER2_COMPOSITE=$(awk -v v="$TIER2_COMPOSITE" 'BEGIN { printf "%g", v }')
+  TIER2_AVAILABLE="true"
+  TIER2_DIM_COUNT=${#scores[@]}
+  local sum=0
+  for val in "${scores[@]}"; do
+    sum=$((sum + val))
+  done
+  TIER2_COMPOSITE=$(awk -v s="$sum" -v c="${#scores[@]}" 'BEGIN { printf "%.10f", s/c }')
+  TIER2_COMPOSITE=$(awk -v v="$TIER2_COMPOSITE" 'BEGIN { printf "%g", v }')
 }
 
 # Tier 3 composite: average of provided 1–5 sub-scores (no banding per RSS-FR-012).
 # Populates TIER3_BANDED (verbatim sub-scores for JSON output symmetry),
 # TIER3_COMPOSITE, TIER3_AVAILABLE, TIER3_DIM_COUNT.
 compute_tier3_composite() {
-	TIER3_BANDED=()
-	TIER3_COMPOSITE=""
-	TIER3_AVAILABLE="false"
-	TIER3_DIM_COUNT=0
+  TIER3_BANDED=()
+  TIER3_COMPOSITE=""
+  TIER3_AVAILABLE="false"
+  TIER3_DIM_COUNT=0
 
-	local key val
-	local scores=()
-	for key in "${TIER3_DIMENSIONS[@]}"; do
-		val="${TIER3_VALUES[$key]:-}"
-		if [[ -z "$val" ]]; then
-			continue
-		fi
-		TIER3_BANDED["$key"]="$val"
-		scores+=("$val")
-	done
+  local key val
+  local scores=()
+  for key in "${TIER3_DIMENSIONS[@]}"; do
+    val="${TIER3_VALUES[$key]:-}"
+    if [[ -z "$val" ]]; then
+      continue
+    fi
+    TIER3_BANDED["$key"]="$val"
+    scores+=("$val")
+  done
 
-	if (( ${#scores[@]} == 0 )); then
-		TIER3_AVAILABLE="false"
-		TIER3_DIM_COUNT=0
-		TIER3_COMPOSITE=""
-		return 0
-	fi
+  if (( ${#scores[@]} == 0 )); then
+    TIER3_AVAILABLE="false"
+    TIER3_DIM_COUNT=0
+    TIER3_COMPOSITE=""
+    return 0
+  fi
 
-	TIER3_AVAILABLE="true"
-	TIER3_DIM_COUNT=${#scores[@]}
-	local sum=0
-	for val in "${scores[@]}"; do
-		sum=$((sum + val))
-	done
-	TIER3_COMPOSITE=$(awk -v s="$sum" -v c="${#scores[@]}" 'BEGIN { printf "%.10f", s/c }')
-	TIER3_COMPOSITE=$(awk -v v="$TIER3_COMPOSITE" 'BEGIN { printf "%g", v }')
+  TIER3_AVAILABLE="true"
+  TIER3_DIM_COUNT=${#scores[@]}
+  local sum=0
+  for val in "${scores[@]}"; do
+    sum=$((sum + val))
+  done
+  TIER3_COMPOSITE=$(awk -v s="$sum" -v c="${#scores[@]}" 'BEGIN { printf "%.10f", s/c }')
+  TIER3_COMPOSITE=$(awk -v v="$TIER3_COMPOSITE" 'BEGIN { printf "%g", v }')
 }
 
 # ---------------------------------------------------------------------------
@@ -1447,9 +1440,6 @@ emit_score_json() {
 # header tables, compute the tier composites and the weighted
 # redistribution, and emit the score JSON on stdout. Fails closed (stderr
 # diagnostic, no stdout, non-zero exit).
-# Task 2.2 implements parsing and validation; scoring arithmetic is added
-# in subsequent tasks (2.3-2.6). On successful validation this stub exits 0
-# with no output so validation-only tests pass.
 score_mode() {
   # Clear global value maps (populated by validation) and banding state
   # shellcheck disable=SC2034
@@ -1657,10 +1647,16 @@ sample_mode() {
 main() {
   parse_args "$@"
 
+  # Run the mode as a plain command, not as the left side of `||`, which
+  # would turn errexit off for everything it calls. Any failure then stops
+  # the run, and the ERR trap (inherited through set -E) keeps the
+  # documented exit status of 1.
+  set -E
+  trap 'exit 1' ERR
   if [ -n "${OPT_SAMPLE_FILE}" ]; then
-    sample_mode || exit 1
+    sample_mode
   else
-    score_mode || exit 1
+    score_mode
   fi
 }
 

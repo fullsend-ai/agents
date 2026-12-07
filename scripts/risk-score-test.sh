@@ -1598,7 +1598,7 @@ final_score_unit_tests() {
 final_score_e2e_tests() {
   local tmpdir
   tmpdir=$(mktemp -d)
-  trap '''rm -rf "${tmpdir}"''' RETURN
+  trap 'rm -rf "${tmpdir}"' RETURN
 
   # Baseline e2e: tier1 all UNKNOWN, no other tiers => 3/elevated (RSS-FR-014)
   cat > "${tmpdir}/tier1_unknown.txt" <<'EOF'
