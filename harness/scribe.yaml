@@ -9,7 +9,7 @@ model: opus
 # effort is unset (internal/runtime/pi_run.go piDefaultThinking). Revisit
 # when the model: above moves to a generation with a different default.
 effort: high
-image: ghcr.io/fullsend-ai/fullsend-sandbox@sha256:850b728ce6e6269884a96d7c81bfbcbec3a75f6e4c0a1809ece6f9c6d628ef44
+image: ghcr.io/fullsend-ai/fullsend-sandbox@sha256:bbad1fb38a2345a232bf49b6edb24ac63c4210780ea63ea89f820ba328e0dea4
 policy: policies/base.yaml
 providers:
   - vertex-ai

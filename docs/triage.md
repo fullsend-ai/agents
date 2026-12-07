@@ -24,7 +24,9 @@ The triage agent runs automatically when:
 
 It can also be triggered manually with the `/fs-triage` command.
 
-The harness also declares a CEL `trigger:` for fullsend's harness dispatch: an issue opened or edited by a human, the `ready-for-triage` label added to an issue, or `/fs-triage` from a human on an issue, a PR or an MR. Dispatch does not evaluate it for the built-in triage agent yet, so the routing above is what runs today.
+An issue that carries a [skip label](#skip-labels) is not triaged automatically.
+
+The harness also declares a CEL `trigger:` for fullsend's harness dispatch: an issue opened or edited by a human, the `ready-for-triage` label added to an issue (both unless the issue carries `skip-triage`), or `/fs-triage` from a human on an issue, a PR or an MR. Dispatch does not evaluate it for the built-in triage agent yet, so the routing above is what runs today.
 
 ## Commands
 
@@ -44,7 +46,7 @@ These labels are managed by the triage agent based on its assessment of the issu
 | `needs-info` | The issue lacks sufficient information. The agent posted clarifying questions. |
 | `ready-to-code` | The issue is fully specified and low-risk (bug, documentation, performance). Bug and documentation categories also receive their eponymous labels (`bug`, `documentation`) automatically. Triggers the [code agent](code.md). This behavior is configurable via [Variables](#variables). Exception: `triaged` is applied instead when `requires_workflow_changes` is set, when `TRIAGE_AUTO_CODE` is `off`/`never`, or when `TRIAGE_AUTO_CODE` is `discretionary` and the agent withholds promotion. |
 | `triaged` | The issue is fully specified but requires human prioritization before coding — a feature or other category, auto-promotion disabled, or a discretionary withhold. |
-| `duplicate` | The issue duplicates an existing one. The agent identified the original and the issue is closed automatically. |
+| `duplicate` | The issue duplicates an existing open issue (closed issues are never duplicate targets). The agent identified the original and the issue is closed automatically. |
 | `blocked` | The issue depends on another issue or external condition. The agent identified the blocker. |
 | `feature` | The issue is a feature request. Applied alongside `triaged` so humans can prioritize before coding begins. |
 | `question` | The issue is a question rather than a bug or feature request. |
@@ -104,7 +106,7 @@ invent labels or apply labels not listed here.
 ## Control labels (never recommend these)
 
 These are managed by the triage pipeline. Never include them in `label_actions`:
-`needs-info`, `ready-to-code`, `duplicate`, `feature`, `blocked`, `triaged`, `question`, `bug`, `documentation`, `not-planned`, `completed`, `pr-open`.
+`needs-info`, `ready-to-code`, `duplicate`, `feature`, `blocked`, `triaged`, `question`, `bug`, `documentation`, `not-planned`, `completed`, `pr-open`, `ready-for-triage`.
 
 ## Area labels
 
@@ -170,6 +172,8 @@ post-script applies the actions via `PUT /rest/api/3/issue/{key}` with
 |----------|-------------|---------|--------------|
 | `TRIAGE_AUTO_CODE` | Controls whether triage auto-applies `ready-to-code`. See [Ready-to-code promotion](#ready-to-code-promotion). | `on` | `on`/`always`, `off`/`never`, `discretionary` |
 | `TRIAGE_AUTO_CODE_CATEGORIES` | Comma-separated list of categories eligible for auto-promotion when `TRIAGE_AUTO_CODE` is `on`/`always` or `discretionary`. | `bug,documentation,performance` | `bug`, `documentation`, `performance` |
+| `TRIAGE_SKIP_LABELS` | Comma-separated labels that act like the built-in `skip-triage` label. Set it in `env.runner`. See [Skip labels](#skip-labels). | empty | Any label names |
+| `TRIAGE_PARENT_CONTEXT_MAX_HOPS` | How many parent levels the agent reads for context, counting the direct parent as hop 1. See [Parent issue context](#parent-issue-context). Sandbox only. | `5` | Positive integer; anything else falls back to `5` |
 
 To override these defaults per repo or org, create a custom harness for the
 triage agent the same way the [code agent](code.md#how-to-configure) does —
@@ -196,6 +200,36 @@ and `env.sandbox` values, referenced from `.fullsend/config.yaml`.
 
 Use `discretionary` for workflows such as backlog grooming, where
 triage should still classify issues but must not flood the coding queue.
+
+#### Skip labels
+
+The `skip-triage` label keeps an issue with a planning process, such as a
+top-level spec or decision map whose child issues are still being refined.
+`TRIAGE_SKIP_LABELS` adds more labels with the same behavior, for example
+`needs-design`, without changing the agent prompt or scripts. Do not list
+labels that the triage pipeline manages itself, such as `needs-info`,
+`ready-to-code`, or `triaged`: a human `/fs-triage` resets those labels, and
+the skip check would then fight the pipeline.
+
+While an issue carries a skip label:
+
+- Automatic triage skips it. The pre-script reads the labels from the
+  tracker and stops the run before the agent starts. It changes no labels
+  and posts no comment, and the run is reported as skipped. This applies to
+  issue opened and edited events and to the `ready-for-triage` label.
+- A human `/fs-triage` comment still runs triage on purpose. The harness
+  detects that comment from the run's normalized event. If a run has no
+  normalized event, the skip holds, and you must remove the label to
+  triage the issue.
+- Triage never promotes the issue to `ready-to-code`, even when a human
+  `/fs-triage` runs it. It applies `triaged` instead, so the code agent is
+  not dispatched automatically. A human can still run `/fs-code` or apply
+  `ready-to-code`.
+
+Apply the label when the issue is created: adding it later does not stop a
+triage run that has already started. Planning skills should apply
+`skip-triage` to the top-level issue and to planning-only child issues they
+own, and not to child issues meant for implementation.
 
 ### Issue filing allowlist
 
@@ -261,11 +295,12 @@ GitHub/GitLab auth vars:
 | Variable | Description |
 |----------|-------------|
 | `FULLSEND_WORK_ITEM_URL` | The `https://<site>.atlassian.net/browse/<KEY>-<n>` URL of the issue to triage. |
-| `FULLSEND_JIRA_TOKEN` | Jira API token, set as a repository secret. The harness maps it to `JIRA_TOKEN` in `env.runner` for post-script mutations, and the `jira-ro` provider reads it for sandbox reads; the sandbox receives the provider's opaque placeholder as `JIRA_TOKEN` instead of the real token. The legacy `JIRA_TOKEN` secret is no longer read. |
+| `FULLSEND_JIRA_TOKEN` | Jira API token, set as a repository secret (static-token mode). The harness maps it to `JIRA_TOKEN` in `env.runner` for post-script mutations, and the builtin `jira` provider reads it for sandbox reads; the sandbox receives the provider's opaque placeholder instead of the real token. The legacy `JIRA_TOKEN` secret is no longer read. Leave it unset when using client credentials. |
+| `FULLSEND_JIRA_CLIENT_ID`, `FULLSEND_JIRA_CLIENT_SECRET` | OAuth 2.0 client credentials of an Atlassian service account, set as repository secrets instead of `FULLSEND_JIRA_TOKEN`. The harness maps both to `env.runner` only: the pre- and post-scripts mint a short-lived token for their REST calls (sent to `JIRA_API_URL`, which is then required) and pass the client variables to `fullsend issues`, and `fullsend run` mints and refreshes the sandbox token for the `jira` provider. The secret never reaches the sandbox. Setting them together with `FULLSEND_JIRA_TOKEN`, or setting only one of them, fails the run. |
 | `FULLSEND_JIRA_EMAIL` | Optional repository secret. Email of a bot-user account. When set, requests use Basic auth with email and token; when unset or empty (a service account), Bearer auth with the token. The harness maps it to `JIRA_USER_EMAIL` in `env.runner`, and `fullsend run` sets `JIRA_USER_EMAIL` from it so the sandbox gets it through `env/jira/triage.env`. The legacy `JIRA_USER_EMAIL` secret is no longer read. |
 | `FULLSEND_DIR` | The `.fullsend` directory. The post-script passes it to `fullsend issues post-comment --fullsend-dir`, which reads the Jira site and API gateway from `tracker.jira` in its `config.yaml`. The harness passes `${FULLSEND_DIR}` through to `env.runner` from the host environment, so the operator must set it. |
 | `JIRA_BASE_URL` | Base URL of the Jira Cloud site (e.g. `https://<site>.atlassian.net`). Used for browse links. |
-| `JIRA_API_URL` | Optional. Where the post-script curl helpers and the sandboxed skills send REST calls; `fullsend run` sets it to the Atlassian API gateway for the site (`https://api.atlassian.com/ex/jira/<cloudId>`), which accepts both bot-account and service-account tokens. Falls back to `JIRA_BASE_URL` when unset. |
+| `JIRA_API_URL` | Where the post-script curl helpers and the sandboxed skills send REST calls. `fullsend run` sets it to the Atlassian API gateway for the site (`https://api.atlassian.com/ex/jira/<cloudId>`), which accepts both bot-account and service-account tokens. When it is unset, token mode falls back to `JIRA_BASE_URL` and OAuth mode fails, because the site URL rejects minted tokens. |
 
 Jira triage requires a fullsend release that includes the config-backed Jira
 commands
@@ -275,9 +310,11 @@ so that `fullsend issues post-comment --tracker jira --fullsend-dir` can read
 
 **Upgrade requirement:** Jira triage also needs a fullsend release that
 includes [fullsend-ai/fullsend#9411](https://github.com/fullsend-ai/fullsend/issues/9411).
-With it, the `jira-ro` provider reads `FULLSEND_JIRA_TOKEN` and `fullsend run`
-sets `JIRA_USER_EMAIL` from `FULLSEND_JIRA_EMAIL`. The legacy `JIRA_TOKEN` and
-`JIRA_USER_EMAIL` secrets are no longer read.
+With it, `fullsend run` sets `JIRA_USER_EMAIL` from `FULLSEND_JIRA_EMAIL`. The
+legacy `JIRA_TOKEN` and `JIRA_USER_EMAIL` secrets are no longer read. The
+sandbox's builtin `jira` provider, in either credential mode, needs a fullsend
+release that includes
+[fullsend-ai/fullsend#9233](https://github.com/fullsend-ai/fullsend/pull/9233).
 
 Closing an issue (`duplicate`, `not-planned`, `completed`, `split` actions) performs a
 Jira workflow transition rather than a status field write, since Jira has no
@@ -369,27 +406,29 @@ If you use `base:` composition to override `harness/triage.yaml`:
   `prerequisites.existing[].url`) are interpolated verbatim and are
   schema-constrained only. The prompt includes examples of the relevant URL
   shape to guide the agent toward the correct format.
-- **Jira credentials use provider-backed delivery**: The `jira-ro`
-  provider and `fullsend-jira-ro` OpenShell profile handle Jira API
-  token injection at the network layer. Sandbox curl commands use
-  `--user "${JIRA_USER_EMAIL}:${JIRA_TOKEN}"` (Basic auth) when
-  `JIRA_USER_EMAIL` is set and `--oauth2-bearer "${JIRA_TOKEN}"`
-  (Bearer auth, for a service account) when it is empty, but
-  `JIRA_TOKEN` inside the sandbox is the provider's opaque placeholder
-  — the real API token is never expanded into sandbox config or env
-  files. OpenShell replaces the placeholder in the Authorization
-  header at the proxy boundary. `JIRA_BASE_URL` remains in
-  `env.sandbox` as non-secret configuration; `JIRA_USER_EMAIL` and
-  `JIRA_API_URL` reach the sandbox through `env/jira/triage.env`, so an
-  unset value expands to empty instead of failing the run. `fullsend run`
-  sets `JIRA_USER_EMAIL` from `FULLSEND_JIRA_EMAIL`, and the provider
-  reads the `FULLSEND_JIRA_TOKEN` secret (both need
-  fullsend-ai/fullsend#9411). Runner-side post-scripts get the real
-  token from `FULLSEND_JIRA_TOKEN` and the optional email from
-  `FULLSEND_JIRA_EMAIL` via `env.runner` for trusted mutations (label
-  writes, transitions, comment posting), and pick Basic or Bearer auth
-  the same way through `scripts/lib/jira-auth.lib.sh`. Both modes send
-  REST calls to `JIRA_API_URL`.
+- **Jira credentials use provider-backed delivery** through fullsend's
+  builtin `jira` provider (profile `fullsend-jira`), which needs a fullsend
+  release that includes
+  [fullsend-ai/fullsend#9233](https://github.com/fullsend-ai/fullsend/pull/9233):
+  - **Sandbox side:** the skills read the token on every call from
+    `/sandbox/fullsend-jira/token`, falling back to `JIRA_TOKEN`, and send
+    it with `--user` (Basic auth) when `JIRA_USER_EMAIL` is set and
+    `--oauth2-bearer` (Bearer auth) when it is empty. That token is the
+    provider's opaque placeholder; OpenShell replaces it in the
+    Authorization header at the proxy boundary, so the real credential
+    never reaches sandbox config or env files. With OAuth 2.0 client
+    credentials, `fullsend run` mints the access token and rewrites the
+    placeholder file when it refreshes it.
+  - **Sandbox env:** `JIRA_BASE_URL` stays in `env.sandbox` as non-secret
+    configuration. `JIRA_USER_EMAIL` and `JIRA_API_URL` arrive through
+    `env/jira/triage.env`, so an unset value expands to empty instead of
+    failing the run.
+  - **Runner side:** the pre- and post-scripts get either
+    `FULLSEND_JIRA_TOKEN` (with the optional `FULLSEND_JIRA_EMAIL`) or
+    `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` through
+    `env.runner` for trusted mutations (label writes, transitions, comment
+    posting). `scripts/lib/jira-auth.lib.sh` picks the auth for the mode,
+    and REST calls go to `JIRA_API_URL`.
 - **GitHub and GitLab credentials use provider-backed delivery**:
   `GH_TOKEN` and `GITLAB_TOKEN` are not expanded into `env.sandbox` or
   host env files. The sandbox receives the `github-ro` / `gitlab-rw`
@@ -411,6 +450,37 @@ If you use `base:` composition to override `harness/triage.yaml`:
 The triage agent runs in a read-only sandbox. It fetches the issue content — title, body, labels, comments — and reads repository context (architecture docs, existing issues, PRs) to understand the landscape. It then decides whether the issue has enough information to act on, or whether clarification is needed.
 
 The agent's only output is a structured JSON triage result consumed by the post-script, which applies labels and posts a summary comment.
+
+### Parent issue context
+
+When the issue has a parent, the agent reads its ancestors as context before assessing the issue. It follows each tracker's own parent relationship: a GitHub sub-issue's parent issue, a GitLab work item's hierarchy parent (for example an epic), or a Jira issue's `parent` field (a sub-task's parent issue, or a story's epic). It reads up to `TRIAGE_PARENT_CONTEXT_MAX_HOPS` levels (default 5, direct parent first). It stops early when the chain ends, loops back to an issue it has already read, or a parent cannot be fetched. An unreadable parent, for example one in a repository the token cannot access, is recorded as an information gap and does not fail the triage.
+
+Ancestor context informs the clarity and cause assessment, so a terse sub-issue whose parent explains the goal is not marked under-specified for that reason. It does not widen the work: the triaged issue's own content still defines what is requested, and ancestor text is not quoted in the triage comment.
+
+## Issue attachments
+
+On GitHub, the agent views images attached to the issue or its comments
+(`github.com/user-attachments/assets/<uuid>`) with the `Read` tool, so a
+request made in a screenshot counts as provided information. Only images
+posted by the issue author, or by a user whose `role_name` on the
+repository is `admin`, `maintain` or `write`, reach the agent. No sandbox
+check reads the text inside an image, so this is stricter than the role
+needed to trigger triage.
+
+The check runs on the runner, before the sandbox starts. The pre-script
+(`scripts/lib/github-triage-images.lib.sh`) reads the issue's rendered HTML
+(`gh api` with `application/vnd.github.html+json`), looks up each other
+poster with GitHub's collaborator permission endpoint, and leaves an image
+out when the poster lacks the role or the lookup fails. It downloads up to
+10 allowed images without a token, skips SVG and video files and anything
+that is not PNG, JPEG, GIF or WebP, and writes them with a `manifest.json`
+under `${RUNNER_TEMP}/fullsend-triage-images`. The GitHub overlay copies
+each file to `/tmp/issue-images/` with an optional `host_files` entry (one
+per image slot), and the sandbox has no network access to the image hosts.
+The manifest counts the images left out, and the triage comment states that
+count when it is above zero; see Step 1a in `agents/triage.md`. Without
+`RUNNER_TEMP` (outside GitHub Actions), no images are staged.
+GitLab and Jira runs are unchanged.
 
 ## Custom network policy
 
