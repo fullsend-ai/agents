@@ -58,6 +58,10 @@ See [Customizing with AGENTS.md](https://fullsend.sh/docs/guides/user/customizin
 | `FULLSEND_FORGE` | Forge platform. Set automatically by the harness `forge.<platform>.env` section. | (set by harness) | `"github"`, `"gitlab"` |
 | `FULLSEND_TRACKER` | Target tracker for proposals. Defaults to `FULLSEND_FORGE`. | (matches `FULLSEND_FORGE`) | `"jira"`, or the same value as `FULLSEND_FORGE` (cross-forge filing is not supported) |
 | `RETRO_MODE` | Output mode. `all` creates issues and posts summary; `summary_only` disables issue creation and lists proposals in the summary; `issues_only` files issues without posting a summary. | `"all"` | `"all"`, `"summary_only"`, `"issues_only"` |
+| `RETRO_INFLIGHT_PR_FRESHNESS_DAYS` | Maximum age of activity on open implementation PRs/MRs or issues used as suppression evidence. Set the same value in runner and sandbox. | `"30"` | Integer from `1` to `3650` |
+| `RETRO_ARCH_DOC_WINDOW_DAYS` | Discovery window for architectural document changes and recent merges. Recency alone does not establish coverage. Set the same value in runner and sandbox. | `"90"` | Integer from `1` to `3650` |
+| `RETRO_ARCH_DOC_PATHS` | Comma-separated repository-relative directories searched for architectural changes. Set the same value in runner and sandbox. | `"docs/ADRs,docs/problems"` | Relative directory paths without `..`; empty disables document discovery |
+| `RETRO_INFLIGHT_MAX_CANDIDATES` | Maximum distinct candidates inspected deeply across the whole retrospective, including linked work. Set the same value in runner and sandbox. | `"6"` | Integer from `1` to `12` |
 | `RETRO_JIRA_PROJECT` | Jira project key where proposal issues are filed when `FULLSEND_TRACKER=jira`. | none (required for Jira issue creation) | Jira project key (e.g. `"PROJ"`) |
 | `RETRO_JIRA_ISSUE_TYPE` | Issue type name for created Jira issues. | `"Task"` | e.g. `"Task"`, `"Improvement"` |
 | `RETRO_JIRA_LABELS` | Comma-separated Jira labels retro applies to created issues. Set empty to create issues without labels. | `"ready-for-triage"` | Label names of 1–64 characters from letters, digits, `.`, `_`, and `-` |
@@ -74,6 +78,105 @@ See [Customizing with AGENTS.md](https://fullsend.sh/docs/guides/user/customizin
 | `RETRO_JIRA_CONTEXT_DESCRIPTION_CHARS` | Description character cap in the context file; sets `issue.description_truncated` when it applies. | `20000` | Positive integer |
 
 REST reads (create metadata, issue edit metadata, duplicate search, label updates) are routed the same way as the `fullsend` CLI, as described in [Jira REST routing](#jira-rest-routing).
+
+### In-flight and architectural work
+
+Before proposing issues, retro checks existing issues, active PRs/MRs and
+relevant architectural work in the reachable platform, agents and source
+repositories. It reuses searches across findings and retains the existing
+fix-keyed and root-cause-keyed issue search receipt. Reads use forge APIs, so
+they do not depend on the depth of the local checkout. A denied, missing or
+unsupported cross-forge read is recorded as a gap, not evidence of coverage.
+
+The agent distinguishes findings already covered by implementation work,
+supporting evidence for that work, independent changes, and concrete failures
+that conflict with an architectural direction. Covered findings and supporting
+evidence stay visible with their governing links; independent or conflicting
+findings can still become proposals with an explanation of the remaining gap.
+A proposed ADR, problem document or matching title cannot suppress a finding
+by itself. An accepted decision needs a linked, active implementation PR/MR or
+issue. A merged fix cannot cover a symptom observed after it merged.
+
+The host verifies that every governing link belongs to the finding's target
+repository on the configured forge. Open PRs/MRs and issues must still be open
+and recently active. A merged PR/MR must have merged within the document
+window, and the finding's `observed_at` timestamp must precede the merge.
+Document links must identify an existing file under a configured path at a
+full 40-character commit SHA, and include a linked active implementation
+PR/MR or issue. The host verifies these mechanical facts; it does not prove
+semantic overlap or that the document records an accepted decision.
+
+The shared discovery budget is 24 API attempts, three repositories, one page
+of at most 30 items per search/list request, 8 KiB per text response and 120
+seconds. The candidate limit applies to the whole run, including delegates and
+linked stack members. The agent reports exhausted budgets and truncated reads.
+These prompt-level limits bound the investigation; the host separately bounds
+its evidence verification. Neither proves that the agent's relevance judgment
+is correct.
+
+Override the four settings in both `env.runner` and `env.sandbox` of a
+base-derived retro harness. On fullsend versions supporting agent harness
+overrides (ADR 0162), the same block can be set in `.fullsend/config.yaml`:
+
+```yaml
+agents:
+  - name: retro
+    harness:
+      env:
+        runner:
+          RETRO_INFLIGHT_PR_FRESHNESS_DAYS: "14"
+          RETRO_ARCH_DOC_WINDOW_DAYS: "60"
+          RETRO_ARCH_DOC_PATHS: "docs/ADRs,docs/problems"
+          RETRO_INFLIGHT_MAX_CANDIDATES: "4"
+        sandbox:
+          RETRO_INFLIGHT_PR_FRESHNESS_DAYS: "14"
+          RETRO_ARCH_DOC_WINDOW_DAYS: "60"
+          RETRO_ARCH_DOC_PATHS: "docs/ADRs,docs/problems"
+          RETRO_INFLIGHT_MAX_CANDIDATES: "4"
+```
+
+Runner and sandbox are separate configuration sections: changing one does not
+change the other. Keep their values identical. Absent settings use the
+defaults. A present but empty or malformed numeric setting, including a value
+outside the documented range, fails closed: the host reports it as a read gap
+and leaves every suppression unverified.
+An empty `RETRO_ARCH_DOC_PATHS` disables document discovery; malformed nonempty
+paths fail closed the same way. Explicitly linked documents
+can still provide context when directory discovery is disabled.
+
+The agent records its resolved settings in `in_flight_check.policy`:
+`pr_freshness_days`, `arch_doc_window_days`, `max_candidates` and
+`arch_doc_paths` (an array). The host compares this receipt with its own
+resolved runner settings. A missing or mismatched policy makes new
+suppression entries unverified. The original output containing only
+`summary` and `proposals` remains valid.
+
+Each suppression may cite at most four governing links. Host verification
+caches reads and allows at most 24 API requests and 120 seconds across the
+run. Unverified suppressions are reported separately and cause a nonzero exit
+after valid sibling proposals have been processed. The post-script preserves
+the findings and evidence in `retro-inflight-report.json` and the assembled
+summary in `retro-summary.md`; the posted comment begins with
+bounded suppression and read-gap sections so truncation cannot silently
+remove all of them. In `issues_only` mode, no summary comment is posted:
+the report file and `RETRO_INFLIGHT_REPORT=` logs retain the evidence, and unverified
+entries still cause a nonzero exit. If a summary is expected but permissions
+prevent publishing a report containing suppressions, the run fails visibly.
+
+### Outcome metrics
+
+The post-script writes `retro-outcome-metrics.json` in the host run directory
+and emits a compact `RETRO_OUTCOME_METRICS=` log record. It joins proposal and
+suppression outcomes with the runtime's `metrics.json` when available; absent
+runtime metrics do not prevent normal output handling. Runtime token and cost
+figures describe the complete run. Estimating the extra cost or reduction in
+duplicate issues requires a baseline comparison, not only suppression counts.
+
+The outcome and summary files are available locally and in artifacts configured with
+`artifacts.content: all`. Fullsend's `metadata` artifact mode does not retain
+these additional files; job logs have their own retention policy. The outcome file is
+not an online eval measurement or an OTLP export. Existing measurement
+manifests and runtime metrics remain unchanged.
 
 ### Jira integration
 
@@ -276,9 +379,9 @@ setup:
 The retro agent reconstructs the full workflow graph — [triage](triage.md), [code](code.md), [review](review.md), [fix](fix.md), and human interactions — by fetching issue and PR timelines, agent run logs, and review threads.
 
 1. **Pre-script** gathers metadata about the originating PR or issue.
-2. **Sandbox** — the agent reads the full workflow history, identifies patterns (wasted cycles, missed context, repeated failures), and writes structured proposals. It uses the retro-analysis and finding-agent-runs skills. The agent cannot write files or edit code in the target repo.
+2. **Sandbox** — the agent reads the full workflow history, identifies patterns (wasted cycles, missed context, repeated failures), checks in-flight and architectural work, and writes structured proposals. It uses the retro-analysis, retro-in-flight and finding-agent-runs skills. The agent cannot write files or edit code in the target repo.
 3. **Validation loop** — output is checked against a schema, with up to 2 retries.
-4. **Post-script** creates issues from the agent's proposals. Proposals whose titles match evidence-for patterns (e.g. "Evidence for #1234: ...") are filtered out and folded into the summary comment as evidence notes instead of being filed as issues.
+4. **Post-script** validates suppression evidence, reports unverified entries, and creates issues from valid proposals. Proposals whose titles match evidence-for patterns (e.g. "Evidence for #1234: ...") are filtered out and folded into the summary comment as evidence notes instead of being filed as issues. Optional in-flight output is checked per entry so malformed evidence does not discard the summary or valid sibling proposals.
 
 When triggered via `/fs-retro`, the human's comment is passed to the agent as high-signal direction about what to focus on.
 

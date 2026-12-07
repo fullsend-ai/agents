@@ -18,6 +18,12 @@
       "maxItems": 3,
       "items": { "$ref": "#/$defs/proposal" },
       "description": "List of improvement proposals. Each becomes an issue on the source forge."
+    },
+    "suppressed_findings": {
+      "description": "Findings covered by active work or contributing supporting evidence. The post-script validates each entry (title, target_repo, disposition, governing_links, overlap_reason, evidence_summary) and reports invalid entries separately. Deliberately unconstrained here, including the container type: malformed suppression data must not fail whole-result validation and discard the summary or valid sibling proposals."
+    },
+    "in_flight_check": {
+      "description": "Preflight receipt: repos_checked, candidates_scanned, candidates_inspected, requests, read_gaps, and budget_exhausted. The post-script validates this optional receipt; malformed data must remain reportable without invalidating the entire retro result."
     }
   },
   "$defs": {
@@ -61,6 +67,9 @@
           "maxLength": 8192,
           "description": "How to know the change had the desired effect. Measurable or observable outcomes."
         },
+        "orthogonal_rationale": {
+          "description": "Why this proposal is orthogonal to, conflicts with, or regresses the related in-flight work. Validated per proposal by the post-script so malformed rationale does not discard valid siblings and the summary."
+        },
         "related_issues": {
           "type": "object",
           "additionalProperties": false,
@@ -85,6 +94,9 @@
               "type": "string",
               "maxLength": 2048,
               "description": "One line per candidate: why it does not cover this proposal, or how this proposal refines or regresses it. Omit when found is empty."
+            },
+            "related_in_flight": {
+              "description": "Direct URLs of in-flight work considered for this proposal. Validated per proposal by the post-script, together with orthogonal_rationale, without poisoning whole-result validation."
             }
           }
         }

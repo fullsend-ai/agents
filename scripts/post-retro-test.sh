@@ -103,6 +103,11 @@ if [[ "$1" == "api" && "$2" == *"/comments" ]]; then
 fi
 
 # Default: succeed silently.
+if [[ "$1" == "api" && "$*" == *"repos/test-org/target-repo/pulls/123"* ]]; then
+  jq -nc --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    '{html_url:"https://github.com/test-org/target-repo/pull/123",state:"open",updated_at:$now}'
+  exit 0
+fi
 exit 0
 MOCKEOF
 chmod +x "${MOCK_BIN}/gh"
@@ -1908,6 +1913,13 @@ assert_file_contains "github-summary-only-in-summary" "${GH_STDIN_LOG}" \
   "### Proposals (issue creation disabled)"
 assert_file_contains "github-summary-only-proposal-listed" "${GH_STDIN_LOG}" \
   "- **Improve error handling in widget service** (\`test-org/target-repo\`)"
+if ! jq -e '.proposals_summary_only == 1 and .proposals_filed == 0 and .proposals_skipped_receipt == 0 and .proposals_skipped_inflight == 0' \
+  "${TMPDIR}/run-github-summary-only-no-issue/retro-outcome-metrics.json" >/dev/null; then
+  echo "FAIL: github-summary-only-metrics"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: github-summary-only-metrics"
+fi
 
 # issues_only: the issue is filed and no summary comment is posted.
 export RETRO_MODE="issues_only"
@@ -3362,7 +3374,7 @@ MOCK_NO_YQ_BIN="${TMPDIR}/bin-no-yq"
 MOCK_BIN_NO_YQ="${TMPDIR}/mock-bin-no-yq"
 mkdir -p "${MOCK_NO_YQ_BIN}"
 mkdir -p "${MOCK_BIN_NO_YQ}"
-for tool in bash jq sed grep awk cat date mktemp rm tr tail curl dirname basename seq printf cut head sort uniq env wc mkdir; do
+for tool in bash python3 jq sed grep awk cat date mktemp rm tr tail curl dirname basename seq printf cut head sort uniq env wc mkdir; do
   p=$(which "${tool}" 2>/dev/null || true)
   [[ -n "${p}" ]] && ln -sf "${p}" "${MOCK_NO_YQ_BIN}/${tool}"
   if [[ -x "${MOCK_BIN}/${tool}" ]]; then
@@ -4042,6 +4054,125 @@ fi
 export RETRO_MODE="all"
 
 unset FULLSEND_TRACKER JIRA_BASE_URL JIRA_USER_EMAIL JIRA_TOKEN FULLSEND_DIR RETRO_JIRA_PROJECT RETRO_MODE
+
+# In-flight reporting integrates with filing, modes and comment limits. The
+# helper suite separately covers API freshness, identity and budget guards.
+export FULLSEND_FORGE="github"
+export ORIGINATING_URL="https://github.com/test-org/target-repo/pull/10"
+INFLIGHT_FIXTURE=$(jq '
+  .proposals[0].orthogonal_rationale = "Input validation is independent of the active routing change." |
+  .proposals[0].related_issues.related_in_flight = ["https://github.com/test-org/target-repo/pull/123"] |
+  .suppressed_findings = [{
+    title:"Repeated routing failure",target_repo:"test-org/target-repo",disposition:"covered",
+    governing_links:[{url:"https://github.com/test-org/target-repo/pull/123",kind:"open_pr"}],
+    overlap_reason:"The implementation adds the missing dispatch guard.",
+    evidence_summary:"The same event dispatched the workflow twice."
+  }] |
+  .in_flight_check = {policy:{pr_freshness_days:30,arch_doc_window_days:90,
+    max_candidates:6,arch_doc_paths:["docs/ADRs","docs/problems"]},
+    candidates_scanned:2,candidates_inspected:1,requests:4,read_gaps:[]}
+' <<<"${FIXTURE_ONE_PROPOSAL}")
+run_test "inflight/orthogonal-filed" "${INFLIGHT_FIXTURE}" "## Active architectural context"
+run_test_stdin "inflight/covered-visible" "${INFLIGHT_FIXTURE}" "Covered by in-flight or existing work"
+run_test_stdin "inflight/supporting-visible" \
+  "$(jq '.suppressed_findings[0].disposition="supporting_evidence"' <<<"${INFLIGHT_FIXTURE}")" \
+  "Supporting evidence (not filed)"
+
+run_test_stdout "inflight/bad-item-keeps-sibling" \
+  "$(jq '.suppressed_findings += [false]' <<<"${INFLIGHT_FIXTURE}")" \
+  "unverified suppression(s) need review" true
+if grep -qF 'issue create' "${GH_LOG}" && grep -qF 'Covered by in-flight' "${GH_STDIN_LOG}" \
+  && jq -e '.post_exit_status == 1 and .proposals_filed == 1 and .suppressed_unverified == 1' \
+    "${TMPDIR}/run-inflight/bad-item-keeps-sibling/retro-outcome-metrics.json" >/dev/null; then
+  echo "PASS: inflight/bad-item-preserves-filing-summary-and-metrics"
+else
+  echo "FAIL: inflight/bad-item-preserves-filing-summary-and-metrics"
+  FAILURES=$((FAILURES + 1))
+fi
+
+run_test_no_gh_call "inflight/bad-orthogonal-receipt" \
+  "$(jq 'del(.proposals[0].orthogonal_rationale)' <<<"${INFLIGHT_FIXTURE}")" \
+  "issue create" "invalid in-flight context"
+run_test_stdin "inflight/bad-orthogonal-in-summary" \
+  "$(jq 'del(.proposals[0].orthogonal_rationale)' <<<"${INFLIGHT_FIXTURE}")" \
+  "Proposals skipped (invalid in-flight context)"
+if grep -qF "Proposals skipped (no dedup receipt)" \
+  "${TMPDIR}/run-inflight/bad-orthogonal-in-summary/retro-summary.md"; then
+  echo "FAIL: inflight/bad-orthogonal-not-receipt-skip"
+  FAILURES=$((FAILURES + 1))
+elif ! jq -e '.proposals_skipped_inflight == 1 and .proposals_skipped_receipt == 0 and .proposals_filed == 0' \
+  "${TMPDIR}/run-inflight/bad-orthogonal-in-summary/retro-outcome-metrics.json" >/dev/null; then
+  echo "FAIL: inflight/bad-orthogonal-metrics"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: inflight/bad-orthogonal-metrics"
+fi
+
+seed_jira_context() {
+  local path="$1"
+  printf '%s\n' '{"issue":"PROJ-1","description":"originating Jira text that must not remain"}' > "${path}"
+  export RETRO_JIRA_CONTEXT_FILE="${path}"
+}
+
+assert_jira_context_removed() {
+  local test_name="$1"
+  local path="$2"
+  if [[ -e "${path}" ]]; then
+    echo "FAIL: ${test_name} — Jira context file still present after post-retro"
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "PASS: ${test_name}"
+  fi
+}
+
+JIRA_CONTEXT_UNVERIFIED="${TMPDIR}/jira-context-unverified.json"
+seed_jira_context "${JIRA_CONTEXT_UNVERIFIED}"
+run_test_stdout "inflight/comment-denied-reported" "${INFLIGHT_FIXTURE}" \
+  "findings were not published" true 403
+assert_jira_context_removed "inflight/comment-denied-clears-jira-context" \
+  "${JIRA_CONTEXT_UNVERIFIED}"
+if ! jq -e '.post_exit_status == 1 and .proposals_filed == 1' \
+  "${TMPDIR}/run-inflight/comment-denied-reported/retro-outcome-metrics.json" >/dev/null; then
+  echo "FAIL: inflight/comment-denied-retains-metrics"
+  FAILURES=$((FAILURES + 1))
+fi
+
+JIRA_CONTEXT_BAD_ITEM="${TMPDIR}/jira-context-unverified-item.json"
+seed_jira_context "${JIRA_CONTEXT_BAD_ITEM}"
+# Re-run the already-covered unverified-sibling path with a context file so
+# the EXIT trap is the thing that deletes it, not a later success path.
+run_test_stdout "inflight/bad-item-clears-jira-context" \
+  "$(jq '.suppressed_findings += [false]' <<<"${INFLIGHT_FIXTURE}")" \
+  "unverified suppression(s) need review" true
+assert_jira_context_removed "inflight/unverified-clears-jira-context" \
+  "${JIRA_CONTEXT_BAD_ITEM}"
+unset RETRO_JIRA_CONTEXT_FILE
+
+export RETRO_MODE="issues_only"
+run_test_no_gh_call "inflight/issues-only-retained" "${INFLIGHT_FIXTURE}" "/comments" \
+  "In-flight findings retained in retro-summary.md"
+if ! grep -qF 'Repeated routing failure' "${TMPDIR}/run-inflight/issues-only-retained/retro-summary.md"; then
+  echo "FAIL: inflight/issues-only-preserves-summary"
+  FAILURES=$((FAILURES + 1))
+fi
+export RETRO_MODE="summary_only"
+run_test_no_gh_call "inflight/summary-only-no-issue" "${INFLIGHT_FIXTURE}" "issue create" \
+  "Mode is summary_only"
+if ! jq -e '.proposals_summary_only == 1 and .proposals_filed == 0' \
+  "${TMPDIR}/run-inflight/summary-only-no-issue/retro-outcome-metrics.json" >/dev/null; then
+  echo "FAIL: inflight/summary-only-metrics"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: inflight/summary-only-metrics"
+fi
+unset RETRO_MODE
+run_test_stdin "inflight/large-summary-keeps-disposition" \
+  "$(jq '.summary = ("narrative " * 8000)' <<<"${INFLIGHT_FIXTURE}")" \
+  "Repeated routing failure"
+if [[ $(jq -r '.body | length' "${GH_STDIN_LOG}") -gt 65000 ]]; then
+  echo "FAIL: inflight/comment-size-cap"
+  FAILURES=$((FAILURES + 1))
+fi
 
 # --- Results ---
 
