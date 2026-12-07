@@ -68,10 +68,6 @@ count_protected_paths() {
 count_security_sensitive() {
   local count=0
   for file in "$@"; do
-    if [[ "${file##*/}" == "CODEOWNERS" ]]; then
-      count=$((count + 1))
-      continue
-    fi
     for pattern in "${SECURITY_PATTERNS[@]}"; do
       if [[ "/${file}" == *"/${pattern}"* ]]; then
         count=$((count + 1))

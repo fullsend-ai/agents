@@ -84,16 +84,6 @@ run_test "security-no-false-substring" \
   "$(count_security_sensitive "internal/unauth/handler.go")" "0"
 run_test "security-root-path" \
   "$(count_security_sensitive "auth/login.go")" "1"
-run_test "security-codeowners-root" \
-  "$(count_security_sensitive "CODEOWNERS")" "1"
-run_test "security-codeowners-nested" \
-  "$(count_security_sensitive "docs/CODEOWNERS")" "1"
-run_test "security-codeowners-near-name-excluded" \
-  "$(count_security_sensitive "CODEOWNERS.old" "CODEOWNERS.md")" "0"
-run_test "security-codeowners-counted-once" \
-  "$(count_security_sensitive "auth/CODEOWNERS")" "1"
-run_test "security-existing-patterns-unchanged" \
-  "$(count_security_sensitive "internal/auth/handler.go" "internal/unauth/handler.go")" "1"
 
 # ---------------------------------------------------------------------------
 # CI/workflow detection
@@ -314,41 +304,7 @@ drift_test() {
     "${script_paths}" "${harness_paths}"
 }
 
-# ---------------------------------------------------------------------------
-# SECURITY_PATTERNS drift: implemented must match security-triage.md Path patterns
-# ---------------------------------------------------------------------------
-
-drift_security_test() {
-  local triage_file="${SCRIPT_DIR}/../skills/pr-review/sub-agents/security-triage.md"
-  if [[ ! -f "${triage_file}" ]]; then
-    echo "SKIP: drift-security-patterns (security-triage.md not found)"
-    return
-  fi
-
-  local triage_patterns
-  triage_patterns=$(sed -n '/^### Path patterns/,/^### /p' "${triage_file}" \
-    | grep -o '`\*\*/[^`]*`' | tr -d '`' \
-    | sed -e 's|^\*\*/||' -e 's|/\*\*$|/|' \
-    | sort | tr '\n' ',' | sed 's/,$//')
-
-  local script_patterns
-  script_patterns=$(
-    unset REVIEW_PROTECTED_PATHS
-    source "${SCRIPT_DIR}/../skills/pr-risk-assessment/scripts/risk-tier1.sh"
-    _sec_patterns=("${SECURITY_PATTERNS[@]}")
-    if [[ "$(count_security_sensitive "CODEOWNERS")" == "1" ]] \
-       && [[ "$(count_security_sensitive "CODEOWNERS.old")" == "0" ]]; then
-      _sec_patterns+=("CODEOWNERS")
-    fi
-    printf '%s\n' "${_sec_patterns[@]}" | sort | tr '\n' ',' | sed 's/,$//'
-  )
-
-  run_test "drift-security-patterns: implemented patterns match security-triage.md Path patterns" \
-    "${script_patterns}" "${triage_patterns}"
-}
-
 drift_test
-drift_security_test
 
 # --- Summary ---
 
