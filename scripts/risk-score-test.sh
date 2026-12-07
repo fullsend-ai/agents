@@ -635,8 +635,8 @@ EOF
   printf 'recent_commit_frequency_30d=1\t\n' > "${tmpdir}/tier2_ctrl.txt"
   validation_test "tier2-reject-control-character" 1 --tier2 "${tmpdir}/tier2_ctrl.txt"
 
-  # NUL byte: rollback_safety=1<NUL> would otherwise read as 1
-  printf 'rollback_safety=1\x00\n' > "${tmpdir}/tier2_nul.txt"
+  # NUL byte: code_age_days=6<NUL> would otherwise read as the valid value 6
+  printf 'code_age_days=6\x00\n' > "${tmpdir}/tier2_nul.txt"
   validation_test "tier2-reject-nul-byte" 1 --tier2 "${tmpdir}/tier2_nul.txt"
 
   # Non-canonical: exponent
@@ -761,8 +761,8 @@ EOF
   printf 'issue_labels=3\t\n' > "${tmpdir}/tier3_ctrl.txt"
   validation_test "tier3-reject-control-character" 1 --tier3 "${tmpdir}/tier3_ctrl.txt"
 
-  # NUL byte: issue_labels=3<NUL>0 would otherwise read as 30
-  printf 'issue_labels=3\x000\n' > "${tmpdir}/tier3_nul.txt"
+  # NUL byte: issue_labels=3<NUL> would otherwise read as the valid value 3
+  printf 'issue_labels=3\x00\n' > "${tmpdir}/tier3_nul.txt"
   validation_test "tier3-reject-nul-byte" 1 --tier3 "${tmpdir}/tier3_nul.txt"
 
   # Non-canonical: exponent
@@ -2352,7 +2352,7 @@ EOF
     run_test "sample-reject-control-char-cr" "exit=${rc} stdout_empty=${stdout_empty} stderr_empty=${stderr_empty}" "exit=1 stdout_empty=yes stderr_empty=no"
   }
 
-  # NUL byte: `read` would drop it, so a.go=1<NUL>0 must be rejected, not read as 10
+  # NUL byte: `read` would drop it, so a.go=1<NUL>0 must be rejected, not read as the valid 10
   {
     printf 'a.go=1\x000\n' > "${tmpdir}/sample_nul.txt"
     local rc=0 out err
