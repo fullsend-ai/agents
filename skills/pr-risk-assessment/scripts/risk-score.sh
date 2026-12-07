@@ -353,7 +353,7 @@ validate_tier1_value() {
         return 1
       fi
       # Each token must be non-empty and must not contain whitespace or control chars
-      local IFS=',' 
+      local IFS=','
       local -a parts
       read -ra parts <<< "$value"
       local part
@@ -1485,7 +1485,7 @@ score_mode() {
   # shellcheck disable=SC2034
   FINAL_SCORE=""
   # shellcheck disable=SC2034
-  FINAL_LEVEL="" 
+  FINAL_LEVEL=""
   local has_error=0
 
   if [[ -n "${OPT_TIER1_FILE}" ]]; then

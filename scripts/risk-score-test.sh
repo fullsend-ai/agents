@@ -1146,6 +1146,7 @@ EOF
   run_test "tier1-e2e-docs-only-ratio-1" "${TIER1_BANDED[TEST_FILE_RATIO]}" "1"
   # Reset globals for subsequent tests
   OPT_TIER1_FILE=""
+  # shellcheck disable=SC2034  # reset: consumed by sourced risk-score.sh
   OPT_DOCS_ONLY="false"
   TIER1_VALUES=()
   TIER1_BANDED=()
@@ -1246,7 +1247,7 @@ tier2_banding_tests() {
   run_test "tier2-band-no-preround-1.9" "$(band_recent_commit_frequency_30d 1.9)" "1"
   run_test "tier2-band-no-preround-5.9" "$(band_recent_commit_frequency_30d 5.9)" "2"
   run_test "tier2-band-no-preround-1.5-authors" "$(band_distinct_authors_90d 1.5)" "2"
-  run_test "tier2-band-dispatch-churn" "$(band_tier2_dimension recent_commit_frequency_30d 5.9 && echo ${TIER2_BANDED[recent_commit_frequency_30d]})" "2"
+  run_test "tier2-band-dispatch-churn" "$(band_tier2_dimension recent_commit_frequency_30d 5.9 && echo "${TIER2_BANDED['recent_commit_frequency_30d']}")" "2"
 }
 
 # ---------------------------------------------------------------------------
@@ -1256,26 +1257,26 @@ tier2_banding_tests() {
 tier2_composite_tests() {
   # Tier 2 composite: average of banded sub-scores
   TIER2_VALUES=()
-  TIER2_VALUES[recent_commit_frequency_30d]=1.9
-  TIER2_VALUES[code_age_days]=30
+  TIER2_VALUES['recent_commit_frequency_30d']=1.9
+  TIER2_VALUES['code_age_days']=30
   TIER2_ALL_NEW="false"
   compute_tier2_banding
   run_test "tier2-composite-partial-count" "$TIER2_DIM_COUNT" "2"
   run_test "tier2-composite-partial-available" "$TIER2_AVAILABLE" "true"
   # 1.9→1, 30→2 => avg 1.5
   run_test "tier2-composite-partial-value" "$TIER2_COMPOSITE" "1.5"
-  run_test "tier2-composite-partial-banded-churn" "${TIER2_BANDED[recent_commit_frequency_30d]}" "1"
-  run_test "tier2-composite-partial-banded-age" "${TIER2_BANDED[code_age_days]}" "2"
+  run_test "tier2-composite-partial-banded-churn" "${TIER2_BANDED['recent_commit_frequency_30d']}" "1"
+  run_test "tier2-composite-partial-banded-age" "${TIER2_BANDED['code_age_days']}" "2"
 
   # Full 7-dimension average
   TIER2_VALUES=()
-  TIER2_VALUES[recent_commit_frequency_30d]=10
-  TIER2_VALUES[distinct_authors_90d]=8
-  TIER2_VALUES[fix_revert_commits_90d]=7
-  TIER2_VALUES[code_age_days]=180
-  TIER2_VALUES[change_coupling_count]=6
-  TIER2_VALUES[revert_frequency]=3
-  TIER2_VALUES[sentiment_commits_90d]=1
+  TIER2_VALUES['recent_commit_frequency_30d']=10
+  TIER2_VALUES['distinct_authors_90d']=8
+  TIER2_VALUES['fix_revert_commits_90d']=7
+  TIER2_VALUES['code_age_days']=180
+  TIER2_VALUES['change_coupling_count']=6
+  TIER2_VALUES['revert_frequency']=3
+  TIER2_VALUES['sentiment_commits_90d']=1
   TIER2_ALL_NEW="false"
   compute_tier2_banding
   run_test "tier2-composite-full-count" "$TIER2_DIM_COUNT" "7"
@@ -1285,7 +1286,7 @@ tier2_composite_tests() {
 
   # Single dimension
   TIER2_VALUES=()
-  TIER2_VALUES[code_age_days]=6
+  TIER2_VALUES['code_age_days']=6
   TIER2_ALL_NEW="false"
   compute_tier2_banding
   run_test "tier2-composite-single-count" "$TIER2_DIM_COUNT" "1"
@@ -1341,23 +1342,23 @@ tier3_composite_tests() {
   # Tier 3 composite: average of provided sub-scores (no banding)
   # Partial tier3: issue_labels=3 and rollback_safety=4 => 3.5 (RSS-FR-012 scenario)
   TIER3_VALUES=()
-  TIER3_VALUES[issue_labels]=3
-  TIER3_VALUES[rollback_safety]=4
+  TIER3_VALUES['issue_labels']=3
+  TIER3_VALUES['rollback_safety']=4
   compute_tier3_composite
   run_test "tier3-composite-partial-count" "$TIER3_DIM_COUNT" "2"
   run_test "tier3-composite-partial-available" "$TIER3_AVAILABLE" "true"
   run_test "tier3-composite-partial-value" "$TIER3_COMPOSITE" "3.5"
-  run_test "tier3-composite-partial-banded-labels" "${TIER3_BANDED[issue_labels]}" "3"
-  run_test "tier3-composite-partial-banded-rollback" "${TIER3_BANDED[rollback_safety]}" "4"
+  run_test "tier3-composite-partial-banded-labels" "${TIER3_BANDED['issue_labels']}" "3"
+  run_test "tier3-composite-partial-banded-rollback" "${TIER3_BANDED['rollback_safety']}" "4"
 
   # Full 6-dimension average
   TIER3_VALUES=()
-  TIER3_VALUES[issue_scope_vs_pr_size]=3
-  TIER3_VALUES[issue_labels]=2
-  TIER3_VALUES[acceptance_criteria_coverage]=4
-  TIER3_VALUES[unresolved_discussions]=1
-  TIER3_VALUES[issue_age_staleness]=2
-  TIER3_VALUES[rollback_safety]=3
+  TIER3_VALUES['issue_scope_vs_pr_size']=3
+  TIER3_VALUES['issue_labels']=2
+  TIER3_VALUES['acceptance_criteria_coverage']=4
+  TIER3_VALUES['unresolved_discussions']=1
+  TIER3_VALUES['issue_age_staleness']=2
+  TIER3_VALUES['rollback_safety']=3
   compute_tier3_composite
   run_test "tier3-composite-full-count" "$TIER3_DIM_COUNT" "6"
   run_test "tier3-composite-full-available" "$TIER3_AVAILABLE" "true"
@@ -1366,7 +1367,7 @@ tier3_composite_tests() {
 
   # Single dimension
   TIER3_VALUES=()
-  TIER3_VALUES[issue_labels]=5
+  TIER3_VALUES['issue_labels']=5
   compute_tier3_composite
   run_test "tier3-composite-single-count" "$TIER3_DIM_COUNT" "1"
   run_test "tier3-composite-single-value" "$TIER3_COMPOSITE" "5"
@@ -1374,9 +1375,9 @@ tier3_composite_tests() {
 
   # All same value
   TIER3_VALUES=()
-  TIER3_VALUES[issue_labels]=2
-  TIER3_VALUES[rollback_safety]=2
-  TIER3_VALUES[issue_age_staleness]=2
+  TIER3_VALUES['issue_labels']=2
+  TIER3_VALUES['rollback_safety']=2
+  TIER3_VALUES['issue_age_staleness']=2
   compute_tier3_composite
   run_test "tier3-composite-uniform-count" "$TIER3_DIM_COUNT" "3"
   run_test "tier3-composite-uniform-value" "$TIER3_COMPOSITE" "2"
@@ -1736,7 +1737,7 @@ output_shape_tests() {
   trap 'rm -rf "${tmpdir}"' RETURN
 
   # Helper: run risk-score.sh and capture stdout/stderr/rc into files
-  # Usage: run_score_capture <out_json> <err_file> <rc_var> --tier1 ... 
+  # Usage: run_score_capture <out_json> <err_file> <rc_var> --tier1 ...
   # Sets rc var via nameref; output goes to out_json file.
   local out_file="${tmpdir}/out.json"
   local err_file="${tmpdir}/err.txt"
@@ -1964,13 +1965,34 @@ EOF
   run_test "output-failure-stdout-empty" "$out_content_fail" ""
 
   # Clean trap handled by RETURN; reset OPT flags for subsequent suites (none after)
-  OPT_TIER1_FILE=""; OPT_TIER2_FILE=""; OPT_TIER3_FILE=""
-  TIER1_VALUES=(); TIER2_VALUES=(); TIER3_VALUES=()
-  TIER1_ORDERED_KEYS=(); TIER1_ORDERED_VALS=(); TIER2_ORDERED_KEYS=(); TIER2_ORDERED_VALS=(); TIER3_ORDERED_KEYS=(); TIER3_ORDERED_VALS=()
+  OPT_TIER1_FILE=""
+  # shellcheck disable=SC2034  # reset: consumed by sourced risk-score.sh
+  OPT_TIER2_FILE=""
+  # shellcheck disable=SC2034  # reset: consumed by sourced risk-score.sh
+  OPT_TIER3_FILE=""
+  # shellcheck disable=SC2034  # reset: written via nameref, read by sourced risk-score.sh
+  TIER1_VALUES=()
+  # shellcheck disable=SC2034  # reset: written via nameref, read by sourced risk-score.sh
+  TIER2_VALUES=()
+  # shellcheck disable=SC2034  # reset: written via nameref, read by sourced risk-score.sh
+  TIER3_VALUES=()
+  # shellcheck disable=SC2034  # reset: appended by sourced loaders, read by sourced emit
+  TIER1_ORDERED_KEYS=()
+  # shellcheck disable=SC2034  # reset: appended by sourced loaders, read by sourced emit
+  TIER1_ORDERED_VALS=()
+  # shellcheck disable=SC2034  # reset: appended by sourced loaders, read by sourced emit
+  TIER2_ORDERED_KEYS=()
+  # shellcheck disable=SC2034  # reset: appended by sourced loaders, read by sourced emit
+  TIER2_ORDERED_VALS=()
+  # shellcheck disable=SC2034  # reset: appended by sourced loaders, read by sourced emit
+  TIER3_ORDERED_KEYS=()
+  # shellcheck disable=SC2034  # reset: appended by sourced loaders, read by sourced emit
+  TIER3_ORDERED_VALS=()
   TIER1_BANDED=(); TIER1_DIM_SCORES=(); TIER1_COMPOSITE=""; TIER1_AVAILABLE="false"; TIER1_DIM_COUNT=0
   TIER2_BANDED=(); TIER2_COMPOSITE=""; TIER2_AVAILABLE="false"; TIER2_DIM_COUNT=0
   TIER3_BANDED=(); TIER3_COMPOSITE=""; TIER3_AVAILABLE="false"; TIER3_DIM_COUNT=0
   FINAL_WEIGHTED_COMPOSITE=""; FINAL_SCORE=""; FINAL_LEVEL=""
+  # shellcheck disable=SC2034  # reset: read by sourced compute_tier2_banding
   TIER2_ALL_NEW="false"
 }
 
@@ -2657,7 +2679,7 @@ AUTHOR_IS_FIRST_TIME=UNKNOWN
 EOF
     # Only FILES_CHANGED (2) and PROTECTED (3) contribute => change-size 2, protected 3 => avg 2.5 => weighted single tier =>2
     bash "${SCRIPT_PATH}" --tier1 "${tmpdir}/exp_unknown_tier1.txt" > "${out_file}" 2>"${err_file}" || true
-    run_test "explicit-unknown-skipping-exit-0" "$(cat "${err_file}" | wc -c | tr -d ' ')" "0"
+    run_test "explicit-unknown-skipping-exit-0" "$(wc -c < "${err_file}" | tr -d ' ')" "0"
     run_test "explicit-unknown-skipping-score" "$(jq -r '.score' "${out_file}")" "3"
     run_test "explicit-unknown-skipping-level" "$(jq -r '.level' "${out_file}")" "elevated"
     # Verify TIER1_COMPOSITE is 2.5 via sourcing (already covered in tier1_composite_tests) but also check JSON contains verbatim UNKNOWN
