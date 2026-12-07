@@ -48,15 +48,30 @@ the measurements written to the tier2 input file. Each row's canonical
 dimension identifier is in parentheses — use it as the `DIMENSION=`
 key.
 
-| Dimension | Command |
-|-----------|---------|
-| **Churn hotspot** (`recent_commit_frequency_30d`) | `git log --since="30 days ago" --oneline -- <file>` |
-| **Multi-author contention** (`distinct_authors_90d`) | `git log --since="90 days ago" --format="%ae" -- <file> \| sort -u \| wc -l` |
-| **Recent regression history** (`fix_revert_commits_90d`) | `git log --since="90 days ago" --oneline --grep="fix\|revert" --regexp-ignore-case -- <file>` |
-| **Code age/stability** (`code_age_days`) | `git log -1 --format="%ci" -- <file>` |
-| **Change coupling** (`change_coupling_count`) | `git log --since="90 days ago" --format="%H" -- <file> \| xargs -I{} git show --name-only --format="" {} \| sort \| uniq -c \| sort -rn` |
-| **Revert frequency** (`revert_frequency`) | `git log --all --oneline --grep="revert.*<file>" --regexp-ignore-case` |
-| **Commit message sentiment** (`sentiment_commits_90d`) | `git log --since="90 days ago" --oneline -- <file> \| grep -iE "workaround\|hack\|temporary\|todo\|fixme"` |
+| Dimension | Command | Per-file value |
+|-----------|---------|----------------|
+| **Churn hotspot** (`recent_commit_frequency_30d`) | `git log --since="30 days ago" --oneline -- <file>` | Number of commits (output lines) |
+| **Multi-author contention** (`distinct_authors_90d`) | `git log --since="90 days ago" --format="%ae" -- <file> \| sort -u \| wc -l` | Number of distinct author emails (the output) |
+| **Recent regression history** (`fix_revert_commits_90d`) | `git log --since="90 days ago" --oneline --grep="fix\|revert" --regexp-ignore-case -- <file>` | Number of fix/revert commits (output lines) |
+| **Code age/stability** (`code_age_days`) | `git log -1 --format="%ci" -- <file>` | Whole days from that commit date to now |
+| **Change coupling** (`change_coupling_count`) | See the command below | Number of coupled files this PR leaves out (the command's output) |
+| **Revert frequency** (`revert_frequency`) | `git log --all --oneline --grep="revert.*<file>" --regexp-ignore-case` | Number of matching revert commits (output lines) |
+| **Commit message sentiment** (`sentiment_commits_90d`) | `git log --since="90 days ago" --oneline -- <file> \| grep -iE "workaround\|hack\|temporary\|todo\|fixme"` | Number of matching commits (output lines) |
+
+**Change coupling:** a file is coupled to `<file>` when it appears in at
+least 3 of `<file>`'s commits from the last 90 days. The per-file value
+is the number of coupled files, not counting `<file>` itself or any file
+this PR already changes. With `<pr-files>` a file that lists the PR's
+changed paths one per line, this prints that number:
+
+```bash
+git log --since="90 days ago" --format="%H" -- <file> \
+  | xargs -I{} git show --name-only --format="" {} \
+  | sort | uniq -c \
+  | awk -v self='<file>' '{ n = $1; sub(/^ *[0-9]+ /, ""); if (n >= 3 && $0 != self) print }' \
+  | grep -vxF -f <pr-files> \
+  | wc -l
+```
 
 **Unrounded averages:** for each dimension, average the per-file values
 and write the **unrounded** average into the tier2 input file — the

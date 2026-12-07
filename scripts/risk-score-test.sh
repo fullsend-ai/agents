@@ -311,6 +311,27 @@ AUTHOR_IS_FIRST_TIME=false
 EOF
   validation_test "tier1-reject-empty-value" 1 --tier1 "${tmpdir}/tier1_empty_value.txt"
 
+  # Integer counts reach Bash arithmetic in the banding helpers, which
+  # reads a leading zero as octal and wraps past 2^63, so leading zeros
+  # and more than 15 digits are rejected instead of banded.
+  tier1_with() {  # $1 file, $2 KEY=VALUE override
+    local key="${2%%=*}"
+    printf '%s\n' FILES_CHANGED=5 LINES_CHANGED=64 BLAST_RADIUS=medium \
+      PROTECTED_PATH_COUNT=1 SECURITY_SENSITIVE_COUNT=2 CI_WORKFLOW_CHANGED=true \
+      DEPENDENCY_FILES_CHANGED=go.mod TEST_FILE_RATIO=0.20 AUTHOR_IS_BOT=false \
+      AUTHOR_IS_FIRST_TIME=false | sed "s|^${key}=.*|$2|" > "$1"
+  }
+  tier1_with "${tmpdir}/tier1_octal8.txt" FILES_CHANGED=08
+  validation_test "tier1-reject-leading-zero-08" 1 --tier1 "${tmpdir}/tier1_octal8.txt"
+  tier1_with "${tmpdir}/tier1_octal10.txt" LINES_CHANGED=010
+  validation_test "tier1-reject-leading-zero-010" 1 --tier1 "${tmpdir}/tier1_octal10.txt"
+  tier1_with "${tmpdir}/tier1_overflow.txt" LINES_CHANGED=18446744073709551616
+  validation_test "tier1-reject-overflow-integer" 1 --tier1 "${tmpdir}/tier1_overflow.txt"
+  tier1_with "${tmpdir}/tier1_zero.txt" PROTECTED_PATH_COUNT=0
+  validation_test "tier1-valid-zero" 0 --tier1 "${tmpdir}/tier1_zero.txt"
+  tier1_with "${tmpdir}/tier1_15digits.txt" LINES_CHANGED=999999999999999
+  validation_test "tier1-valid-15-digits" 0 --tier1 "${tmpdir}/tier1_15digits.txt"
+
   # Out-of-domain: BLAST_RADIUS=huge
   cat > "${tmpdir}/tier1_blast_huge.txt" <<'EOF'
 FILES_CHANGED=5
@@ -2014,6 +2035,23 @@ sample_tests() {
   # Helper: sample_success <name> <expected_exit> <sample content> [extra sample generation]
   # Generates sample file, runs --sample, checks exit/stdout/stderr wire format.
   # For simple success cases we assert sorted output matches expectation.
+
+  # Sorted output larger than a pipe buffer must still succeed: the
+  # truncation stage reads the whole stream, so sort never gets SIGPIPE.
+  {
+    : > "${tmpdir}/sample_large.txt"
+    local j pad
+    pad=$(printf 'd%.0s' $(seq 1 120))
+    for j in $(seq 1 3000); do
+      echo "${pad}/file${j}.go=${j}"
+    done > "${tmpdir}/sample_large.txt"
+    local rc_large=0
+    bash "${SCRIPT_PATH}" --sample "${tmpdir}/sample_large.txt" > "${out_file}" 2>"${err_file}" || rc_large=$?
+    run_test "sample-large-input-exit-0" "$rc_large" "0"
+    run_test "sample-large-input-stderr-empty" "$(cat "${err_file}")" ""
+    run_test "sample-large-input-line-count" "$(wc -l < "${out_file}" | tr -d ' ')" "20"
+    run_test "sample-large-input-first" "$(head -n1 "${out_file}")" "${pad}/file3000.go"
+  }
 
   # >20 input truncates to exactly 20, highest first
   {

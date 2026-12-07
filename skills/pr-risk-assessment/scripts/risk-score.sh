@@ -322,6 +322,18 @@ validate_tier1_value() {
         echo "risk-score.sh: out-of-domain value for ${key}: '${value}' (must be non-negative integer)" >&2
         return 1
       fi
+      # The banding helpers use Bash arithmetic, which reads a leading zero
+      # as octal ("08" is an error, "010" is 8) and wraps past 2^63. Reject
+      # both rather than band a misread value. 15 digits is far above any
+      # band edge and well inside 64-bit range.
+      if [[ "$value" =~ ^0[0-9] ]]; then
+        echo "risk-score.sh: invalid integer value for ${key}: '${value}' (leading zeros are not canonical)" >&2
+        return 1
+      fi
+      if (( ${#value} > 15 )); then
+        echo "risk-score.sh: out-of-domain value for ${key}: '${value}' (more than 15 digits)" >&2
+        return 1
+      fi
       return 0
       ;;
     BLAST_RADIUS)
@@ -1633,7 +1645,9 @@ sample_mode() {
   fi
 
   # Sort by lines descending numeric, then path ascending (LC_ALL=C for byte-wise determinism), truncate at 20, emit paths one per line (RSS-FR-018/020)
-  printf '%s\n' "${entries[@]}" | LC_ALL=C sort -t $'\t' -k1,1nr -k2,2 | head -n 20 | cut -f2-
+  # awk reads the whole sorted stream instead of exiting after 20 lines
+  # like head, so sort never gets SIGPIPE under pipefail on large inputs.
+  printf '%s\n' "${entries[@]}" | LC_ALL=C sort -t $'\t' -k1,1nr -k2,2 | cut -f2- | awk 'NR <= 20'
 }
 
 # ---------------------------------------------------------------------------
