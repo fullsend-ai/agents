@@ -6697,6 +6697,101 @@ ft_check "finding-thread-github-no-projection-no-action" "no reply" ft_no_reply
 ft_check "finding-thread-github-no-projection-no-action" "no resolve" ft_log_lacks "resolveReviewThread(input"
 unset MOCK_REVIEW_THREADS_JSON
 
+# Approve with a previously declined advisory finding (#2341). The re-review
+# raises the same concern again on another line, without the prior id. The
+# row keeps the prior id, so the concern has one ledger entry: the older
+# thread (T1) is resolved as a duplicate of the thread this run posts (T2),
+# T2 stays open with a reply saying the approval left it open as advisory,
+# and the notice lists it.
+FT_ADV_PRIOR='{"version":2,"action":"request-changes","findings":[{"severity":"low","category":"design-smell","file":"src/add.go","line":2,"id":"f_adv1","actionable":false}]}'
+FT_ADV_ROW='{"severity":"low","category":"design-smell","file":"src/add.go","line":5,"description":"The renderer duplicates data gathering.","remediation":"Open a follow-up.","actionable":false}'
+FT_ADV_REVIEW="$(jq -c --argjson row "${FT_ADV_ROW}" '.action = "approve" | .findings = [$row]' <<< "${BASE_REVIEW}")"
+FT_ADV_LEDGER='[.findings[].id] == ["f_adv1"] and .dispositions == [{id: "f_adv1", status: "open"}]'
+FT_ADV_MARKER="<!-- fullsend:review-advisory -->"
+FT_ADV_STALE_MARKER="<!-- fullsend:review-stale finding=f_adv1 head=${FT_HEAD_SHA} -->"
+FT_ADV_T1="$(ft_thread T1 '<!-- finding:f_adv1 --> The renderer duplicates data gathering.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")"
+FT_ADV_T2="$(ft_thread T2 '<!-- finding:f_adv1 --> The renderer duplicates data gathering.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")"
+ft_posted_ids() { jq -e --argjson want "$1" '[.findings[]?.id] == $want' "${TMPDIR}/last-result.json" >/dev/null 2>&1; }
+
+MOCK_REVIEW_THREADS_JSON="$(ft_threads "${FT_ADV_T1}" "${FT_ADV_T2}")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-approve-advisory-concern" "${FT_ADV_REVIEW}" "${FT_ADV_PRIOR}" "${FT_ADV_LEDGER}"
+ft_check "finding-thread-github-approve-advisory-concern" "posted finding keeps the prior id" ft_posted_ids '["f_adv1"]'
+ft_check "finding-thread-github-approve-advisory-concern" "posted as an approval" \
+  jq -e '.action == "approve"' "${TMPDIR}/last-result.json"
+ft_check "finding-thread-github-approve-advisory-concern" "older thread explained" \
+  ft_log_has "threadId=T1 -f body=${FT_ADV_STALE_MARKER}"
+ft_check "finding-thread-github-approve-advisory-concern" "older thread resolved" ft_resolved T1
+ft_check "finding-thread-github-approve-advisory-concern" "current thread gets the advisory reply" \
+  ft_log_has "threadId=T2 -f body=${FT_ADV_MARKER}"
+ft_check "finding-thread-github-approve-advisory-concern" "advisory reply explains" \
+  ft_reply_has "**Left open as advisory:** the review approved this PR at commit ${FT_HEAD_SHA:0:12} with this finding open. It does not block merging."
+ft_check "finding-thread-github-approve-advisory-concern" "current thread stays open" ft_not_resolved T2
+ft_check "finding-thread-github-approve-advisory-concern" "notice lists the duplicate" \
+  ft_notice_has "**Duplicate finding threads:** resolved 1 older copy(ies) of a finding that a newer thread carries: [1](https://github.com/test-org/test-repo/pull/99#discussion_r11)."
+ft_check "finding-thread-github-approve-advisory-concern" "notice lists the open advisory thread" \
+  ft_notice_has $'**Approved with 1 open advisory finding thread(s):** this review approved the PR and left these finding threads open. They do not block merging; resolve each one once it is settled.\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r12)'
+ft_check "finding-thread-github-approve-advisory-concern" "ready-for-merge applied" ft_log_has "--add-label ready-for-merge"
+
+# A thread that already carries the advisory reply is not replied to again,
+# and is still listed.
+FT_ADV_REPLIED='[{"body":"<!-- fullsend:review-advisory -->\nLeft open as advisory.","outdated":false,"viewerDidAuthor":true,"url":"https://github.com/test-org/test-repo/pull/99#discussion_r300","author":{"__typename":"Bot","login":"fullsend-ai-review"}}]'
+MOCK_REVIEW_THREADS_JSON="$(ft_threads "$(ft_thread T2 '<!-- finding:f_adv1 --> The renderer duplicates data gathering.' false "${FT_ADV_REPLIED}" fullsend-ai-review Bot "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-approve-advisory-no-repeat-reply" "${FT_ADV_REVIEW}" "${FT_ADV_PRIOR}" "${FT_ADV_LEDGER}"
+ft_check "finding-thread-github-approve-advisory-no-repeat-reply" "no reply" ft_no_reply
+ft_check "finding-thread-github-approve-advisory-no-repeat-reply" "not resolved" ft_not_resolved T2
+ft_check "finding-thread-github-approve-advisory-no-repeat-reply" "notice lists the thread" \
+  ft_notice_has "**Approved with 1 open advisory finding thread(s):**"
+
+# The advisory reply fails: the thread is listed with that outcome.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads "${FT_ADV_T2}")"
+export MOCK_REVIEW_THREADS_JSON MOCK_THREAD_REPLY_FAIL=1
+ft_github_case "finding-thread-github-approve-advisory-reply-failure" "${FT_ADV_REVIEW}" "${FT_ADV_PRIOR}" "${FT_ADV_LEDGER}"
+ft_check "finding-thread-github-approve-advisory-reply-failure" "notice reports the failed reply" \
+  ft_notice_has "1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r12): the reply saying so could not be posted."
+unset MOCK_THREAD_REPLY_FAIL
+
+# A human-owned open thread is not a review-bot finding thread: no reply.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads "$(ft_thread T2 '<!-- finding:f_adv1 --> I disagree.' false '[]' alice User "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-approve-advisory-human-owned" "${FT_ADV_REVIEW}" "${FT_ADV_PRIOR}" "${FT_ADV_LEDGER}"
+ft_check "finding-thread-github-approve-advisory-human-owned" "no advisory reply" ft_log_lacks "threadId=T2 -f body=${FT_ADV_MARKER}"
+ft_check "finding-thread-github-approve-advisory-human-owned" "no approval line" \
+  bash -c '! grep -qF "Approved with" "$1" 2>/dev/null' _ "${TMPDIR}/last-thread-notice.txt"
+
+# The same concern on a non-approving review gets no advisory reply.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads "${FT_ADV_T2}")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-request-changes-no-advisory-reply" \
+  "$(jq -c '.action = "request-changes" | .findings += [{severity:"high",category:"logic-error",file:"src/sub.go",line:3,description:"Wrong sign.",remediation:"Fix it.",actionable:true}]' <<< "${FT_ADV_REVIEW}")" \
+  "${FT_ADV_PRIOR}" 'any(.findings[]; .id == "f_adv1")'
+ft_check "finding-thread-github-request-changes-no-advisory-reply" "no advisory reply" ft_log_lacks "${FT_ADV_MARKER}"
+ft_check "finding-thread-github-request-changes-no-advisory-reply" "no approval line" \
+  bash -c '! grep -qF "Approved with" "$1" 2>/dev/null' _ "${TMPDIR}/last-thread-notice.txt"
+unset MOCK_REVIEW_THREADS_JSON
+
+# The advisory concern match is narrow. Each of these mints a new id and
+# leaves the prior id open: a prior finding not recorded as non-actionable, a
+# current row that is actionable, another category, another file, two rows at
+# the same file and category, and a prior finding this review resolves.
+FT_ADV_MINTED='([.findings[].id] | length) == 2 and any(.findings[]; .id == "f_adv1") and any(.dispositions[]; .id == "f_adv1" and .status == "open")'
+run_disposition_case "advisory-match-prior-actionable-unknown-mints" \
+  "${FT_ADV_REVIEW}" "$(jq -c 'del(.findings[0].actionable)' <<< "${FT_ADV_PRIOR}")" "${FT_ADV_MINTED}"
+run_disposition_case "advisory-match-current-actionable-mints" \
+  "$(jq -c '.action = "comment" | .findings[0].actionable = true' <<< "${FT_ADV_REVIEW}")" "${FT_ADV_PRIOR}" "${FT_ADV_MINTED}"
+run_disposition_case "advisory-match-other-category-mints" \
+  "$(jq -c '.findings[0].category = "over-engineering"' <<< "${FT_ADV_REVIEW}")" "${FT_ADV_PRIOR}" "${FT_ADV_MINTED}"
+run_disposition_case "advisory-match-other-file-mints" \
+  "$(jq -c '.findings[0].file = "src/sub.go"' <<< "${FT_ADV_REVIEW}")" "${FT_ADV_PRIOR}" "${FT_ADV_MINTED}"
+run_disposition_case "advisory-match-two-rows-mint" \
+  "$(jq -c '.findings += [.findings[0] | .line = 9]' <<< "${FT_ADV_REVIEW}")" "${FT_ADV_PRIOR}" \
+  '([.findings[].id] | length) == 3 and any(.findings[]; .id == "f_adv1") and any(.dispositions[]; .id == "f_adv1" and .status == "open")'
+run_disposition_case "advisory-match-resolving-mints" \
+  "$(jq -c '.dispositions = [{id: "f_adv1", status: "resolved_by_change", rationale: "Removed.", evidence: "src/add.go no longer duplicates it"}]' <<< "${FT_ADV_REVIEW}")" \
+  "${FT_ADV_PRIOR}" \
+  '([.findings[].id] | length) == 2 and any(.dispositions[]; .id == "f_adv1" and .status == "resolved_by_change")'
+
 # GitLab: merge-request discussions. The review bot is the review-token user.
 export MOCK_GITLAB_REVIEW_ACTOR="review-bot"
 ft_discussion() {
@@ -6814,6 +6909,28 @@ ft_gitlab_case "finding-thread-gitlab-fetch-failure-leaves-open" "${FT_REVIEW}" 
 ft_check "finding-thread-gitlab-fetch-failure-leaves-open" "no reply" ft_no_reply
 ft_check "finding-thread-gitlab-fetch-failure-leaves-open" "notice explains" ft_notice_has "the review threads could not be read"
 unset MOCK_GITLAB_DISCUSSIONS_FAIL MOCK_GITLAB_DISCUSSIONS_JSON
+
+# Approve with a previously declined advisory finding on GitLab (#2341): the
+# older discussion (D1) is resolved as a duplicate of the one this run posts
+# (D2), D2 stays open with the advisory reply, and the notice lists it.
+MOCK_GITLAB_DISCUSSIONS_JSON="[$(ft_discussion D1 '<!-- finding:f_adv1 --> The renderer duplicates data gathering.' false '[]' review-bot 2026-11-26T12:21:48.120Z 11),$(ft_discussion D2 '<!-- finding:f_adv1 --> The renderer duplicates data gathering.' false '[]' review-bot 2026-11-26T13:15:09.450Z 21)]"
+export MOCK_GITLAB_DISCUSSIONS_JSON
+ft_gitlab_case "finding-thread-gitlab-approve-advisory-concern" "${FT_ADV_REVIEW}" "${FT_ADV_PRIOR}" "${FT_ADV_LEDGER}"
+ft_check "finding-thread-gitlab-approve-advisory-concern" "posted finding keeps the prior id" ft_posted_ids '["f_adv1"]'
+ft_check "finding-thread-gitlab-approve-advisory-concern" "older discussion explained" \
+  ft_log_has "curl POST https://gitlab.com/api/v4/projects/test-org%2Ftest-repo/merge_requests/99/discussions/D1/notes"
+ft_check "finding-thread-gitlab-approve-advisory-concern" "older discussion resolved" \
+  ft_log_has "curl PUT https://gitlab.com/api/v4/projects/test-org%2Ftest-repo/merge_requests/99/discussions/D1"
+ft_check "finding-thread-gitlab-approve-advisory-concern" "current discussion gets the advisory reply" \
+  ft_log_has "curl POST https://gitlab.com/api/v4/projects/test-org%2Ftest-repo/merge_requests/99/discussions/D2/notes"
+ft_check "finding-thread-gitlab-approve-advisory-concern" "advisory reply carries the marker" ft_reply_has "${FT_ADV_MARKER}"
+ft_check "finding-thread-gitlab-approve-advisory-concern" "current discussion stays open" \
+  ft_log_lacks "curl PUT https://gitlab.com/api/v4/projects/test-org%2Ftest-repo/merge_requests/99/discussions/D2"
+ft_check "finding-thread-gitlab-approve-advisory-concern" "notice lists the duplicate" \
+  ft_notice_has "resolved 1 older copy(ies) of a finding that a newer thread carries: [1](https://gitlab.com/test-org/test-repo/-/merge_requests/99#note_11)."
+ft_check "finding-thread-gitlab-approve-advisory-concern" "notice lists the open advisory thread" \
+  ft_notice_has $'**Approved with 1 open advisory finding thread(s):** this review approved the PR and left these finding threads open. They do not block merging; resolve each one once it is settled.\n1. [Thread](https://gitlab.com/test-org/test-repo/-/merge_requests/99#note_21)'
+unset MOCK_GITLAB_DISCUSSIONS_JSON
 
 # --- Summary ---
 

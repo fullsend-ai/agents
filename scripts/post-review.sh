@@ -1618,6 +1618,64 @@ forge_reconcile_finding_threads() {
 
   printf '%s\n' "${entries}"
 }
+
+# Account for the finding threads an approving review leaves open.
+#
+# $1 — the head SHA the review evaluated.
+# $2 — JSON array of thread URLs the finding-thread notice already lists
+#      (resolved by this run, or left open with a reason and next step);
+#      they are skipped.
+#
+# Every other unresolved thread whose first comment is a review-bot comment
+# with one finding stamp gets a short reply saying the approval left it open
+# as advisory. The reply carries a hidden marker, so a thread that already
+# has one is not replied to again. The reply is attempted and its response
+# decides the outcome.
+#
+# Prints a JSON array of {url, status}: status is advisory when the thread
+# carries the reply, reply-failed when it could not be posted. Fails when the
+# threads cannot be read completely.
+forge_account_open_finding_threads() {
+  local head="$1" listed="${2:-[]}" marker listing entries item thread_id url status body
+
+  marker="<!-- fullsend:review-advisory -->"
+  if ! listing="$(forge_fetch_finding_threads)" \
+      || ! jq -e 'type == "object" and (.threads | type) == "array" and .complete == true' <<< "${listing}" >/dev/null 2>&1; then
+    return 1
+  fi
+  jq -e 'type == "array"' <<< "${listed}" >/dev/null 2>&1 || listed='[]'
+  body="$(jq -rn --arg marker "${marker}" --arg sha "${head:0:12}" '
+    $marker + "\n"
+    + "**Left open as advisory:** the review approved this PR"
+    + (if $sha == "" then "" else " at commit " + $sha end)
+    + " with this finding open. It does not block merging.\n\n"
+    + "_Resolve this thread once the finding is settled._"')"
+
+  entries='[]'
+  while IFS= read -r item; do
+    [[ -z "${item}" ]] && continue
+    thread_id="$(jq -r '.id' <<< "${item}")"
+    url="$(jq -r '.url' <<< "${item}")"
+    if [[ "$(jq -r '.replied' <<< "${item}")" == "true" ]]; then
+      status="advisory"
+    elif forge_reply_finding_thread "${thread_id}" "${body}"; then
+      status="advisory"
+    else
+      echo "::warning::Could not post the advisory reply in finding review thread $(_gha_sanitize "${url:-${PR_URL}}")" >&2
+      status="reply-failed"
+    fi
+    entries="$(jq -c --arg url "${url}" --arg status "${status}" --arg pr_url "${PR_URL}" \
+      '. + [{url: (if $url == "" then $pr_url else $url end), status: $status}]' <<< "${entries}")"
+  done < <(jq -c --argjson listed "${listed}" --arg marker "${marker}" '
+    .threads[]
+    | select((.resolved | not) and (.comments[0].review_bot // false))
+    | select(((.comments[0].body // "") | [ scan("<!--[[:space:]]+finding:(f_[A-Za-z0-9]+)[[:space:]]+-->") ] | length) == 1)
+    | select((.url // "") | IN($listed[]) | not)
+    | {id, url: (.url // ""), replied: any(.comments[]; .own and ((.body // "") | contains($marker)))}
+  ' <<< "${listing}")
+
+  printf '%s\n' "${entries}"
+}
 # END bundled: lib/review-ops.lib.sh
 
 forge_validate_pr_url
@@ -1896,7 +1954,12 @@ REREVIEW_FILTER_ORIGINAL_ACTION=""
 # Do not copy an id
 # this review is closing, unless its stamped thread sits at the row: that
 # concern is still present and its id stays open. Never copy an id only
-# because it is the one prior finding with that file and category. A missing
+# because it is the one prior finding with that file and category, except
+# for an advisory concern: a non-actionable row and an open prior finding
+# recorded as non-actionable, neither high or critical, with no other row
+# of this review at that file and category (see the advisory match below).
+# Otherwise each re-review of an unchanged advisory concern opens one more
+# thread under a new id. A missing
 # file (null or N/A) is not a place, so those rows mint instead of
 # inheriting. Supplied open ids of later rows are reserved for them.
 if jq -e '.findings | type == "array"' "${RESULT_FILE}" >/dev/null 2>&1; then
@@ -1967,9 +2030,9 @@ if jq -e '.findings | type == "array"' "${RESULT_FILE}" >/dev/null 2>&1; then
            end
        ]) as $open_findings
     | (.findings // []) as $rows
-    | .findings = (
+    | (
         reduce range(0; ($rows | length)) as $i (
-          {done: [], mint_i: 0};
+          {done: [], mint_i: 0, advisory: []};
           . as $state
           | $rows[$i] as $f
           | ([ $state.done[].id ]) as $taken
@@ -1998,8 +2061,29 @@ if jq -e '.findings | type == "array"' "${RESULT_FILE}" >/dev/null 2>&1; then
                      | select((($f.severity | sev_rank) <= (.severity | sev_rank)) and ((.severity | sev_rank) < 99))
                      | select(.file == ($f.file | anchor_file) and .line == ($f.line | anchor_line))
                    ]) as $dismissed_here
+                # Advisory concern match: a new non-actionable row raises again
+                # an open prior finding that was explicitly non-actionable, at
+                # the same file and category but on another line or under a
+                # new id. Copy that id only when it is the one such prior
+                # finding, no other row of this review has that file and
+                # category, and this review is not resolving or reclassifying
+                # it. Neither side may be high or critical or a runner
+                # signal. The concern then keeps one id, so its older thread
+                # is resolved as a duplicate of the thread this run posts.
+                | ([ $open_findings[]
+                     | select(.id as $pid | ($taken + $reserved + $resolving_ids + $reclassified_ids) | index($pid) == null)
+                     | select(.actionable == false and (.severity | IN("high", "critical") | not))
+                     | select(.category == $f.category and (.file | anchor_file) != null and (.file | anchor_file) == ($f.file | anchor_file))
+                   ]) as $advisory
+                | ([ $rows[] | select(.category == $f.category and (.file | anchor_file) == ($f.file | anchor_file)) ] | length) as $same_concern_rows
+                | (($f.actionable // false) == false
+                   and ($f.severity | IN("high", "critical") | not)
+                   and ($f.category | IN("protected-path", "provenance-warning", "scope-authorization-implicit", "sub-agent-failure") | not)
+                   and ($advisory | length) == 1
+                   and $same_concern_rows == 1) as $advisory_match
                 | if ($exact | length) == 1 then {id: $exact[0].id, mint_i: $state.mint_i}
                   elif ($dismissed_here | length) > 0 then {id: $dismissed_here[0].id, mint_i: $state.mint_i}
+                  elif $advisory_match then {id: $advisory[0].id, mint_i: $state.mint_i, advisory: true}
                   elif ($mints[$state.mint_i] | valid_id | not) then error("ran out of finding ids")
                   else {id: $mints[$state.mint_i], mint_i: ($state.mint_i + 1)}
                   end
@@ -2007,11 +2091,17 @@ if jq -e '.findings | type == "array"' "${RESULT_FILE}" >/dev/null 2>&1; then
             ) as $picked
           | .done += [$f + {id: $picked.id}]
           | .mint_i = $picked.mint_i
+          | .advisory += (if $picked.advisory == true then [$picked.id] else [] end)
         )
-        | .done
-      )
+      ) as $assigned
+    | .findings = $assigned.done
+    | ._advisory_matched = ($assigned.advisory // [])
   ' "${RESULT_FILE}" > "${ID_RESULT}"
-  mv "${ID_RESULT}" "${RESULT_FILE}"
+  ADVISORY_MATCHED_IDS="$(jq -r '._advisory_matched | join(", ")' "${ID_RESULT}")"
+  if [[ -n "${ADVISORY_MATCHED_IDS}" ]]; then
+    echo "::notice::New non-actionable finding(s) match open advisory prior finding id(s) ${ADVISORY_MATCHED_IDS} by file and category; kept the prior id(s)"
+  fi
+  jq 'del(._advisory_matched)' "${ID_RESULT}" > "${RESULT_FILE}"
 
   # A row that took a human-dismissed id raises that finding again on a line
   # no push has changed. The dismissal holds: keep the id closed in the
@@ -3491,6 +3581,33 @@ if jq -e 'length > 0' <<< "${FINDING_THREADS_SETTLED}" >/dev/null 2>&1 \
          else empty end) ]
     | join("\n\n")
   ' <<< "${FINDING_THREAD_ENTRIES}")"
+fi
+
+# Approval with open finding threads: an approving review must not leave bot
+# finding threads open with nothing saying why. Each open review-bot finding
+# thread the notice above does not already list gets a reply saying the
+# approval left it open as advisory, and the notice lists them, so the
+# approval and its label do not contradict the open threads.
+if [[ "${ACTION}" = "approve" && "${DOWNGRADED}" = "false" ]]; then
+  LISTED_THREAD_URLS="$(jq -c '[ .[]? | .url | select(type == "string") ]' <<< "${FINDING_THREAD_ENTRIES:-[]}" 2>/dev/null)" \
+    || LISTED_THREAD_URLS='[]'
+  if ADVISORY_THREADS="$(forge_account_open_finding_threads "$(jq -r '.head_sha // empty' "${RESULT_FILE}")" "${LISTED_THREAD_URLS}")" \
+      && jq -e 'type == "array"' <<< "${ADVISORY_THREADS}" >/dev/null 2>&1; then
+    ADVISORY_THREADS_NOTICE="$(jq -r '
+      if length == 0 then empty else
+        "**Approved with \(length) open advisory finding thread(s):** this review approved the PR and left these finding threads open. They do not block merging; resolve each one once it is settled.\n"
+        + ([ to_entries[]
+             | "\(.key + 1). [Thread](\(.value.url))"
+               + (if .value.status == "reply-failed" then ": the reply saying so could not be posted." else "" end) ]
+           | join("\n"))
+      end
+    ' <<< "${ADVISORY_THREADS}")"
+    if [[ -n "${ADVISORY_THREADS_NOTICE}" ]]; then
+      FINDING_THREADS_NOTICE="${FINDING_THREADS_NOTICE:+${FINDING_THREADS_NOTICE}$'\n\n'}${ADVISORY_THREADS_NOTICE}"
+    fi
+  else
+    echo "::warning::Could not read review threads completely — open finding threads of this approval are not listed"
+  fi
 fi
 
 # Outdated threads the sweep above could not resolve. The finding threads

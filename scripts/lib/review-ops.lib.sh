@@ -448,3 +448,61 @@ forge_reconcile_finding_threads() {
 
   printf '%s\n' "${entries}"
 }
+
+# Account for the finding threads an approving review leaves open.
+#
+# $1 — the head SHA the review evaluated.
+# $2 — JSON array of thread URLs the finding-thread notice already lists
+#      (resolved by this run, or left open with a reason and next step);
+#      they are skipped.
+#
+# Every other unresolved thread whose first comment is a review-bot comment
+# with one finding stamp gets a short reply saying the approval left it open
+# as advisory. The reply carries a hidden marker, so a thread that already
+# has one is not replied to again. The reply is attempted and its response
+# decides the outcome.
+#
+# Prints a JSON array of {url, status}: status is advisory when the thread
+# carries the reply, reply-failed when it could not be posted. Fails when the
+# threads cannot be read completely.
+forge_account_open_finding_threads() {
+  local head="$1" listed="${2:-[]}" marker listing entries item thread_id url status body
+
+  marker="<!-- fullsend:review-advisory -->"
+  if ! listing="$(forge_fetch_finding_threads)" \
+      || ! jq -e 'type == "object" and (.threads | type) == "array" and .complete == true' <<< "${listing}" >/dev/null 2>&1; then
+    return 1
+  fi
+  jq -e 'type == "array"' <<< "${listed}" >/dev/null 2>&1 || listed='[]'
+  body="$(jq -rn --arg marker "${marker}" --arg sha "${head:0:12}" '
+    $marker + "\n"
+    + "**Left open as advisory:** the review approved this PR"
+    + (if $sha == "" then "" else " at commit " + $sha end)
+    + " with this finding open. It does not block merging.\n\n"
+    + "_Resolve this thread once the finding is settled._"')"
+
+  entries='[]'
+  while IFS= read -r item; do
+    [[ -z "${item}" ]] && continue
+    thread_id="$(jq -r '.id' <<< "${item}")"
+    url="$(jq -r '.url' <<< "${item}")"
+    if [[ "$(jq -r '.replied' <<< "${item}")" == "true" ]]; then
+      status="advisory"
+    elif forge_reply_finding_thread "${thread_id}" "${body}"; then
+      status="advisory"
+    else
+      echo "::warning::Could not post the advisory reply in finding review thread $(_gha_sanitize "${url:-${PR_URL}}")" >&2
+      status="reply-failed"
+    fi
+    entries="$(jq -c --arg url "${url}" --arg status "${status}" --arg pr_url "${PR_URL}" \
+      '. + [{url: (if $url == "" then $pr_url else $url end), status: $status}]' <<< "${entries}")"
+  done < <(jq -c --argjson listed "${listed}" --arg marker "${marker}" '
+    .threads[]
+    | select((.resolved | not) and (.comments[0].review_bot // false))
+    | select(((.comments[0].body // "") | [ scan("<!--[[:space:]]+finding:(f_[A-Za-z0-9]+)[[:space:]]+-->") ] | length) == 1)
+    | select((.url // "") | IN($listed[]) | not)
+    | {id, url: (.url // ""), replied: any(.comments[]; .own and ((.body // "") | contains($marker)))}
+  ' <<< "${listing}")
+
+  printf '%s\n' "${entries}"
+}
