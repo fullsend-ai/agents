@@ -1091,7 +1091,7 @@ run_test_with_env "auto-code-on-bug-gets-ready-to-code" \
   "TRIAGE_AUTO_CODE=on"
 
 run_test "auto-code-footer-explains-label-trigger" \
-  "${AUTO_CODE_BUG_FIXTURE}" 'the `ready-to-code` label starts the code agent'
+ "${AUTO_CODE_BUG_FIXTURE}" 'The `ready-to-code` label was applied and a code agent was dispatched'
 
 run_test "auto-code-footer-warns-about-restarting" \
   "${AUTO_CODE_BUG_FIXTURE}" 'This can cancel the current code run.'

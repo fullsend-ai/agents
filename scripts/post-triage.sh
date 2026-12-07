@@ -2457,7 +2457,7 @@ fi
 
 if [[ "${ACTION}" == "sufficient" ]]; then
   if [[ "${DEFERRED_LABEL}" == "ready-to-code" ]]; then
-    NEXT_STEPS='- With automatic dispatch enabled, the `ready-to-code` label starts the code agent. No command is needed.
+    NEXT_STEPS='- The `ready-to-code` label was applied and a code agent was dispatched. No command is needed.
 - Use `/fs-code <your instruction>` only if you want to start over with different instructions. This can cancel the current code run.'
   else
     NEXT_STEPS='- `/fs-code` — agent creates a PR to implement this issue
