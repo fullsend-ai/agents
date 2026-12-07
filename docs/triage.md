@@ -262,6 +262,19 @@ inherits base targets prints a warning; to revoke them, set an explicit empty
 `allowed_targets` instead. If either file cannot be parsed, cross-repo issue
 creation is disabled with a warning.
 
+The same targets can be configured on the provider-named connection instead,
+as `connections.<provider>.allowed_targets` (for example
+`connections.github.allowed_targets.repos`). Only the connection named after
+`FULLSEND_TRACKER` is read; connections under other names grant nothing.
+As in fullsend, connections merge by name across `config.base.yaml` and
+`config.yaml`, and a local entry replaces the whole base entry, so a local
+`connections.<provider>` with an empty or omitted `allowed_targets` revokes
+the base grant. fullsend rejects a configuration that combines `tracker` with
+entity connections or `entity_sources`, even in different layers, and the
+post-script then disables cross-repo issue creation with a warning. A
+malformed provider connection (wrong `kind`, or fields that do not belong to
+the provider) is also refused with a warning.
+
 The source repo (where the triaged issue lives) is always implicitly
 allowed.
 
