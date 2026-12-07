@@ -136,8 +136,7 @@ NUMBER="${BASH_REMATCH[3]}"
 # findings it answers, and the findings comment stays as it was. Any earlier
 # marked comment counts, an earlier all-clear included, so once a pull
 # request has had a findings comment every later clean run adds one
-# all-clear. An older fullsend edits the earlier comment in place instead;
-# see --keep-history below.
+# all-clear. An older fullsend edits the earlier comment in place instead.
 if [[ "${status}" == "ok" ]]; then
   if [[ "${POST_LINK_CHECK_DRY_RUN:-}" == "1" ]]; then
     echo "post-link-check: status=ok, nothing to post (dry run: did not check for an earlier link-check comment)" >&2
@@ -162,28 +161,16 @@ if [[ "${status}" == "ok" ]]; then
   # bash 3.2 has no ${var,,}.
   help_lower=$(printf '%s\n' "${help_text}" | tr '[:upper:]' '[:lower:]')
   only_if_exists_re='^[[:space:]]+--only-if-exists([=[:space:]]|$)'
-  keep_history_re='^[[:space:]]+--keep-history([=[:space:]]|$)'
   has_only_if_exists=0
-  keep_history_args=()
   while IFS= read -r help_line; do
     if [[ "${help_line}" =~ ${only_if_exists_re} && "${help_line}" != *deprecated* ]]; then
       has_only_if_exists=1
-    fi
-    if [[ "${help_line}" =~ ${keep_history_re} && "${help_line}" != *deprecated* ]]; then
-      keep_history_args=(--keep-history=false)
     fi
   done <<< "${help_lower}"
   if (( ! has_only_if_exists )); then
     echo "post-link-check: status=ok, nothing to post (this fullsend has no --only-if-exists; an earlier findings comment, if any, stays until a later run with findings)" >&2
     exit 0
   fi
-  # An older fullsend edits the earlier comment in place, and by default
-  # keeps the replaced text in a collapsed "Previous run" block, so repeated
-  # clean runs would stack identical blocks: keep_history_args passes
-  # --keep-history=false there. Since fullsend-ai/fullsend#9399 the flag is
-  # deprecated with no effect and passing it prints a warning, so it is left
-  # out when its flag line says "deprecated" or no such line is listed. The
-  # ${a[@]+...} form expands an empty array safely under set -u on bash 3.2.
   printf '**%s**\n\n%s\n' "${summary}" "${comment}" \
     | fullsend issues post-comment \
         --tracker github \
@@ -191,7 +178,6 @@ if [[ "${status}" == "ok" ]]; then
         --number "${NUMBER}" \
         --marker "${MARKER}" \
         --only-if-exists \
-        ${keep_history_args[@]+"${keep_history_args[@]}"} \
         --result -
   exit 0
 fi
