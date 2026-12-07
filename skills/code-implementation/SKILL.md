@@ -67,7 +67,7 @@ as plain text on other platforms). **Do this at steps 1, 3, 5, 9a,
 The sandbox may have a hard timeout enforced by the harness. Each Bash
 tool call runs in a new shell, so never carry the clock in a shell
 variable. Read `FULLSEND_ITERATION_DEADLINE` (the Unix time the runner
-kills this iteration, refreshed every iteration); if it is unset, fall
+kills this iteration, refreshed every iteration); if it is unset or not a plain integer, fall
 back to a start marker measured against `TIMEOUT_SECONDS`. Write the
 marker at the very beginning of step 1:
 
@@ -81,9 +81,11 @@ run this **time check** as one Bash call:
 
 ```bash
 NOW=$(date +%s); REMAINING=""
-if test -n "${FULLSEND_ITERATION_DEADLINE:-}"; then
-  REMAINING=$((FULLSEND_ITERATION_DEADLINE - NOW))
-elif test -n "${TIMEOUT_SECONDS:-}" && test -s /sandbox/workspace/agent-start; then
+case "${FULLSEND_ITERATION_DEADLINE:-}" in
+  ""|*[!0-9]*) ;;
+  *) REMAINING=$((10#$FULLSEND_ITERATION_DEADLINE - NOW)) ;;
+esac
+if test -z "$REMAINING" && test -n "${TIMEOUT_SECONDS:-}" && test -s /sandbox/workspace/agent-start; then
   AGENT_START=$(cat /sandbox/workspace/agent-start)
   ELAPSED=$((NOW - AGENT_START))
   REMAINING=$((TIMEOUT_SECONDS - ELAPSED))
