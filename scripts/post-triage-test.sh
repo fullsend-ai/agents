@@ -72,6 +72,18 @@ chmod +x "${MOCK_BIN}/gh"
 #   - mock-dispatch-fail-remaining fails the first N ready-for-triage adds;
 #   - MOCK_ISSUE_LABELS_PERSIST appends added labels to MOCK_ISSUE_LABELS_FILE;
 #   - MOCK_FULLSEND_FAIL (env) fails comment posting.
+# `issues list-components`, `get`, `add-component` and `remove-component`
+# model Jira components: the issue's components are listed in
+# MOCK_CLI_ISSUE_COMPONENTS (one per line). Changes log a canonical line:
+#   fullsend-component-add <project>#<number> [<component>]
+#   fullsend-component-remove <project>#<number> [<component>]
+# Component switches:
+#   - any tracker but jira exits 14 (unsupported) without a request;
+#   - MOCK_JIRA_FAIL_COMPONENTS (env) fails the components read (`get`);
+#   - MOCK_CLI_COMPONENT_DENY (env) refuses changes with exit 12, and
+#     MOCK_CLI_COMPONENT_FAIL (env) fails them with exit 1;
+#   - MOCK_CLI_COMPONENTS_PERSIST (env) writes changes back to
+#     MOCK_CLI_ISSUE_COMPONENTS.
 # The environment the CLI reads (Jira credentials and the source repository)
 # is recorded in FULLSEND_ENV_LOG.
 CLI_BODY_LOG="${TMPDIR}/cli-create-bodies.log"
@@ -80,10 +92,12 @@ MOCK_CLI_LABEL_FAIL="${TMPDIR}/mock-cli-label-fail"
 MOCK_CLI_CREATE_FAIL="${TMPDIR}/mock-cli-create-fail"
 MOCK_CLI_KNOWN_LABELS="${TMPDIR}/mock-cli-known-labels"
 printf '%s\n' "area/api" "area/cli" "priority/high" "component/parser" "enhancement" "bug" "documentation" "pr-open" "needs-design" "skip-triage" "ready-for-triage" > "${MOCK_CLI_KNOWN_LABELS}"
+MOCK_CLI_ISSUE_COMPONENTS="${TMPDIR}/mock-cli-issue-components"
+printf '%s\n' "existing-component" > "${MOCK_CLI_ISSUE_COMPONENTS}"
 cat > "${MOCK_BIN}/fullsend" <<MOCKEOF
 #!/usr/bin/env bash
 echo "token=\${FULLSEND_JIRA_TOKEN-unset} email=\${FULLSEND_JIRA_EMAIL-unset} client-id=\${FULLSEND_JIRA_CLIENT_ID-unset} client-secret=\${FULLSEND_JIRA_CLIENT_SECRET:+set} source-github=\${GITHUB_REPOSITORY-unset} source-gitlab=\${CI_PROJECT_PATH-unset}" >> "${FULLSEND_ENV_LOG}"
-TRACKER="" PROJECT="" NUMBER="" LABEL="" TITLE="" BODY="" PREV=""
+TRACKER="" PROJECT="" NUMBER="" LABEL="" COMPONENT="" TITLE="" BODY="" PREV=""
 ONLY_IF_EXISTS=false HAS_LABEL_META=false
 for arg in "\$@"; do
   case "\${PREV}" in
@@ -91,6 +105,7 @@ for arg in "\$@"; do
     --project) PROJECT="\${arg}" ;;
     --number) NUMBER="\${arg}" ;;
     --label) LABEL="\${arg}" ;;
+    --component) COMPONENT="\${arg}" ;;
     --title) TITLE="\${arg}" ;;
     --body|--result) [[ "\${arg}" == "-" ]] && BODY=\$(cat) ;;
   esac
@@ -159,6 +174,45 @@ if [[ "\$1" == "issues" ]] && [[ "\$2" == "create" ]]; then
     jira) echo "{\"number\":999,\"key\":\"\${PROJECT}-999\",\"url\":\"https://test.atlassian.net/browse/\${PROJECT}-999\"}" ;;
     *) echo '{"number":999,"url":"https://github.com/mock-org/mock-repo/issues/999"}' ;;
   esac
+  exit 0
+fi
+if [[ "\$1" == "issues" ]] && [[ "\$2" == "list-components" || "\$2" == "add-component" || "\$2" == "remove-component" ]]; then
+  echo "fullsend \$*" >> "${GH_LOG}"
+  if [[ "\${TRACKER}" != "jira" ]]; then
+    echo "Error: issue components are not supported by --tracker \${TRACKER} (only jira has components)" >&2
+    exit 14
+  fi
+  if [[ "\$2" == "list-components" ]]; then
+    echo '[{"id":"10000","name":"backend"},{"id":"10001","name":"existing-component"}]'
+    exit 0
+  fi
+  echo "fullsend-component-\${2%-component} \${PROJECT}#\${NUMBER} [\${COMPONENT}]" >> "${GH_LOG}"
+  if [[ -n "\${MOCK_CLI_COMPONENT_DENY:-}" ]]; then
+    echo "Error: Jira refused to \${2%-component} component \${COMPONENT}: HTTP 403" >&2
+    exit 12
+  fi
+  if [[ -n "\${MOCK_CLI_COMPONENT_FAIL:-}" ]]; then
+    echo "Error: \$2 \${COMPONENT}: API returned 500" >&2
+    exit 1
+  fi
+  if [[ -n "\${MOCK_CLI_COMPONENTS_PERSIST:-}" ]]; then
+    if [[ "\$2" == "add-component" ]]; then
+      grep -qxF -- "\${COMPONENT}" "${MOCK_CLI_ISSUE_COMPONENTS}" || echo "\${COMPONENT}" >> "${MOCK_CLI_ISSUE_COMPONENTS}"
+    else
+      { grep -vxF -- "\${COMPONENT}" "${MOCK_CLI_ISSUE_COMPONENTS}" || true; } > "${MOCK_CLI_ISSUE_COMPONENTS}.new"
+      mv "${MOCK_CLI_ISSUE_COMPONENTS}.new" "${MOCK_CLI_ISSUE_COMPONENTS}"
+    fi
+  fi
+  exit 0
+fi
+if [[ "\$1" == "issues" ]] && [[ "\$2" == "get" ]]; then
+  echo "fullsend \$*" >> "${GH_LOG}"
+  if [[ -n "\${MOCK_JIRA_FAIL_COMPONENTS:-}" ]]; then
+    echo "Error: reading issue: Jira API returned 500" >&2
+    exit 1
+  fi
+  jq -cn --rawfile c "${MOCK_CLI_ISSUE_COMPONENTS}" --argjson n "\${NUMBER}" \
+    '{number:\$n,title:"t",body:"",labels:[],comments:[],issue_type:"Bug",components:(\$c | split("\n") | map(select(length > 0)))}'
   exit 0
 fi
 if [[ -n "\${BODY}" ]]; then
@@ -2346,10 +2400,10 @@ export ISSUE_URL="https://gitlab.com/test-group/test-project/-/issues/42"
 # ---------------------------------------------------------------------------
 # Jira tracker tests
 # Verify that post-triage.sh works correctly with FULLSEND_TRACKER=jira.
-# Comments, issue creation and label changes shell out to `fullsend issues`
-# (captured by the generic fullsend mock into GH_LOG, above); label reads,
-# transitions and components go through curl against the Jira Cloud REST
-# API (captured into JIRA_CURL_LOG by the mock below).
+# Comments, issue creation, label and component changes shell out to
+# `fullsend issues` (captured by the generic fullsend mock into GH_LOG,
+# above); label reads and transitions go through curl against the Jira Cloud
+# REST API (captured into JIRA_CURL_LOG by the mock below).
 # ---------------------------------------------------------------------------
 
 export FULLSEND_TRACKER="jira"
@@ -2391,12 +2445,6 @@ done
 # List transitions available on the issue.
 if [[ "${URL}" =~ /transitions$ ]] && [[ "${METHOD}" == "GET" ]]; then
   echo '{"transitions":[{"id":"31","name":"Duplicate"},{"id":"41","name":"Not Planned"},{"id":"51","name":"Done"}]}'
-  exit 0
-fi
-
-# Return components for the issue (used by component_actions handler).
-if [[ "${URL}" =~ /issue/[A-Z]+-[0-9]+\?fields=components ]] && [[ "${METHOD}" == "GET" ]]; then
-  echo '{"fields":{"components":[{"name":"existing-component"}]}}'
   exit 0
 fi
 
@@ -2801,15 +2849,15 @@ rm -f "${MOCK_CLI_DENY_LABELS}"
 
 # --- Jira component_actions tests (#1073) ---
 
-# Jira component_actions: add action sets components via PUT.
+# Jira component_actions: add action adds the component through the CLI.
 run_jira_test "jira-component-actions-add" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady.","component_actions":{"reason":"Backend component applies to this API bug.","actions":[{"action":"add","component":"backend"}]}}' \
-  '"name":"backend"'
+  'fullsend-component-add TESTPROJ#42 [backend]'
 
 # Jira component_actions: remove action removes the component.
 run_jira_test "jira-component-actions-remove" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady.","component_actions":{"reason":"Removing stale component.","actions":[{"action":"remove","component":"existing-component"}]}}' \
-  '"components":[]'
+  'fullsend-component-remove TESTPROJ#42 [existing-component]'
 
 # Jira component_actions: reason is appended to comment.
 run_jira_test "jira-component-actions-reason-appended" \
@@ -2819,7 +2867,7 @@ run_jira_test "jira-component-actions-reason-appended" \
 # Jira component_actions: works alongside label_actions.
 run_jira_test "jira-component-actions-with-labels" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady.","label_actions":{"reason":"Area label.","actions":[{"action":"add","label":"area-api"}]},"component_actions":{"reason":"Backend component.","actions":[{"action":"add","component":"backend"}]}}' \
-  '"name":"backend"'
+  'fullsend-component-add TESTPROJ#42 [backend]'
 
 # GitHub ignores component_actions (not supported on GitHub tracker).
 export FULLSEND_TRACKER="github"
@@ -2976,25 +3024,12 @@ export FULLSEND_DIR="${TMPDIR}/dot-fullsend"
 # These cover routing, retry idempotency, bot identity, write-failure
 # visibility, and reporting of updates Jira could not apply.
 
-# Failure switches: MOCK_JIRA_FAIL_COMPONENTS fails the components GET (curl
-# mock below); the fullsend mock above fails label removals under
-# MOCK_JIRA_FAIL_LABEL_REMOVE and comment posting under MOCK_FULLSEND_FAIL.
+# Failure switches: the fullsend mock above fails the components read under
+# MOCK_JIRA_FAIL_COMPONENTS, label removals under MOCK_JIRA_FAIL_LABEL_REMOVE
+# and comment posting under MOCK_FULLSEND_FAIL.
 cat > "${MOCK_BIN}/curl" <<CURLMOCK
 #!/usr/bin/env bash
 echo "curl \$*" >> "${JIRA_CURL_LOG}"
-URL=""
-for arg in "\$@"; do
-  if [[ "\${arg}" =~ ^https:// ]]; then
-    URL="\${arg}"
-  fi
-done
-if [[ "\${URL}" == *"fields=components"* ]]; then
-  if [[ -n "\${MOCK_JIRA_FAIL_COMPONENTS:-}" ]]; then
-    echo "curl: (22) The requested URL returned error: 500" >&2
-    exit 22
-  fi
-  echo '{"fields":{"components":[{"name":"existing-component"}]}}'
-fi
 exit 0
 CURLMOCK
 chmod +x "${MOCK_BIN}/curl"
@@ -3173,6 +3208,7 @@ else
   echo "PASS: jira-unapplied-label-reported"
 fi
 
+# shellcheck disable=SC2030
 (
   export MOCK_JIRA_FAIL_COMPONENTS=1
   run_jira_case "jira-unapplied-components-reported" \
@@ -3355,6 +3391,207 @@ for lm_tracker in github gitlab jira; do
 done
 
 FAILURES=$((FAILURES + $(wc -l < "${LABEL_MODES_FAILURES}")))
+
+# --- Component modes per tracker (#2350) ---
+# The same component orchestration runs for GitHub, GitLab and Jira through
+# the fullsend CLI: list-components (exit 14 = tracker has no components),
+# get for the current components, then one add-component or
+# remove-component per change. No component REST call is made. On GitHub
+# and GitLab every case is an expected skip, never a reported change.
+
+COMPONENT_MODES_FAILURES="${TMPDIR}/component-modes-failures"
+: > "${COMPONENT_MODES_FAILURES}"
+
+component_modes_fail() {
+  echo "FAIL: component-modes-${LM_NAME} — $1"
+  echo "stdout:"; cat "${TMPDIR}/stdout.log"
+  echo "calls:"; printf '%s\n' "${LM_CALLS}"
+  echo "${LM_NAME}" >> "${COMPONENT_MODES_FAILURES}"
+}
+
+# cm_json ACTIONS — a triage result whose component_actions has ACTIONS.
+cm_json() {
+  printf '{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Could you share the exact steps to reproduce this?","component_actions":{"reason":"Component reason.","actions":%s}}' "$1"
+}
+
+# cm_count PATTERN — number of calls containing PATTERN.
+cm_count() {
+  grep -cF -- "$1" <<<"${LM_CALLS}" || true
+}
+
+# cm_skipped — on GitHub and GitLab: check the run skipped the actions as
+# unsupported without reading or changing anything. Prints PASS or fails.
+cm_skipped() {
+  if [[ ${LM_RC} -ne 0 ]]; then
+    component_modes_fail "exit code ${LM_RC}"
+  elif ! grep -qF -- "fullsend issues list-components --tracker ${FULLSEND_TRACKER}" <<<"${LM_CALLS}"; then
+    component_modes_fail "tracker support not checked through the CLI"
+  elif [[ "$(cm_count "-component --tracker")" -ne 0 || "$(cm_count "fullsend issues get")" -ne 0 ]]; then
+    component_modes_fail "components read or changed on a tracker without components"
+  elif ! grep -qF -- "Ignoring component_actions" "${TMPDIR}/stdout.log"; then
+    component_modes_fail "unsupported tracker not reported as a skip"
+  elif grep -qF -- "**Components:**" <<<"${LM_CALLS}" || grep -qF -- "Failed to read components" "${TMPDIR}/stdout.log"; then
+    component_modes_fail "skip reported as a change or a failure"
+  else
+    echo "PASS: component-modes-${LM_NAME}"
+  fi
+}
+
+# cm_no_rest — fails when a component went through the Jira REST API.
+cm_no_rest() {
+  if grep -E '^curl .*components' <<<"${LM_CALLS}" | grep -q .; then
+    component_modes_fail "component REST call instead of the fullsend CLI"
+    return 1
+  fi
+}
+
+# shellcheck disable=SC2030,SC2031
+for cm_tracker in github gitlab jira; do
+  (
+    printf '%s\n' "existing-component" > "${MOCK_CLI_ISSUE_COMPONENTS}"
+
+    # Add: one add-component call; the issue's other components untouched.
+    label_modes_case "${cm_tracker}" "component-add" "$(cm_json '[{"action":"add","component":"backend"}]')"
+    if [[ "${cm_tracker}" != "jira" ]]; then
+      cm_skipped
+    elif [[ ${LM_RC} -ne 0 ]]; then
+      component_modes_fail "exit code ${LM_RC}"
+    elif ! grep -qF -- "fullsend issues add-component --tracker jira --project TESTPROJ --number 42 --component backend" <<<"${LM_CALLS}"; then
+      component_modes_fail "backend not added through the CLI"
+    elif [[ "$(cm_count "fullsend-component-remove")" -ne 0 ]]; then
+      component_modes_fail "another component was removed"
+    elif ! grep -qF -- "**Components:** Component reason." <<<"${LM_CALLS}"; then
+      component_modes_fail "applied change not reported"
+    elif cm_no_rest; then
+      echo "PASS: component-modes-${LM_NAME}"
+    fi
+
+    # Remove: one remove-component call.
+    label_modes_case "${cm_tracker}" "component-remove" "$(cm_json '[{"action":"remove","component":"existing-component"}]')"
+    if [[ "${cm_tracker}" != "jira" ]]; then
+      cm_skipped
+    elif [[ ${LM_RC} -ne 0 ]]; then
+      component_modes_fail "exit code ${LM_RC}"
+    elif ! grep -qF -- "fullsend-component-remove TESTPROJ#42 [existing-component]" <<<"${LM_CALLS}"; then
+      component_modes_fail "existing-component not removed through the CLI"
+    elif ! grep -qF -- "**Components:** Component reason." <<<"${LM_CALLS}"; then
+      component_modes_fail "applied change not reported"
+    elif cm_no_rest; then
+      echo "PASS: component-modes-${LM_NAME}"
+    fi
+
+    # Repeated actions in one run: the component is added once.
+    label_modes_case "${cm_tracker}" "component-repeat-in-run" \
+      "$(cm_json '[{"action":"add","component":"backend"},{"action":"add","component":"backend"}]')"
+    if [[ "${cm_tracker}" != "jira" ]]; then
+      cm_skipped
+    elif [[ ${LM_RC} -ne 0 ]]; then
+      component_modes_fail "exit code ${LM_RC}"
+    elif [[ "$(cm_count "fullsend-component-add TESTPROJ#42 [backend]")" -ne 1 ]]; then
+      component_modes_fail "repeated add not made exactly once"
+    else
+      echo "PASS: component-modes-${LM_NAME}"
+    fi
+
+    # Changes already in place: nothing is sent or reported as applied.
+    label_modes_case "${cm_tracker}" "component-already-in-place" \
+      "$(cm_json '[{"action":"add","component":"existing-component"},{"action":"remove","component":"backend"}]')"
+    if [[ "${cm_tracker}" != "jira" ]]; then
+      cm_skipped
+    elif [[ ${LM_RC} -ne 0 ]]; then
+      component_modes_fail "exit code ${LM_RC}"
+    elif [[ "$(cm_count "fullsend-component-")" -ne 0 ]]; then
+      component_modes_fail "a change already in place was sent"
+    elif grep -qF -- "**Components:**" <<<"${LM_CALLS}"; then
+      component_modes_fail "a change already in place was reported as applied"
+    else
+      echo "PASS: component-modes-${LM_NAME}"
+    fi
+
+    # Repeated run: the second run finds the component and changes nothing.
+    export MOCK_CLI_COMPONENTS_PERSIST=1
+    label_modes_case "${cm_tracker}" "component-repeat-run-first" "$(cm_json '[{"action":"add","component":"backend"}]')"
+    label_modes_case "${cm_tracker}" "component-repeat-run" "$(cm_json '[{"action":"add","component":"backend"}]')"
+    unset MOCK_CLI_COMPONENTS_PERSIST
+    printf '%s\n' "existing-component" > "${MOCK_CLI_ISSUE_COMPONENTS}"
+    if [[ "${cm_tracker}" != "jira" ]]; then
+      cm_skipped
+    elif [[ ${LM_RC} -ne 0 ]]; then
+      component_modes_fail "exit code ${LM_RC}"
+    elif [[ "$(cm_count "fullsend-component-")" -ne 0 ]] || grep -qF -- "**Components:**" <<<"${LM_CALLS}"; then
+      component_modes_fail "repeated run changed or reported the component again"
+    else
+      echo "PASS: component-modes-${LM_NAME}"
+    fi
+
+    # Authorization denied (exit 12): reported as refused, not as applied,
+    # and the run continues.
+    export MOCK_CLI_COMPONENT_DENY=1
+    label_modes_case "${cm_tracker}" "component-denied" "$(cm_json '[{"action":"add","component":"backend"}]')"
+    unset MOCK_CLI_COMPONENT_DENY
+    if [[ "${cm_tracker}" != "jira" ]]; then
+      cm_skipped
+    elif [[ ${LM_RC} -ne 0 ]]; then
+      component_modes_fail "exit code ${LM_RC}"
+    elif ! grep -qF -- 'Component `backend` was not added: refused' <<<"${LM_CALLS}"; then
+      component_modes_fail "denied change not reported in the comment"
+    elif grep -qF -- "**Components:**" <<<"${LM_CALLS}"; then
+      component_modes_fail "denied change reported as applied"
+    else
+      echo "PASS: component-modes-${LM_NAME}"
+    fi
+
+    # Current components cannot be read: no change is attempted, and the
+    # skipped changes are listed.
+    export MOCK_JIRA_FAIL_COMPONENTS=1
+    label_modes_case "${cm_tracker}" "component-read-failure" "$(cm_json '[{"action":"add","component":"backend"}]')"
+    unset MOCK_JIRA_FAIL_COMPONENTS
+    if [[ "${cm_tracker}" != "jira" ]]; then
+      cm_skipped
+    elif [[ ${LM_RC} -ne 0 ]]; then
+      component_modes_fail "exit code ${LM_RC}"
+    elif [[ "$(cm_count "fullsend-component-")" -ne 0 ]]; then
+      component_modes_fail "component changed without a read of the current components"
+    elif ! grep -qF -- "Component changes were not applied" <<<"${LM_CALLS}"; then
+      component_modes_fail "skipped component changes not listed in the comment"
+    else
+      echo "PASS: component-modes-${LM_NAME}"
+    fi
+
+    # A failed change fails the step before the comment is posted, so it is
+    # never reported as applied.
+    export MOCK_CLI_COMPONENT_FAIL=1
+    label_modes_case "${cm_tracker}" "component-change-failure" "$(cm_json '[{"action":"add","component":"backend"}]')"
+    unset MOCK_CLI_COMPONENT_FAIL
+    if [[ "${cm_tracker}" != "jira" ]]; then
+      cm_skipped
+    elif [[ ${LM_RC} -eq 0 ]]; then
+      component_modes_fail "expected failure but got success"
+    elif ! grep -qF -- "failed to add component 'backend'" "${TMPDIR}/stdout.log"; then
+      component_modes_fail "failed change not surfaced"
+    elif grep -qF -- "**Components:**" <<<"${LM_CALLS}" || grep -qF -- "Post-triage complete." "${TMPDIR}/stdout.log"; then
+      component_modes_fail "failed change reported as applied"
+    else
+      echo "PASS: component-modes-${LM_NAME} (expected failure, got exit code ${LM_RC})"
+    fi
+
+    # Invalid component name: refused before any component change.
+    label_modes_case "${cm_tracker}" "component-invalid-name" "$(cm_json '[{"action":"add","component":"bad;name"}]')"
+    if [[ "${cm_tracker}" != "jira" ]]; then
+      cm_skipped
+    elif [[ ${LM_RC} -ne 0 ]]; then
+      component_modes_fail "exit code ${LM_RC}"
+    elif [[ "$(cm_count "fullsend-component-")" -ne 0 ]]; then
+      component_modes_fail "invalid component name passed to the CLI"
+    elif ! grep -qF -- "Refused component" "${TMPDIR}/stdout.log"; then
+      component_modes_fail "invalid component name not refused"
+    else
+      echo "PASS: component-modes-${LM_NAME}"
+    fi
+  )
+done
+
+FAILURES=$((FAILURES + $(wc -l < "${COMPONENT_MODES_FAILURES}")))
 
 # Restore GitHub tracker for any subsequent tests.
 # shellcheck disable=SC2031

@@ -163,8 +163,17 @@ The skill queries `GET /rest/api/3/project/{key}/components` to discover
 available components, checks the issue's current components, and recommends
 add/remove actions. Recommendations are emitted in the `component_actions`
 field of the triage result, following the same shape as `label_actions`. The
-post-script applies the actions via `PUT /rest/api/3/issue/{key}` with
-`fields.components`.
+post-script reads the issue's current components with `fullsend issues get`
+and applies each action that is not already in place with
+`fullsend issues add-component` or `remove-component`. Each command changes
+only the named component, so the issue's other components, including ones
+changed concurrently, are kept. On trackers without components the CLI
+reports the commands as unsupported, and the post-script skips the actions
+without reporting a change.
+The component commands need a fullsend release that includes them
+([fullsend#10158](https://github.com/fullsend-ai/fullsend/issues/10158)).
+With an older CLI the components cannot be read, so the post-script makes no
+component change and, on Jira, lists the changes as not applied.
 
 ### Variables
 
@@ -381,11 +390,13 @@ somewhere else.
 - **Write failures:** a failed Jira write fails the step. This covers label
   adds and removals, component updates, comments and transitions.
 - **Updates that cannot be applied:** these are listed under **Not applied in
-  Jira** in the comment, as well as being logged. Two cases exist:
+  Jira** in the comment, as well as being logged. Three cases exist:
   - a `label_actions` add for a label not used anywhere on the Jira site
     (labels are not auto-created);
   - component changes skipped because the current components could not be
-    read.
+    read;
+  - component changes refused by the Jira connection's `allowed_targets` or
+    by Jira.
 
 Jira Server/Data Center (self-hosted) is out of scope — only Jira Cloud hosts
 (`*.atlassian.net`) are supported.
