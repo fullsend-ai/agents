@@ -133,14 +133,19 @@ This applies on GitHub and GitLab. A failed update is logged as a warning and do
 
 ### Finding threads
 
-On GitHub, the fix run settles the review bot's inline finding threads, so you
-do not have to find and close them yourself.
+The fix run settles the review bot's inline finding threads (on GitLab, the
+merge request's discussions), so you do not have to find and close them
+yourself.
 
 1. **Pre-script.** `pre-fix.sh` reads the PR's review threads and writes every
-   open thread whose first comment is from the review bot (`<org>-review[bot]`,
-   `fullsend-ai-review[bot]`, or `<FULLSEND_APP_SET>-review[bot]`) and carries
-   one `<!-- finding:f_… -->` stamp. Each entry has the id, a link, and every
-   comment, human replies included. The file is
+   open thread whose first comment is from the review bot and carries one
+   `<!-- finding:f_… -->` stamp. On GitHub the review bot is
+   `<org>-review[bot]`, `fullsend-ai-review[bot]`, or
+   `<FULLSEND_APP_SET>-review[bot]`. On GitLab the fix run's token is not the
+   review bot's, so the author must be a GitLab bot user (an access-token bot
+   or service account) with at least Developer access to the project; a
+   person, or a bot from outside the project, never counts. Each entry has the
+   id, a link, and every comment, human replies included. The file is
    `${RUNNER_TEMP}/fullsend-fix-finding-threads.json`, mounted in the sandbox as
    `/sandbox/workspace/finding-threads.json`.
 2. **Agent.** The agent addresses each thread and records the thread's
@@ -174,10 +179,12 @@ The post-script leaves a thread open and changes nothing in it when:
   cannot be told apart;
 - the stamp is only in a thread a human started;
 - the threads or the thread's comments could not be read completely;
-- the PR head is no longer the commit this run pushed. GitHub moves the PR
+- the PR head is no longer the commit this run pushed. The forge moves the PR
   head a few seconds after a push, so while the PR still shows the head the
   push replaced, the post-script reads the threads again for up to 30 seconds
-  before it gives up;
+  before it gives up. On GitLab the head is the MR's `diff_refs.head_sha`; it
+  counts as unknown, and so as changed, when it is missing or differs from
+  the MR's `sha`;
 - a human replied after the pre-script built the manifest, or edited a reply
   after it (the live text no longer matches the manifest), so the agent never
   saw that text;
@@ -186,20 +193,22 @@ The post-script leaves a thread open and changes nothing in it when:
 - it is an older copy and the current thread was not settled, or (for
   `needs_human`) the current thread is resolved, gone, or cannot be re-read.
 
-The post-script also resolves outdated review-bot threads under the same
+On GitHub, the post-script also resolves outdated review-bot threads under the same
 conditions as the review post-script: the thread is unresolved and
 outdated, and every one of its comments is fully read, outdated, and from
 the review bot. The sweep never touches a thread a finding action names,
 whatever its outcome, and runs only when the result was schema-validated and
 secret-scanned, the threads were read completely, and the PR head is still the
-commit this run pushed.
+commit this run pushed. GitLab discussions have no outdated state, so GitLab
+has no such sweep.
 
 The summary comment lists threads it resolved. Under **Finding threads that
 need attention** it lists each thread left open or that failed to update, with
 a link and a next step: resolve it manually, or rerun `/fs-fix` with
 instructions. A failed reply or resolve is reported there and never fails the
-run. If the reply fails, the thread is not resolved. GitLab merge requests are
-not changed yet.
+run. If the reply fails, the thread is not resolved. On GitLab, a reply line
+that starts with `/` gets a leading backslash, so it cannot run a quick
+action.
 
 ### Signed-off-by trailers
 
@@ -371,8 +380,8 @@ This is worth being explicit about, because the fix agent's scope is narrower
 than you might expect:
 
 - **Inline PR review comments, apart from finding threads.** The agent reads
-  the consolidated review body and, on GitHub, the open review-bot finding
-  threads with their replies (see [Finding threads](#finding-threads)). It
+  the consolidated review body and the open review-bot finding threads with
+  their replies (see [Finding threads](#finding-threads)). It
   does not read other line-level comments. If you need the agent to act on
   one, copy the relevant text into a `/fs-fix` instruction.
 - **Other PR comments.** General discussion comments on the PR are not part of

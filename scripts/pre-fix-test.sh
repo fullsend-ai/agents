@@ -76,11 +76,31 @@ fi
 printf '%s\n' "${json}" | jq -r "${filter}"
 MOCKEOF
 
-# Mock curl (GitLab API): returns ${DATA}/mr.json, or exits 22 when
-# ${DATA}/mr.fail exists.
+# Mock curl (GitLab API): MR discussions page N are ${DATA}/discussions-N.json
+# (default []; exits 22 when ${DATA}/discussions.fail exists), user N is
+# ${DATA}/user-N.json and project member N is ${DATA}/member-N.json (a
+# missing file is a 500 for a user and a 404 for a member); anything else
+# returns ${DATA}/mr.json, or exits 22 when ${DATA}/mr.fail exists.
 printf '#!/usr/bin/env bash\nLOG=%q\nDATA=%q\n' "${CURL_LOG}" "${DATA}" > "${MOCK_BIN}/curl"
 cat >> "${MOCK_BIN}/curl" <<'MOCKEOF'
 echo "curl $*" >> "${LOG}"
+url="${*: -1}"
+http_error() { echo "curl: (22) The requested URL returned error: $1" >&2; exit 22; }
+case "${url}" in
+  */discussions\?*)
+    [[ -f "${DATA}/discussions.fail" ]] && http_error 502
+    page="${url##*&page=}"
+    if [[ -f "${DATA}/discussions-${page}.json" ]]; then cat "${DATA}/discussions-${page}.json"; else echo '[]'; fi
+    exit 0 ;;
+  */users/*)
+    [[ -f "${DATA}/user-${url##*/users/}.json" ]] || http_error 500
+    cat "${DATA}/user-${url##*/users/}.json"
+    exit 0 ;;
+  */members/all/*)
+    [[ -f "${DATA}/member-${url##*/members/all/}.json" ]] || http_error 404
+    cat "${DATA}/member-${url##*/members/all/}.json"
+    exit 0 ;;
+esac
 [[ -f "${DATA}/mr.fail" ]] && exit 22
 [[ -f "${DATA}/mr.json" ]] && cat "${DATA}/mr.json"
 exit 0
@@ -688,10 +708,120 @@ expect_out "RUNNER_TEMP is not set — no finding-thread manifest written"
 expect_no_log "${GH_LOG}" "graphql"
 finish
 
+# --- Finding-thread manifest (GitLab, issue #1946) ---
+
+# gl_note ID USER_ID USERNAME BODY [SYSTEM] — one MR discussion note.
+gl_note() {
+  jq -n --argjson id "$1" --argjson uid "$2" --arg user "$3" --arg body "$4" --argjson system "${5:-false}" '{
+    id: $id, body: $body, system: $system, resolvable: true, resolved: false,
+    created_at: "2026-01-01T00:00:00.000Z", author: {id: $uid, username: $user},
+    position: {new_path: "src/input.sh", new_line: 7}}'
+}
+
+# gl_discussion ID RESOLVED NOTE_JSON... — one MR discussion.
+gl_discussion() {
+  local id="$1" resolved="$2"
+  shift 2
+  jq -n --arg id "$id" --argjson resolved "${resolved}" '[inputs] as $n
+    | {id: $id, notes: ([$n[0] | .resolved = $resolved] + $n[1:])}' <<< "$*"
+}
+
+# gl_users — the users and project members the discussions name: 10 is the
+# review bot, 30 a human Developer, 40 a bot outside the project and 50 a bot
+# with Reporter access.
+gl_users() {
+  echo '{"id": 10, "bot": true}' > "${DATA}/user-10.json"
+  echo '{"id": 10, "access_level": 30}' > "${DATA}/member-10.json"
+  echo '{"id": 30, "bot": false}' > "${DATA}/user-30.json"
+  echo '{"id": 30, "access_level": 40}' > "${DATA}/member-30.json"
+  echo '{"id": 40, "bot": true}' > "${DATA}/user-40.json"
+  echo '{"id": 50, "bot": true}' > "${DATA}/user-50.json"
+  echo '{"id": 50, "access_level": 20}' > "${DATA}/member-50.json"
+}
+
+gl_mr() {
+  printf '{"target_branch":"main","detailed_merge_status":"mergeable","labels":[],"sha":"def456","diff_refs":{"head_sha":"def456"}}' \
+    > "${DATA}/mr.json"
+}
+
+gl_open_bot="$(gl_discussion d1 false \
+  "$(gl_note 1 10 project_7_bot_review $'Bug.\n<!-- finding:f_aaa -->')" \
+  "$(gl_note 2 30 alice 'Please also cover nulls.')" \
+  "$(gl_note 3 30 alice 'changed this line in version 2' true)")"
+gl_resolved_bot="$(gl_discussion d2 true "$(gl_note 4 10 project_7_bot_review '<!-- finding:f_bbb -->')")"
+gl_human_started="$(gl_discussion d3 false "$(gl_note 5 30 alice '<!-- finding:f_ccc -->')")"
+gl_outside_bot="$(gl_discussion d4 false "$(gl_note 6 40 service_account_x '<!-- finding:f_ddd -->')")"
+gl_unstamped_bot="$(gl_discussion d5 false "$(gl_note 7 10 project_7_bot_review 'No stamp here.')")"
+gl_reporter_bot="$(gl_discussion d6 false "$(gl_note 8 50 project_7_bot_other '<!-- finding:f_fff -->')")"
+
 reset_data
+gl_mr
+gl_users
+printf '[%s]' "${gl_open_bot},${gl_resolved_bot},${gl_human_started},${gl_outside_bot},${gl_unstamped_bot},${gl_reporter_bot}" \
+  > "${DATA}/discussions-1.json"
+echo stale > "${MANIFEST}"
+run_pre_fix "gitlab-finding-thread-manifest" 0 "${GL_ENV[@]}" RUNNER_TEMP="${RUNNER_TEMP_DIR}"
+expect_out "Wrote finding-thread manifest: 1 open thread(s), complete=true"
+expect_log "${CURL_LOG}" "/merge_requests/7/discussions?per_page=100&page=1"
+expect_no_log "${GH_LOG}" "graphql"
+jq -e '.complete == true and .head_sha == "def456"' "${MANIFEST}" >/dev/null || fail "manifest header wrong"
+jq -e '[.threads[].finding_id] == ["f_aaa"]' "${MANIFEST}" >/dev/null \
+  || fail "manifest should list only open trusted-bot stamped discussions: $(jq -c '[.threads[].finding_id]' "${MANIFEST}")"
+jq -e --arg url "${GL_URL}#note_1" '.threads[0] | .url == $url
+    and .path == "src/input.sh" and .line == 7
+    and .comments_complete == true and .ambiguous == false
+    and (.comments | length) == 2
+    and .comments[0].review_bot == true and .comments[0].author == "project_7_bot_review"
+    and .comments[1].author == "alice" and .comments[1].review_bot == false
+    and .comments[1].body == "Please also cover nulls." and .comments[1].id == 2' "${MANIFEST}" >/dev/null \
+  || fail "manifest discussion should keep links and human replies: $(jq -c '.threads[0]' "${MANIFEST}")"
+finish
+
+reset_data
+gl_mr
+gl_users
+jq -n '[range(100) | {id: ("p" + tostring), notes: [{id: (1000 + .), body: "Thanks.", system: false,
+  resolvable: true, resolved: false, author: {id: 30, username: "alice"}}]}]' > "${DATA}/discussions-1.json"
+printf '[%s]' "$(gl_discussion d7 false "$(gl_note 9 10 project_7_bot_review '<!-- finding:f_eee -->')")" \
+  > "${DATA}/discussions-2.json"
+run_pre_fix "gitlab-finding-thread-manifest-paginated" 0 "${GL_ENV[@]}" RUNNER_TEMP="${RUNNER_TEMP_DIR}"
+expect_log "${CURL_LOG}" "/merge_requests/7/discussions?per_page=100&page=2"
+jq -e '.complete == true and [.threads[].finding_id] == ["f_eee"]' "${MANIFEST}" >/dev/null \
+  || fail "second discussion page should be read: $(jq -c . "${MANIFEST}")"
+finish
+
+reset_data
+gl_mr
+gl_users
+printf '[%s]' "${gl_open_bot},$(gl_discussion d8 false "$(gl_note 11 10 project_7_bot_review '<!-- finding:f_aaa -->')")" \
+  > "${DATA}/discussions-1.json"
+run_pre_fix "gitlab-finding-thread-manifest-ambiguous" 0 "${GL_ENV[@]}" RUNNER_TEMP="${RUNNER_TEMP_DIR}"
+jq -e '[.threads[].ambiguous] == [true, true]' "${MANIFEST}" >/dev/null || fail "duplicate ids should be flagged ambiguous"
+finish
+
+reset_data
+gl_mr
+touch "${DATA}/discussions.fail"
+run_pre_fix "gitlab-finding-thread-manifest-fetch-failure" 0 "${GL_ENV[@]}" RUNNER_TEMP="${RUNNER_TEMP_DIR}"
+expect_out "Could not read merge request discussions"
+jq -e '.complete == false and .threads == []' "${MANIFEST}" >/dev/null || fail "failed fetch should write an incomplete, empty manifest"
+finish
+
+reset_data
+gl_mr
+printf '[%s]' "${gl_open_bot}" > "${DATA}/discussions-1.json"
+run_pre_fix "gitlab-finding-thread-manifest-author-lookup-failure" 0 "${GL_ENV[@]}" RUNNER_TEMP="${RUNNER_TEMP_DIR}"
+expect_out "Could not verify a discussion author"
+jq -e '.complete == false and .threads == []' "${MANIFEST}" >/dev/null \
+  || fail "an unverifiable author should leave the manifest incomplete: $(jq -c . "${MANIFEST}")"
+finish
+
+reset_data
+gl_mr
 rm -f "${MANIFEST}"
-run_pre_fix "gitlab-no-finding-thread-manifest" 0 "${GL_ENV[@]}" RUNNER_TEMP="${RUNNER_TEMP_DIR}"
-[[ -e "${MANIFEST}" ]] && fail "GitLab runs must not write a finding-thread manifest"
+run_pre_fix "gitlab-no-runner-temp-no-manifest" 0 "${GL_ENV[@]}"
+expect_out "RUNNER_TEMP is not set — no finding-thread manifest written"
+expect_no_log "${CURL_LOG}" "/discussions"
 finish
 
 FIX_HARNESS="${SCRIPT_DIR}/../harness/fix.yaml"

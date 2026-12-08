@@ -16,16 +16,17 @@ Environment:
                              gitleaks scan of the result file ran and passed;
                              any other value blocks the metadata update
                              and the finding-thread replies.
-    FIX_PUBLISHED_HEAD_SHA — GitHub: the PR head this run left behind. When
-                             set, finding dispositions are applied to their
-                             review threads and outdated review-bot threads
-                             are resolved (issue #2187).
-    FIX_PRE_PUSH_HEAD_SHA  — GitHub: the PR head this run's push replaced.
-                             While the PR still reports it, GitHub has not
-                             caught up with the push yet (issue #2195).
+    FIX_PUBLISHED_HEAD_SHA — the PR/MR head this run left behind. When set,
+                             finding dispositions are applied to their review
+                             threads (GitHub, issue #2187) or merge-request
+                             discussions (GitLab, issue #1946), and on GitHub
+                             outdated review-bot threads are resolved.
+    FIX_PRE_PUSH_HEAD_SHA  — the PR/MR head this run's push replaced. While
+                             the forge still reports it, it has not caught up
+                             with the push yet (issue #2195).
     FIX_FINDING_THREADS_MANIFEST
-                           — GitHub: the finding-thread manifest pre-fix gave
-                             the agent; used to tell which human replies the
+                           — the finding-thread manifest pre-fix gave the
+                             agent; used to tell which human replies the
                              agent read.
     FULLSEND_APP_SET       — optional app-set prefix whose -review bot is
                              also trusted as a finding-thread author.
@@ -239,16 +240,22 @@ def _gitlab_host_and_token():
     return gitlab_host, gitlab_token
 
 
-def _gitlab_mr_request(repo, pr_number, method, suffix="", fields=()):
-    """Call the GitLab merge request API; return the CompletedProcess."""
+def _gitlab_project(repo):
+    """The API path of the GitLab project."""
     from urllib.parse import quote
 
+    return f"/projects/{quote(repo, safe='')}"
+
+
+def _gitlab_mr_request(repo, pr_number, method, suffix="", fields=()):
+    """Call the GitLab merge request API; return the CompletedProcess."""
+    return _gitlab_request(method, f"{_gitlab_project(repo)}/merge_requests/{pr_number}{suffix}", fields)
+
+
+def _gitlab_request(method, path, fields=()):
+    """Call the GitLab REST API at path (below /api/v4); return the CompletedProcess."""
     gitlab_host, gitlab_token = _gitlab_host_and_token()
-    repo_encoded = quote(repo, safe="")
-    api_url = (
-        f"https://{gitlab_host}/api/v4"
-        f"/projects/{repo_encoded}/merge_requests/{pr_number}{suffix}"
-    )
+    api_url = f"https://{gitlab_host}/api/v4{path}"
     data_args = []
     for name, value in fields:
         data_args += ["--data-urlencode", f"{name}={value}"]
@@ -1382,6 +1389,8 @@ def apply_pr_metadata(data, repo, pr_number, schema_validated, secret_scan_passe
 # threads made only of outdated review-bot comments are resolved with the same
 # conditions post-review uses; that sweep attempts the resolve the same way,
 # without the viewerCanResolve lookup.
+# GitLab merge-request discussions get the same treatment (issue #1946; see
+# "GitLab finding discussions" below), without the outdated sweep.
 # Forge failures never change the exit code.
 # ---------------------------------------------------------------------------
 
@@ -1571,11 +1580,12 @@ _SECRET_PATTERNS = (
 
 
 def _failure_reason(exc):
-    """A one-line, credential-free reason for a failed gh GraphQL call.
+    """A one-line, credential-free reason for a failed forge API call.
 
     gh exits non-zero on GraphQL errors and still prints the response, so its
     errors (with their type, such as FORBIDDEN) come first; otherwise what gh
-    printed on stderr (an HTTP status or transport error), then the exception.
+    or curl (GitLab) printed on stderr (an HTTP status or transport error),
+    then the exception.
     """
     text = ""
     if isinstance(exc, subprocess.CalledProcessError):
@@ -1583,7 +1593,8 @@ def _failure_reason(exc):
             text = _graphql_errors_text(json.loads(exc.stdout or ""))
         except ValueError:
             text = ""
-        text = text or exc.stderr or f"gh exited with status {exc.returncode}"
+        tool = exc.cmd[0] if isinstance(exc.cmd, (list, tuple)) and exc.cmd else "gh"
+        text = text or exc.stderr or f"{tool} exited with status {exc.returncode}"
     text = str(text or exc)
     # Control characters become spaces rather than being deleted: deleting one
     # could join the halves of a token the redaction below would then miss.
@@ -1591,7 +1602,7 @@ def _failure_reason(exc):
     text = text.removeprefix("gh: ")
     for pattern, replacement in _SECRET_PATTERNS:
         text = pattern.sub(replacement, text)
-    for name in ("GH_TOKEN", "GITHUB_TOKEN", "PUSH_TOKEN"):
+    for name in ("GH_TOKEN", "GITHUB_TOKEN", "PUSH_TOKEN", "GITLAB_TOKEN"):
         token = os.environ.get(name, "")
         if token:
             text = text.replace(token, "[REDACTED]")
@@ -1786,12 +1797,27 @@ def _unread_replies(comments, trusted, known):
     ]
 
 
-def _reply_and_resolve(thread, marker, body, resolve, what, dry_run, pr_url=""):
+class _GitHubThreadOps:
+    """Reply to, resolve and re-read a GitHub review thread."""
+
+    def reply(self, thread, body):
+        _gh_graphql(_REPLY_MUTATION, threadId=thread.get("id"), body=body)
+
+    def resolve(self, thread):
+        _gh_graphql(_RESOLVE_MUTATION, threadId=thread.get("id"))
+
+    def is_open(self, thread):
+        node = _gh_graphql(_THREAD_STATE_QUERY, threadId=thread.get("id")).get("node")
+        return isinstance(node, dict) and node.get("isResolved") is False
+
+
+def _reply_and_resolve(thread, marker, body, resolve, what, dry_run, pr_url="", ops=None):
     """Post body unless a reply with marker exists, then resolve when asked.
 
     Returns (None, "") when done, or ("reply-failed" / "resolve-failed", reason);
     the reason is non-empty only for a failed resolve.
     """
+    ops = ops or _GitHubThreadOps()
     comments = _thread_comments(thread)
     replied = any(c.get("viewerDidAuthor") and marker in (c.get("body") or "") for c in comments)
     if not replied:
@@ -1799,7 +1825,7 @@ def _reply_and_resolve(thread, marker, body, resolve, what, dry_run, pr_url=""):
             print(f"  [dry-run] Would reply to {what}")
         else:
             try:
-                _gh_graphql(_REPLY_MUTATION, threadId=thread.get("id"), body=body)
+                ops.reply(thread, body)
             except (subprocess.CalledProcessError, ValueError, OSError) as e:
                 detail = _sanitize(getattr(e, "stderr", None) or e)
                 print(f"::warning::Could not reply to {what}: {detail}", file=sys.stderr)
@@ -1810,7 +1836,7 @@ def _reply_and_resolve(thread, marker, body, resolve, what, dry_run, pr_url=""):
         print(f"  [dry-run] Would resolve {what}")
         return None, ""
     try:
-        _gh_graphql(_RESOLVE_MUTATION, threadId=thread.get("id"))
+        ops.resolve(thread)
     except (subprocess.CalledProcessError, ValueError, OSError) as e:
         reason = _failure_reason(e)
         print(
@@ -1821,34 +1847,220 @@ def _reply_and_resolve(thread, marker, body, resolve, what, dry_run, pr_url=""):
     return None, ""
 
 
-def _current_left_open(thread):
+def _current_left_open(thread, ops=None):
     """None while the thread is still open; otherwise why its older copies stay open."""
     try:
-        node = _gh_graphql(_THREAD_STATE_QUERY, threadId=thread.get("id")).get("node")
+        is_open = (ops or _GitHubThreadOps()).is_open(thread)
     except (subprocess.CalledProcessError, ValueError, OSError) as e:
         detail = _sanitize(getattr(e, "stderr", None) or e)
         print(f"::warning::Could not re-read a finding thread: {detail}", file=sys.stderr)
         return "stale-current-unreadable"
-    if not isinstance(node, dict) or node.get("isResolved") is not False:
-        return "stale-current-resolved"
-    return None
+    return None if is_open else "stale-current-resolved"
+
+
+# ---------------------------------------------------------------------------
+# GitLab finding discussions (issue #1946)
+#
+# Merge-request discussions are read into the review-thread shape that
+# fetch_review_threads returns, so the matching, duplicate-thread and safety
+# rules above apply unchanged. The fix run's token is not the review bot's,
+# so a note author counts as the review bot ("Bot", login in the trusted set)
+# when GitLab reports the user as a bot user (an access-token bot or service
+# account) with at least Developer access to the project; pre-fix applies the
+# same rule to its manifest. GitLab returns every note of a discussion, so a
+# thread's comments are complete. There is no outdated sweep on GitLab.
+# ---------------------------------------------------------------------------
+
+GITLAB_DEVELOPER_ACCESS = 30
+GITLAB_PAGE_SIZE = 100
+# GitLab runs a quick action (/close, /label, ...) from any note line that
+# starts with "/", with the posting token's permissions.
+_QUICK_ACTION_LINE_RE = re.compile(r"^(?=[^\S\n]*/)", re.MULTILINE)
+
+
+def _gitlab_json(method, path, fields=()):
+    return json.loads(_gitlab_request(method, path, fields).stdout or "null")
+
+
+def _gitlab_not_found(exc):
+    return isinstance(exc, subprocess.CalledProcessError) and "error: 404" in (exc.stderr or "")
+
+
+def _gitlab_utc(value):
+    """A GitLab timestamp as UTC 'YYYY-MM-DDTHH:MM:SS.ffffffZ', or None when unreadable."""
+    from datetime import datetime, timezone
+
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _gitlab_mr_head(mr):
+    """The MR head from its diff refs, or "" when unknown or not agreed by sha."""
+    if not isinstance(mr, dict):
+        return ""
+    diff_head = (mr.get("diff_refs") or {}).get("head_sha") or ""
+    sha = mr.get("sha") or ""
+    return "" if sha and sha != diff_head else diff_head
+
+
+def _gitlab_notes(discussion):
+    """The discussion's notes, without system notes."""
+    notes = discussion.get("notes") if isinstance(discussion, dict) else None
+    return [n for n in notes or [] if isinstance(n, dict) and not n.get("system")]
+
+
+def _gitlab_trusted_author(repo, user_id):
+    """Whether the user is a bot user with at least Developer access to the project."""
+    user = _gitlab_json("GET", f"/users/{user_id}")
+    if not isinstance(user, dict):
+        raise ValueError("user lookup returned no user")
+    if user.get("bot") is not True:
+        return False
+    try:
+        member = _gitlab_json("GET", f"{_gitlab_project(repo)}/members/all/{user_id}")
+    except subprocess.CalledProcessError as e:
+        if _gitlab_not_found(e):
+            return False
+        raise
+    level = member.get("access_level") if isinstance(member, dict) else None
+    return isinstance(level, int) and level >= GITLAB_DEVELOPER_ACCESS
+
+
+def fetch_gitlab_discussions(repo, pr_number, pr_url):
+    """Return (threads, head_sha, complete, trusted) for the MR's stamped discussions.
+
+    Only discussions with a finding stamp in some note are returned. trusted
+    holds the lowercased usernames of trusted review authors. Raises when the
+    MR, a discussion page, the token's user or a note author cannot be read.
+    """
+    mr_path = f"{_gitlab_project(repo)}/merge_requests/{pr_number}"
+    head_sha = _gitlab_mr_head(_gitlab_json("GET", mr_path))
+    discussions, complete = [], False
+    for page in range(1, THREAD_PAGE_CAP + 1):
+        batch = _gitlab_json("GET", f"{mr_path}/discussions?per_page={GITLAB_PAGE_SIZE}&page={page}")
+        if not isinstance(batch, list):
+            raise ValueError("discussions missing from the response")
+        discussions.extend(d for d in batch if isinstance(d, dict))
+        if len(batch) < GITLAB_PAGE_SIZE:
+            complete = True
+            break
+    viewer = _gitlab_json("GET", "/user")
+    if not isinstance(viewer, dict):
+        raise ValueError("token user lookup returned no user")
+    viewer_id = viewer.get("id")
+    stamped = [
+        d for d in discussions if any(FINDING_STAMP_RE.search(n.get("body") or "") for n in _gitlab_notes(d))
+    ]
+    verdicts = {}
+    for d in stamped:
+        for n in _gitlab_notes(d):
+            uid = (n.get("author") or {}).get("id")
+            if isinstance(uid, int) and uid not in verdicts:
+                verdicts[uid] = _gitlab_trusted_author(repo, uid)
+    threads, trusted = [], set()
+    for d in stamped:
+        notes = _gitlab_notes(d)
+        comments = []
+        for n in notes:
+            author = n.get("author") or {}
+            uid = author.get("id")
+            login = author.get("username") or ""
+            review_bot = verdicts.get(uid) is True
+            if review_bot and login:
+                trusted.add(login.lower())
+            own = isinstance(uid, int) and uid == viewer_id
+            comments.append(
+                {
+                    "databaseId": n.get("id"),
+                    "url": f"{pr_url}#note_{n.get('id')}",
+                    "body": n.get("body") or "",
+                    "createdAt": _gitlab_utc(n.get("created_at")),
+                    "viewerDidAuthor": own,
+                    "author": {
+                        "__typename": "Bot" if review_bot or (own and viewer.get("bot") is True) else "User",
+                        "login": login,
+                    },
+                }
+            )
+        threads.append(
+            {
+                "id": d.get("id"),
+                "isResolved": notes[0].get("resolved") is True,
+                "comments": {"pageInfo": {"hasNextPage": False}, "nodes": comments},
+            }
+        )
+    return threads, head_sha, complete, trusted
+
+
+class _GitLabThreadOps:
+    """Reply to, resolve and re-read a GitLab merge-request discussion."""
+
+    def __init__(self, repo, pr_number):
+        self.base = f"{_gitlab_project(repo)}/merge_requests/{pr_number}/discussions"
+
+    def _path(self, thread):
+        from urllib.parse import quote
+
+        return f"{self.base}/{quote(str(thread.get('id')), safe='')}"
+
+    def reply(self, thread, body):
+        # A leading backslash stops a line parsing as a quick action; the
+        # text still renders as written.
+        _gitlab_request("POST", f"{self._path(thread)}/notes", [("body", _QUICK_ACTION_LINE_RE.sub("\\\\", body))])
+
+    def resolve(self, thread):
+        _gitlab_request("PUT", self._path(thread), [("resolved", "true")])
+
+    def is_open(self, thread):
+        try:
+            notes = _gitlab_notes(_gitlab_json("GET", self._path(thread)))
+        except subprocess.CalledProcessError as e:
+            if _gitlab_not_found(e):
+                return False  # deleted since the first read
+            raise
+        return bool(notes) and notes[0].get("resolved") is False
 
 
 def reconcile_finding_threads(
     data, repo, pr_number, head_sha, can_post, manifest_path=None, dry_run=False, pre_push_head=""
 ):
-    """Apply finding dispositions and sweep outdated threads.
+    """Apply finding dispositions and, on GitHub, sweep outdated threads.
 
-    pre_push_head is the PR head this run's push replaced; while GitHub still
-    reports it, the threads are re-read for a bounded time.
+    pre_push_head is the PR head this run's push replaced; while the forge
+    still reports it, the threads are re-read for a bounded time.
 
     Returns (entries, outdated_resolved). Each entry is a dict with
     finding_id, disposition, status and url.
     """
-    trusted = trusted_review_logins(repo)
-    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
-    pr_url = f"{server}/{repo}/pull/{pr_number}"
-    commit_url = f"{server}/{repo}/commit/{head_sha}"
+    gitlab = os.environ.get("FULLSEND_FORGE", "github") == "gitlab"
+    if gitlab:
+        pr_url = os.environ.get("PR_URL", "")
+        if not pr_url:
+            pr_url = f"https://{_gitlab_host_and_token()[0]}/{repo}/-/merge_requests/{pr_number}"
+        commit_url = f"{pr_url.rsplit('/-/merge_requests/', 1)[0]}/-/commit/{head_sha}"
+        ops = _GitLabThreadOps(repo, pr_number)
+        trusted = set()
+    else:
+        server = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+        pr_url = f"{server}/{repo}/pull/{pr_number}"
+        commit_url = f"{server}/{repo}/commit/{head_sha}"
+        ops = _GitHubThreadOps()
+        trusted = trusted_review_logins(repo)
+
+    def read_threads():
+        if not gitlab:
+            return fetch_review_threads(repo, pr_number)
+        threads, live_head, complete, authors = fetch_gitlab_discussions(repo, pr_number, pr_url)
+        trusted.clear()
+        trusted.update(authors)
+        return threads, live_head, complete
 
     requested = [
         a
@@ -1863,18 +2075,19 @@ def reconcile_finding_threads(
         counts[a["finding_id"]] = counts.get(a["finding_id"], 0) + 1
 
     try:
-        threads, live_head, complete = fetch_review_threads(repo, pr_number)
+        threads, live_head, complete = read_threads()
         for delay in HEAD_SETTLE_DELAYS:
             if not pre_push_head or live_head != pre_push_head or live_head == head_sha:
                 break
             time.sleep(delay)
-            threads, live_head, complete = fetch_review_threads(repo, pr_number)
+            threads, live_head, complete = read_threads()
         fetch_error = None
     except (subprocess.CalledProcessError, ValueError, OSError) as e:
         threads, live_head, complete = [], "", False
         fetch_error = e
         detail = _sanitize(getattr(e, "stderr", None) or e)
-        print(f"::warning::Could not read review threads: {detail}", file=sys.stderr)
+        what = "merge request discussions" if gitlab else "review threads"
+        print(f"::warning::Could not read {what}: {detail}", file=sys.stderr)
 
     seen = load_seen_comment_ids(manifest_path)
     # Every thread a disposition names, whatever its outcome. The outdated
@@ -1966,6 +2179,7 @@ def reconcile_finding_threads(
                 f"the thread for {fid}",
                 dry_run,
                 pr_url,
+                ops,
             )
             current = failed or ("replied" if disposition == "needs_human" else "resolved")
         entry(current, thread, reason)
@@ -1984,7 +2198,7 @@ def reconcile_finding_threads(
                 entry("stale-current-resolved" if current == "already-resolved" else "stale-kept", t)
                 continue
             if disposition == "needs_human" and keep is None:
-                keep = _current_left_open(thread)
+                keep = _current_left_open(thread, ops)
             if keep:
                 entry(keep, t)
                 continue
@@ -2003,12 +2217,16 @@ def reconcile_finding_threads(
                 f"an older thread for {fid}",
                 dry_run,
                 pr_url,
+                ops,
             )
             entry(f"stale-{failed}" if failed else "superseded", t, reason)
 
     # The sweep is bound by the same global gates as the dispositions: it acts
-    # only on a validated result, a complete read, and an unchanged head.
-    sweep_ok = can_post and fetch_error is None and complete and bool(head_sha) and live_head == head_sha
+    # only on a validated result, a complete read, and an unchanged head. It
+    # is GitHub-only: GitLab discussions have no isOutdated equivalent.
+    sweep_ok = (
+        not gitlab and can_post and fetch_error is None and complete and bool(head_sha) and live_head == head_sha
+    )
     outdated_resolved = 0
     for thread in threads if sweep_ok else []:
         comments = _thread_comments(thread)
@@ -2157,10 +2375,10 @@ def main(argv=None):
         metadata_notes = ["proposed update failed"]
     if metadata_notes:
         summary_body += "\n\n**PR metadata:** " + "; ".join(metadata_notes)
-    # Finding threads: only on GitHub, and only when post-fix says which head
-    # this run left the PR at (it is what the replies describe).
+    # Finding threads: only when post-fix says which head this run left the
+    # PR/MR at (it is what the replies describe).
     head_sha = os.environ.get("FIX_PUBLISHED_HEAD_SHA", "")
-    if os.environ.get("FULLSEND_FORGE", "github") == "github" and head_sha:
+    if os.environ.get("FULLSEND_FORGE", "github") in ("github", "gitlab") and head_sha:
         try:
             entries, outdated_resolved = reconcile_finding_threads(
                 data,

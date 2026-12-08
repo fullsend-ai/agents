@@ -245,3 +245,142 @@ forge_append_path() {
   fi
   # On GitLab CI, PATH is modified directly (already done by caller)
 }
+
+# --- Finding threads ---
+
+# finding_threads_manifest_path — where pre-fix writes the finding-thread
+# manifest and post-fix reads it back (issue #1946). The GitLab agent job
+# exports RUNNER_TEMP, and harness/fix.yaml mounts the file into the sandbox
+# as /sandbox/workspace/finding-threads.json. Fails when RUNNER_TEMP is unset.
+finding_threads_manifest_path() {
+  [[ -n "${RUNNER_TEMP:-}" ]] || return 1
+  printf '%s/fullsend-fix-finding-threads.json\n' "${RUNNER_TEMP}"
+}
+
+# _gitlab_finding_get ENDPOINT — GET with the fix run's token; stderr kept so
+# callers can tell a 404 from other failures.
+_gitlab_finding_get() {
+  GITLAB_TOKEN="${PUSH_TOKEN:-${GITLAB_TOKEN:-}}" _gitlab_api GET "$1" 2>&1
+}
+
+# _gitlab_trusted_review_author USER_ID — prints true when GitLab reports the
+# user as a bot user (project or group access-token bot, or service account)
+# with at least Developer access to the project, false otherwise. Fails when
+# either lookup cannot be read. The fix run's token is not the review bot's,
+# so this is how a review-bot finding stamp is told apart from one a person
+# pasted (process-fix-result.py applies the same rule).
+_gitlab_trusted_review_author() {
+  local uid="$1" user member
+  user="$(_gitlab_finding_get "/users/${uid}")" || return 1
+  if ! jq -e '.bot == true' <<< "${user}" >/dev/null 2>&1; then
+    jq -e 'type == "object"' <<< "${user}" >/dev/null 2>&1 || return 1
+    echo false
+    return 0
+  fi
+  if ! member="$(_gitlab_finding_get "/projects/${REPO_ENCODED}/members/all/${uid}")"; then
+    [[ "${member}" == *"error: 404"* ]] || return 1
+    echo false
+    return 0
+  fi
+  jq -e '(.access_level // 0) >= 30' <<< "${member}" >/dev/null 2>&1 && echo true || echo false
+}
+
+# forge_write_finding_threads_manifest PATH — write the open review-bot
+# finding discussions of the MR to PATH for the fix agent (issue #1946), in
+# the shape the GitHub manifest uses (GitLab has no is_outdated). A
+# discussion is listed when its first note is resolvable and unresolved,
+# was written by a trusted review author (_gitlab_trusted_review_author) and
+# carries exactly one <!-- finding:f_... --> stamp. Every non-system note is
+# kept, human replies included; GitLab returns all notes of a discussion.
+# Best-effort: a failed or truncated read writes complete=false (and
+# whatever discussions were read) and still succeeds.
+forge_write_finding_threads_manifest() {
+  local out="$1"
+  local mr head_sha page batch all complete uid trusted_ids verdict tmp
+
+  complete="true"
+  head_sha=""
+  if mr="$(_gitlab_finding_get "/projects/${REPO_ENCODED}/merge_requests/${PR_NUMBER}")"; then
+    head_sha="$(jq -r '.diff_refs.head_sha // .sha // empty' <<< "${mr}" 2>/dev/null)" || head_sha=""
+  else
+    gha_echo warning "Could not read the merge request — finding-thread manifest is incomplete"
+    complete="false"
+  fi
+
+  all="[]"
+  page=1
+  while :; do
+    if [[ "${page}" -gt 20 ]]; then
+      gha_echo warning "Discussion pagination hit page cap — finding-thread manifest is incomplete"
+      complete="false"
+      break
+    fi
+    if ! batch="$(_gitlab_finding_get "/projects/${REPO_ENCODED}/merge_requests/${PR_NUMBER}/discussions?per_page=100&page=${page}")" \
+      || ! jq -e 'type == "array"' <<< "${batch}" >/dev/null 2>&1; then
+      gha_echo warning "Could not read merge request discussions — finding-thread manifest is incomplete"
+      complete="false"
+      break
+    fi
+    all="$(printf '%s\n%s\n' "${all}" "${batch}" | jq -c -s '.[0] + .[1]')"
+    [[ "$(jq 'length' <<< "${batch}")" -lt 100 ]] && break
+    page=$((page + 1))
+  done
+
+  # Look up the authors of every note in a stamped discussion.
+  trusted_ids="[]"
+  while IFS= read -r uid; do
+    [[ -n "${uid}" ]] || continue
+    if verdict="$(_gitlab_trusted_review_author "${uid}")"; then
+      [[ "${verdict}" == "true" ]] && trusted_ids="$(jq -c --argjson id "${uid}" '. + [$id]' <<< "${trusted_ids}")"
+    else
+      gha_echo warning "Could not verify a discussion author — finding-thread manifest is incomplete"
+      complete="false"
+    fi
+  done < <(jq -r '
+    [ .[] | select(type == "object")
+      | [ (.notes // [])[] | select(type == "object" and (.system // false) == false) ] as $n
+      | select(any($n[]; (.body // "") | test("<!--[[:space:]]+finding:f_[A-Za-z0-9]+[[:space:]]+-->")))
+      | $n[].author.id | numbers
+    ] | unique | .[]' <<< "${all}")
+
+  tmp="$(mktemp "${out}.XXXXXX")" || return 0
+  if jq -c --argjson complete "${complete}" --arg head "${head_sha}" --arg pr_url "${PR_URL}" \
+    --argjson trusted "${trusted_ids}" '
+    def trusted_author: ((.author.id // null) as $id | ($trusted | index($id)) != null);
+    [ .[] | select(type == "object")
+      | [ (.notes // [])[] | select(type == "object" and (.system // false) == false) ] as $n
+      | select(($n | length) > 0)
+      | select($n[0].resolvable == true and $n[0].resolved != true)
+      | select($n[0] | trusted_author)
+      | ([ $n[0].body // "" | scan("<!--[[:space:]]+finding:(f_[A-Za-z0-9]+)[[:space:]]+-->") | .[0] ] | unique) as $ids
+      | select(($ids | length) == 1)
+      | {
+          finding_id: $ids[0],
+          url: ($pr_url + "#note_" + ($n[0].id | tostring)),
+          path: ($n[0].position.new_path // $n[0].position.old_path // null),
+          line: ($n[0].position.new_line // $n[0].position.old_line // null),
+          comments_complete: true,
+          comments: [ $n[] | {
+            id: .id,
+            author: (.author.username // "ghost"),
+            review_bot: trusted_author,
+            created_at: .created_at,
+            url: ($pr_url + "#note_" + (.id | tostring)),
+            body: (.body // "")
+          } ]
+        }
+    ] as $threads
+    | ([ $threads | group_by(.finding_id)[] | select(length > 1) | .[0].finding_id ]) as $dups
+    | {
+        complete: $complete,
+        head_sha: $head,
+        threads: [ $threads[] | . + {ambiguous: (.finding_id as $f | ($dups | index($f)) != null)} ]
+      }
+  ' <<< "${all}" > "${tmp}" && mv -f "${tmp}" "${out}"; then
+    echo "Wrote finding-thread manifest: $(jq '.threads | length' "${out}") open thread(s), complete=${complete}"
+  else
+    rm -f "${tmp}"
+    gha_echo warning "Could not write the finding-thread manifest"
+  fi
+  return 0
+}

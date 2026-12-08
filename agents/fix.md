@@ -147,7 +147,7 @@ path unchanged.
 - Do not rerun CI jobs. Recommend a rerun to the user instead.
 - You MUST address every finding from the review body. For each finding, either
   fix the code or record a disagreement with a reason. Do not silently skip items.
-- On GitHub, also address every open finding thread in
+- Also address every open finding thread (GitLab: MR discussion) in
   `/sandbox/workspace/finding-threads.json`, including its human replies,
   and tie each such action to the thread's stable `finding_id` with one
   `disposition` (`fixed`, `declined`, or `needs_human`). Follow the
