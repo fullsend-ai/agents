@@ -70,15 +70,6 @@ forge_get_comment_max_len() {
   _forge_get_comment_max_len
 }
 
-# --- Labels ---
-
-forge_create_label() {
-  local repo="$1" name="$2" description="$3" color="$4"
-  gh label create "${name}" --repo "${repo}" \
-    --description "${description}" --color "${color}" \
-    --force 2>/dev/null || true
-}
-
 # --- Comments ---
 
 _forge_post_comment() {

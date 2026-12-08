@@ -1323,18 +1323,19 @@ run_test "happy-path-triage-label" \
   "fullsend-label-add test-org/target-repo#99 [ready-for-triage]"
 
 # The label event dispatches triage, so the label is applied after the
-# create; its definition (description and color) is ensured just before.
-run_test "label-created-before-label-applied" \
+# create. The CLI creates a missing label with the description and color
+# passed here; the script neither looks it up nor creates it.
+run_test "label-applied-with-metadata" \
   "${FIXTURE_ONE_PROPOSAL}" \
-  "gh label create ready-for-triage"
+  "fullsend issues add-label --tracker github --project test-org/target-repo --number 99 --label ready-for-triage --description Triggers triage agent dispatch --color 0E8A16"
 create_line=$(grep -nF "fullsend issues create --tracker github" "${GH_LOG}" | head -1 | cut -d: -f1)
-define_line=$(grep -nF "gh label create ready-for-triage --repo test-org/target-repo" "${GH_LOG}" | head -1 | cut -d: -f1)
 apply_line=$(grep -nF "fullsend-label-add test-org/target-repo#99 [ready-for-triage]" "${GH_LOG}" | head -1 | cut -d: -f1)
-if [[ -n "${create_line}" && -n "${define_line}" && -n "${apply_line}" ]] \
-  && [[ "${create_line}" -lt "${define_line}" && "${define_line}" -lt "${apply_line}" ]]; then
+if [[ -n "${create_line}" && -n "${apply_line}" ]] \
+  && [[ "${create_line}" -lt "${apply_line}" ]] \
+  && ! grep -qF "gh label create" "${GH_LOG}"; then
   echo "PASS: ready-for-triage-applied-after-create"
 else
-  echo "FAIL: ready-for-triage-applied-after-create — expected create, then label definition, then label"
+  echo "FAIL: ready-for-triage-applied-after-create — expected create, then label, and no gh label create"
   cat "${GH_LOG}"
   FAILURES=$((FAILURES + 1))
 fi
@@ -2144,6 +2145,8 @@ assert_file_contains "gl-issue-create-cli-call" "${GH_LOG}" \
   "fullsend issues create --tracker gitlab --project test-group/target-project --title Improve error handling in widget service --body - --fullsend-dir ${GL_WORKSPACE}"
 assert_file_contains "gl-issue-triage-label-applied" "${GH_LOG}" \
   "fullsend-label-add test-group/target-project#99 [ready-for-triage]"
+assert_file_contains "gl-issue-triage-label-metadata" "${GH_LOG}" \
+  "fullsend issues add-label --tracker gitlab --project test-group/target-project --number 99 --label ready-for-triage --description Triggers triage agent dispatch --color 0E8A16"
 
 # GitLab: evidence-for filtering works the same.
 run_gl_test "gl-evidence-for-rejected" \
@@ -2399,11 +2402,12 @@ if ! grep -q "/projects/" "${CURL_LOG}"; then
 else
   echo "PASS: gl-curl-endpoints-correct (CURL_LOG has /projects/ calls)"
 fi
-if ! grep -q "/labels" "${CURL_LOG}"; then
-  echo "FAIL: gl-curl-endpoints-labels — CURL_LOG missing /labels endpoint"
+if grep -q "/labels" "${CURL_LOG}"; then
+  echo "FAIL: gl-curl-endpoints-labels — CURL_LOG has a /labels call; label creation belongs to the fullsend CLI"
+  cat "${CURL_LOG}"
   FAILURES=$((FAILURES + 1))
 else
-  echo "PASS: gl-curl-endpoints-labels (CURL_LOG has /labels calls)"
+  echo "PASS: gl-curl-endpoints-labels (no /labels calls; the CLI creates missing labels)"
 fi
 if ! grep -qF "fullsend issues create --tracker gitlab --project test-group/target-project" "${GH_LOG}"; then
   echo "FAIL: gl-cli-create-call — issue was not created through the fullsend CLI"
@@ -2418,17 +2422,18 @@ else
   echo "PASS: gl-curl-endpoints-notes (CURL_LOG has /merge_requests/10/notes)"
 fi
 
-# GitLab: subgroup project paths are correctly URL-encoded in API calls.
+# GitLab: subgroup project paths reach the fullsend CLI, which creates the
+# issue and labels it, as the full unencoded path.
 run_gl_test_no_gh_call "gl-subgroup-url-encoding" \
   "${GL_FIXTURE_SUBGROUP}" \
   "Post-retro complete."
-if ! grep -q "test-group%2Fsubgroup%2Ftarget-project" "${CURL_LOG}"; then
-  echo "FAIL: gl-subgroup-url-encoding — CURL_LOG missing URL-encoded subgroup path"
-  echo "Actual curl calls:"
-  cat "${CURL_LOG}"
+if ! grep -qF "fullsend issues add-label --tracker gitlab --project test-group/subgroup/target-project --number" "${GH_LOG}"; then
+  echo "FAIL: gl-subgroup-url-encoding — label not added with the full subgroup path"
+  echo "Actual fullsend calls:"
+  cat "${GH_LOG}"
   FAILURES=$((FAILURES + 1))
 else
-  echo "PASS: gl-subgroup-url-encoding (CURL_LOG has encoded subgroup path)"
+  echo "PASS: gl-subgroup-url-encoding (CLI received the full subgroup path)"
 fi
 
 # GitLab: evidence-for with MR reference (!) filtered same as # reference.

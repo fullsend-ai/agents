@@ -73,10 +73,11 @@ forge_create_issue() {
 }
 
 # tracker_apply_labels ISSUE_URL LABEL REPO — add LABEL to the issue this run
-# just created in REPO, giving the label its dispatch description and color
-# first. Applied after the create so the label event starts triage. The
-# issue number is the last path segment of the URL the CLI returned; REPO is
-# the create's destination, not a value parsed from the URL.
+# just created in REPO. A label missing from REPO is created with its
+# dispatch description and color. Applied after the create so the label
+# event starts triage. The issue number is the last path segment of the URL
+# the CLI returned; REPO is the create's destination, not a value parsed
+# from the URL.
 tracker_apply_labels() {
   local url="$1" label="$2" repo="$3" number
   number="${url##*/}"
@@ -84,8 +85,8 @@ tracker_apply_labels() {
     echo "ERROR: tracker_apply_labels: cannot read an issue number from '$(_gha_sanitize "${url}")'" >&2
     return 1
   fi
-  forge_create_label "${repo}" "${label}" "Triggers triage agent dispatch" "0E8A16"
-  issues_cli add-label --project "${repo}" --number "${number}" --label "${label}" > /dev/null
+  issues_cli add-label --project "${repo}" --number "${number}" --label "${label}" \
+    --description "Triggers triage agent dispatch" --color "0E8A16" > /dev/null
 }
 
 case "${FULLSEND_TRACKER}" in

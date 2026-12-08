@@ -163,24 +163,6 @@ tracker_list_issue_labels() {
   gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/labels" --paginate --jq '.[].name'
 }
 
-tracker_list_repo_labels() {
-  gh api "repos/${REPO}/labels" --paginate --jq '.[].name' 2>/dev/null || true
-}
-
-tracker_create_label() {
-  local name="$1"
-  local description="$2"
-  local color="$3"
-  gh label create "${name}" --repo "${REPO}" \
-    --description "${description}" --color "${color}" \
-    --force 2>/dev/null || true
-}
-
-# Alias used by labels.lib.sh (forge_ensure_label delegates to forge_create_label).
-forge_create_label() {
-  tracker_create_label "$@"
-}
-
 # --- Comments ---
 
 tracker_post_comment() {
@@ -396,34 +378,6 @@ tracker_list_issue_labels() {
   local issue
   issue=$(_gitlab_api GET "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}") || return 1
   printf '%s' "${issue}" | jq -r '.labels[]'
-}
-
-tracker_list_repo_labels() {
-  local page=1 max_pages=50
-  while [[ "${page}" -le "${max_pages}" ]]; do
-    local batch
-    batch=$(_gitlab_api GET "/projects/${REPO_ENCODED}/labels?per_page=100&page=${page}" 2>/dev/null) || break
-    local count
-    count=$(echo "${batch}" | jq 'length') || break
-    [[ "${count}" -eq 0 ]] && break
-    echo "${batch}" | jq -r '.[].name'
-    page=$((page + 1))
-  done
-}
-
-tracker_create_label() {
-  local name="$1"
-  local description="$2"
-  local color="$3"
-  _gitlab_api POST "/projects/${REPO_ENCODED}/labels" \
-    --data-urlencode "name=${name}" \
-    --data-urlencode "description=${description}" \
-    --data-urlencode "color=#${color}" > /dev/null 2>/dev/null || true
-}
-
-# Alias used by labels.lib.sh (forge_ensure_label delegates to forge_create_label).
-forge_create_label() {
-  tracker_create_label "$@"
 }
 
 # --- Bot identity (for sticky-comment author filtering) ---
@@ -1075,38 +1029,6 @@ tracker_list_issue_labels() {
   printf '%s' "${issue}" | jq -r '.fields.labels[]'
 }
 
-# Jira has no per-project label registry like GitHub/GitLab — any string is
-# a valid label with no creation step. As the closest analog to "labels the
-# maintainers already established" (which the "will not auto-create" guard
-# in post-triage.src.sh relies on), this lists labels already used anywhere
-# in the Jira site via the global label-suggestion endpoint.
-tracker_list_repo_labels() {
-  local start_at=0 max_pages=50
-  for _ in $(seq 1 "${max_pages}"); do
-    local batch
-    batch=$(_jira_api GET "/label?startAt=${start_at}&maxResults=200" 2>/dev/null) || break
-    local count
-    count=$(echo "${batch}" | jq '.values | length') || break
-    [[ "${count}" -eq 0 ]] && break
-    echo "${batch}" | jq -r '.values[]'
-    if [[ "$(echo "${batch}" | jq -r '.isLast')" == "true" ]]; then
-      break
-    fi
-    start_at=$((start_at + count))
-  done
-}
-
-# Jira has no label-creation step (see tracker_list_repo_labels) — adding an
-# unused label to an issue works without registering it first.
-tracker_create_label() {
-  :
-}
-
-# Alias used by labels.lib.sh (forge_ensure_label delegates to forge_create_label).
-forge_create_label() {
-  tracker_create_label "$@"
-}
-
 # --- Components ---
 
 # Set components on a Jira issue. Accepts a JSON array of component objects
@@ -1245,8 +1167,12 @@ esac
 # over config.base.yaml. The scripts do not read that policy themselves.
 #
 # A destination the policy or the tracker refuses exits with
-# ISSUES_CLI_DENIED_RC (12). Every other failure (validation, credentials,
-# API, transport) exits with status 1.
+# ISSUES_CLI_DENIED_RC (12). `add-label --only-if-exists` exits with
+# ISSUES_CLI_SKIPPED_RC (13) when the tracker does not know the label and
+# leaves the issue unchanged. Otherwise `add-label` creates a missing label,
+# with --color and --description when given; an existing label's metadata
+# is never changed. Every other failure (validation, credentials, API,
+# transport) exits with status 1.
 #
 # Expected globals:
 #   FULLSEND_TRACKER       — github, gitlab, or jira
@@ -1266,6 +1192,8 @@ ISSUES_CLI_SH_LOADED=1
 
 # shellcheck disable=SC2034 # read by the scripts that source this file
 ISSUES_CLI_DENIED_RC=12
+# shellcheck disable=SC2034 # read by the scripts that source this file
+ISSUES_CLI_SKIPPED_RC=13
 
 # Print the directory to pass as --fullsend-dir: FULLSEND_DIR when set,
 # otherwise the config checkout in the CI workspace (the workspace itself for
@@ -1326,8 +1254,11 @@ issues_cli() {
 
 # Label changes the CLI refused on the triaged issue, one "- ..." line each.
 TRIAGE_DENIED_LABELS=""
-# "true" when the last tracker_add_label or tracker_remove_label was refused.
+# "true" when the last label change was refused.
 TRIAGE_LABEL_DENIED=false
+# "true" when the last tracker_add_existing_label found no such label in the
+# tracker and left the issue unchanged.
+TRIAGE_LABEL_SKIPPED=false
 
 # Print the CLI --number of the triaged issue: the numeric suffix of the Jira
 # key, or the GitHub/GitLab issue number.
@@ -1339,16 +1270,25 @@ _triage_cli_number() {
   fi
 }
 
-# _triage_label_change add|remove LABEL — change LABEL on the triaged issue.
-# Returns 0 when the change was made or refused (a refusal is logged and
-# recorded in TRIAGE_DENIED_LABELS), 1 on any other failure. Adding a label
-# the issue has, or removing one it lacks, succeeds without an update.
+# _triage_label_change add|remove LABEL [CLI_ARGS...] — change LABEL on the
+# triaged issue, passing CLI_ARGS to the CLI. Returns 0 when the change was
+# made, refused (a refusal is logged and recorded in TRIAGE_DENIED_LABELS),
+# or skipped by --only-if-exists (TRIAGE_LABEL_SKIPPED), 1 on any other
+# failure. Adding a label the issue has, or removing one it lacks, succeeds
+# without an update.
 _triage_label_change() {
   local verb="$1" label="$2" rc=0
+  shift 2
   TRIAGE_LABEL_DENIED=false
+  TRIAGE_LABEL_SKIPPED=false
   issues_cli "${verb}-label" --project "${REPO}" --number "$(_triage_cli_number)" \
-    --label "${label}" > /dev/null || rc=$?
+    --label "${label}" "$@" > /dev/null || rc=$?
   if [[ ${rc} -eq 0 ]]; then
+    return 0
+  fi
+  if [[ "${verb}" == "add" && ${rc} -eq ${ISSUES_CLI_SKIPPED_RC} ]]; then
+    # shellcheck disable=SC2034 # read by post-triage after a label change
+    TRIAGE_LABEL_SKIPPED=true
     return 0
   fi
   if [[ ${rc} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
@@ -1363,8 +1303,23 @@ _triage_label_change() {
   return 1
 }
 
+# tracker_add_label LABEL [DESCRIPTION COLOR] — add LABEL, creating it when
+# the tracker does not know it. DESCRIPTION and COLOR (six hex digits) apply
+# only when the label is created; Jira labels have neither.
 tracker_add_label() {
-  _triage_label_change add "$1"
+  local label="$1" description="${2:-}" color="${3:-}"
+  local meta_args=()
+  [[ -n "${description}" ]] && meta_args+=(--description "${description}")
+  [[ -n "${color}" ]] && meta_args+=(--color "${color}")
+  _triage_label_change add "${label}" ${meta_args[@]+"${meta_args[@]}"}
+}
+
+# tracker_add_existing_label LABEL — add LABEL only when the tracker already
+# knows it (a repository, project or group label, or one in use on the Jira
+# site). Otherwise the issue is left unchanged and TRIAGE_LABEL_SKIPPED is
+# set to "true".
+tracker_add_existing_label() {
+  _triage_label_change add "$1" --only-if-exists
 }
 
 tracker_remove_label() {
@@ -1402,17 +1357,12 @@ tracker_create_issue() {
 # number the CLI returned, not values parsed from CREATED_URL, which is used
 # only in messages. Failures are non-fatal for the caller.
 tracker_dispatch_triage() {
-  local target="$1" number="$2" created_url="$3"
-  local saved_repo="${REPO}" saved_encoded="${REPO_ENCODED:-}" rc=0
-  # Give the label its dispatch description and color in the target repo
-  # (needed for cross-repo splits); the label change creates it otherwise.
-  REPO="${target}"
-  REPO_ENCODED=$(printf '%s' "${target}" | jq -sRr @uri)
-  tracker_create_label "ready-for-triage" "Triggers triage agent dispatch" "0E8A16"
-  REPO="${saved_repo}"
-  REPO_ENCODED="${saved_encoded}"
+  local target="$1" number="$2" created_url="$3" rc=0
+  # A label missing from the target (e.g. after a cross-repo split) is
+  # created with its dispatch description and color.
   issues_cli add-label --project "${target}" --number "${number}" \
-    --label "ready-for-triage" > /dev/null || rc=$?
+    --label "ready-for-triage" \
+    --description "Triggers triage agent dispatch" --color "0E8A16" > /dev/null || rc=$?
   if [[ ${rc} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
     echo "::warning::ready-for-triage was not added to $(_gha_sanitize "${created_url}"): refused by allowed_targets or the tracker" >&2
     return 1
@@ -1764,8 +1714,7 @@ ${FAILED_CREATES}"
     tracker_remove_label "blocked"
     tracker_remove_label "ready-to-code"
     tracker_remove_label "needs-info"
-    tracker_create_label "pr-open" "An open PR already addresses this issue" "D4C5F9"
-    tracker_add_label "pr-open"
+    tracker_add_label "pr-open" "An open PR already addresses this issue" "D4C5F9"
     ;;
 
   sufficient)
@@ -2134,13 +2083,6 @@ if [[ "${HAS_LABEL_ACTIONS}" == "true" ]]; then
 
   echo "Processing ${LABEL_COUNT} label action(s)..."
 
-  EXISTING_LABELS=$(tracker_list_repo_labels)
-
-  label_exists() {
-    local label="$1"
-    echo "${EXISTING_LABELS}" | grep -qFx "${label}"
-  }
-
   LABELS_APPLIED=0
   for i in $(seq 0 $((LABEL_COUNT - 1))); do
     LA_ACTION=$(jq -r ".label_actions.actions[${i}].action" "${RESULT_FILE}")
@@ -2159,13 +2101,13 @@ if [[ "${HAS_LABEL_ACTIONS}" == "true" ]]; then
 
     case "${LA_ACTION}" in
       add)
-        if ! label_exists "${LA_LABEL}"; then
+        echo "Adding label '$(_gha_sanitize "${LA_LABEL}")'..."
+        tracker_add_existing_label "${LA_LABEL}"
+        if [[ "${TRIAGE_LABEL_SKIPPED}" == "true" ]]; then
           echo "::warning::Skipping label '$(_gha_sanitize "${LA_LABEL}")' -- does not exist in repo (will not auto-create)"
           note_jira_unapplied "Label \`${LA_LABEL}\` was not added: it is not in use on this Jira site, and labels are not auto-created."
           continue
         fi
-        echo "Adding label '$(_gha_sanitize "${LA_LABEL}")'..."
-        tracker_add_label "${LA_LABEL}"
         [[ "${TRIAGE_LABEL_DENIED}" == "true" ]] || LABELS_APPLIED=$((LABELS_APPLIED + 1))
         ;;
       remove)
@@ -2274,13 +2216,14 @@ fi
 
 if [[ -n "${DEFERRED_LABEL}" ]]; then
   echo "Applying deferred label '${DEFERRED_LABEL}'..."
-  # forge_ensure_label creates the label via `gh` against REPO. On Jira, REPO
-  # is a project key, not an OWNER/REPO, and Jira has no label registry to
-  # create into — any string is already a valid label.
-  if [[ "${FULLSEND_TRACKER}" != "jira" ]]; then
-    forge_ensure_label "${DEFERRED_LABEL}"
+  # A missing dispatch label is created with its description and color; any
+  # other deferred label gets the tracker's defaults.
+  DEFERRED_DESCRIPTION="" DEFERRED_COLOR=""
+  DEFERRED_META=$(_labels_mandatory_defaults | awk -F'\t' -v name="${DEFERRED_LABEL}" '$1 == name')
+  if [[ -n "${DEFERRED_META}" ]]; then
+    IFS=$'\t' read -r _ DEFERRED_DESCRIPTION DEFERRED_COLOR <<< "${DEFERRED_META}"
   fi
-  tracker_add_label "${DEFERRED_LABEL}"
+  tracker_add_label "${DEFERRED_LABEL}" "${DEFERRED_DESCRIPTION}" "${DEFERRED_COLOR}"
   # A refused label was not applied, so the footer must not claim it was.
   if [[ "${TRIAGE_LABEL_DENIED}" == "true" ]]; then
     DEFERRED_LABEL=""

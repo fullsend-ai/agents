@@ -126,34 +126,6 @@ tracker_list_issue_labels() {
   printf '%s' "${issue}" | jq -r '.labels[]'
 }
 
-tracker_list_repo_labels() {
-  local page=1 max_pages=50
-  while [[ "${page}" -le "${max_pages}" ]]; do
-    local batch
-    batch=$(_gitlab_api GET "/projects/${REPO_ENCODED}/labels?per_page=100&page=${page}" 2>/dev/null) || break
-    local count
-    count=$(echo "${batch}" | jq 'length') || break
-    [[ "${count}" -eq 0 ]] && break
-    echo "${batch}" | jq -r '.[].name'
-    page=$((page + 1))
-  done
-}
-
-tracker_create_label() {
-  local name="$1"
-  local description="$2"
-  local color="$3"
-  _gitlab_api POST "/projects/${REPO_ENCODED}/labels" \
-    --data-urlencode "name=${name}" \
-    --data-urlencode "description=${description}" \
-    --data-urlencode "color=#${color}" > /dev/null 2>/dev/null || true
-}
-
-# Alias used by labels.lib.sh (forge_ensure_label delegates to forge_create_label).
-forge_create_label() {
-  tracker_create_label "$@"
-}
-
 # --- Bot identity (for sticky-comment author filtering) ---
 
 _GITLAB_BOT_USERNAME=""

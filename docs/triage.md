@@ -269,11 +269,22 @@ reported separately: a failed create is listed under "Could not create
 automatically", and a failed label change fails the step. A split whose
 sub-issues were all refused or failed keeps the original issue open.
 
+Labels from `label_actions` are added with `add-label --only-if-exists`, so
+the CLI applies them only when the tracker already knows the label. When it
+does not (exit code 13), the label is skipped with a warning, and on Jira it
+is listed under "Not applied in Jira". Labels the pipeline owns (such as
+`pr-open`, `ready-to-code` and `ready-for-triage`) are added with
+`--description` and `--color`, which the CLI uses only when it creates a
+missing label. An existing label's metadata is not changed. The post-script
+does not look up or create labels itself.
+
 This needs a fullsend release with the authorized `issues add-label` and
 `remove-label` commands and `allowed_targets` checks for every tracker in
 `issues create`
 ([fullsend#10131](https://github.com/fullsend-ai/fullsend/issues/10131),
-[fullsend#10132](https://github.com/fullsend-ai/fullsend/issues/10132)).
+[fullsend#10132](https://github.com/fullsend-ai/fullsend/issues/10132)),
+and with the `add-label` `--only-if-exists`, `--color` and `--description`
+options ([fullsend#10157](https://github.com/fullsend-ai/fullsend/issues/10157)).
 
 ### GitLab host validation
 
