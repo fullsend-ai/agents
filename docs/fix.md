@@ -325,7 +325,7 @@ updates the remote PR branch.
 
 | Input | Source | How it gets there |
 |-------|--------|-------------------|
-| Human instruction | Free text after `/fs-fix` in the comment | Extracted by the workflow, passed as `HUMAN_INSTRUCTION` env var (up to 10,000 bytes) |
+| Human instruction | Free text after `/fs-fix` in the comment | Extracted by the workflow, passed as `HUMAN_INSTRUCTION` env var (up to 10,000 bytes). On GitHub, `pre-fix.sh` also writes it whole to `${RUNNER_TEMP}/fullsend-fix-human-instruction.txt`, injected as `human-instruction.txt`, so a multi-line instruction is read in full |
 | PR diff | Forge-specific skill | Same as bot-triggered |
 | Project CI | Forge-specific skill | Same as bot-triggered |
 | Repository checkout | Full repo at PR HEAD | Same as bot-triggered |
