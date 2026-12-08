@@ -19,7 +19,7 @@ categorical level.
 
 The composite risk score combines three tiers:
 
-- **Tier 1 (Metadata):** deterministic signals extracted by `risk-tier1.sh`
+- **Tier 1 (Metadata):** deterministic signals collected by the review pre-script
 - **Tier 2 (Git History):** churn analysis, author diversity, fix/revert patterns
 - **Tier 3 (Linked Issue):** issue scope, labels, acceptance criteria
 
@@ -167,19 +167,21 @@ response directly.
 
 ## Procedure
 
-1. **Capture Tier 1 signals to a file:**
+1. **Read the Tier 1 signals file:** Read `risk-tier1-signals.env`
+   from the workspace (delivered by the review pre-script). Parse each
+   KEY=VALUE line and store signals. If the file is missing, empty, or
+   unreadable, treat all Tier 1 signals as UNKNOWN and set `degraded`
+   (e.g. "tier1-input-missing"). Bind the tier1 input file to the
+   delivered signals file, and create the other tier input files with
+   per-run-unique `mktemp` paths, never fixed predictable paths:
    ```bash
-   TIER1_FILE="$(mktemp /tmp/risk-tier1.XXXXXX.input)"
-   bash "${FULLSEND_SKILLS_DIR}/pr-risk-assessment/scripts/risk-tier1.sh" > "${TIER1_FILE}"
-   ```
-   Create every other input file the same way — per-run-unique `mktemp`
-   paths, never fixed predictable paths:
-   ```bash
+   TIER1_FILE="/sandbox/workspace/risk-tier1-signals.env"
    TIER2_FILE="$(mktemp /tmp/risk-tier2.XXXXXX.input)"
    TIER3_FILE="$(mktemp /tmp/risk-tier3.XXXXXX.input)"
    SAMPLE_FILE="$(mktemp /tmp/risk-score-sample.XXXXXX.input)"
    ```
-   Create each only when its tier's input will be produced. Pass the
+   Create the tier2, tier3, and sample files only when their tier's
+   input will be produced. Pass the
    tier1 file to `risk-score.sh` unmodified, including any `UNKNOWN`
    values — they are valid input and the script skips them when
    averaging.

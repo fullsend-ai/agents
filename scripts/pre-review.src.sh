@@ -28,6 +28,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/lib/prescript-output.lib.sh"
 # shellcheck source=lib/review-ops.lib.sh
 source "${SCRIPT_DIR}/lib/review-ops.lib.sh"
+# shellcheck source=lib/risk-tier1.lib.sh
+source "${SCRIPT_DIR}/lib/risk-tier1.lib.sh"
 
 forge_validate_pr_url
 echo "::notice::🔗 Review target: $(_gha_sanitize "${PR_URL}")"
@@ -380,6 +382,29 @@ if [[ "${REVIEW_GIT_FETCH_DEPTH:-}" == "0" ]]; then
     else
       echo "::warning::Cannot deepen clone — missing credentials or unsupported forge"
     fi
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Collect Tier 1 risk-assessment metadata signals on the host (ADR 0017:
+# credentials live here, not in the sandbox). The KEY=VALUE output is
+# delivered into the sandbox as risk-tier1-signals.env via harness
+# host_files; a missing file means a failed collection and the
+# risk-assessment sub-agent treats Tier 1 as degraded — never a silent
+# success.
+# ---------------------------------------------------------------------------
+if [[ "${REVIEW_RISK_ASSESSMENT_ENABLED:-false}" == "true" ]]; then
+  rm -f /tmp/risk-tier1-signals.env
+  if [[ "${FULLSEND_FORGE}" == "github" && -n "${GH_TOKEN:-}" && -n "${REPO_FULL_NAME:-}" ]]; then
+    _RISK_TIER1_SIGNALS="$(risk_tier1_main 2>/dev/null)" || _RISK_TIER1_SIGNALS=""
+    if [[ -n "${_RISK_TIER1_SIGNALS}" ]]; then
+      printf '%s\n' "${_RISK_TIER1_SIGNALS}" > /tmp/risk-tier1-signals.env
+      echo "Tier 1 risk signals collected"
+    else
+      echo "::warning::Tier 1 risk signal collection failed — Tier 1 signals will be degraded"
+    fi
+  else
+    echo "::warning::Tier 1 risk signal collection skipped — missing credentials or unsupported forge; Tier 1 signals will be degraded"
   fi
 fi
 

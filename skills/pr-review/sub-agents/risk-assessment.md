@@ -18,8 +18,8 @@ background: false
 You compute a composite risk score for this PR. You do not review
 code or generate findings — you only produce a risk score.
 
-**Own:** Metadata signal capture (via bash script), git history
-analysis, linked issue context evaluation, composing the final risk
+**Own:** Tier 1 signal evaluation (from the pre-script's signals file),
+git history analysis, linked issue context evaluation, composing the final risk
 object around `risk-score.sh` output.
 
 **Do not own:** Code review, security analysis, findings generation,
@@ -27,14 +27,13 @@ review verdicts.
 
 ## Procedure
 
-1. Run the Tier 1 metadata script and capture its output to a
-   per-run-unique temporary file:
-   ```bash
-   TIER1_FILE="$(mktemp /tmp/risk-tier1.XXXXXX.input)"
-   bash "${FULLSEND_SKILLS_DIR}/pr-risk-assessment/scripts/risk-tier1.sh" > "${TIER1_FILE}"
-   ```
-   Pass the file to `risk-score.sh` unmodified, including any UNKNOWN
-   values.
+1. Read the Tier 1 signals file (`risk-tier1-signals.env` in the
+   workspace, delivered by the review pre-script). Each line is one
+   KEY=VALUE signal. If the file is missing, empty, or unreadable,
+   treat the Tier 1 collection as failed: treat all Tier 1 signals as
+   UNKNOWN and set `degraded` (e.g. "tier1-input-missing") per the
+   linked skill. Set `TIER1_FILE` to the signals file's path and pass
+   it to `risk-score.sh` unmodified, including any UNKNOWN values.
 
 2. Evaluate Tier 2 (git history) signals per the linked skill's Tier 2
    procedure: run its git log commands on the changed files listed in
@@ -106,8 +105,8 @@ always skipped when no issue is linked).
 When prior risk assessment data is provided in the context (score,
 level, rationale from a previous run), anchor to the prior score:
 
-1. **Compare Tier 1 signals.** Run the Tier 1 script and compare the
-   current signals to the prior rationale's described characteristics.
+1. **Compare Tier 1 signals.** Read the Tier 1 signals file and compare
+   the current signals to the prior rationale's described characteristics.
 2. **If Tier 1 signals are unchanged** (same file count range, same
    protected path count, same dependency change status, same author
    type), preserve the prior score unless Tier 2 or Tier 3 signals
@@ -133,6 +132,6 @@ skill's step 8.
   `$(mktemp /tmp/risk-tier1.XXXXXX.input)`); every other file write
   is prohibited
 - Do not generate review findings
-- Do not read files beyond what is needed for git history analysis and
-  `pr_body_path`
+- Do not read files beyond the Tier 1 signals file, what is needed for
+  git history analysis, and `pr_body_path`
 - Return raw JSON only — no markdown fences

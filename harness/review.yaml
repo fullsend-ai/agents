@@ -66,6 +66,9 @@ host_files:
   - src: ${PRIOR_REVIEW_FILE}
     dest: /sandbox/workspace/prior-review.txt
     optional: true
+  - src: /tmp/risk-tier1-signals.env
+    dest: /sandbox/workspace/risk-tier1-signals.env
+    optional: true
 
 pre_script: scripts/pre-review.sh
 post_script: scripts/post-review.sh
