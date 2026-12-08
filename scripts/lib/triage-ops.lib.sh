@@ -114,6 +114,64 @@ tracker_remove_label() {
   _triage_label_change remove "$1"
 }
 
+# --- Components (fullsend CLI) ---
+#
+# Only Jira has project components. The CLI's component commands exit with
+# ISSUES_CLI_UNSUPPORTED_RC, sending no request, on GitHub and GitLab, so the
+# same calls run on every tracker.
+
+# Outcome of the last tracker_change_component: "changed", "denied" or
+# "unsupported".
+TRIAGE_COMPONENT_RESULT=""
+
+# tracker_check_components — check that the tracker has project components by
+# listing the triaged issue's project components (output discarded). Returns
+# 0 when it does, ISSUES_CLI_UNSUPPORTED_RC when the tracker has none, and
+# another non-zero status when they cannot be read.
+tracker_check_components() {
+  issues_cli list-components --project "${REPO}" > /dev/null
+}
+
+# tracker_get_components — print the triaged issue's current component names
+# as a JSON array. Fails when they cannot be read.
+tracker_get_components() {
+  local issue
+  issue=$(issues_cli get --project "${REPO}" --number "$(_triage_cli_number)") || return 1
+  if ! jq -ce '.components | select(type == "array" and all(.[]; type == "string"))' \
+      <<<"${issue}" 2>/dev/null; then
+    echo "ERROR: fullsend issues get returned no components for issue ${ISSUE_NUMBER}" >&2
+    return 1
+  fi
+}
+
+# tracker_change_component add|remove COMPONENT — add COMPONENT to the
+# triaged issue or remove it, keeping its other components. Sets
+# TRIAGE_COMPONENT_RESULT and returns 0 when the change was made, refused by
+# allowed_targets or the tracker ("denied", logged), or not supported by the
+# tracker ("unsupported"); returns 1 on any other failure.
+# shellcheck disable=SC2034 # TRIAGE_COMPONENT_RESULT is read by post-triage
+tracker_change_component() {
+  local verb="$1" component="$2" rc=0
+  TRIAGE_COMPONENT_RESULT=""
+  issues_cli "${verb}-component" --project "${REPO}" --number "$(_triage_cli_number)" \
+    --component "${component}" > /dev/null || rc=$?
+  if [[ ${rc} -eq 0 ]]; then
+    TRIAGE_COMPONENT_RESULT="changed"
+    return 0
+  fi
+  if [[ ${rc} -eq ${ISSUES_CLI_UNSUPPORTED_RC} ]]; then
+    TRIAGE_COMPONENT_RESULT="unsupported"
+    return 0
+  fi
+  if [[ ${rc} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
+    TRIAGE_COMPONENT_RESULT="denied"
+    echo "::warning::Did not ${verb} component '$(_gha_sanitize "${component}")' on issue $(_gha_sanitize "${ISSUE_NUMBER}"): refused by allowed_targets or the tracker (see stderr for details)"
+    return 0
+  fi
+  echo "ERROR: failed to ${verb} component '${component}' on issue ${ISSUE_NUMBER} (fullsend issues ${verb}-component exited ${rc})" >&2
+  return 1
+}
+
 # tracker_create_issue TARGET TITLE BODY — create an issue in TARGET (an
 # owner/repo, GitLab project path, or Jira project key) and print the CLI's
 # JSON result, which carries the new issue's number and url. Returns

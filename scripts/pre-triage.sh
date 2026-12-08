@@ -486,12 +486,12 @@ tracker_close_issue() {
 # jira-triage-ops.lib.sh — Jira Cloud tracker operations for triage scripts.
 #
 # Bundled into pre-triage.sh and post-triage.sh via triage-ops.lib.sh.
-# Label reads, transitions, and components use curl against the Jira Cloud
-# REST API v3. Comment posting shells out to
+# Label reads and transitions use curl against the Jira Cloud REST API v3.
+# Comment posting shells out to
 # `fullsend issues post-comment --tracker jira`, which handles Jira's
 # markdown-to-ADF conversion and marker-based find-and-update semantics
-# that raw REST calls would otherwise have to reimplement. Issue creation
-# and label changes go through the fullsend CLI (triage-ops.lib.sh).
+# that raw REST calls would otherwise have to reimplement. Issue creation,
+# label and component changes go through the fullsend CLI (triage-ops.lib.sh).
 #
 # Jira Cloud only (v1): the issue host must match *.atlassian.net. Jira
 # Server/Data Center is not supported.
@@ -1037,31 +1037,6 @@ tracker_list_issue_labels() {
   printf '%s' "${issue}" | jq -r '.fields.labels[]'
 }
 
-# --- Components ---
-
-# Set components on a Jira issue. Accepts a JSON array of component objects
-# (e.g., [{"name":"backend"},{"name":"frontend"}]) and replaces the issue's
-# component list with that set.
-tracker_set_components() {
-  local components_json="$1"
-  if ! _jira_api PUT "/issue/${ISSUE_NUMBER}" \
-    --data "$(jq -cn --argjson c "${components_json}" '{fields:{components:$c}}')" > /dev/null; then
-    echo "ERROR: failed to set components on issue ${ISSUE_NUMBER} via PUT /issue/${ISSUE_NUMBER}" >&2
-    return 1
-  fi
-}
-
-# Get current components on a Jira issue. Returns a JSON array of component
-# name strings (e.g., ["backend","frontend"]).
-tracker_get_components() {
-  local response
-  response=$(_jira_api GET "/issue/${ISSUE_NUMBER}?fields=components" 2>/dev/null) || {
-    echo "ERROR: failed to get components for issue ${ISSUE_NUMBER}" >&2
-    return 1
-  }
-  echo "${response}" | jq -r '[(.fields.components // [])[].name]'
-}
-
 # --- Comments ---
 
 tracker_post_comment() {
@@ -1166,7 +1141,8 @@ esac
 # shellcheck source=issues-cli.lib.sh
 # BEGIN bundled: lib/issues-cli.lib.sh
 # shellcheck shell=bash
-# issues-cli.lib.sh — Issue creation and label changes through the fullsend CLI.
+# issues-cli.lib.sh — Issue creation, label and component changes through the
+# fullsend CLI.
 #
 # Bundled into the triage and retro scripts. The `fullsend issues create`,
 # `add-label` and `remove-label` commands check the destination against the
@@ -1179,8 +1155,11 @@ esac
 # ISSUES_CLI_SKIPPED_RC (13) when the tracker does not know the label and
 # leaves the issue unchanged. Otherwise `add-label` creates a missing label,
 # with --color and --description when given; an existing label's metadata
-# is never changed. Every other failure (validation, credentials, API,
-# transport) exits with status 1.
+# is never changed. The component commands (`list-components`,
+# `add-component`, `remove-component`) exit with ISSUES_CLI_UNSUPPORTED_RC
+# (14) on a tracker without components (GitHub, GitLab) and send no
+# request. Every other failure (validation, credentials, API, transport)
+# exits with status 1.
 #
 # Expected globals:
 #   FULLSEND_TRACKER       — github, gitlab, or jira
@@ -1202,6 +1181,8 @@ ISSUES_CLI_SH_LOADED=1
 ISSUES_CLI_DENIED_RC=12
 # shellcheck disable=SC2034 # read by the scripts that source this file
 ISSUES_CLI_SKIPPED_RC=13
+# shellcheck disable=SC2034 # read by the scripts that source this file
+ISSUES_CLI_UNSUPPORTED_RC=14
 
 # Print the directory to pass as --fullsend-dir: FULLSEND_DIR when set,
 # otherwise the config checkout in the CI workspace (the workspace itself for
@@ -1332,6 +1313,64 @@ tracker_add_existing_label() {
 
 tracker_remove_label() {
   _triage_label_change remove "$1"
+}
+
+# --- Components (fullsend CLI) ---
+#
+# Only Jira has project components. The CLI's component commands exit with
+# ISSUES_CLI_UNSUPPORTED_RC, sending no request, on GitHub and GitLab, so the
+# same calls run on every tracker.
+
+# Outcome of the last tracker_change_component: "changed", "denied" or
+# "unsupported".
+TRIAGE_COMPONENT_RESULT=""
+
+# tracker_check_components — check that the tracker has project components by
+# listing the triaged issue's project components (output discarded). Returns
+# 0 when it does, ISSUES_CLI_UNSUPPORTED_RC when the tracker has none, and
+# another non-zero status when they cannot be read.
+tracker_check_components() {
+  issues_cli list-components --project "${REPO}" > /dev/null
+}
+
+# tracker_get_components — print the triaged issue's current component names
+# as a JSON array. Fails when they cannot be read.
+tracker_get_components() {
+  local issue
+  issue=$(issues_cli get --project "${REPO}" --number "$(_triage_cli_number)") || return 1
+  if ! jq -ce '.components | select(type == "array" and all(.[]; type == "string"))' \
+      <<<"${issue}" 2>/dev/null; then
+    echo "ERROR: fullsend issues get returned no components for issue ${ISSUE_NUMBER}" >&2
+    return 1
+  fi
+}
+
+# tracker_change_component add|remove COMPONENT — add COMPONENT to the
+# triaged issue or remove it, keeping its other components. Sets
+# TRIAGE_COMPONENT_RESULT and returns 0 when the change was made, refused by
+# allowed_targets or the tracker ("denied", logged), or not supported by the
+# tracker ("unsupported"); returns 1 on any other failure.
+# shellcheck disable=SC2034 # TRIAGE_COMPONENT_RESULT is read by post-triage
+tracker_change_component() {
+  local verb="$1" component="$2" rc=0
+  TRIAGE_COMPONENT_RESULT=""
+  issues_cli "${verb}-component" --project "${REPO}" --number "$(_triage_cli_number)" \
+    --component "${component}" > /dev/null || rc=$?
+  if [[ ${rc} -eq 0 ]]; then
+    TRIAGE_COMPONENT_RESULT="changed"
+    return 0
+  fi
+  if [[ ${rc} -eq ${ISSUES_CLI_UNSUPPORTED_RC} ]]; then
+    TRIAGE_COMPONENT_RESULT="unsupported"
+    return 0
+  fi
+  if [[ ${rc} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
+    TRIAGE_COMPONENT_RESULT="denied"
+    echo "::warning::Did not ${verb} component '$(_gha_sanitize "${component}")' on issue $(_gha_sanitize "${ISSUE_NUMBER}"): refused by allowed_targets or the tracker (see stderr for details)"
+    return 0
+  fi
+  echo "ERROR: failed to ${verb} component '${component}' on issue ${ISSUE_NUMBER} (fullsend issues ${verb}-component exited ${rc})" >&2
+  return 1
 }
 
 # tracker_create_issue TARGET TITLE BODY — create an issue in TARGET (an

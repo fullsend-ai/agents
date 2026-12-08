@@ -3,12 +3,12 @@
 # jira-triage-ops.lib.sh — Jira Cloud tracker operations for triage scripts.
 #
 # Bundled into pre-triage.sh and post-triage.sh via triage-ops.lib.sh.
-# Label reads, transitions, and components use curl against the Jira Cloud
-# REST API v3. Comment posting shells out to
+# Label reads and transitions use curl against the Jira Cloud REST API v3.
+# Comment posting shells out to
 # `fullsend issues post-comment --tracker jira`, which handles Jira's
 # markdown-to-ADF conversion and marker-based find-and-update semantics
-# that raw REST calls would otherwise have to reimplement. Issue creation
-# and label changes go through the fullsend CLI (triage-ops.lib.sh).
+# that raw REST calls would otherwise have to reimplement. Issue creation,
+# label and component changes go through the fullsend CLI (triage-ops.lib.sh).
 #
 # Jira Cloud only (v1): the issue host must match *.atlassian.net. Jira
 # Server/Data Center is not supported.
@@ -247,31 +247,6 @@ tracker_list_issue_labels() {
   local issue
   issue=$(_jira_api GET "/issue/${ISSUE_NUMBER}?fields=labels") || return 1
   printf '%s' "${issue}" | jq -r '.fields.labels[]'
-}
-
-# --- Components ---
-
-# Set components on a Jira issue. Accepts a JSON array of component objects
-# (e.g., [{"name":"backend"},{"name":"frontend"}]) and replaces the issue's
-# component list with that set.
-tracker_set_components() {
-  local components_json="$1"
-  if ! _jira_api PUT "/issue/${ISSUE_NUMBER}" \
-    --data "$(jq -cn --argjson c "${components_json}" '{fields:{components:$c}}')" > /dev/null; then
-    echo "ERROR: failed to set components on issue ${ISSUE_NUMBER} via PUT /issue/${ISSUE_NUMBER}" >&2
-    return 1
-  fi
-}
-
-# Get current components on a Jira issue. Returns a JSON array of component
-# name strings (e.g., ["backend","frontend"]).
-tracker_get_components() {
-  local response
-  response=$(_jira_api GET "/issue/${ISSUE_NUMBER}?fields=components" 2>/dev/null) || {
-    echo "ERROR: failed to get components for issue ${ISSUE_NUMBER}" >&2
-    return 1
-  }
-  echo "${response}" | jq -r '[(.fields.components // [])[].name]'
 }
 
 # --- Comments ---

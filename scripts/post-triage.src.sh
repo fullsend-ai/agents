@@ -736,70 +736,97 @@ if [[ "${HAS_LABEL_ACTIONS}" == "true" ]]; then
   fi
 fi
 
-# --- Process component_actions (Jira only) ---
+# --- Process component_actions ---
 
+# Only Jira has project components. The fullsend CLI reports any other
+# tracker as unsupported (ISSUES_CLI_UNSUPPORTED_RC), so the actions are
+# skipped there. Each change adds or removes one component, keeping the
+# issue's other components, including ones changed concurrently.
 HAS_COMPONENT_ACTIONS=$(jq 'has("component_actions")' "${RESULT_FILE}")
 if [[ "${HAS_COMPONENT_ACTIONS}" == "true" ]]; then
-  if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
-    COMPONENT_REASON=$(jq -r '.component_actions.reason' "${RESULT_FILE}")
-    COMPONENT_COUNT=$(jq '.component_actions.actions | length' "${RESULT_FILE}")
+  COMPONENT_REASON=$(jq -r '.component_actions.reason' "${RESULT_FILE}")
+  COMPONENT_COUNT=$(jq '.component_actions.actions | length' "${RESULT_FILE}")
 
-    echo "Processing ${COMPONENT_COUNT} component action(s)..."
+  echo "Processing ${COMPONENT_COUNT} component action(s)..."
 
-    # Get current components on the issue. Abort component processing on
-    # failure — falling back to "[]" would cause tracker_set_components (a
-    # full replacement via PUT) to silently delete pre-existing components.
-    if ! CURRENT_COMPONENTS=$(tracker_get_components); then
-      echo "::warning::Failed to fetch current components — skipping component mutations to avoid data loss"
-      note_jira_unapplied "Component changes were not applied: the current components could not be read, and replacing them blindly could delete existing ones."
-    else
-      # Build the new component list by applying add/remove actions.
-      NEW_COMPONENTS="${CURRENT_COMPONENTS}"
-      COMPONENTS_APPLIED=0
-      for i in $(seq 0 $((COMPONENT_COUNT - 1))); do
-        CA_ACTION=$(jq -r ".component_actions.actions[${i}].action" "${RESULT_FILE}")
-        CA_COMPONENT=$(jq -r ".component_actions.actions[${i}].component" "${RESULT_FILE}")
+  COMPONENTS_RC=0
+  tracker_check_components || COMPONENTS_RC=$?
+  if [[ "${COMPONENTS_RC}" -eq "${ISSUES_CLI_UNSUPPORTED_RC}" ]]; then
+    echo "Ignoring component_actions — not supported on ${FULLSEND_TRACKER} tracker"
+  elif [[ "${COMPONENTS_RC}" -ne 0 ]] || ! CURRENT_COMPONENTS=$(tracker_get_components); then
+    # Without the current components, a change that is already in place
+    # would be reported as made, so none is attempted.
+    echo "::warning::Failed to read components — skipping component changes"
+    note_jira_unapplied "Component changes were not applied: the issue's current components could not be read."
+  else
+    COMPONENTS_APPLIED=0
+    for i in $(seq 0 $((COMPONENT_COUNT - 1))); do
+      CA_ACTION=$(jq -r ".component_actions.actions[${i}].action" "${RESULT_FILE}")
+      CA_COMPONENT=$(jq -r ".component_actions.actions[${i}].component" "${RESULT_FILE}")
 
-        # Validate component name to prevent injection from untrusted agent output.
-        # More permissive than label regex — Jira component names may contain
-        # parentheses, ampersands, commas, and apostrophes.
-        if [[ ! "${CA_COMPONENT}" =~ ^[a-zA-Z0-9\ _./:+\(\)\&,\'\-]+$ ]]; then
-          echo "::warning::Refused component '$(_gha_sanitize "${CA_COMPONENT}")' -- contains invalid characters"
+      # Validate component name to prevent injection from untrusted agent output.
+      # More permissive than label regex — Jira component names may contain
+      # parentheses, ampersands, commas, and apostrophes.
+      if [[ ! "${CA_COMPONENT}" =~ ^[a-zA-Z0-9\ _./:+\(\)\&,\'\-]+$ ]]; then
+        echo "::warning::Refused component '$(_gha_sanitize "${CA_COMPONENT}")' -- contains invalid characters"
+        continue
+      fi
+
+      case "${CA_ACTION}" in
+        add|remove) ;;
+        *)
+          echo "::warning::Unknown component action '$(_gha_sanitize "${CA_ACTION}")' for component '$(_gha_sanitize "${CA_COMPONENT}")'"
           continue
-        fi
+          ;;
+      esac
 
-        case "${CA_ACTION}" in
-          add)
-            echo "Adding component '$(_gha_sanitize "${CA_COMPONENT}")'..."
-            NEW_COMPONENTS=$(echo "${NEW_COMPONENTS}" | jq --arg c "${CA_COMPONENT}" \
-              'if any(. == $c) then . else . + [$c] end')
-            COMPONENTS_APPLIED=$((COMPONENTS_APPLIED + 1))
-            ;;
-          remove)
-            echo "Removing component '$(_gha_sanitize "${CA_COMPONENT}")'..."
-            NEW_COMPONENTS=$(echo "${NEW_COMPONENTS}" | jq --arg c "${CA_COMPONENT}" \
-              '[.[] | select(. != $c)]')
-            COMPONENTS_APPLIED=$((COMPONENTS_APPLIED + 1))
-            ;;
-          *)
-            echo "::warning::Unknown component action '$(_gha_sanitize "${CA_ACTION}")' for component '$(_gha_sanitize "${CA_COMPONENT}")'"
-            ;;
-        esac
-      done
+      # A change already in place is not made again or reported as applied.
+      CA_PRESENT=$(jq --arg c "${CA_COMPONENT}" 'any(.[]; . == $c)' <<<"${CURRENT_COMPONENTS}")
+      if [[ "${CA_ACTION}" == "add" && "${CA_PRESENT}" == "true" ]]; then
+        echo "Component '$(_gha_sanitize "${CA_COMPONENT}")' is already on the issue"
+        continue
+      fi
+      if [[ "${CA_ACTION}" == "remove" && "${CA_PRESENT}" != "true" ]]; then
+        echo "Component '$(_gha_sanitize "${CA_COMPONENT}")' is not on the issue"
+        continue
+      fi
 
-      # Apply the updated component list to the issue.
-      if [[ "${COMPONENTS_APPLIED}" -gt 0 ]]; then
-        COMPONENTS_PAYLOAD=$(echo "${NEW_COMPONENTS}" | jq '[.[] | {name: .}]')
-        tracker_set_components "${COMPONENTS_PAYLOAD}"
+      if [[ "${CA_ACTION}" == "add" ]]; then
+        echo "Adding component '$(_gha_sanitize "${CA_COMPONENT}")'..."
+      else
+        echo "Removing component '$(_gha_sanitize "${CA_COMPONENT}")'..."
+      fi
+      tracker_change_component "${CA_ACTION}" "${CA_COMPONENT}"
+      case "${TRIAGE_COMPONENT_RESULT}" in
+        changed)
+          if [[ "${CA_ACTION}" == "add" ]]; then
+            CURRENT_COMPONENTS=$(jq -c --arg c "${CA_COMPONENT}" '. + [$c]' <<<"${CURRENT_COMPONENTS}")
+          else
+            CURRENT_COMPONENTS=$(jq -c --arg c "${CA_COMPONENT}" '[.[] | select(. != $c)]' <<<"${CURRENT_COMPONENTS}")
+          fi
+          COMPONENTS_APPLIED=$((COMPONENTS_APPLIED + 1))
+          ;;
+        denied)
+          if [[ "${CA_ACTION}" == "add" ]]; then
+            note_jira_unapplied "Component \`${CA_COMPONENT}\` was not added: refused by the Jira connection's \`allowed_targets\` or by Jira."
+          else
+            note_jira_unapplied "Component \`${CA_COMPONENT}\` was not removed: refused by the Jira connection's \`allowed_targets\` or by Jira."
+          fi
+          ;;
+        unsupported)
+          echo "Ignoring component_actions — not supported on ${FULLSEND_TRACKER} tracker"
+          break
+          ;;
+      esac
+    done
 
-        COMMENT="${COMMENT}
+    # Append the component reason only if at least one change was made.
+    if [[ "${COMPONENTS_APPLIED}" -gt 0 ]]; then
+      COMMENT="${COMMENT}
 
 ---
 **Components:** ${COMPONENT_REASON}"
-      fi
     fi
-  else
-    echo "Ignoring component_actions — not supported on ${FULLSEND_TRACKER} tracker"
   fi
 fi
 

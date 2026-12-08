@@ -394,7 +394,8 @@ FULLSEND_TRACKER="${FULLSEND_TRACKER:-${FULLSEND_FORGE}}"
 # shellcheck source=issues-cli.lib.sh
 # BEGIN bundled: lib/issues-cli.lib.sh
 # shellcheck shell=bash
-# issues-cli.lib.sh — Issue creation and label changes through the fullsend CLI.
+# issues-cli.lib.sh — Issue creation, label and component changes through the
+# fullsend CLI.
 #
 # Bundled into the triage and retro scripts. The `fullsend issues create`,
 # `add-label` and `remove-label` commands check the destination against the
@@ -407,8 +408,11 @@ FULLSEND_TRACKER="${FULLSEND_TRACKER:-${FULLSEND_FORGE}}"
 # ISSUES_CLI_SKIPPED_RC (13) when the tracker does not know the label and
 # leaves the issue unchanged. Otherwise `add-label` creates a missing label,
 # with --color and --description when given; an existing label's metadata
-# is never changed. Every other failure (validation, credentials, API,
-# transport) exits with status 1.
+# is never changed. The component commands (`list-components`,
+# `add-component`, `remove-component`) exit with ISSUES_CLI_UNSUPPORTED_RC
+# (14) on a tracker without components (GitHub, GitLab) and send no
+# request. Every other failure (validation, credentials, API, transport)
+# exits with status 1.
 #
 # Expected globals:
 #   FULLSEND_TRACKER       — github, gitlab, or jira
@@ -430,6 +434,8 @@ ISSUES_CLI_SH_LOADED=1
 ISSUES_CLI_DENIED_RC=12
 # shellcheck disable=SC2034 # read by the scripts that source this file
 ISSUES_CLI_SKIPPED_RC=13
+# shellcheck disable=SC2034 # read by the scripts that source this file
+ISSUES_CLI_UNSUPPORTED_RC=14
 
 # Print the directory to pass as --fullsend-dir: FULLSEND_DIR when set,
 # otherwise the config checkout in the CI workspace (the workspace itself for
