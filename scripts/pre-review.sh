@@ -1642,9 +1642,12 @@ forge_reconcile_finding_threads() {
 # Sourced by scripts/pre-review.src.sh, so it is bundled into the built
 # pre-review.sh (a fetched harness resource) and runs on the HOST with
 # credentials, per ADR 0017. The pre-script writes the KEY=VALUE output to
-# /tmp/risk-tier1-signals.env, and harness host_files delivers that file
-# into the sandbox as risk-tier1-signals.env for the risk-assessment
-# sub-agent — the sub-agent reads the file instead of calling gh itself.
+# ${RUNNER_TEMP:-/tmp}/risk-tier1-signals.env (matching the harness
+# host_files src ${RUNNER_TEMP}/risk-tier1-signals.env — an absolute /tmp
+# src is refused when the harness is URL-sourced), and harness host_files
+# delivers that file into the sandbox as risk-tier1-signals.env for the
+# risk-assessment sub-agent — the sub-agent reads the file instead of
+# calling gh itself.
 #
 # Required env vars (gated by the caller): PR_NUMBER, REPO_FULL_NAME, GH_TOKEN
 # Output: KEY=VALUE pairs on stdout, one per line.
@@ -1782,6 +1785,8 @@ risk_tier1_main() {
   : "${REPO_FULL_NAME:?REPO_FULL_NAME is required}"
 
   # --- Fetch PR file list ---
+  # Stderr is discarded (SH-009): a failed fetch degrades the file-derived
+  # signals to UNKNOWN below rather than failing the pre-script.
   local PR_FILES_JSON
   PR_FILES_JSON=$(gh api --paginate "repos/${REPO_FULL_NAME}/pulls/${PR_NUMBER}/files?per_page=100" 2>/dev/null \
     | jq -s 'add') || PR_FILES_JSON=""
@@ -1821,6 +1826,8 @@ risk_tier1_main() {
   fi
 
   # --- Author signals ---
+  # Stderr is discarded (SH-009): a failed fetch degrades the author signals
+  # to their UNKNOWN fallbacks below rather than failing the pre-script.
   local PR_META
   PR_META=$(gh api "repos/${REPO_FULL_NAME}/pulls/${PR_NUMBER}" \
     --jq '[.user.login, .author_association] | @tsv' 2>/dev/null) || PR_META=""
@@ -2200,16 +2207,23 @@ fi
 # Collect Tier 1 risk-assessment metadata signals on the host (ADR 0017:
 # credentials live here, not in the sandbox). The KEY=VALUE output is
 # delivered into the sandbox as risk-tier1-signals.env via harness
-# host_files; a missing file means a failed collection and the
-# risk-assessment sub-agent treats Tier 1 as degraded — never a silent
-# success.
+# host_files (src ${RUNNER_TEMP}/risk-tier1-signals.env — an absolute
+# /tmp src is refused when the harness is URL-sourced); a missing file
+# means a failed collection and the risk-assessment sub-agent treats
+# Tier 1 as degraded — never a silent success.
 # ---------------------------------------------------------------------------
 if [[ "${REVIEW_RISK_ASSESSMENT_ENABLED:-false}" == "true" ]]; then
-  rm -f /tmp/risk-tier1-signals.env
+  _RISK_TIER1_SIGNALS_FILE="${RUNNER_TEMP:-/tmp}/risk-tier1-signals.env"
+  rm -f "${_RISK_TIER1_SIGNALS_FILE}"
   if [[ "${FULLSEND_FORGE}" == "github" && -n "${GH_TOKEN:-}" && -n "${REPO_FULL_NAME:-}" ]]; then
+    # Stderr is discarded (SH-009): per-signal failures already fall back to
+    # UNKNOWN inside the lib, and an empty result degrades Tier 1 below.
     _RISK_TIER1_SIGNALS="$(risk_tier1_main 2>/dev/null)" || _RISK_TIER1_SIGNALS=""
     if [[ -n "${_RISK_TIER1_SIGNALS}" ]]; then
-      printf '%s\n' "${_RISK_TIER1_SIGNALS}" > /tmp/risk-tier1-signals.env
+      printf '%s\n' "${_RISK_TIER1_SIGNALS}" > "${_RISK_TIER1_SIGNALS_FILE}"
+      if [[ -z "${RUNNER_TEMP:-}" ]]; then
+        echo "::warning::RUNNER_TEMP is unset — the Tier 1 signals file cannot be delivered to the sandbox via host_files; Tier 1 signals will be degraded"
+      fi
       echo "Tier 1 risk signals collected"
     else
       echo "::warning::Tier 1 risk signal collection failed — Tier 1 signals will be degraded"

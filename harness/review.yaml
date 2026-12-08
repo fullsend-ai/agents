@@ -66,7 +66,12 @@ host_files:
   - src: ${PRIOR_REVIEW_FILE}
     dest: /sandbox/workspace/prior-review.txt
     optional: true
-  - src: /tmp/risk-tier1-signals.env
+  # ${RUNNER_TEMP} (GitHub Actions runner-provided) keeps the src relative-
+  # shaped for URL-sourced harness resolution: an absolute path like /tmp/...
+  # is refused at harness load time in consumer/emulator context. When the
+  # var is unset (other forges, local runs) the entry expands to a missing
+  # path and optional: true skips the copy.
+  - src: ${RUNNER_TEMP}/risk-tier1-signals.env
     dest: /sandbox/workspace/risk-tier1-signals.env
     optional: true
 

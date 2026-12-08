@@ -389,16 +389,23 @@ fi
 # Collect Tier 1 risk-assessment metadata signals on the host (ADR 0017:
 # credentials live here, not in the sandbox). The KEY=VALUE output is
 # delivered into the sandbox as risk-tier1-signals.env via harness
-# host_files; a missing file means a failed collection and the
-# risk-assessment sub-agent treats Tier 1 as degraded — never a silent
-# success.
+# host_files (src ${RUNNER_TEMP}/risk-tier1-signals.env — an absolute
+# /tmp src is refused when the harness is URL-sourced); a missing file
+# means a failed collection and the risk-assessment sub-agent treats
+# Tier 1 as degraded — never a silent success.
 # ---------------------------------------------------------------------------
 if [[ "${REVIEW_RISK_ASSESSMENT_ENABLED:-false}" == "true" ]]; then
-  rm -f /tmp/risk-tier1-signals.env
+  _RISK_TIER1_SIGNALS_FILE="${RUNNER_TEMP:-/tmp}/risk-tier1-signals.env"
+  rm -f "${_RISK_TIER1_SIGNALS_FILE}"
   if [[ "${FULLSEND_FORGE}" == "github" && -n "${GH_TOKEN:-}" && -n "${REPO_FULL_NAME:-}" ]]; then
+    # Stderr is discarded (SH-009): per-signal failures already fall back to
+    # UNKNOWN inside the lib, and an empty result degrades Tier 1 below.
     _RISK_TIER1_SIGNALS="$(risk_tier1_main 2>/dev/null)" || _RISK_TIER1_SIGNALS=""
     if [[ -n "${_RISK_TIER1_SIGNALS}" ]]; then
-      printf '%s\n' "${_RISK_TIER1_SIGNALS}" > /tmp/risk-tier1-signals.env
+      printf '%s\n' "${_RISK_TIER1_SIGNALS}" > "${_RISK_TIER1_SIGNALS_FILE}"
+      if [[ -z "${RUNNER_TEMP:-}" ]]; then
+        echo "::warning::RUNNER_TEMP is unset — the Tier 1 signals file cannot be delivered to the sandbox via host_files; Tier 1 signals will be degraded"
+      fi
       echo "Tier 1 risk signals collected"
     else
       echo "::warning::Tier 1 risk signal collection failed — Tier 1 signals will be degraded"
