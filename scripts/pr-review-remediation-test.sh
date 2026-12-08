@@ -210,9 +210,11 @@ assert_contains "challenger reads the PR body path for description-backed findin
 assert_contains "step 2b names the persisted body source" "${SKILL}" \
   '(`pr-body.txt` GitHub, `mr-body.txt` GitLab), and commits'
 assert_contains "protected-path tool failure stops the run" "${SKILL}" \
-  "produce a failure result"
+  "is missing or zero bytes, stop and produce a failure result"
 assert_contains "protected-path tool failure suppresses the finding" "${SKILL}" \
-  "protected-path finding"
+  "do not emit the protected-path finding"
+assert_contains "intent-coherence reads the body for intent and tier checks" "${INTENT}" \
+  "claimed intent, authorization tier, or labels"
 assert_contains "GitHub comparison writes incremental diff" "${GITHUB_FORGE}" \
   "pr-incremental-diff.txt"
 assert_contains "GitLab comparison writes incremental diff" "${GITLAB_FORGE}" \
