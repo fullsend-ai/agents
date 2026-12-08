@@ -167,6 +167,10 @@ response directly.
 
 ## Procedure
 
+The invocation examples use Claude's config directory. On Pi, replace
+`CLAUDE_CONFIG_DIR` with `PI_CODING_AGENT_DIR`; on Codex, with
+`CODEX_HOME`. The same substitution applies to every invocation below.
+
 1. **Capture Tier 1 signals to a file:**
    ```bash
    TIER1_FILE="$(mktemp /tmp/risk-tier1.XXXXXX.input)"
@@ -234,9 +238,11 @@ response directly.
    all-UNKNOWN signals, or Tier 2 deepening failed); never when a tier
    is intentionally skipped (e.g. Tier 3 with no linked issue). If the
    invocation itself fails for environmental reasons — the script file
-   is missing or unreadable, `CLAUDE_CONFIG_DIR` is unset, or `jq` is
-   unavailable — set `degraded` (or omit `risk_assessment` entirely);
-   never fabricate or hand-compute a score.
+   is missing or unreadable, the runtime config directory variable
+   (`CLAUDE_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, or `CODEX_HOME` for the
+   active runtime) is unset, or `jq` is unavailable — set `degraded` (or
+   omit `risk_assessment` entirely); never fabricate or hand-compute a
+   score. #1672 tracks the durable runtime-neutral fix.
 
 7. **Write the rationale:** one sentence summarizing the key factors
    (file count, churn, labels, protected paths, rollback safety) that

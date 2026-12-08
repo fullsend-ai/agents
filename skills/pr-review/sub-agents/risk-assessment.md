@@ -27,6 +27,10 @@ review verdicts.
 
 ## Procedure
 
+The invocation examples use Claude's config directory. On Pi, replace
+`CLAUDE_CONFIG_DIR` with `PI_CODING_AGENT_DIR`; on Codex, with
+`CODEX_HOME`. The same substitution applies to every invocation below.
+
 1. Run the Tier 1 metadata script and capture its output to a
    per-run-unique temporary file:
    ```bash
@@ -74,9 +78,12 @@ review verdicts.
    when applicable, `degraded`. Never recompute, adjust, or round the
    script's score; on a rationale/score conflict, revise the rationale
    or re-check the inputs you passed — never the score. If the
-   invocation fails for environmental reasons (script missing,
-   `CLAUDE_CONFIG_DIR` unset, `jq` unavailable), set `degraded` or
-   omit `risk_assessment` — never fabricate or hand-compute a score.
+   invocation fails for environmental reasons (script missing, the
+   runtime config directory variable — `CLAUDE_CONFIG_DIR`,
+   `PI_CODING_AGENT_DIR`, or `CODEX_HOME` for the active runtime —
+   unset, `jq` unavailable), set `degraded` or omit `risk_assessment` —
+   never fabricate or hand-compute a score. #1672 tracks the durable
+   runtime-neutral fix.
    Return the result as a raw JSON object (no markdown code fences).
 
 ## Output format
