@@ -11,6 +11,8 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 SKILL="${REPO_ROOT}/skills/pr-review/SKILL.md"
 REREVIEW="${REPO_ROOT}/skills/pr-review/references/re-review.md"
 INTENT="${REPO_ROOT}/skills/pr-review/sub-agents/intent-coherence.md"
+CHALLENGER="${REPO_ROOT}/skills/pr-review/sub-agents/challenger.md"
+RISK="${REPO_ROOT}/skills/pr-review/sub-agents/risk-assessment.md"
 REVIEW_AGENT="${REPO_ROOT}/agents/review.md"
 CODE_REVIEW="${REPO_ROOT}/skills/code-review/SKILL.md"
 GITHUB_FORGE="${REPO_ROOT}/skills/pr-review/github/SKILL.md"
@@ -200,10 +202,32 @@ assert_contains "orchestrator links re-review reference" "${SKILL}" \
   "[the re-review procedure](references/re-review.md)"
 assert_contains "skill materializes incremental diff" "${SKILL}" \
   "/sandbox/workspace/pr-incremental-diff.txt"
+assert_contains "dispatch context passes the PR body as a path" "${SKILL}" \
+  "<title, author, labels, is_draft, pr_body_path>"
+assert_not_contains "dispatch context does not inline the PR body" "${SKILL}" \
+  "<title, body, author"
+assert_contains "challenger reads the PR body path for description-backed findings" "${CHALLENGER}" \
+  'Read `pr_body_path`'
+assert_contains "step 2b names the persisted body source" "${SKILL}" \
+  '(`pr-body.txt` GitHub, `mr-body.txt` GitLab), and commits'
+assert_contains "pr_body_path is the absolute GitHub body file" "${SKILL}" \
+  '`/sandbox/workspace/pr-body.txt` (GitHub)'
+assert_contains "pr_body_path is the absolute GitLab body file" "${SKILL}" \
+  '`/sandbox/workspace/mr-body.txt` (GitLab)'
+assert_contains "protected-path tool failure stops the run" "${SKILL}" \
+  "is missing or zero bytes, stop and produce a failure result"
+assert_contains "protected-path tool failure suppresses the finding" "${SKILL}" \
+  "do not emit the protected-path finding"
+assert_contains "intent-coherence reads the body for intent and tier checks" "${INTENT}" \
+  "claimed intent, authorization tier, or labels"
 assert_contains "GitHub comparison writes incremental diff" "${GITHUB_FORGE}" \
   "pr-incremental-diff.txt"
 assert_contains "GitLab comparison writes incremental diff" "${GITLAB_FORGE}" \
   "pr-incremental-diff.txt"
+assert_contains "GitLab MR data fetching persists the description body" "${GITLAB_FORGE}" \
+  'jq -r '"'"'.description // ""'"'"' /sandbox/workspace/mr-data.json > /sandbox/workspace/mr-body.txt'
+assert_contains "GitLab MR data fetching fails closed on empty metadata" "${GITLAB_FORGE}" \
+  'jq -e '"'"'.sha | strings | length > 0'"'"' /sandbox/workspace/mr-data.json > /dev/null || { : > /tmp/gitlab-api.curlrc; echo "MR metadata unavailable — produce a failure result (reason tool-failure)"; exit 1; }'
 assert_contains "candidate matching uses structured file fields" "${REREVIEW}" \
   'prior structured `file`'
 assert_not_contains "candidate matching rejects free-text targets" "${REREVIEW}" \
@@ -260,6 +284,12 @@ assert_contains "intent re-review scope explicitly permits incremental diff" "${
   'Read ONLY `/sandbox/workspace/pr-incremental-diff.txt`'
 assert_contains "intent re-review scope includes supplied candidates" "${SKILL}" \
   'supplied remediation candidates, and the linked issue'
+assert_contains "trivial scope permits the PR body path" "${SKILL}" \
+  'Read ONLY the diff, pr_body_path, and linked issue'
+assert_contains "intent persona trivial budget permits the body path" "${INTENT}" \
+  'Read only the diff, `pr_body_path`, and'
+assert_contains "risk-assessment read constraint permits the body path" "${RISK}" \
+  'needed for git history analysis and'
 assert_not_contains "commit-list cap is not a changed-files fallback" "${SKILL}" \
   ">250 commits"
 assert_contains "commit-message fetch remains available for commit-only scope bundling" "${GITHUB_FORGE}" \
@@ -300,7 +330,7 @@ assert_contains "context package names commit-message availability" "${SKILL}" \
 assert_contains "context template names commit-message availability" "${SKILL}" \
   '### Commit messages'
 assert_contains "issue context collects title body and available commit references" "${SKILL}" \
-  'from title/body/commits'
+  'issue URLs from the title, body'
 assert_contains "issue context accepts same-repository URLs" "${SKILL}" \
   'same-repository issue URLs'
 assert_contains "issue context normalizes and deduplicates URLs" "${SKILL}" \

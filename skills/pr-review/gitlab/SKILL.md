@@ -57,13 +57,16 @@ OLDMASK=$(umask); umask 077; printf 'header = "PRIVATE-TOKEN: %s"\n' "${GITLAB_T
 
 # MR metadata: title, description, author, labels, draft status, head SHA.
 # Saved to a file, not captured in a variable and piped inside $( ), so
-# the field reads below stay in the scanner's accepted dialect.
+# the field reads below stay in the scanner's accepted dialect. Steps 2b,
+# 3d, 6d, 6e, and dependency scoping read these files.
 curl --fail --silent --show-error \
   -K /tmp/gitlab-api.curlrc \
   "https://<GITLAB_HOST>/api/v4/projects/<REPO_ENCODED>/merge_requests/<MR_IID>" \
   > /sandbox/workspace/mr-data.json
+jq -e '.sha | strings | length > 0' /sandbox/workspace/mr-data.json > /dev/null || { : > /tmp/gitlab-api.curlrc; echo "MR metadata unavailable — produce a failure result (reason tool-failure)"; exit 1; }
+# jq -r emits a newline, so an empty description is whitespace-only, not zero bytes.
+jq -r '.description // ""' /sandbox/workspace/mr-data.json > /sandbox/workspace/mr-body.txt
 HEAD_SHA=$(jq -r '.sha' /sandbox/workspace/mr-data.json)
-IS_DRAFT=$(jq -r '.draft' /sandbox/workspace/mr-data.json)
 
 # MR changes (includes diff per file), saved for later Bash calls
 # (shell variables do not survive between calls; files do)
