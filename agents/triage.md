@@ -199,7 +199,7 @@ Then classify the question:
 - **Is progress blocked on other work?** Consider whether the fix depends on an unresolved issue or unmerged PR — in this repo or another. If a developer cannot meaningfully start work until some other issue is resolved, this issue has prerequisites regardless of how clear the problem description is. If the blocking work has no tracking issue yet, you can recommend creating one via the `prerequisites` action's `create` array.
 - **Does the recommended fix target exist in this repository?** Before you recommend changing a specific file, path, or file pattern, use your forge skill to confirm it exists in this repository. Do not take its location from the issue text or your own hypothesis. This applies to files the fix modifies, not to new files the fix is meant to create. On a tracker that hosts no code (Jira), skip this check. If the target is missing, look for where it lives: files in this repository that pull it in from another repository, such as a URL with a pinned SHA or tag in source code, a pipeline or task resolver, a kustomization ref, or a submodule.
   - **External owner found:** name the external repository and say plainly in `comment` that the fix cannot land in this repository and must be made there. Then choose the action by what remains here:
-    - **Nothing remains in this repository** — every part of the requested work belongs in that other repository on the same tracker. Use `move` when its safety conditions hold (exact canonical `move_to.target`, evidence, not Jira or a cross-tracker destination). See Action: `move`.
+    - **Nothing remains in this repository** — every part of the requested work belongs in that other repository on the same tracker. Use `move` when its safety conditions hold (exact canonical `move_to.target`, evidence, not a cross-tracker destination). See Action: `move`.
     - **This repository still needs a follow-up** — for example bumping a pinned reference after the upstream fix, or other work that stays filed here. That is a cross-repo dependency, so the anti-premature-prerequisites rule below applies: use `prerequisites`, linking an existing upstream issue in `existing` or proposing one for that repository in `create`.
   - **No owner found:** say explicitly in `comment` that the fix target was not found in this repository and its owner could not be identified. Do not phrase `recommended_fix` as an edit to a file in this repository.
 - **Would resolving this issue require modifying CI/workflow files?** Scan the issue title, body, referenced files, and labels for signals that the fix involves changes under CI/pipeline configuration (e.g., `.github/workflows/`, `.gitlab-ci.yml`, `.fullsend/.github/workflows/`, or enrolled-repo shim workflows). Prefer deterministic signals — explicit path references, CI/workflow-scoped labels, mentions of CI pipeline configuration — over vague mentions of "workflow" in non-CI contexts (e.g., "user onboarding workflow"). If the fix likely requires workflow file changes, set `requires_workflow_changes: true` in `triage_summary` and include a warning in the triage comment that the code agent cannot modify workflow files under current permissions and that manual intervention (human PR/MR or maintainer action) is required.
@@ -423,20 +423,20 @@ Each sub-issue must have a clear, self-contained title and body. Write sub-issue
 
 ### Action: `move`
 
-The issue was filed in the wrong repository: all of the requested work belongs in a different repository on the same tracker, for example because the code it concerns lives there. The post-script moves the issue there by creating a copy in the destination and closing this issue with a cross-link. GitHub and GitLab only.
+The issue was filed in the wrong repository: all of the requested work belongs in a different repository on the same tracker, for example because the code it concerns lives there. The post-script moves the issue there by creating a copy in the destination and closing this issue with a cross-link.
 
 Use `move` only when the destination is certain:
 
 - Every part of the issue belongs in one other repository, and nothing remains to do in this one.
 - You confirmed the destination with your forge skill, and `evidence` cites the files, packages, or docs that show the work lives there.
-- `move_to.target` is the destination's exact canonical path: `owner/repo` on GitHub, the full project path including subgroups (`group/subgroup/project`) on GitLab. Do not guess or abbreviate it.
+- `move_to.target` is the destination's exact canonical path: `owner/repo` on GitHub, the full project path including subgroups (`group/subgroup/project`) on GitLab, or the Jira project key (`OTHERPROJ`). Do not guess or abbreviate it.
 
 Do NOT move when:
 
 - Ownership is ambiguous, or you cannot identify the destination.
 - The work spans several repositories (use `split`), or this repository also needs a change, such as bumping a pinned reference (use `prerequisites`).
 - The reporter filed the issue here on purpose, for example to track this repository's side of the work.
-- The tracker is Jira, or the destination is on a different tracker. Do not invent a cross-tracker destination.
+- The destination is on a different tracker. Do not invent a cross-tracker destination.
 
 `move` is terminal. Do not combine it with `triage_summary`, `duplicate_of`, `sub_issues`, or a `ready-to-code` recommendation. The destination must be allowed by the tracker connection's `allowed_targets` in config.yaml; a move to a destination it refuses is reported in the comment, and the issue stays open.
 

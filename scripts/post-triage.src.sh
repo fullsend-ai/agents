@@ -670,21 +670,20 @@ ${FAILED_DISPATCHES}"
       exit 1
     fi
 
-    # `fullsend issues move` supports GitHub and GitLab only.
-    if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
-      echo "ERROR: action is 'move' but moving issues is not supported on the jira tracker (GitHub and GitLab only)" >&2
-      exit 1
-    fi
-
     # move_to.target is untrusted agent output. Destination policy is the
     # CLI's allowed_targets; this only rejects values that cannot be a move
-    # to another repository on this tracker (a Jira project key included).
+    # on this tracker (a GitHub/GitLab path, or a Jira project key).
     MOVE_TARGET=$(jq -r '.move_to.target // empty' "${RESULT_FILE}")
     if [[ -z "${MOVE_TARGET}" ]]; then
       echo "ERROR: action is 'move' but no move_to.target provided" >&2
       exit 1
     fi
-    if [[ ! "${MOVE_TARGET}" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$ ]] \
+    if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+      if [[ ! "${MOVE_TARGET}" =~ ^[A-Z][A-Z0-9]*$ ]]; then
+        echo "ERROR: move_to.target '$(_gha_sanitize "${MOVE_TARGET}")' is not a Jira project key" >&2
+        exit 1
+      fi
+    elif [[ ! "${MOVE_TARGET}" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$ ]] \
         || [[ "${MOVE_TARGET}" =~ (^|/)\.{1,2}(/|$) ]]; then
       echo "ERROR: move_to.target '$(_gha_sanitize "${MOVE_TARGET}")' is not a GitHub owner/repo or GitLab project path" >&2
       exit 1

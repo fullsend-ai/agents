@@ -1251,16 +1251,21 @@ tracker_create_issue() {
   printf '%s\n' "${response}"
 }
 
-# tracker_move_issue TARGET — move the triaged GitHub/GitLab issue to the
-# repository TARGET (owner/repo, or the full GitLab project path) with
+# tracker_move_issue TARGET — move the triaged issue to TARGET with
 # `fullsend issues move`, and print the CLI's JSON result, which carries the
-# destination's dest_number and dest_url. The CLI creates the destination,
-# closes the source with a cross-link, and resumes a partly finished move
-# from its marker. Returns ISSUES_CLI_DENIED_RC when the destination is
-# refused, non-zero otherwise on failure.
+# destination's dest_number and dest_url. TARGET is owner/repo, the full
+# GitLab project path, or a Jira project key. The CLI creates the
+# destination, closes the source with a cross-link, and resumes a partly
+# finished move from its marker. Returns ISSUES_CLI_DENIED_RC when the
+# destination is refused, non-zero otherwise on failure.
 tracker_move_issue() {
-  local target="$1" response rc=0
-  response=$(issues_cli move --source "${REPO}#${ISSUE_NUMBER}" --target "${target}") || rc=$?
+  local target="$1" response rc=0 source
+  if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+    source="${ISSUE_NUMBER}"
+  else
+    source="${REPO}#${ISSUE_NUMBER}"
+  fi
+  response=$(issues_cli move --source "${source}" --target "${target}") || rc=$?
   if [[ ${rc} -ne 0 ]]; then
     return "${rc}"
   fi
@@ -2082,21 +2087,20 @@ ${FAILED_DISPATCHES}"
       exit 1
     fi
 
-    # `fullsend issues move` supports GitHub and GitLab only.
-    if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
-      echo "ERROR: action is 'move' but moving issues is not supported on the jira tracker (GitHub and GitLab only)" >&2
-      exit 1
-    fi
-
     # move_to.target is untrusted agent output. Destination policy is the
     # CLI's allowed_targets; this only rejects values that cannot be a move
-    # to another repository on this tracker (a Jira project key included).
+    # on this tracker (a GitHub/GitLab path, or a Jira project key).
     MOVE_TARGET=$(jq -r '.move_to.target // empty' "${RESULT_FILE}")
     if [[ -z "${MOVE_TARGET}" ]]; then
       echo "ERROR: action is 'move' but no move_to.target provided" >&2
       exit 1
     fi
-    if [[ ! "${MOVE_TARGET}" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$ ]] \
+    if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+      if [[ ! "${MOVE_TARGET}" =~ ^[A-Z][A-Z0-9]*$ ]]; then
+        echo "ERROR: move_to.target '$(_gha_sanitize "${MOVE_TARGET}")' is not a Jira project key" >&2
+        exit 1
+      fi
+    elif [[ ! "${MOVE_TARGET}" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$ ]] \
         || [[ "${MOVE_TARGET}" =~ (^|/)\.{1,2}(/|$) ]]; then
       echo "ERROR: move_to.target '$(_gha_sanitize "${MOVE_TARGET}")' is not a GitHub owner/repo or GitLab project path" >&2
       exit 1
