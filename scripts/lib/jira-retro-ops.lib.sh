@@ -853,11 +853,6 @@ tracker_apply_labels() {
   _retro_jira_add_labels "${key}" "${labels}"
 }
 
-forge_create_label() {
-  # Jira labels are ad-hoc strings and do not require pre-creation.
-  return 0
-}
-
 # --- Originating URL handling and comments ---
 
 forge_validate_originating_url() {

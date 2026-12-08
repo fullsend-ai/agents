@@ -9,8 +9,12 @@
 # over config.base.yaml. The scripts do not read that policy themselves.
 #
 # A destination the policy or the tracker refuses exits with
-# ISSUES_CLI_DENIED_RC (12). Every other failure (validation, credentials,
-# API, transport) exits with status 1.
+# ISSUES_CLI_DENIED_RC (12). `add-label --only-if-exists` exits with
+# ISSUES_CLI_SKIPPED_RC (13) when the tracker does not know the label and
+# leaves the issue unchanged. Otherwise `add-label` creates a missing label,
+# with --color and --description when given; an existing label's metadata
+# is never changed. Every other failure (validation, credentials, API,
+# transport) exits with status 1.
 #
 # Expected globals:
 #   FULLSEND_TRACKER       — github, gitlab, or jira
@@ -30,6 +34,8 @@ ISSUES_CLI_SH_LOADED=1
 
 # shellcheck disable=SC2034 # read by the scripts that source this file
 ISSUES_CLI_DENIED_RC=12
+# shellcheck disable=SC2034 # read by the scripts that source this file
+ISSUES_CLI_SKIPPED_RC=13
 
 # Print the directory to pass as --fullsend-dir: FULLSEND_DIR when set,
 # otherwise the config checkout in the CI workspace (the workspace itself for

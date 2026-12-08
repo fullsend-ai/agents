@@ -42,8 +42,11 @@ source "${SCRIPT_DIR}/lib/issues-cli.lib.sh"
 
 # Label changes the CLI refused on the triaged issue, one "- ..." line each.
 TRIAGE_DENIED_LABELS=""
-# "true" when the last tracker_add_label or tracker_remove_label was refused.
+# "true" when the last label change was refused.
 TRIAGE_LABEL_DENIED=false
+# "true" when the last tracker_add_existing_label found no such label in the
+# tracker and left the issue unchanged.
+TRIAGE_LABEL_SKIPPED=false
 
 # Print the CLI --number of the triaged issue: the numeric suffix of the Jira
 # key, or the GitHub/GitLab issue number.
@@ -55,16 +58,25 @@ _triage_cli_number() {
   fi
 }
 
-# _triage_label_change add|remove LABEL — change LABEL on the triaged issue.
-# Returns 0 when the change was made or refused (a refusal is logged and
-# recorded in TRIAGE_DENIED_LABELS), 1 on any other failure. Adding a label
-# the issue has, or removing one it lacks, succeeds without an update.
+# _triage_label_change add|remove LABEL [CLI_ARGS...] — change LABEL on the
+# triaged issue, passing CLI_ARGS to the CLI. Returns 0 when the change was
+# made, refused (a refusal is logged and recorded in TRIAGE_DENIED_LABELS),
+# or skipped by --only-if-exists (TRIAGE_LABEL_SKIPPED), 1 on any other
+# failure. Adding a label the issue has, or removing one it lacks, succeeds
+# without an update.
 _triage_label_change() {
   local verb="$1" label="$2" rc=0
+  shift 2
   TRIAGE_LABEL_DENIED=false
+  TRIAGE_LABEL_SKIPPED=false
   issues_cli "${verb}-label" --project "${REPO}" --number "$(_triage_cli_number)" \
-    --label "${label}" > /dev/null || rc=$?
+    --label "${label}" "$@" > /dev/null || rc=$?
   if [[ ${rc} -eq 0 ]]; then
+    return 0
+  fi
+  if [[ "${verb}" == "add" && ${rc} -eq ${ISSUES_CLI_SKIPPED_RC} ]]; then
+    # shellcheck disable=SC2034 # read by post-triage after a label change
+    TRIAGE_LABEL_SKIPPED=true
     return 0
   fi
   if [[ ${rc} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
@@ -79,8 +91,23 @@ _triage_label_change() {
   return 1
 }
 
+# tracker_add_label LABEL [DESCRIPTION COLOR] — add LABEL, creating it when
+# the tracker does not know it. DESCRIPTION and COLOR (six hex digits) apply
+# only when the label is created; Jira labels have neither.
 tracker_add_label() {
-  _triage_label_change add "$1"
+  local label="$1" description="${2:-}" color="${3:-}"
+  local meta_args=()
+  [[ -n "${description}" ]] && meta_args+=(--description "${description}")
+  [[ -n "${color}" ]] && meta_args+=(--color "${color}")
+  _triage_label_change add "${label}" ${meta_args[@]+"${meta_args[@]}"}
+}
+
+# tracker_add_existing_label LABEL — add LABEL only when the tracker already
+# knows it (a repository, project or group label, or one in use on the Jira
+# site). Otherwise the issue is left unchanged and TRIAGE_LABEL_SKIPPED is
+# set to "true".
+tracker_add_existing_label() {
+  _triage_label_change add "$1" --only-if-exists
 }
 
 tracker_remove_label() {
@@ -118,17 +145,12 @@ tracker_create_issue() {
 # number the CLI returned, not values parsed from CREATED_URL, which is used
 # only in messages. Failures are non-fatal for the caller.
 tracker_dispatch_triage() {
-  local target="$1" number="$2" created_url="$3"
-  local saved_repo="${REPO}" saved_encoded="${REPO_ENCODED:-}" rc=0
-  # Give the label its dispatch description and color in the target repo
-  # (needed for cross-repo splits); the label change creates it otherwise.
-  REPO="${target}"
-  REPO_ENCODED=$(printf '%s' "${target}" | jq -sRr @uri)
-  tracker_create_label "ready-for-triage" "Triggers triage agent dispatch" "0E8A16"
-  REPO="${saved_repo}"
-  REPO_ENCODED="${saved_encoded}"
+  local target="$1" number="$2" created_url="$3" rc=0
+  # A label missing from the target (e.g. after a cross-repo split) is
+  # created with its dispatch description and color.
   issues_cli add-label --project "${target}" --number "${number}" \
-    --label "ready-for-triage" > /dev/null || rc=$?
+    --label "ready-for-triage" \
+    --description "Triggers triage agent dispatch" --color "0E8A16" > /dev/null || rc=$?
   if [[ ${rc} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
     echo "::warning::ready-for-triage was not added to $(_gha_sanitize "${created_url}"): refused by allowed_targets or the tracker" >&2
     return 1

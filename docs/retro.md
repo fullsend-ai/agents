@@ -319,7 +319,9 @@ Cross-project issue creation in Jira is checked by the `fullsend` CLI against th
 
 The post-script files proposals with `fullsend issues create` and applies
 `ready-for-triage` afterwards with `fullsend issues add-label`, so the label
-event dispatches triage for the new issue. The CLI checks every destination
+event dispatches triage for the new issue. On GitHub and GitLab the label is
+passed with its dispatch `--description` and `--color`, which the CLI uses
+only when it creates a missing label. The CLI checks every destination
 against the effective `allowed_targets` policy of the tracker connection
 when it writes; the post-script does not read the policy itself. This is the
 same policy the [triage agent](triage.md#issue-filing-allowlist) uses: the
@@ -347,7 +349,9 @@ listed separately under "Proposals not filed (issue creation failed)". In
 This needs a fullsend release with the authorized `issues add-label` command
 and `allowed_targets` checks for every tracker in `issues create`
 ([fullsend#10131](https://github.com/fullsend-ai/fullsend/issues/10131),
-[fullsend#10132](https://github.com/fullsend-ai/fullsend/issues/10132)).
+[fullsend#10132](https://github.com/fullsend-ai/fullsend/issues/10132)),
+and with the `add-label` `--color` and `--description` options
+([fullsend#10157](https://github.com/fullsend-ai/fullsend/issues/10157)).
 
 ## Multi-forge support
 

@@ -88,24 +88,6 @@ tracker_list_issue_labels() {
   gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/labels" --paginate --jq '.[].name'
 }
 
-tracker_list_repo_labels() {
-  gh api "repos/${REPO}/labels" --paginate --jq '.[].name' 2>/dev/null || true
-}
-
-tracker_create_label() {
-  local name="$1"
-  local description="$2"
-  local color="$3"
-  gh label create "${name}" --repo "${REPO}" \
-    --description "${description}" --color "${color}" \
-    --force 2>/dev/null || true
-}
-
-# Alias used by labels.lib.sh (forge_ensure_label delegates to forge_create_label).
-forge_create_label() {
-  tracker_create_label "$@"
-}
-
 # --- Comments ---
 
 tracker_post_comment() {

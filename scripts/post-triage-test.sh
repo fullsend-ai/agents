@@ -41,13 +41,6 @@ if [[ "\$1" == "api" ]] && [[ "\$2" == *"/issues/"*"/labels" ]] && [[ "\$*" == *
   cat "${MOCK_ISSUE_LABELS_FILE}"
   exit 0
 fi
-# When querying the repo labels list, return a set of known test labels so that
-# the label-existence guard in post-triage.sh allows them through.
-if [[ "\$1" == "api" ]] && [[ "\$2" == *"/labels" ]] && [[ "\$*" == *"--paginate"* ]] && [[ "\$*" != *"-f "* ]] && [[ "\$*" != *"-X "* ]]; then
-  # Return labels used by the test fixtures, one per line (--jq '.[].name').
-  printf '%s\n' "area/api" "area/cli" "priority/high" "component/parser" "enhancement" "bug" "documentation" "pr-open" "needs-design" "skip-triage" "ready-for-triage"
-  exit 0
-fi
 # Capture stdin when --body-file - is used (e.g., gh issue comment).
 if echo "\$*" | grep -q -- "--body-file -"; then
   BODY=\$(cat)
@@ -69,6 +62,9 @@ chmod +x "${MOCK_BIN}/gh"
 #     with exit 12, like a destination outside allowed_targets;
 #   - labels listed in MOCK_CLI_DENY_LABELS (one per line) are refused with
 #     exit 12;
+#   - `add-label --only-if-exists` exits 13 for a label not listed in
+#     MOCK_CLI_KNOWN_LABELS (the tracker's label catalog), and fails like the
+#     CLI when combined with --color or --description;
 #   - MOCK_CLI_LABEL_FAIL makes every label change fail with exit 1, and
 #     MOCK_JIRA_FAIL_LABEL_REMOVE (env) every removal;
 #   - MOCK_CLI_CREATE_FAIL makes creates fail with exit 1;
@@ -82,10 +78,13 @@ CLI_BODY_LOG="${TMPDIR}/cli-create-bodies.log"
 MOCK_CLI_DENY_LABELS="${TMPDIR}/mock-cli-deny-labels"
 MOCK_CLI_LABEL_FAIL="${TMPDIR}/mock-cli-label-fail"
 MOCK_CLI_CREATE_FAIL="${TMPDIR}/mock-cli-create-fail"
+MOCK_CLI_KNOWN_LABELS="${TMPDIR}/mock-cli-known-labels"
+printf '%s\n' "area/api" "area/cli" "priority/high" "component/parser" "enhancement" "bug" "documentation" "pr-open" "needs-design" "skip-triage" "ready-for-triage" > "${MOCK_CLI_KNOWN_LABELS}"
 cat > "${MOCK_BIN}/fullsend" <<MOCKEOF
 #!/usr/bin/env bash
 echo "token=\${FULLSEND_JIRA_TOKEN-unset} email=\${FULLSEND_JIRA_EMAIL-unset} client-id=\${FULLSEND_JIRA_CLIENT_ID-unset} client-secret=\${FULLSEND_JIRA_CLIENT_SECRET:+set} source-github=\${GITHUB_REPOSITORY-unset} source-gitlab=\${CI_PROJECT_PATH-unset}" >> "${FULLSEND_ENV_LOG}"
 TRACKER="" PROJECT="" NUMBER="" LABEL="" TITLE="" BODY="" PREV=""
+ONLY_IF_EXISTS=false HAS_LABEL_META=false
 for arg in "\$@"; do
   case "\${PREV}" in
     --tracker) TRACKER="\${arg}" ;;
@@ -94,6 +93,10 @@ for arg in "\$@"; do
     --label) LABEL="\${arg}" ;;
     --title) TITLE="\${arg}" ;;
     --body|--result) [[ "\${arg}" == "-" ]] && BODY=\$(cat) ;;
+  esac
+  case "\${arg}" in
+    --only-if-exists) ONLY_IF_EXISTS=true ;;
+    --color|--description) HAS_LABEL_META=true ;;
   esac
   PREV="\${arg}"
 done
@@ -106,6 +109,16 @@ if [[ "\$1" == "issues" ]] && [[ "\$2" == "add-label" || "\$2" == "remove-label"
   if deny_project || grep -qxF -- "\${LABEL}" "${MOCK_CLI_DENY_LABELS}" 2>/dev/null; then
     echo "Error: \${PROJECT} is not allowed: add it to tracker.\${TRACKER}.allowed_targets" >&2
     exit 12
+  fi
+  if [[ "\${ONLY_IF_EXISTS}" == "true" ]]; then
+    if [[ "\${HAS_LABEL_META}" == "true" ]]; then
+      echo "Error: --only-if-exists cannot be combined with --color or --description" >&2
+      exit 1
+    fi
+    if ! grep -qxF -- "\${LABEL}" "${MOCK_CLI_KNOWN_LABELS}"; then
+      echo "label \${LABEL} does not exist; issue left unchanged" >&2
+      exit 13
+    fi
   fi
   if [[ -f "${MOCK_CLI_LABEL_FAIL}" ]] || [[ "\$2" == "remove-label" && -n "\${MOCK_JIRA_FAIL_LABEL_REMOVE:-}" ]]; then
     echo "Error: \$2 \${LABEL}: API returned 500" >&2
@@ -430,7 +443,7 @@ run_test "in-progress-multiple-prs-second-linked" \
 
 run_test "in-progress-creates-pr-open-label" \
   '{"action":"in-progress","reasoning":"PR #50 fixes the reported bug","pull_requests":[{"url":"https://github.com/test-org/test-repo/pull/50"}],"comment":"An open PR is already addressing this issue."}' \
-  "gh label create pr-open --repo test-org/test-repo --description An open PR already addresses this issue --color D4C5F9 --force"
+  "fullsend issues add-label --tracker github --project test-org/test-repo --number 42 --label pr-open --description An open PR already addresses this issue --color D4C5F9"
 
 run_test "in-progress-missing-comment-fails" \
   '{"action":"in-progress","reasoning":"PR #50 fixes the reported bug","pull_requests":[{"url":"https://github.com/test-org/test-repo/pull/50"}]}' \
@@ -1535,11 +1548,11 @@ run_test "split-dispatches-triage-for-sub-issues" \
   "${SPLIT_FIXTURE}" \
   "fullsend-label-add test-org/test-repo#999 [ready-for-triage]"
 
-# Verify the ready-for-triage label is created in the target repo
-# before it is applied (required for cross-repo splits).
+# Verify the ready-for-triage label carries its dispatch description and
+# color, used if the CLI creates it in the target repo (cross-repo splits).
 run_test "split-ensures-ready-for-triage-label" \
   "${SPLIT_FIXTURE}" \
-  "gh label create ready-for-triage --repo test-org/test-repo"
+  "fullsend issues add-label --tracker github --project test-org/test-repo --number 999 --label ready-for-triage --description Triggers triage agent dispatch --color 0E8A16"
 
 # Verify triage dispatch is ordered after issue creation.
 run_test_label_order "split-dispatch-after-creation" \
@@ -1994,16 +2007,6 @@ fi
 # Return labels for the issue when queried.
 if [[ "${URL}" =~ /issues/42$ ]] && [[ "${METHOD}" == "GET" ]]; then
   echo '{"iid":42,"title":"Test issue","labels":["area/api","old-label"],"state":"opened"}'
-  exit 0
-fi
-
-# Return labels list for the project (only page 1).
-if [[ "${URL}" =~ /labels\? ]] && [[ "${METHOD}" == "GET" ]]; then
-  if [[ "${URL}" =~ page=1(&|$) ]] || [[ ! "${URL}" =~ page=[0-9] ]]; then
-    echo '[{"name":"area/api"},{"name":"area/cli"},{"name":"priority/high"},{"name":"component/parser"},{"name":"enhancement"},{"name":"bug"},{"name":"documentation"},{"name":"pr-open"},{"name":"ready-for-triage"}]'
-  else
-    echo '[]'
-  fi
   exit 0
 fi
 
@@ -3157,8 +3160,9 @@ fi
   fi
 )
 
-# Unsupported mappings are listed in the Jira comment, not just the log. The
-# mock's label list is empty, so no label is in use on the site.
+# Unsupported mappings are listed in the Jira comment, not just the log.
+# area-api is not in the mock CLI's label catalog, so it is not in use on
+# the site.
 run_jira_case "jira-unapplied-label-reported" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady.","label_actions":{"reason":"Area label.","actions":[{"action":"add","label":"area-api"}]}}'
 if [[ ${JIRA_CASE_RC} -ne 0 ]]; then
@@ -3199,6 +3203,158 @@ fi
 )
 
 FAILURES=$((FAILURES + $(wc -l < "${JIRA_CASE_FAILURES}")))
+
+# --- Label modes per tracker (#2349) ---
+# The same orchestration runs for GitHub, GitLab and Jira: agent-proposed
+# labels use `add-label --only-if-exists` (exit 13 = not applied), managed
+# labels pass --description/--color to the CLI's create-if-missing default,
+# and no script-side label catalog lookup or label creation happens. The
+# mock CLI knows the labels in MOCK_CLI_KNOWN_LABELS.
+
+LABEL_MODES_CURL_LOG="${TMPDIR}/label-modes-curl.log"
+cat > "${MOCK_BIN}/curl" <<CURLMOCK
+#!/usr/bin/env bash
+echo "curl \$*" >> "${LABEL_MODES_CURL_LOG}"
+URL=""
+for arg in "\$@"; do
+  [[ "\${arg}" =~ ^https:// ]] && URL="\${arg}"
+done
+case "\${URL}" in
+  */user) echo '{"username":"fullsend-bot"}' ;;
+  */notes\?*) echo '[]' ;;
+esac
+exit 0
+CURLMOCK
+chmod +x "${MOCK_BIN}/curl"
+
+LABEL_MODES_FAILURES="${TMPDIR}/label-modes-failures"
+: > "${LABEL_MODES_FAILURES}"
+
+# label_modes_case TRACKER NAME JSON — run post-triage for TRACKER. Leaves the
+# exit code in LM_RC, the CLI's project in LM_PROJECT, and every comment
+# body and call in LM_CALLS. Called only in a per-tracker subshell, so the
+# exports do not leak into later tests.
+# shellcheck disable=SC2031
+label_modes_case() {
+  local tracker="$1" name="$2" json="$3"
+  case "${tracker}" in
+    github)
+      export ISSUE_URL="https://github.com/test-org/test-repo/issues/42" GH_TOKEN="fake-token"
+      LM_PROJECT="test-org/test-repo"
+      ;;
+    gitlab)
+      export ISSUE_URL="https://gitlab.com/test-group/test-project/-/issues/42"
+      export GITLAB_TOKEN="fake-gitlab-token" CI_SERVER_HOST="gitlab.com"
+      unset CI_SERVER_URL
+      LM_PROJECT="test-group/test-project"
+      ;;
+    jira)
+      export ISSUE_URL="https://test.atlassian.net/browse/TESTPROJ-42"
+      export JIRA_TOKEN="fake-jira-token" JIRA_USER_EMAIL="triage@example.com"
+      export FULLSEND_DIR="${TMPDIR}/dot-fullsend"
+      LM_PROJECT="TESTPROJ"
+      ;;
+  esac
+  export FULLSEND_TRACKER="${tracker}"
+  LM_NAME="${tracker}-${name}"
+  local run_dir="${TMPDIR}/run-label-modes-${LM_NAME}"
+  mkdir -p "${run_dir}/iteration-1/output"
+  echo "${json}" > "${run_dir}/iteration-1/output/agent-result.json"
+  : > "${GH_LOG}"
+  : > "${LABEL_MODES_CURL_LOG}"
+  LM_RC=0
+  (cd "${run_dir}" && bash "${POST_SCRIPT}") > "${TMPDIR}/stdout.log" 2>&1 || LM_RC=$?
+  LM_CALLS="$(cat "${GH_LOG}" "${LABEL_MODES_CURL_LOG}")"
+}
+
+label_modes_fail() {
+  echo "FAIL: label-modes-${LM_NAME} — $1"
+  echo "stdout:"; cat "${TMPDIR}/stdout.log"
+  echo "calls:"; printf '%s\n' "${LM_CALLS}"
+  echo "${LM_NAME}" >> "${LABEL_MODES_FAILURES}"
+}
+
+# Fails when the run looked up the tracker's label catalog or created a label
+# itself instead of leaving both to the CLI.
+label_modes_no_catalog() {
+  if grep -E 'gh api repos/[^ ]+/labels( |$)|gh label create|/labels(\?| |$)|/rest/api/3/label' <<<"${LM_CALLS}" \
+      | grep -vE '/issues/[0-9]+/labels' | grep -q .; then
+    label_modes_fail "script-side label catalog lookup or label creation"
+    return 1
+  fi
+}
+
+lm_label_json() {
+  printf '{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Could you share the exact steps to reproduce this?","label_actions":{"reason":"Area label applies.","actions":[{"action":"add","label":"%s"}]}}' "$1"
+}
+LM_IN_PROGRESS_JSON='{"action":"in-progress","reasoning":"PR linked to issue","pull_requests":[{"url":"https://github.com/test-org/test-repo/pull/50"}],"comment":"An open PR is already addressing this issue."}'
+
+for lm_tracker in github gitlab jira; do
+  (
+    # Existing label: added with --only-if-exists and reported.
+    label_modes_case "${lm_tracker}" "existing-label-applied" "$(lm_label_json area/api)"
+    if [[ ${LM_RC} -ne 0 ]]; then
+      label_modes_fail "exit code ${LM_RC}"
+    elif ! grep -qF -- "fullsend issues add-label --tracker ${lm_tracker} --project ${LM_PROJECT} --number 42 --label area/api --only-if-exists" <<<"${LM_CALLS}"; then
+      label_modes_fail "area/api not added with --only-if-exists"
+    elif ! grep -qF -- "**Labels:** Area label applies." <<<"${LM_CALLS}"; then
+      label_modes_fail "label reason not appended to the comment"
+    elif label_modes_no_catalog; then
+      echo "PASS: label-modes-${LM_NAME}"
+    fi
+
+    # Missing label: the CLI skips it (exit 13); warned, not counted as
+    # applied, and not reported as a denial.
+    label_modes_case "${lm_tracker}" "missing-label-skipped" "$(lm_label_json no-such-label)"
+    if [[ ${LM_RC} -ne 0 ]]; then
+      label_modes_fail "exit code ${LM_RC}"
+    elif ! grep -qF -- "--label no-such-label --only-if-exists" <<<"${LM_CALLS}"; then
+      label_modes_fail "no-such-label not tried with --only-if-exists"
+    elif ! grep -qF -- "::warning::Skipping label 'no-such-label' -- does not exist in repo (will not auto-create)" "${TMPDIR}/stdout.log"; then
+      label_modes_fail "missing skip warning"
+    elif grep -qF -- "**Labels:**" <<<"${LM_CALLS}"; then
+      label_modes_fail "skipped label counted as applied"
+    elif grep -qF -- "Label changes not made" <<<"${LM_CALLS}"; then
+      label_modes_fail "skipped label reported as a denial"
+    elif [[ "${lm_tracker}" == "jira" ]] && ! grep -qF -- 'Label `no-such-label` was not added' <<<"${LM_CALLS}"; then
+      label_modes_fail "skipped label missing from the Jira comment"
+    elif [[ "${lm_tracker}" != "jira" ]] && grep -qF -- "Not applied in Jira" <<<"${LM_CALLS}"; then
+      label_modes_fail "forge comment gained the Jira-only section"
+    elif label_modes_no_catalog; then
+      echo "PASS: label-modes-${LM_NAME}"
+    fi
+
+    # Managed label: pr-open is passed with its description and color, for
+    # the CLI to use only if it creates the label.
+    label_modes_case "${lm_tracker}" "managed-label-metadata" "${LM_IN_PROGRESS_JSON}"
+    if [[ ${LM_RC} -ne 0 ]]; then
+      label_modes_fail "exit code ${LM_RC}"
+    elif ! grep -qF -- "fullsend issues add-label --tracker ${lm_tracker} --project ${LM_PROJECT} --number 42 --label pr-open --description An open PR already addresses this issue --color D4C5F9" <<<"${LM_CALLS}"; then
+      label_modes_fail "pr-open not added with --description and --color"
+    elif label_modes_no_catalog; then
+      echo "PASS: label-modes-${LM_NAME}"
+    fi
+
+    # Authorization denied (exit 12): reported as a refused change, not as
+    # a skipped label.
+    printf 'area/api\n' > "${MOCK_CLI_DENY_LABELS}"
+    label_modes_case "${lm_tracker}" "denied-label-reported" "$(lm_label_json area/api)"
+    rm -f "${MOCK_CLI_DENY_LABELS}"
+    if [[ ${LM_RC} -ne 0 ]]; then
+      label_modes_fail "exit code ${LM_RC}"
+    elif ! grep -qF -- "Label changes not made" <<<"${LM_CALLS}" || ! grep -qF -- '`area/api` (add)' <<<"${LM_CALLS}"; then
+      label_modes_fail "denied label not reported in the comment"
+    elif grep -qF -- "Skipping label" "${TMPDIR}/stdout.log"; then
+      label_modes_fail "denied label reported as skipped"
+    elif grep -qF -- "**Labels:**" <<<"${LM_CALLS}"; then
+      label_modes_fail "denied label counted as applied"
+    elif label_modes_no_catalog; then
+      echo "PASS: label-modes-${LM_NAME}"
+    fi
+  )
+done
+
+FAILURES=$((FAILURES + $(wc -l < "${LABEL_MODES_FAILURES}")))
 
 # Restore GitHub tracker for any subsequent tests.
 # shellcheck disable=SC2031

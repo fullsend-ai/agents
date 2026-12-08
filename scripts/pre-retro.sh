@@ -174,15 +174,6 @@ forge_get_comment_max_len() {
   _forge_get_comment_max_len
 }
 
-# --- Labels ---
-
-forge_create_label() {
-  local repo="$1" name="$2" description="$3" color="$4"
-  gh label create "${name}" --repo "${repo}" \
-    --description "${description}" --color "${color}" \
-    --force 2>/dev/null || true
-}
-
 # --- Comments ---
 
 _forge_post_comment() {
@@ -371,18 +362,6 @@ forge_get_comment_max_len() {
   _forge_get_comment_max_len
 }
 
-# --- Labels ---
-
-forge_create_label() {
-  local repo="$1" name="$2" description="$3" color="$4"
-  local repo_encoded
-  repo_encoded=$(printf '%s' "${repo}" | jq -sRr @uri)
-  _gitlab_api POST "/projects/${repo_encoded}/labels" \
-    --data-urlencode "name=${name}" \
-    --data-urlencode "description=${description}" \
-    --data-urlencode "color=#${color}" > /dev/null 2>/dev/null || true
-}
-
 # --- Comments ---
 
 # Requires ORIGINATING_RESOURCE (set by forge_parse_originating_url) to
@@ -424,8 +403,12 @@ FULLSEND_TRACKER="${FULLSEND_TRACKER:-${FULLSEND_FORGE}}"
 # over config.base.yaml. The scripts do not read that policy themselves.
 #
 # A destination the policy or the tracker refuses exits with
-# ISSUES_CLI_DENIED_RC (12). Every other failure (validation, credentials,
-# API, transport) exits with status 1.
+# ISSUES_CLI_DENIED_RC (12). `add-label --only-if-exists` exits with
+# ISSUES_CLI_SKIPPED_RC (13) when the tracker does not know the label and
+# leaves the issue unchanged. Otherwise `add-label` creates a missing label,
+# with --color and --description when given; an existing label's metadata
+# is never changed. Every other failure (validation, credentials, API,
+# transport) exits with status 1.
 #
 # Expected globals:
 #   FULLSEND_TRACKER       — github, gitlab, or jira
@@ -445,6 +428,8 @@ ISSUES_CLI_SH_LOADED=1
 
 # shellcheck disable=SC2034 # read by the scripts that source this file
 ISSUES_CLI_DENIED_RC=12
+# shellcheck disable=SC2034 # read by the scripts that source this file
+ISSUES_CLI_SKIPPED_RC=13
 
 # Print the directory to pass as --fullsend-dir: FULLSEND_DIR when set,
 # otherwise the config checkout in the CI workspace (the workspace itself for
@@ -518,10 +503,11 @@ forge_create_issue() {
 }
 
 # tracker_apply_labels ISSUE_URL LABEL REPO — add LABEL to the issue this run
-# just created in REPO, giving the label its dispatch description and color
-# first. Applied after the create so the label event starts triage. The
-# issue number is the last path segment of the URL the CLI returned; REPO is
-# the create's destination, not a value parsed from the URL.
+# just created in REPO. A label missing from REPO is created with its
+# dispatch description and color. Applied after the create so the label
+# event starts triage. The issue number is the last path segment of the URL
+# the CLI returned; REPO is the create's destination, not a value parsed
+# from the URL.
 tracker_apply_labels() {
   local url="$1" label="$2" repo="$3" number
   number="${url##*/}"
@@ -529,8 +515,8 @@ tracker_apply_labels() {
     echo "ERROR: tracker_apply_labels: cannot read an issue number from '$(_gha_sanitize "${url}")'" >&2
     return 1
   fi
-  forge_create_label "${repo}" "${label}" "Triggers triage agent dispatch" "0E8A16"
-  issues_cli add-label --project "${repo}" --number "${number}" --label "${label}" > /dev/null
+  issues_cli add-label --project "${repo}" --number "${number}" --label "${label}" \
+    --description "Triggers triage agent dispatch" --color "0E8A16" > /dev/null
 }
 
 case "${FULLSEND_TRACKER}" in
@@ -1694,11 +1680,6 @@ tracker_apply_labels() {
     return 1
   fi
   _retro_jira_add_labels "${key}" "${labels}"
-}
-
-forge_create_label() {
-  # Jira labels are ad-hoc strings and do not require pre-creation.
-  return 0
 }
 
 # --- Originating URL handling and comments ---
