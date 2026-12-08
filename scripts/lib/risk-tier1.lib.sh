@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
-# risk-tier1.sh — Compute deterministic Tier 1 metadata signals for PR risk assessment.
+# risk-tier1.lib.sh — Compute deterministic Tier 1 metadata signals for PR risk assessment.
 #
-# Run by the risk-assessment sub-agent inside the sandbox:
-#   bash "${FULLSEND_SKILLS_DIR}/pr-risk-assessment/scripts/risk-tier1.sh"
+# Sourced by scripts/pre-review.src.sh, so it is bundled into the built
+# pre-review.sh (a fetched harness resource) and runs on the HOST with
+# credentials, per ADR 0017. The pre-script writes the KEY=VALUE output to
+# /tmp/risk-tier1-signals.env, and harness host_files delivers that file
+# into the sandbox as risk-tier1-signals.env for the risk-assessment
+# sub-agent — the sub-agent reads the file instead of calling gh itself.
 #
-# Required env vars: PR_NUMBER, REPO_FULL_NAME, GH_TOKEN
+# Required env vars (gated by the caller): PR_NUMBER, REPO_FULL_NAME, GH_TOKEN
 # Output: KEY=VALUE pairs on stdout, one per line.
-# Exit code: always 0 — individual signal failures fall back to UNKNOWN.
+# Exit status: always 0 — individual signal failures fall back to UNKNOWN.
 #
-# This script is designed to be sourceable for testing. All signal
-# computation lives in named functions; the main flow is guarded by a
-# BASH_SOURCE check so `source risk-tier1.sh` only defines functions.
-
-# -e omitted: individual signal failures fall back to UNKNOWN (see fallback blocks below).
-set -uo pipefail
+# Sourceable for testing: all signal computation lives in named functions
+# and the pattern arrays initialize at source time; nothing executes on
+# source. The caller owns shell options — capture risk_tier1_main's output
+# with a `||`-guarded command substitution so a hard failure (for example
+# a missing PR_NUMBER under the caller's -e) degrades to a warning instead
+# of killing the calling script.
 
 # --- Protected paths (from REVIEW_PROTECTED_PATHS env var, or hardcoded fallback) ---
 if [[ "${REVIEW_PROTECTED_PATHS+set}" != "set" ]]; then
@@ -135,7 +139,7 @@ is_bot_author() {
 # Main flow — orchestrates API calls and signal output
 # ---------------------------------------------------------------------------
 
-main() {
+risk_tier1_main() {
   : "${PR_NUMBER:?PR_NUMBER is required}"
   : "${REPO_FULL_NAME:?REPO_FULL_NAME is required}"
 
@@ -198,7 +202,3 @@ main() {
 
   return 0
 }
-
-if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
-  main
-fi

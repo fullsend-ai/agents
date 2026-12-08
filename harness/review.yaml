@@ -75,6 +75,9 @@ host_files:
   - src: ${RUNNER_TEMP}/fullsend-review-protected-paths.json
     dest: /sandbox/workspace/protected-paths.json
     optional: true
+  - src: /tmp/risk-tier1-signals.env
+    dest: /sandbox/workspace/risk-tier1-signals.env
+    optional: true
 
 pre_script: scripts/pre-review.sh
 post_script: scripts/post-review.sh
