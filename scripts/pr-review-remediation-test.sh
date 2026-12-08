@@ -279,6 +279,10 @@ assert_contains "intent re-review scope explicitly permits incremental diff" "${
   'Read ONLY `/sandbox/workspace/pr-incremental-diff.txt`'
 assert_contains "intent re-review scope includes supplied candidates" "${SKILL}" \
   'supplied remediation candidates, and the linked issue'
+assert_contains "trivial scope permits the PR body path" "${SKILL}" \
+  'Read ONLY the diff, pr_body_path, and linked issue'
+assert_contains "intent persona trivial budget permits the body path" "${INTENT}" \
+  'Read only the diff, `pr_body_path`, and'
 assert_not_contains "commit-list cap is not a changed-files fallback" "${SKILL}" \
   ">250 commits"
 assert_contains "commit-message fetch remains available for commit-only scope bundling" "${GITHUB_FORGE}" \

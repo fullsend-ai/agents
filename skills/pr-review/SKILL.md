@@ -644,7 +644,7 @@ sub-agents must honor — it overrides their default exploration budget.
 
 | Change classification                                      | `scope_constraint`                                                                                                                                      |
 |------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Mechanical / value-only (digest bump, version bump, hash swap, URL update, feature flag toggle) | `"trivial: ≤5 tool calls. Read ONLY the diff and linked issue. Do NOT read project docs, surrounding files, git history, or directory listings. Return findings immediately after scope verification."` |
+| Mechanical / value-only (digest bump, version bump, hash swap, URL update, feature flag toggle) | `"trivial: ≤5 tool calls. Read ONLY the diff, pr_body_path, and linked issue. Do NOT read project docs, surrounding files, git history, or directory listings. Return findings immediately after scope verification."` |
 | Small non-mechanical (under 20 changed lines, structural)  | `"small: ≤15 tool calls. Read the diff, linked issue, and up to 3 context files directly relevant to the change."` |
 | Standard / large                                           | `"none"` (sub-agent uses its own exploration budget)                                                                                                     |
 
@@ -663,8 +663,8 @@ delta, replace the classification-based constraint with this intent-specific
 constraint:
 
 > trivial: ≤5 tool calls. Read ONLY `/sandbox/workspace/pr-incremental-diff.txt`,
-> supplied remediation candidates, and the linked issue. Do NOT read project
-> docs, surrounding files, git history, or directory listings.
+> `pr_body_path`, supplied remediation candidates, and the linked issue. Do NOT
+> read project docs, surrounding files, git history, or directory listings.
 
 Include `scope_constraint` in each sub-agent's context package. When
 it is not `"none"`, prepend it to the sub-agent prompt as:

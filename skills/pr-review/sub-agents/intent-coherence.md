@@ -110,8 +110,8 @@ limit — do not exceed it.
 
 **Trivial diffs (under 20 changed lines, value-only changes):**
 
-- **Tool-call cap: ≤5 total.** Read only the diff and, if a linked
-  issue exists, the issue. Do not read any other files.
+- **Tool-call cap: ≤5 total.** Read only the diff, `pr_body_path`, and,
+  if a linked issue exists, the issue. Do not read any other files.
 - Do NOT read CLAUDE.md, AGENTS.md, or ADRs for value-only changes.
 - Do NOT read Makefiles, kustomization files, workflow files, shell
   scripts, or other surrounding context files.
