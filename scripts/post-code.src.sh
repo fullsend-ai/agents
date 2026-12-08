@@ -638,7 +638,7 @@ post_noop_comment() {
       return 0
     fi
     issue_ref="${WORK_ITEM_KEY}"
-    # On Jira only a label starts the code agent (fullsend ADR 0096).
+    # On Jira a label is how to ask for the code agent (fullsend ADR 0096).
     retry_hint="If appropriate, retry by adding the \`ready-to-code\` label again, removing it first if it is still on the issue."
   else
     issue_ref="issue #$(_sanitize_workflow_value "${ISSUE_NUMBER}")"

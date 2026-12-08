@@ -247,8 +247,8 @@ build_post_failure_comment() {
   local detail="$4"
   local repo_full_name="$5"
   local retry_command="$6"
-  # Optional: name this label instead of retry_command, where a label is the
-  # only way to ask for the agent (Jira, fullsend ADR 0096).
+  # Optional: name this label instead of retry_command, where a label is how
+  # to ask for the agent (Jira, fullsend ADR 0096).
   local retry_label="${7:-}"
 
   local label env_note sanitized_detail run_url detail_block indented_detail
@@ -456,7 +456,7 @@ report_post_failure_to_issue() {
   local detail="${POST_FAILURE_DETAIL:-Post-code script failed before push or PR creation completed.}"
   local body retry_label=""
   # An external work item's comment can only reach Jira (see below), where
-  # only a label starts the code agent.
+  # a label is how to ask for the code agent (fullsend ADR 0096).
   if [ "${EXTERNAL_WORK_ITEM:-false}" = "true" ]; then
     retry_label="ready-to-code"
   fi

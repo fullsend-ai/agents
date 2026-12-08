@@ -4526,8 +4526,8 @@ fi
 # No-PR outcomes reach the Jira issue (#1953). A run that stops without a
 # feature branch writes the no-op reason, with the agent's no_pr_reason as
 # context, to its own sticky outcome comment, never to the PR-link comment.
-# It asks for the ready-to-code label, not /fs-code: on Jira only a label
-# starts the code agent (fullsend ADR 0096).
+# It asks for the ready-to-code label, not /fs-code: on Jira a label is how
+# to ask for the code agent (fullsend ADR 0096).
 JIRA_NOOP_RESULT='{"target_branch":"main","no_pr_reason":"Stopped: the issue has no acceptance criteria."}'
 JIRA_RETRY_HINT='If appropriate, retry by adding the `ready-to-code` label again, removing it first if it is still on the issue.'
 for _jira_noop_forge in github gitlab; do

@@ -456,9 +456,9 @@ run_skip_test "human-pr-lowercase-key-skips" \
   "reason=open PR #12 by @alice" \
   "MOCK_GH_PRS=[{\"number\":12,\"title\":\"fix/proj-42-retry\",\"body\":\"\",\"url\":\"https://github.com/test-org/test-repo/pull/12\",\"author\":{\"login\":\"alice\",\"is_bot\":false}}]"
 
-# On Jira only a label starts the code agent (fullsend ADR 0096), so a
-# `/fs-code --force` comment bypasses nothing, whether it arrives as
-# COMMENT_BODY or in the dispatch event payload. CODE_FORCE still does.
+# On Jira a `/fs-code --force` comment bypasses nothing (fullsend ADR 0096),
+# whether it arrives as COMMENT_BODY or in the dispatch event payload.
+# CODE_FORCE still does.
 run_skip_test "human-pr-force-comment-still-skips" \
   true \
   "open PR #7" \

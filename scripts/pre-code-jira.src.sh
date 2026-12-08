@@ -144,8 +144,7 @@ fi
 #     so a story split into subtasks still runs) skips the run;
 #     a failed child query logs a warning and proceeds (fail open);
 #   - CODE_FORCE=true bypasses both checks. Unlike pre-code.src.sh there is
-#     no `/fs-code --force`: on Jira only a label starts the code agent
-#     (fullsend ADR 0096).
+#     no `/fs-code --force` (fullsend ADR 0096).
 # A skip writes skipped=true through prescript_output and posts one sticky
 # comment on the Jira issue; a failed Jira write still skips. A missing
 # forge token skips the PR check; missing Jira credentials skip the child

@@ -2571,7 +2571,7 @@ run_jira_test_stdout "jira-split-dispatch-logged" \
   "Dispatching triage for sub-issue:"
 
 # Jira split: a failed triage dispatch asks for the ready-for-triage label,
-# since comments do not start agents on Jira (fullsend ADR 0096).
+# since on Jira a label is how to ask for triage (fullsend ADR 0096).
 echo "2" > "${TMPDIR}/mock-dispatch-fail-remaining"
 run_jira_test "jira-split-dispatch-failure-asks-for-label" \
   '{"action":"split","reasoning":"bundles two independent features","sub_issues":[{"title":"Feature A","body":"Do A"},{"title":"Feature B","body":"Do B"}],"comment":"Splitting into two sub-issues."}' \
