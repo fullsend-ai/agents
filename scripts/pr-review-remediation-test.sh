@@ -12,6 +12,7 @@ SKILL="${REPO_ROOT}/skills/pr-review/SKILL.md"
 REREVIEW="${REPO_ROOT}/skills/pr-review/references/re-review.md"
 INTENT="${REPO_ROOT}/skills/pr-review/sub-agents/intent-coherence.md"
 CHALLENGER="${REPO_ROOT}/skills/pr-review/sub-agents/challenger.md"
+RISK="${REPO_ROOT}/skills/pr-review/sub-agents/risk-assessment.md"
 REVIEW_AGENT="${REPO_ROOT}/agents/review.md"
 CODE_REVIEW="${REPO_ROOT}/skills/code-review/SKILL.md"
 GITHUB_FORGE="${REPO_ROOT}/skills/pr-review/github/SKILL.md"
@@ -287,6 +288,8 @@ assert_contains "trivial scope permits the PR body path" "${SKILL}" \
   'Read ONLY the diff, pr_body_path, and linked issue'
 assert_contains "intent persona trivial budget permits the body path" "${INTENT}" \
   'Read only the diff, `pr_body_path`, and'
+assert_contains "risk-assessment read constraint permits the body path" "${RISK}" \
+  'needed for git history analysis and'
 assert_not_contains "commit-list cap is not a changed-files fallback" "${SKILL}" \
   ">250 commits"
 assert_contains "commit-message fetch remains available for commit-only scope bundling" "${GITHUB_FORGE}" \

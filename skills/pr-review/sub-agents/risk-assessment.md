@@ -106,5 +106,6 @@ skill's step 8.
 
 - Do not write any files
 - Do not generate review findings
-- Do not read files beyond what is needed for git history analysis
+- Do not read files beyond what is needed for git history analysis and
+  `pr_body_path`
 - Return raw JSON only — no markdown fences
