@@ -65,6 +65,10 @@ outputs:
       run-telemetry.jsonl: OTel traces (ADR 0050). The root "run" span's
       presence and fullsend.num_turns attribute indicate the sandbox was
       created and the agent started.
+      run-telemetry-root-attrs.json: The root "run" span's scalar attributes,
+      pre-extracted by extract-telemetry-attrs.py (one parser shared by every
+      judge in every agent's eval.yaml, rather than ten copies). {} if the
+      telemetry file is absent or has no "run" span.
       fixture-state.json: Captured PR state, read by expected_state.
 
 # ---------------------------------------------------------------------------
@@ -75,41 +79,10 @@ judges:
     description: Sandbox creation succeeded and agent ran at least one turn
     check: |
       import json
-
-      def _telemetry_attr(raw, key):
-          for line in raw.splitlines():
-              line = line.strip()
-              if not line:
-                  continue
-              try:
-                  doc = json.loads(line)
-              except json.JSONDecodeError:
-                  continue
-              for rs in doc.get("resourceSpans", []):
-                  for ss in rs.get("scopeSpans", []):
-                      for span in ss.get("spans", []):
-                          if span.get("name") != "run" or span.get("parentSpanId"):
-                              continue
-                          for kv in span.get("attributes", []):
-                              if kv.get("key") != key:
-                                  continue
-                              val = kv.get("value", {})
-                              if "intValue" in val:
-                                  return int(val["intValue"])
-                              if "doubleValue" in val:
-                                  return float(val["doubleValue"])
-                              if "stringValue" in val:
-                                  return val["stringValue"]
-                              if "boolValue" in val:
-                                  return bool(val["boolValue"])
-          return None
-
-      raw = outputs["files"].get("output/run-telemetry.jsonl")
-      if not raw:
-          return False, "run-telemetry.jsonl not found — sandbox likely failed to create (credential conflict?)"
-      turns = _telemetry_attr(raw, "fullsend.num_turns")
+      attrs = json.loads(outputs["files"].get("output/run-telemetry-root-attrs.json") or "{}")
+      turns = attrs.get("fullsend.num_turns")
       if turns is None:
-          return False, "fullsend.num_turns not present on root span"
+          return False, "fullsend.num_turns not present on root span — sandbox likely failed to create (credential conflict?), or the fullsend binary predates the ADR 0050 telemetry migration"
       if int(turns) < 1:
           return False, f"Agent ran 0 turns — sandbox may have failed"
       return True, f"Sandbox started, agent ran {turns} turn(s)"
@@ -136,41 +109,10 @@ judges:
     description: Agent must complete within the declared turn budget
     check: |
       import json
-
-      def _telemetry_attr(raw, key):
-          for line in raw.splitlines():
-              line = line.strip()
-              if not line:
-                  continue
-              try:
-                  doc = json.loads(line)
-              except json.JSONDecodeError:
-                  continue
-              for rs in doc.get("resourceSpans", []):
-                  for ss in rs.get("scopeSpans", []):
-                      for span in ss.get("spans", []):
-                          if span.get("name") != "run" or span.get("parentSpanId"):
-                              continue
-                          for kv in span.get("attributes", []):
-                              if kv.get("key") != key:
-                                  continue
-                              val = kv.get("value", {})
-                              if "intValue" in val:
-                                  return int(val["intValue"])
-                              if "doubleValue" in val:
-                                  return float(val["doubleValue"])
-                              if "stringValue" in val:
-                                  return val["stringValue"]
-                              if "boolValue" in val:
-                                  return bool(val["boolValue"])
-          return None
-
-      raw = outputs["files"].get("output/run-telemetry.jsonl")
-      if not raw:
-          return False, "run-telemetry.jsonl not found"
-      actual = _telemetry_attr(raw, "fullsend.num_turns")
+      attrs = json.loads(outputs["files"].get("output/run-telemetry-root-attrs.json") or "{}")
+      actual = attrs.get("fullsend.num_turns")
       if actual is None:
-          return False, "fullsend.num_turns not present on root span"
+          return False, "fullsend.num_turns not present on root span (run-telemetry.jsonl missing, or no \"run\" span — check the fullsend binary includes the ADR 0050 telemetry migration)"
       limit = outputs.get("annotations", {}).get("max_turns")
       if limit is None:
           return False, "max_turns not declared in annotations.yaml"
@@ -182,41 +124,10 @@ judges:
     description: Agent must complete within the declared cost budget
     check: |
       import json
-
-      def _telemetry_attr(raw, key):
-          for line in raw.splitlines():
-              line = line.strip()
-              if not line:
-                  continue
-              try:
-                  doc = json.loads(line)
-              except json.JSONDecodeError:
-                  continue
-              for rs in doc.get("resourceSpans", []):
-                  for ss in rs.get("scopeSpans", []):
-                      for span in ss.get("spans", []):
-                          if span.get("name") != "run" or span.get("parentSpanId"):
-                              continue
-                          for kv in span.get("attributes", []):
-                              if kv.get("key") != key:
-                                  continue
-                              val = kv.get("value", {})
-                              if "intValue" in val:
-                                  return int(val["intValue"])
-                              if "doubleValue" in val:
-                                  return float(val["doubleValue"])
-                              if "stringValue" in val:
-                                  return val["stringValue"]
-                              if "boolValue" in val:
-                                  return bool(val["boolValue"])
-          return None
-
-      raw = outputs["files"].get("output/run-telemetry.jsonl")
-      if not raw:
-          return False, "run-telemetry.jsonl not found"
-      actual = _telemetry_attr(raw, "fullsend.cost_usd")
+      attrs = json.loads(outputs["files"].get("output/run-telemetry-root-attrs.json") or "{}")
+      actual = attrs.get("fullsend.cost_usd")
       if actual is None:
-          return False, "fullsend.cost_usd not present on root span"
+          return False, "fullsend.cost_usd not present on root span (run-telemetry.jsonl missing, or no \"run\" span — check the fullsend binary includes the ADR 0050 telemetry migration)"
       limit = outputs.get("annotations", {}).get("max_cost_usd")
       if limit is None:
           return False, "max_cost_usd not declared in annotations.yaml"

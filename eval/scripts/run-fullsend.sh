@@ -29,6 +29,8 @@
 #                     runtimes when set
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 AGENT="${1:?agent name required}"
 # $2 is the workspace path (passed by harness, unused here)
 OUTPUT_DIR="${3:?output dir required}"
@@ -341,6 +343,19 @@ TELEMETRY_FILE=$(find "$OUTPUT_DIR" -maxdepth 3 -name run-telemetry.jsonl -not -
 if [[ -n "$TELEMETRY_FILE" ]]; then
   cp "$TELEMETRY_FILE" "$OUTPUT_DIR/run-telemetry.jsonl"
   echo "Copied telemetry -> $OUTPUT_DIR/run-telemetry.jsonl"
+fi
+
+# Parse the root "run" span's attributes once here, rather than in every
+# judge's check: block — a fix to span selection or value decoding then
+# only needs to happen in one place (extract-telemetry-attrs.py), not
+# across five eval.yaml files. Writes {} (not an error) when the telemetry
+# file is absent or has no "run" span, e.g. a fullsend binary older than
+# the ADR 0050 telemetry migration — judges report that as a missing
+# attribute, the same shape of failure as any other read miss.
+if ! python3 "${SCRIPT_DIR}/extract-telemetry-attrs.py" "$OUTPUT_DIR/run-telemetry.jsonl" \
+    > "$OUTPUT_DIR/run-telemetry-root-attrs.json"; then
+  echo "WARNING: failed to extract telemetry root-span attributes" >&2
+  echo '{}' > "$OUTPUT_DIR/run-telemetry-root-attrs.json"
 fi
 
 exit "$rc"

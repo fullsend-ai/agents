@@ -178,41 +178,10 @@ judges:
     description: Agent must complete within the declared turn budget
     check: |
       import json
-
-      def _telemetry_attr(raw, key):
-          for line in raw.splitlines():
-              line = line.strip()
-              if not line:
-                  continue
-              try:
-                  doc = json.loads(line)
-              except json.JSONDecodeError:
-                  continue
-              for rs in doc.get("resourceSpans", []):
-                  for ss in rs.get("scopeSpans", []):
-                      for span in ss.get("spans", []):
-                          if span.get("name") != "run" or span.get("parentSpanId"):
-                              continue
-                          for kv in span.get("attributes", []):
-                              if kv.get("key") != key:
-                                  continue
-                              val = kv.get("value", {})
-                              if "intValue" in val:
-                                  return int(val["intValue"])
-                              if "doubleValue" in val:
-                                  return float(val["doubleValue"])
-                              if "stringValue" in val:
-                                  return val["stringValue"]
-                              if "boolValue" in val:
-                                  return bool(val["boolValue"])
-          return None
-
-      raw = outputs["files"].get("output/run-telemetry.jsonl")
-      if not raw:
-          return False, "run-telemetry.jsonl not found"
-      actual = _telemetry_attr(raw, "fullsend.num_turns")
+      attrs = json.loads(outputs["files"].get("output/run-telemetry-root-attrs.json") or "{}")
+      actual = attrs.get("fullsend.num_turns")
       if actual is None:
-          return False, "fullsend.num_turns not present on root span"
+          return False, "fullsend.num_turns not present on root span (run-telemetry.jsonl missing, or no \"run\" span — check the fullsend binary includes the ADR 0050 telemetry migration)"
       limit = outputs.get("annotations", {}).get("max_turns")
       if limit is None:
           return False, "max_turns not declared in annotations.yaml"
@@ -224,41 +193,10 @@ judges:
     description: Agent must complete within the declared cost budget
     check: |
       import json
-
-      def _telemetry_attr(raw, key):
-          for line in raw.splitlines():
-              line = line.strip()
-              if not line:
-                  continue
-              try:
-                  doc = json.loads(line)
-              except json.JSONDecodeError:
-                  continue
-              for rs in doc.get("resourceSpans", []):
-                  for ss in rs.get("scopeSpans", []):
-                      for span in ss.get("spans", []):
-                          if span.get("name") != "run" or span.get("parentSpanId"):
-                              continue
-                          for kv in span.get("attributes", []):
-                              if kv.get("key") != key:
-                                  continue
-                              val = kv.get("value", {})
-                              if "intValue" in val:
-                                  return int(val["intValue"])
-                              if "doubleValue" in val:
-                                  return float(val["doubleValue"])
-                              if "stringValue" in val:
-                                  return val["stringValue"]
-                              if "boolValue" in val:
-                                  return bool(val["boolValue"])
-          return None
-
-      raw = outputs["files"].get("output/run-telemetry.jsonl")
-      if not raw:
-          return False, "run-telemetry.jsonl not found"
-      actual = _telemetry_attr(raw, "fullsend.cost_usd")
+      attrs = json.loads(outputs["files"].get("output/run-telemetry-root-attrs.json") or "{}")
+      actual = attrs.get("fullsend.cost_usd")
       if actual is None:
-          return False, "fullsend.cost_usd not present on root span"
+          return False, "fullsend.cost_usd not present on root span (run-telemetry.jsonl missing, or no \"run\" span — check the fullsend binary includes the ADR 0050 telemetry migration)"
       limit = outputs.get("annotations", {}).get("max_cost_usd")
       if limit is None:
           return False, "max_cost_usd not declared in annotations.yaml"
