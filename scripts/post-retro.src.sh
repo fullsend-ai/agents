@@ -487,7 +487,7 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
     else
       ISSUE_LABELS="ready-for-triage"
     fi
-    ISSUE_URL=$(forge_create_issue "${TARGET_REPO}" "${TITLE}" "${BODY}" "${ISSUE_LABELS}") || CREATE_RC=$?
+    ISSUE_URL=$(forge_create_issue "${TARGET_REPO}" "${TITLE}" "${BODY}") || CREATE_RC=$?
     if [[ ${CREATE_RC} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
       ALLOWLIST_COUNT=$((ALLOWLIST_COUNT + 1))
       echo "::warning::Did not create an issue in '$(_gha_sanitize "${ISSUE_TARGET}")' for proposal[$i] (${SAFE_TITLE}) — destination not allowed (see stderr for details)"

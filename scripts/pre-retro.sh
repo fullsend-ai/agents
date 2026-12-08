@@ -1635,10 +1635,10 @@ _retro_jira_record_title() {
 }
 
 forge_create_issue() {
-  # The fourth argument is the label list, which post-retro applies with
+  # Labels are not an argument: post-retro applies them with
   # tracker_apply_labels after the create (labels are an edit-screen field).
   # shellcheck disable=SC2034
-  local _repo="$1" title="$2" body="$3" labels="${4:-ready-for-triage}"
+  local _repo="$1" title="$2" body="$3"
   if [[ -z "${body}" || "${body}" == "-" ]]; then
     body=$(cat)
   fi
