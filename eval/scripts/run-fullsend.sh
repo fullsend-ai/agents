@@ -332,4 +332,15 @@ if [[ -n "$METRICS_FILE" ]]; then
   echo "Copied metrics -> $OUTPUT_DIR/metrics.json"
 fi
 
+# Copy run-telemetry.jsonl to the output root alongside metrics.json, for the
+# same reason and from the same source directory (fullsend's telemetry.Setup
+# and writeMetricsJSON both write into the sandbox's run directory). Judges
+# read behavioral thresholds (num_turns, cost_usd) from this OTel artifact's
+# root "run" span instead of metrics.json — see agents#266.
+TELEMETRY_FILE=$(find "$OUTPUT_DIR" -maxdepth 3 -name run-telemetry.jsonl -not -path "$OUTPUT_DIR/run-telemetry.jsonl" 2>/dev/null | head -1)
+if [[ -n "$TELEMETRY_FILE" ]]; then
+  cp "$TELEMETRY_FILE" "$OUTPUT_DIR/run-telemetry.jsonl"
+  echo "Copied telemetry -> $OUTPUT_DIR/run-telemetry.jsonl"
+fi
+
 exit "$rc"
