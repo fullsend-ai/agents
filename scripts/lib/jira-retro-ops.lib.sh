@@ -291,44 +291,6 @@ _retro_jira_api() {
   return "${rc}"
 }
 
-_retro_jira_api_with_status() {
-  local method="$1"
-  shift
-  local endpoint="$1"
-  shift
-  local err_file raw http_code body rest_root="${_RETRO_JIRA_REST_ROOT:-}" rc=0
-  if [[ -z "${rest_root}" ]]; then
-    rest_root=$(_retro_jira_rest_root) || return 1
-  fi
-  err_file=$(mktemp)
-  _retro_jira_xtrace_off
-  raw=$(jira_auth_curl "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
-    --silent --show-error \
-    --connect-timeout 10 --max-time 30 \
-    --header "Content-Type: application/json" \
-    --header "Accept: application/json" \
-    --request "${method}" \
-    --write-out '\n%{http_code}' \
-    "${rest_root}${endpoint}" \
-    "$@" 2>"${err_file}") || rc=$?
-  _retro_jira_xtrace_restore
-  if [[ "${rc}" -ne 0 ]]; then
-    echo "Jira API error: curl failed — $(_gha_sanitize "$(cat "${err_file}")")" >&2
-    rm -f "${err_file}"
-    return 1
-  fi
-  rm -f "${err_file}"
-  http_code=$(printf '%s' "${raw}" | tail -1)
-  body=$(printf '%s' "${raw}" | sed '$d')
-  if [[ "${http_code}" -lt 200 || "${http_code}" -ge 300 ]]; then
-    local errors
-    errors=$(printf '%s' "${body}" | jq -r '(.errorMessages // []) + [(.errors // {} | to_entries[] | "\(.key): \(.value)")] | join("; ")' 2>/dev/null || echo "")
-    echo "Jira API error (HTTP ${http_code}): $(_gha_sanitize "${errors:-${body}}")" >&2
-    return 1
-  fi
-  printf '%s' "${body}"
-}
-
 # --- Originating-issue context for the sandbox ---
 #
 # A Jira-originated retro runs in a sandbox with no route to Atlassian and no
@@ -665,7 +627,7 @@ _retro_jira_labels_editable() {
 
 _retro_jira_add_labels() {
   local key="$1" labels="$2"
-  local labels_json ops
+  local labels_json label rc=0
   if [[ "${RETRO_JIRA_LABELS_CONFIGURED}" == "" ]]; then
     return 0
   fi
@@ -679,8 +641,17 @@ _retro_jira_add_labels() {
   if ! _retro_jira_labels_editable "${key}"; then
     return 0
   fi
-  ops=$(printf '%s' "${labels_json}" | jq '{update:{labels:[.[] | {add:.}]}}')
-  _retro_jira_api_with_status PUT "/issue/${key}" --data "${ops}" > /dev/null
+  # Each label goes through `fullsend issues add-label`, which checks the
+  # issue's project against allowed_targets like the create did.
+  while IFS= read -r label; do
+    _retro_jira_xtrace_off
+    issues_cli add-label --project "${RETRO_JIRA_PROJECT}" --number "${key##*-}" \
+      --label "${label}" > /dev/null || rc=$?
+    _retro_jira_xtrace_restore
+    if [[ ${rc} -ne 0 ]]; then
+      return "${rc}"
+    fi
+  done < <(printf '%s' "${labels_json}" | jq -r '.[]')
 }
 
 _retro_jira_createmeta_all() {
@@ -821,10 +792,10 @@ _retro_jira_record_title() {
 }
 
 forge_create_issue() {
-  # The fourth argument is the label list, which post-retro applies with
+  # Labels are not an argument: post-retro applies them with
   # tracker_apply_labels after the create (labels are an edit-screen field).
   # shellcheck disable=SC2034
-  local _repo="$1" title="$2" body="$3" labels="${4:-ready-for-triage}"
+  local _repo="$1" title="$2" body="$3"
   if [[ -z "${body}" || "${body}" == "-" ]]; then
     body=$(cat)
   fi
@@ -843,7 +814,10 @@ forge_create_issue() {
     --title "${title}" \
     --body -) || rc=$?
   _retro_jira_xtrace_restore
-  if [[ "${rc}" -ne 0 ]]; then
+  if [[ "${rc}" -eq "${ISSUES_CLI_DENIED_RC}" ]]; then
+    echo "ERROR: forge_create_issue: Jira project ${RETRO_JIRA_PROJECT} is not an allowed destination" >&2
+    return "${rc}"
+  elif [[ "${rc}" -ne 0 ]]; then
     echo "ERROR: forge_create_issue: fullsend issues create failed in project ${RETRO_JIRA_PROJECT}" >&2
     return 1
   fi
@@ -866,7 +840,9 @@ forge_create_issue() {
 # forge_create_issue runs in a command substitution, whose variable state does
 # not survive.
 #
-# Usage: tracker_apply_labels <issue-url> <labels>
+# Usage: tracker_apply_labels <issue-url> <labels> [<target-repo>]
+# The target repository is accepted for parity with the forge version and
+# ignored: Jira issues are filed in RETRO_JIRA_PROJECT.
 tracker_apply_labels() {
   local url="$1" labels="$2" key
   key="${url##*/}"
@@ -933,37 +909,6 @@ forge_parse_originating_url() {
   fi
 }
 
-# `fullsend issues post-comment` updates a marked comment in place. Older
-# CLIs keep the replaced text as a collapsed "Previous run" block unless
-# --keep-history=false is passed, which would stack a copy of the previous
-# summary on every rerun. fullsend-ai/fullsend#9399, still open, proposes
-# deprecating the flag and posting every result as a new comment; once that
-# merges, passing the flag prints a warning and has no effect, and each rerun
-# adds another summary comment instead of replacing the previous one. The
-# flag is therefore passed only when the CLI's flag table lists it without
-# "deprecated", which covers a released CLI either way.
-# Sets _RETRO_JIRA_KEEP_HISTORY_ARGS in the caller's shell.
-_RETRO_JIRA_KEEP_HISTORY_ARGS=()
-_retro_jira_keep_history_args() {
-  _RETRO_JIRA_KEEP_HISTORY_ARGS=()
-  local help_text line has_flag=0 deprecated=0
-  if ! help_text=$(fullsend issues post-comment --help 2>&1); then
-    # A broken CLI fails the post itself, with its own error.
-    return 0
-  fi
-  help_text=$(printf '%s\n' "${help_text}" | tr '[:upper:]' '[:lower:]')
-  while IFS= read -r line; do
-    [[ "${line}" =~ ^[[:space:]]+--keep-history([=[:space:]]|$) ]] || continue
-    has_flag=1
-    if [[ "${line}" == *deprecated* ]]; then
-      deprecated=1
-    fi
-  done <<< "${help_text}"
-  if [[ "${has_flag}" -eq 1 && "${deprecated}" -eq 0 ]]; then
-    _RETRO_JIRA_KEEP_HISTORY_ARGS=(--keep-history=false)
-  fi
-}
-
 _retro_jira_post_comment() {
   local repo="$1" number="$2" body="$3"
   if [[ -z "${FULLSEND_DIR:-}" ]]; then
@@ -977,13 +922,11 @@ _retro_jira_post_comment() {
   # Jira issue keys are <PROJECT>-<NUMBER>; fullsend's --number expects the numeric suffix.
   local num="${number##*-}"
   local rc=0
-  _retro_jira_keep_history_args
   _retro_jira_xtrace_off
   printf '%s' "${body}" | jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
     issues post-comment --tracker jira --fullsend-dir "${FULLSEND_DIR}" \
     --project "${repo}" --number "${num}" \
     --marker "<!-- fullsend:retro-agent -->" \
-    ${_RETRO_JIRA_KEEP_HISTORY_ARGS[@]+"${_RETRO_JIRA_KEEP_HISTORY_ARGS[@]}"} \
     --result - 2>&1 || rc=$?
   _retro_jira_xtrace_restore
   return "${rc}"

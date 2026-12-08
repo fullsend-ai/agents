@@ -693,8 +693,8 @@ _github_graphql_failure_reason() {
       -e 's/glpat-[A-Za-z0-9_-]{20,}/[REDACTED]/g' \
       -e 's/(x-access-token|oauth2):[^@[:space:]]+/\1:[REDACTED]/g' \
       -e 's|(://[^/:@[:space:]]+):[^@[:space:]/]+@|\1:[REDACTED]@|g' \
-      -e 's/\b(Bearer|Basic)[[:space:]]+[^[:space:]]+/\1 [REDACTED]/gI' \
-      -e 's/\b(token)[[:space:]]+[A-Za-z0-9._-]{20,}/\1 [REDACTED]/gI')"
+      -e 's/(^|[^A-Za-z0-9_])(Bearer|Basic)[[:space:]]+[^[:space:]]+/\1\2 [REDACTED]/gI' \
+      -e 's/(^|[^A-Za-z0-9_])(token)[[:space:]]+[A-Za-z0-9._-]{20,}/\1\2 [REDACTED]/gI')"
   if [[ -n "${REVIEW_TOKEN:-}" ]]; then
     reason="${reason//"${REVIEW_TOKEN}"/[REDACTED]}"
   fi

@@ -347,6 +347,11 @@ vars. Key differences from single-forge setup:
     `JIRA_USER_EMAIL` reach the sandbox through the expanded
     `env/jira/code.env` host file, so an unset value is empty instead of
     failing the run.
+  - It loads the `jira-forge` skill. The agent uses its Parent Issue
+    recipe to read the work item's immediate parent (`fields.parent`) as
+    context, one level only. A failed parent read is reported as
+    unavailable context. Parent-only details stay out of commits and the
+    PR description.
   - The overlay composes with the target-forge overlay (GitHub or GitLab)
     via merge-all-matching.
 - **External work-item identity** — when the source tracker differs from the
@@ -357,6 +362,17 @@ vars. Key differences from single-forge setup:
   tracker comes from `FULLSEND_TRACKER`, or from `FULLSEND_WORK_ITEM_SOURCE`
   (exported by `fullsend run`) when that is unset. If both are set and
   disagree, the run stops.
+- **Jira origin metadata** — newly created Jira-originated PRs and MRs
+  include a `fullsend:work-item` HTML comment in the managed post-script
+  verification footer. Its JSON records `source: "jira"`, `key`, and `url`
+  from the code run. The run stops before pushing the branch when the key,
+  URL, and `JIRA_BASE_URL` disagree. Fix-agent description updates preserve
+  this record, and `fullsend:work-item` comments in agent-written descriptions
+  are dropped, except literal examples inside Markdown code spans or closed
+  fenced blocks. If an existing origin record falls outside the preserved footer,
+  the description update is skipped with a warning rather than moving the record.
+  A Jira link in an otherwise forge-originated PR does not add the record;
+  existing PRs are not backfilled by this creation path.
 - **Jira results** — after a Jira-sourced run creates or updates the PR/MR,
   the post-script posts a short code-stage update with the PR/MR URL to the
   Jira issue through `fullsend issues post-comment --tracker jira`. The
