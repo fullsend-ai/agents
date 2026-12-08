@@ -1367,11 +1367,17 @@ fi
 echo '[]' > "${IMG_COMMENTS}"
 
 # No images: an empty manifest, so the agent knows staging ran.
+# Earlier images are left in the folder first, so the run itself must clear
+# them: nothing in this case downloads or deletes them.
 jq -n '{user: {login: "alice"}, body_html: "<p>text only</p>"}' > "${IMG_ISSUE}"
+mkdir -p "${IMG_DIR}"
+printf 'stale' > "${IMG_DIR}/image-1"
+printf 'stale' > "${IMG_DIR}/image-2"
 if run_image_test "github-images-none"; then
   check "github-images-none-empty-manifest" manifest_is '.' \
     '{"images":[],"not_authorized":0,"failed":0,"over_limit":0}'
-  check "github-images-stale-files-removed" test ! -e "${IMG_DIR}/image-1"
+  check "github-images-stale-files-removed" \
+    test ! -e "${IMG_DIR}/image-1" -a ! -e "${IMG_DIR}/image-2"
 fi
 
 # No token on a reused RUNNER_TEMP: staging is skipped and the earlier run's
@@ -1386,6 +1392,18 @@ if IMG_GH_TOKEN="" run_image_test "github-images-no-token"; then
   check "github-images-no-token-stale-manifest-removed" test ! -e "${IMG_DIR}/manifest.json"
   check "github-images-no-token-stale-files-removed" test ! -e "${IMG_DIR}/image-1"
 fi
+
+# An open human PR skips the run before any image is staged. A CLI that
+# predates the pre-script output protocol still goes on after a skip, so the
+# earlier run's manifest and images must already be gone.
+mkdir -p "${IMG_DIR}"
+printf '{"images":[]}' > "${IMG_DIR}/manifest.json"
+printf 'stale' > "${IMG_DIR}/image-1"
+run_test "github-images-skip-on-existing-pr" "${HUMAN_PR_JSON}" "" 0 \
+  "RUNNER_TEMP=${IMG_RUNNER_TEMP}"
+check "github-images-skip-existing-pr-stale-manifest-removed" test ! -e "${IMG_DIR}/manifest.json"
+check "github-images-skip-existing-pr-stale-image-removed" test ! -e "${IMG_DIR}/image-1"
+check "github-images-skip-existing-pr-skipped" grep -qF "Skipping code agent" "${TMPDIR}/stdout.log"
 
 # The images cannot be listed: the run goes on, with no manifest.
 echo 'not json' > "${IMG_ISSUE}"

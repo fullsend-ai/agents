@@ -2045,6 +2045,15 @@ echo "  ISSUE_NUMBER=${ISSUE_NUMBER}"
 echo "  REPO_FULL_NAME=${REPO_FULL_NAME}"
 echo "  ISSUE_URL=${ISSUE_URL}"
 
+# A GitHub run stages the issue images below, but the skip exits come first,
+# and under a CLI that predates the pre-script output protocol a skipped run
+# still goes on. A runner that reuses its host could hold an earlier run's
+# manifest and images, which the harness would copy into the sandbox, so
+# clear them before anything can exit.
+if [[ "${FULLSEND_FORGE:-}" == "github" && -n "${RUNNER_TEMP:-}" ]]; then
+  rm -rf "${RUNNER_TEMP}/fullsend-code-images"
+fi
+
 # GitLab needs REPO_ENCODED and GITLAB_HOST for API calls — set them before
 # any forge function that hits the API (forge_list_prs_for_issue, labels, etc.).
 # Always derive GITLAB_HOST from the validated ISSUE_URL. If GITLAB_HOST is

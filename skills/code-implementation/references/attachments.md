@@ -40,8 +40,9 @@ The manifest looks like this:
   image. `posted_by` is who posted it.
 - `type` was found from the file's leading bytes by the pre-script. Only
   PNG, JPEG, GIF and WebP are staged.
-- `attachment_id` is the id at the end of the image's
-  `user-attachments/assets/` link. It maps the file back to its link in
+- `attachment_id` contains the id at the end of the image's
+  `user-attachments/assets/` link, with a number before the id and a file
+  extension after it. It maps the file back to its link in
   the issue, so you can tell which image in the issue text each file is.
 - `not_authorized` counts images left out because of who posted them
   (only the issue author and users with the admin, maintain or write role

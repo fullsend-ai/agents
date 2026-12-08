@@ -557,8 +557,10 @@ the sandbox.
 
 **Migration.** The `providers/github-attachments.yaml` provider and the
 `profiles/fullsend-github-attachments.yaml` profile are removed. A custom
-harness that still lists them must drop them. Anything that read
-`sources.tsv` must read `/tmp/issue-attachments/manifest.json` now.
+harness that still lists them must drop them. The code agent no longer
+downloads issue images itself, so a custom agent or skill that fetched
+them with `curl` has no route to the image hosts any more. It reads the
+staged copies listed in `/tmp/issue-attachments/manifest.json`.
 
 ## Custom network policy
 
