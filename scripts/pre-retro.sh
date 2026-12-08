@@ -165,12 +165,6 @@ forge_require_token() {
   _forge_require_token
 }
 
-# --- Config workspace ---
-
-forge_get_config_workspace() {
-  echo "${GITHUB_WORKSPACE:-/tmp}"
-}
-
 # --- Comment limits ---
 
 _forge_get_comment_max_len() {
@@ -187,17 +181,6 @@ forge_create_label() {
   gh label create "${name}" --repo "${repo}" \
     --description "${description}" --color "${color}" \
     --force 2>/dev/null || true
-}
-
-# --- Issues ---
-
-forge_create_issue() {
-  local repo="$1" title="$2" body="$3" label="$4"
-  gh issue create \
-    --repo "${repo}" \
-    --title "${title}" \
-    --body "${body}" \
-    --label "${label}" 2>&1
 }
 
 # --- Comments ---
@@ -343,7 +326,7 @@ _forge_parse_originating_url() {
   # e.g., https://gitlab.com/group/project/-/merge_requests/10
   # shellcheck disable=SC2034 # GITLAB_HOST consumed by _gitlab_api and callers
   GITLAB_HOST=$(echo "${ORIGINATING_URL}" | sed -E 's#^https://([^/:]+)/.*#\1#')
-  # shellcheck disable=SC2034 # ORIGINATING_REPO consumed by callers and is_target_allowed
+  # shellcheck disable=SC2034 # ORIGINATING_REPO consumed by callers after function returns
   ORIGINATING_REPO=$(echo "${ORIGINATING_URL}" | sed -E 's#^https://[^/]+/(.+)/-/(issues|merge_requests)/[0-9]+$#\1#')
   # shellcheck disable=SC2034 # ORIGINATING_NUMBER consumed by callers after function returns
   ORIGINATING_NUMBER=$(basename "${ORIGINATING_URL}")
@@ -379,12 +362,6 @@ forge_require_token() {
   _forge_require_token
 }
 
-# --- Config workspace ---
-
-forge_get_config_workspace() {
-  echo "${CI_PROJECT_DIR:-/tmp}"
-}
-
 # --- Comment limits ---
 
 _forge_get_comment_max_len() {
@@ -404,33 +381,6 @@ forge_create_label() {
     --data-urlencode "name=${name}" \
     --data-urlencode "description=${description}" \
     --data-urlencode "color=#${color}" > /dev/null 2>/dev/null || true
-}
-
-# --- Issues ---
-
-forge_create_issue() {
-  local repo="$1" title="$2" body="$3" label="$4"
-  local repo_encoded body_file
-  repo_encoded=$(printf '%s' "${repo}" | jq -sRr @uri)
-  body_file=$(mktemp)
-  printf '%s' "${body}" > "${body_file}"
-  local response
-  response=$(_gitlab_api POST "/projects/${repo_encoded}/issues" \
-    --data-urlencode "title=${title}" \
-    --data-urlencode "description@${body_file}" \
-    --data-urlencode "labels=${label}" 2>&1) || {
-    rm -f "${body_file}"
-    echo "GitLab API error: issue creation failed in ${repo}: $(_gha_sanitize "${response}")"
-    return 1
-  }
-  rm -f "${body_file}"
-  local url
-  url=$(echo "${response}" | jq -r '.web_url')
-  if [[ -z "${url}" || "${url}" == "null" ]]; then
-    echo "GitLab API error: unexpected response from issue creation in ${repo}"
-    return 1
-  fi
-  echo "${url}"
 }
 
 # --- Comments ---
@@ -461,6 +411,127 @@ forge_post_comment() {
 esac
 
 FULLSEND_TRACKER="${FULLSEND_TRACKER:-${FULLSEND_FORGE}}"
+
+# shellcheck source=issues-cli.lib.sh
+# BEGIN bundled: lib/issues-cli.lib.sh
+# shellcheck shell=bash
+# issues-cli.lib.sh — Issue creation and label changes through the fullsend CLI.
+#
+# Bundled into the triage and retro scripts. The `fullsend issues create`,
+# `add-label` and `remove-label` commands check the destination against the
+# effective allowed_targets policy at the point of the write: a
+# connections.<name> entry or the legacy tracker.<provider> block, layered
+# over config.base.yaml. The scripts do not read that policy themselves.
+#
+# A destination the policy or the tracker refuses exits with
+# ISSUES_CLI_DENIED_RC (12). Every other failure (validation, credentials,
+# API, transport) exits with status 1.
+#
+# Expected globals:
+#   FULLSEND_TRACKER       — github, gitlab, or jira
+#   ISSUES_CLI_SOURCE_REPO — GitHub/GitLab repository the run is for. The CLI
+#                            always allows its source repository, which it
+#                            reads from GITHUB_REPOSITORY or CI_PROJECT_PATH.
+#                            Agent jobs run in the .fullsend config
+#                            repository, so those name that repository; each
+#                            call sets them to this value instead.
+#
+# Optional env vars:
+#   FULLSEND_DIR           — .fullsend directory holding config.yaml
+#   JIRA_TOKEN, JIRA_USER_EMAIL — Jira credentials (see jira-auth.lib.sh)
+
+[[ -n "${ISSUES_CLI_SH_LOADED:-}" ]] && return 0
+ISSUES_CLI_SH_LOADED=1
+
+# shellcheck disable=SC2034 # read by the scripts that source this file
+ISSUES_CLI_DENIED_RC=12
+
+# Print the directory to pass as --fullsend-dir: FULLSEND_DIR when set,
+# otherwise the config checkout in the CI workspace (the workspace itself for
+# an org config repository, its .fullsend/ directory for a per-repo config).
+# Prints nothing when no config is found; the CLI then allows only the source
+# repository.
+issues_cli_fullsend_dir() {
+  if [[ -n "${FULLSEND_DIR:-}" ]]; then
+    printf '%s\n' "${FULLSEND_DIR}"
+    return 0
+  fi
+  local workspace="${GITHUB_WORKSPACE:-${CI_PROJECT_DIR:-/tmp}}" dir
+  for dir in "${workspace}" "${workspace}/.fullsend"; do
+    if [[ -f "${dir}/config.yaml" || -f "${dir}/config.base.yaml" ]]; then
+      printf '%s\n' "${dir}"
+      return 0
+    fi
+  done
+}
+
+# issues_cli SUBCOMMAND [ARGS...] — run `fullsend issues SUBCOMMAND` against
+# FULLSEND_TRACKER and return its exit status. Tokens come from the
+# environment (GH_TOKEN, GITLAB_TOKEN, or the Jira credentials), never argv.
+issues_cli() {
+  local subcommand="$1"
+  shift
+  local args=(issues "${subcommand}" --tracker "${FULLSEND_TRACKER}" "$@")
+  local dir
+  dir=$(issues_cli_fullsend_dir)
+  if [[ -n "${dir}" ]]; then
+    args+=(--fullsend-dir "${dir}")
+  fi
+  case "${FULLSEND_TRACKER}" in
+    jira)
+      jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" "${args[@]}"
+      ;;
+    github)
+      GITHUB_REPOSITORY="${ISSUES_CLI_SOURCE_REPO:-${GITHUB_REPOSITORY:-}}" fullsend "${args[@]}"
+      ;;
+    gitlab)
+      CI_PROJECT_PATH="${ISSUES_CLI_SOURCE_REPO:-${CI_PROJECT_PATH:-}}" fullsend "${args[@]}"
+      ;;
+    *)
+      echo "ERROR: issues_cli: unsupported tracker '${FULLSEND_TRACKER}'" >&2
+      return 1
+      ;;
+  esac
+}
+# END bundled: lib/issues-cli.lib.sh
+
+# --- Issues (GitHub/GitLab; jira-retro-ops.lib.sh replaces both) ---
+
+# forge_create_issue REPO TITLE BODY — create an issue in REPO through the
+# fullsend CLI and print its URL. Labels are applied afterwards with
+# tracker_apply_labels. Returns ISSUES_CLI_DENIED_RC when allowed_targets or
+# the forge refuses the destination, non-zero otherwise on failure; the
+# CLI's error goes to stderr.
+forge_create_issue() {
+  local repo="$1" title="$2" body="$3" response url rc=0
+  response=$(printf '%s' "${body}" | issues_cli create --project "${repo}" \
+    --title "${title}" --body -) || rc=$?
+  if [[ ${rc} -ne 0 ]]; then
+    return "${rc}"
+  fi
+  url=$(jq -r '.url // empty' <<<"${response}" 2>/dev/null || true)
+  if [[ -z "${url}" ]]; then
+    echo "ERROR: fullsend issues create returned no issue URL for ${repo}" >&2
+    return 1
+  fi
+  printf '%s\n' "${url}"
+}
+
+# tracker_apply_labels ISSUE_URL LABEL REPO — add LABEL to the issue this run
+# just created in REPO, giving the label its dispatch description and color
+# first. Applied after the create so the label event starts triage. The
+# issue number is the last path segment of the URL the CLI returned; REPO is
+# the create's destination, not a value parsed from the URL.
+tracker_apply_labels() {
+  local url="$1" label="$2" repo="$3" number
+  number="${url##*/}"
+  if [[ ! "${number}" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: tracker_apply_labels: cannot read an issue number from '$(_gha_sanitize "${url}")'" >&2
+    return 1
+  fi
+  forge_create_label "${repo}" "${label}" "Triggers triage agent dispatch" "0E8A16"
+  issues_cli add-label --project "${repo}" --number "${number}" --label "${label}" > /dev/null
+}
 
 case "${FULLSEND_TRACKER}" in
   "${FULLSEND_FORGE}") ;;
@@ -1063,44 +1134,6 @@ _retro_jira_api() {
   return "${rc}"
 }
 
-_retro_jira_api_with_status() {
-  local method="$1"
-  shift
-  local endpoint="$1"
-  shift
-  local err_file raw http_code body rest_root="${_RETRO_JIRA_REST_ROOT:-}" rc=0
-  if [[ -z "${rest_root}" ]]; then
-    rest_root=$(_retro_jira_rest_root) || return 1
-  fi
-  err_file=$(mktemp)
-  _retro_jira_xtrace_off
-  raw=$(jira_auth_curl "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
-    --silent --show-error \
-    --connect-timeout 10 --max-time 30 \
-    --header "Content-Type: application/json" \
-    --header "Accept: application/json" \
-    --request "${method}" \
-    --write-out '\n%{http_code}' \
-    "${rest_root}${endpoint}" \
-    "$@" 2>"${err_file}") || rc=$?
-  _retro_jira_xtrace_restore
-  if [[ "${rc}" -ne 0 ]]; then
-    echo "Jira API error: curl failed — $(_gha_sanitize "$(cat "${err_file}")")" >&2
-    rm -f "${err_file}"
-    return 1
-  fi
-  rm -f "${err_file}"
-  http_code=$(printf '%s' "${raw}" | tail -1)
-  body=$(printf '%s' "${raw}" | sed '$d')
-  if [[ "${http_code}" -lt 200 || "${http_code}" -ge 300 ]]; then
-    local errors
-    errors=$(printf '%s' "${body}" | jq -r '(.errorMessages // []) + [(.errors // {} | to_entries[] | "\(.key): \(.value)")] | join("; ")' 2>/dev/null || echo "")
-    echo "Jira API error (HTTP ${http_code}): $(_gha_sanitize "${errors:-${body}}")" >&2
-    return 1
-  fi
-  printf '%s' "${body}"
-}
-
 # --- Originating-issue context for the sandbox ---
 #
 # A Jira-originated retro runs in a sandbox with no route to Atlassian and no
@@ -1437,7 +1470,7 @@ _retro_jira_labels_editable() {
 
 _retro_jira_add_labels() {
   local key="$1" labels="$2"
-  local labels_json ops
+  local labels_json label rc=0
   if [[ "${RETRO_JIRA_LABELS_CONFIGURED}" == "" ]]; then
     return 0
   fi
@@ -1451,8 +1484,17 @@ _retro_jira_add_labels() {
   if ! _retro_jira_labels_editable "${key}"; then
     return 0
   fi
-  ops=$(printf '%s' "${labels_json}" | jq '{update:{labels:[.[] | {add:.}]}}')
-  _retro_jira_api_with_status PUT "/issue/${key}" --data "${ops}" > /dev/null
+  # Each label goes through `fullsend issues add-label`, which checks the
+  # issue's project against allowed_targets like the create did.
+  while IFS= read -r label; do
+    _retro_jira_xtrace_off
+    issues_cli add-label --project "${RETRO_JIRA_PROJECT}" --number "${key##*-}" \
+      --label "${label}" > /dev/null || rc=$?
+    _retro_jira_xtrace_restore
+    if [[ ${rc} -ne 0 ]]; then
+      return "${rc}"
+    fi
+  done < <(printf '%s' "${labels_json}" | jq -r '.[]')
 }
 
 _retro_jira_createmeta_all() {
@@ -1593,10 +1635,10 @@ _retro_jira_record_title() {
 }
 
 forge_create_issue() {
-  # The fourth argument is the label list, which post-retro applies with
+  # Labels are not an argument: post-retro applies them with
   # tracker_apply_labels after the create (labels are an edit-screen field).
   # shellcheck disable=SC2034
-  local _repo="$1" title="$2" body="$3" labels="${4:-ready-for-triage}"
+  local _repo="$1" title="$2" body="$3"
   if [[ -z "${body}" || "${body}" == "-" ]]; then
     body=$(cat)
   fi
@@ -1615,7 +1657,10 @@ forge_create_issue() {
     --title "${title}" \
     --body -) || rc=$?
   _retro_jira_xtrace_restore
-  if [[ "${rc}" -ne 0 ]]; then
+  if [[ "${rc}" -eq "${ISSUES_CLI_DENIED_RC}" ]]; then
+    echo "ERROR: forge_create_issue: Jira project ${RETRO_JIRA_PROJECT} is not an allowed destination" >&2
+    return "${rc}"
+  elif [[ "${rc}" -ne 0 ]]; then
     echo "ERROR: forge_create_issue: fullsend issues create failed in project ${RETRO_JIRA_PROJECT}" >&2
     return 1
   fi
@@ -1638,7 +1683,9 @@ forge_create_issue() {
 # forge_create_issue runs in a command substitution, whose variable state does
 # not survive.
 #
-# Usage: tracker_apply_labels <issue-url> <labels>
+# Usage: tracker_apply_labels <issue-url> <labels> [<target-repo>]
+# The target repository is accepted for parity with the forge version and
+# ignored: Jira issues are filed in RETRO_JIRA_PROJECT.
 tracker_apply_labels() {
   local url="$1" labels="$2" key
   key="${url##*/}"

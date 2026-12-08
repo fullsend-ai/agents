@@ -166,12 +166,6 @@ forge_require_token() {
   _forge_require_token
 }
 
-# --- Config workspace ---
-
-forge_get_config_workspace() {
-  echo "${GITHUB_WORKSPACE:-/tmp}"
-}
-
 # --- Comment limits ---
 
 _forge_get_comment_max_len() {
@@ -188,17 +182,6 @@ forge_create_label() {
   gh label create "${name}" --repo "${repo}" \
     --description "${description}" --color "${color}" \
     --force 2>/dev/null || true
-}
-
-# --- Issues ---
-
-forge_create_issue() {
-  local repo="$1" title="$2" body="$3" label="$4"
-  gh issue create \
-    --repo "${repo}" \
-    --title "${title}" \
-    --body "${body}" \
-    --label "${label}" 2>&1
 }
 
 # --- Comments ---
@@ -344,7 +327,7 @@ _forge_parse_originating_url() {
   # e.g., https://gitlab.com/group/project/-/merge_requests/10
   # shellcheck disable=SC2034 # GITLAB_HOST consumed by _gitlab_api and callers
   GITLAB_HOST=$(echo "${ORIGINATING_URL}" | sed -E 's#^https://([^/:]+)/.*#\1#')
-  # shellcheck disable=SC2034 # ORIGINATING_REPO consumed by callers and is_target_allowed
+  # shellcheck disable=SC2034 # ORIGINATING_REPO consumed by callers after function returns
   ORIGINATING_REPO=$(echo "${ORIGINATING_URL}" | sed -E 's#^https://[^/]+/(.+)/-/(issues|merge_requests)/[0-9]+$#\1#')
   # shellcheck disable=SC2034 # ORIGINATING_NUMBER consumed by callers after function returns
   ORIGINATING_NUMBER=$(basename "${ORIGINATING_URL}")
@@ -380,12 +363,6 @@ forge_require_token() {
   _forge_require_token
 }
 
-# --- Config workspace ---
-
-forge_get_config_workspace() {
-  echo "${CI_PROJECT_DIR:-/tmp}"
-}
-
 # --- Comment limits ---
 
 _forge_get_comment_max_len() {
@@ -405,33 +382,6 @@ forge_create_label() {
     --data-urlencode "name=${name}" \
     --data-urlencode "description=${description}" \
     --data-urlencode "color=#${color}" > /dev/null 2>/dev/null || true
-}
-
-# --- Issues ---
-
-forge_create_issue() {
-  local repo="$1" title="$2" body="$3" label="$4"
-  local repo_encoded body_file
-  repo_encoded=$(printf '%s' "${repo}" | jq -sRr @uri)
-  body_file=$(mktemp)
-  printf '%s' "${body}" > "${body_file}"
-  local response
-  response=$(_gitlab_api POST "/projects/${repo_encoded}/issues" \
-    --data-urlencode "title=${title}" \
-    --data-urlencode "description@${body_file}" \
-    --data-urlencode "labels=${label}" 2>&1) || {
-    rm -f "${body_file}"
-    echo "GitLab API error: issue creation failed in ${repo}: $(_gha_sanitize "${response}")"
-    return 1
-  }
-  rm -f "${body_file}"
-  local url
-  url=$(echo "${response}" | jq -r '.web_url')
-  if [[ -z "${url}" || "${url}" == "null" ]]; then
-    echo "GitLab API error: unexpected response from issue creation in ${repo}"
-    return 1
-  fi
-  echo "${url}"
 }
 
 # --- Comments ---
@@ -462,6 +412,127 @@ forge_post_comment() {
 esac
 
 FULLSEND_TRACKER="${FULLSEND_TRACKER:-${FULLSEND_FORGE}}"
+
+# shellcheck source=issues-cli.lib.sh
+# BEGIN bundled: lib/issues-cli.lib.sh
+# shellcheck shell=bash
+# issues-cli.lib.sh — Issue creation and label changes through the fullsend CLI.
+#
+# Bundled into the triage and retro scripts. The `fullsend issues create`,
+# `add-label` and `remove-label` commands check the destination against the
+# effective allowed_targets policy at the point of the write: a
+# connections.<name> entry or the legacy tracker.<provider> block, layered
+# over config.base.yaml. The scripts do not read that policy themselves.
+#
+# A destination the policy or the tracker refuses exits with
+# ISSUES_CLI_DENIED_RC (12). Every other failure (validation, credentials,
+# API, transport) exits with status 1.
+#
+# Expected globals:
+#   FULLSEND_TRACKER       — github, gitlab, or jira
+#   ISSUES_CLI_SOURCE_REPO — GitHub/GitLab repository the run is for. The CLI
+#                            always allows its source repository, which it
+#                            reads from GITHUB_REPOSITORY or CI_PROJECT_PATH.
+#                            Agent jobs run in the .fullsend config
+#                            repository, so those name that repository; each
+#                            call sets them to this value instead.
+#
+# Optional env vars:
+#   FULLSEND_DIR           — .fullsend directory holding config.yaml
+#   JIRA_TOKEN, JIRA_USER_EMAIL — Jira credentials (see jira-auth.lib.sh)
+
+[[ -n "${ISSUES_CLI_SH_LOADED:-}" ]] && return 0
+ISSUES_CLI_SH_LOADED=1
+
+# shellcheck disable=SC2034 # read by the scripts that source this file
+ISSUES_CLI_DENIED_RC=12
+
+# Print the directory to pass as --fullsend-dir: FULLSEND_DIR when set,
+# otherwise the config checkout in the CI workspace (the workspace itself for
+# an org config repository, its .fullsend/ directory for a per-repo config).
+# Prints nothing when no config is found; the CLI then allows only the source
+# repository.
+issues_cli_fullsend_dir() {
+  if [[ -n "${FULLSEND_DIR:-}" ]]; then
+    printf '%s\n' "${FULLSEND_DIR}"
+    return 0
+  fi
+  local workspace="${GITHUB_WORKSPACE:-${CI_PROJECT_DIR:-/tmp}}" dir
+  for dir in "${workspace}" "${workspace}/.fullsend"; do
+    if [[ -f "${dir}/config.yaml" || -f "${dir}/config.base.yaml" ]]; then
+      printf '%s\n' "${dir}"
+      return 0
+    fi
+  done
+}
+
+# issues_cli SUBCOMMAND [ARGS...] — run `fullsend issues SUBCOMMAND` against
+# FULLSEND_TRACKER and return its exit status. Tokens come from the
+# environment (GH_TOKEN, GITLAB_TOKEN, or the Jira credentials), never argv.
+issues_cli() {
+  local subcommand="$1"
+  shift
+  local args=(issues "${subcommand}" --tracker "${FULLSEND_TRACKER}" "$@")
+  local dir
+  dir=$(issues_cli_fullsend_dir)
+  if [[ -n "${dir}" ]]; then
+    args+=(--fullsend-dir "${dir}")
+  fi
+  case "${FULLSEND_TRACKER}" in
+    jira)
+      jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" "${args[@]}"
+      ;;
+    github)
+      GITHUB_REPOSITORY="${ISSUES_CLI_SOURCE_REPO:-${GITHUB_REPOSITORY:-}}" fullsend "${args[@]}"
+      ;;
+    gitlab)
+      CI_PROJECT_PATH="${ISSUES_CLI_SOURCE_REPO:-${CI_PROJECT_PATH:-}}" fullsend "${args[@]}"
+      ;;
+    *)
+      echo "ERROR: issues_cli: unsupported tracker '${FULLSEND_TRACKER}'" >&2
+      return 1
+      ;;
+  esac
+}
+# END bundled: lib/issues-cli.lib.sh
+
+# --- Issues (GitHub/GitLab; jira-retro-ops.lib.sh replaces both) ---
+
+# forge_create_issue REPO TITLE BODY — create an issue in REPO through the
+# fullsend CLI and print its URL. Labels are applied afterwards with
+# tracker_apply_labels. Returns ISSUES_CLI_DENIED_RC when allowed_targets or
+# the forge refuses the destination, non-zero otherwise on failure; the
+# CLI's error goes to stderr.
+forge_create_issue() {
+  local repo="$1" title="$2" body="$3" response url rc=0
+  response=$(printf '%s' "${body}" | issues_cli create --project "${repo}" \
+    --title "${title}" --body -) || rc=$?
+  if [[ ${rc} -ne 0 ]]; then
+    return "${rc}"
+  fi
+  url=$(jq -r '.url // empty' <<<"${response}" 2>/dev/null || true)
+  if [[ -z "${url}" ]]; then
+    echo "ERROR: fullsend issues create returned no issue URL for ${repo}" >&2
+    return 1
+  fi
+  printf '%s\n' "${url}"
+}
+
+# tracker_apply_labels ISSUE_URL LABEL REPO — add LABEL to the issue this run
+# just created in REPO, giving the label its dispatch description and color
+# first. Applied after the create so the label event starts triage. The
+# issue number is the last path segment of the URL the CLI returned; REPO is
+# the create's destination, not a value parsed from the URL.
+tracker_apply_labels() {
+  local url="$1" label="$2" repo="$3" number
+  number="${url##*/}"
+  if [[ ! "${number}" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: tracker_apply_labels: cannot read an issue number from '$(_gha_sanitize "${url}")'" >&2
+    return 1
+  fi
+  forge_create_label "${repo}" "${label}" "Triggers triage agent dispatch" "0E8A16"
+  issues_cli add-label --project "${repo}" --number "${number}" --label "${label}" > /dev/null
+}
 
 case "${FULLSEND_TRACKER}" in
   "${FULLSEND_FORGE}") ;;
@@ -1064,44 +1135,6 @@ _retro_jira_api() {
   return "${rc}"
 }
 
-_retro_jira_api_with_status() {
-  local method="$1"
-  shift
-  local endpoint="$1"
-  shift
-  local err_file raw http_code body rest_root="${_RETRO_JIRA_REST_ROOT:-}" rc=0
-  if [[ -z "${rest_root}" ]]; then
-    rest_root=$(_retro_jira_rest_root) || return 1
-  fi
-  err_file=$(mktemp)
-  _retro_jira_xtrace_off
-  raw=$(jira_auth_curl "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
-    --silent --show-error \
-    --connect-timeout 10 --max-time 30 \
-    --header "Content-Type: application/json" \
-    --header "Accept: application/json" \
-    --request "${method}" \
-    --write-out '\n%{http_code}' \
-    "${rest_root}${endpoint}" \
-    "$@" 2>"${err_file}") || rc=$?
-  _retro_jira_xtrace_restore
-  if [[ "${rc}" -ne 0 ]]; then
-    echo "Jira API error: curl failed — $(_gha_sanitize "$(cat "${err_file}")")" >&2
-    rm -f "${err_file}"
-    return 1
-  fi
-  rm -f "${err_file}"
-  http_code=$(printf '%s' "${raw}" | tail -1)
-  body=$(printf '%s' "${raw}" | sed '$d')
-  if [[ "${http_code}" -lt 200 || "${http_code}" -ge 300 ]]; then
-    local errors
-    errors=$(printf '%s' "${body}" | jq -r '(.errorMessages // []) + [(.errors // {} | to_entries[] | "\(.key): \(.value)")] | join("; ")' 2>/dev/null || echo "")
-    echo "Jira API error (HTTP ${http_code}): $(_gha_sanitize "${errors:-${body}}")" >&2
-    return 1
-  fi
-  printf '%s' "${body}"
-}
-
 # --- Originating-issue context for the sandbox ---
 #
 # A Jira-originated retro runs in a sandbox with no route to Atlassian and no
@@ -1438,7 +1471,7 @@ _retro_jira_labels_editable() {
 
 _retro_jira_add_labels() {
   local key="$1" labels="$2"
-  local labels_json ops
+  local labels_json label rc=0
   if [[ "${RETRO_JIRA_LABELS_CONFIGURED}" == "" ]]; then
     return 0
   fi
@@ -1452,8 +1485,17 @@ _retro_jira_add_labels() {
   if ! _retro_jira_labels_editable "${key}"; then
     return 0
   fi
-  ops=$(printf '%s' "${labels_json}" | jq '{update:{labels:[.[] | {add:.}]}}')
-  _retro_jira_api_with_status PUT "/issue/${key}" --data "${ops}" > /dev/null
+  # Each label goes through `fullsend issues add-label`, which checks the
+  # issue's project against allowed_targets like the create did.
+  while IFS= read -r label; do
+    _retro_jira_xtrace_off
+    issues_cli add-label --project "${RETRO_JIRA_PROJECT}" --number "${key##*-}" \
+      --label "${label}" > /dev/null || rc=$?
+    _retro_jira_xtrace_restore
+    if [[ ${rc} -ne 0 ]]; then
+      return "${rc}"
+    fi
+  done < <(printf '%s' "${labels_json}" | jq -r '.[]')
 }
 
 _retro_jira_createmeta_all() {
@@ -1594,10 +1636,10 @@ _retro_jira_record_title() {
 }
 
 forge_create_issue() {
-  # The fourth argument is the label list, which post-retro applies with
+  # Labels are not an argument: post-retro applies them with
   # tracker_apply_labels after the create (labels are an edit-screen field).
   # shellcheck disable=SC2034
-  local _repo="$1" title="$2" body="$3" labels="${4:-ready-for-triage}"
+  local _repo="$1" title="$2" body="$3"
   if [[ -z "${body}" || "${body}" == "-" ]]; then
     body=$(cat)
   fi
@@ -1616,7 +1658,10 @@ forge_create_issue() {
     --title "${title}" \
     --body -) || rc=$?
   _retro_jira_xtrace_restore
-  if [[ "${rc}" -ne 0 ]]; then
+  if [[ "${rc}" -eq "${ISSUES_CLI_DENIED_RC}" ]]; then
+    echo "ERROR: forge_create_issue: Jira project ${RETRO_JIRA_PROJECT} is not an allowed destination" >&2
+    return "${rc}"
+  elif [[ "${rc}" -ne 0 ]]; then
     echo "ERROR: forge_create_issue: fullsend issues create failed in project ${RETRO_JIRA_PROJECT}" >&2
     return 1
   fi
@@ -1639,7 +1684,9 @@ forge_create_issue() {
 # forge_create_issue runs in a command substitution, whose variable state does
 # not survive.
 #
-# Usage: tracker_apply_labels <issue-url> <labels>
+# Usage: tracker_apply_labels <issue-url> <labels> [<target-repo>]
+# The target repository is accepted for parity with the forge version and
+# ignored: Jira issues are filed in RETRO_JIRA_PROJECT.
 tracker_apply_labels() {
   local url="$1" labels="$2" key
   key="${url##*/}"
@@ -2243,218 +2290,11 @@ echo "Originating: ${ORIGINATING_REPO}#${ORIGINATING_NUMBER}"
 
 echo "Mode: ${RETRO_MODE}"
 
-# Read the allowlist from config.yaml. The config repo is checked out
-# at the forge-specific workspace directory by the reusable workflow. For a
-# Jira tracker, the allowlist and primary project are read from FULLSEND_DIR,
-# the directory the fullsend CLI and the Jira operations use, so the policy
-# applied here is the policy the CLI enforces.
-FULLSEND_TRACKER="${FULLSEND_TRACKER:-${FULLSEND_FORGE}}"
-TRACKER_PROVIDER="${FULLSEND_TRACKER}"
-ALLOW_TARGETS_KEY="tracker.${TRACKER_PROVIDER}.allowed_targets"
-if [[ "${FULLSEND_TRACKER}" == "jira" && -n "${FULLSEND_DIR:-}" ]]; then
-  CONFIG_WORKSPACE="${FULLSEND_DIR}"
-else
-  CONFIG_WORKSPACE="$(forge_get_config_workspace)"
-fi
-CONFIG_FILE="${CONFIG_WORKSPACE}/config.yaml"
-if [[ "${FULLSEND_TRACKER}" != "jira" && ! -f "${CONFIG_FILE}" && ! -f "${CONFIG_WORKSPACE}/config.base.yaml" ]]; then
-  # Per-repo mode: config is under .fullsend/
-  CONFIG_FILE="${CONFIG_WORKSPACE}/.fullsend/config.yaml"
-fi
-# For a Jira tracker there is no .fullsend/ fallback: the CLI treats
-# --fullsend-dir as the directory that holds config.yaml, and the Jira REST
-# routing reads the same path through _retro_jira_config_value. Accepting a
-# nested config here alone would pass the allowlist with a config the CLI and
-# the REST calls cannot see. Say so instead of denying every proposal with the
-# allowlist warning.
-if [[ "${FULLSEND_TRACKER}" == "jira" && ! -f "${CONFIG_FILE}" && ! -f "${CONFIG_WORKSPACE}/config.base.yaml" ]]; then
-  echo "::warning::no config.yaml in FULLSEND_DIR (${CONFIG_WORKSPACE}) — FULLSEND_DIR must be the .fullsend directory itself, which holds config.yaml with the tracker.jira block; the fullsend CLI and Jira REST routing read that path. Cross-repo issue creation is disabled."
-fi
-# A configuration preset (config.base.yaml) sits beside the overlay. As in
-# fullsend's layered config, an overlay that sets tracker replaces the base
-# tracker as a whole object (an explicit empty target policy included);
-# otherwise tracker is inherited from the base. A null or bare `tracker:` in
-# the overlay counts as unset (it inherits the base), matching that merge.
-BASE_CONFIG_FILE="$(dirname "${CONFIG_FILE}")/config.base.yaml"
-
-# ALLOWED_SCOPES holds GitHub orgs or GitLab groups (a scope admits every
-# repository under it, including GitLab subgroups); ALLOWED_REPOS holds
-# repositories allowed by exact path (or Jira project keys when FULLSEND_TRACKER=jira).
-# Jira's CLI accepts its primary project plus explicit additional target
-# projects. Match that same policy here before invoking the CLI.
-ALLOWED_SCOPES=""
-ALLOWED_REPOS=""
-JIRA_PRIMARY_PROJECT=""
-JIRA_ALLOWLIST_STATE="unset"
-if [[ -f "${CONFIG_FILE}" || -f "${BASE_CONFIG_FILE}" ]] && ! command -v yq &>/dev/null; then
-  echo "::warning::yq not found — cannot read ${ALLOW_TARGETS_KEY} from config; cross-repo issue creation disabled"
-  JIRA_ALLOWLIST_STATE="failed"
-fi
-if command -v yq &>/dev/null; then
-  TRACKER_JSON="null"
-  OVERLAY_TRACKER_NULL="false"
-  for layer_file in "${CONFIG_FILE}" "${BASE_CONFIG_FILE}"; do
-    [[ -f "${layer_file}" ]] || continue
-    # Fail closed: an unparseable layer disables cross-repo issue creation.
-    if ! layer_tracker=$(yq -o=json '.tracker' "${layer_file}" 2>/dev/null); then
-      echo "::warning::cannot parse $(basename "${layer_file}") — cross-repo issue creation disabled"
-      TRACKER_JSON="null"
-      JIRA_ALLOWLIST_STATE="failed"
-      break
-    fi
-    # The old create_issues.allow_targets key is no longer read.
-    if yq -e '.create_issues.allow_targets' "${layer_file}" &>/dev/null; then
-      echo "::warning::$(basename "${layer_file}") sets create_issues.allow_targets, which is no longer read — move its targets to ${ALLOW_TARGETS_KEY}"
-    fi
-    if [[ "${TRACKER_JSON}" == "null" ]]; then
-      # An overlay that sets tracker to null inherits the base targets; say so
-      # when that keeps cross-repo grants the operator may have meant to clear.
-      if [[ "${OVERLAY_TRACKER_NULL}" == "true" ]] && jq -e '[.. | arrays | select(length > 0)] | length > 0' <<<"${layer_tracker}" &>/dev/null; then
-        echo "::warning::config.yaml sets tracker to null, so cross-repo targets from $(basename "${layer_file}") are inherited — set an empty ${ALLOW_TARGETS_KEY} in config.yaml to revoke them"
-      fi
-      TRACKER_JSON="${layer_tracker}"
-    fi
-    if [[ "${layer_file}" == "${CONFIG_FILE}" && "${layer_tracker}" == "null" && "$(yq 'has("tracker")' "${layer_file}" 2>/dev/null)" == "true" ]]; then
-      OVERLAY_TRACKER_NULL="true"
-    fi
-  done
-  # Warn when a tracker mapping selects other or several providers, since it
-  # then grants no cross-repo targets. For Jira the primary project is still
-  # permitted, because it is not a cross-project grant.
-  TRACKER_PROVIDERS=$(jq -r '
-    (if type == "object" then . else {} end) as $t
-    | [("github", "gitlab", "jira") | select($t[.] != null)] | join(",")
-  ' <<<"${TRACKER_JSON}" 2>/dev/null || true)
-  if [[ -n "${TRACKER_PROVIDERS}" && "${TRACKER_PROVIDERS}" != "${TRACKER_PROVIDER}" ]]; then
-    echo "::warning::tracker mapping selects provider(s) '${TRACKER_PROVIDERS}' but FULLSEND_TRACKER requires only '${TRACKER_PROVIDER}' — no cross-repo targets granted"
-    if [[ "${TRACKER_PROVIDER}" != "jira" && "${JIRA_ALLOWLIST_STATE}" != "failed" ]]; then
-      JIRA_ALLOWLIST_STATE="failed"
-    fi
-  fi
-  # Honor targets only when the tracker selects exactly one provider and it
-  # is the forge issues are created on; otherwise nothing is granted.
-  ALLOWED_TARGETS_JSON=$(jq -c --arg provider "${TRACKER_PROVIDER}" '
-    (if type == "object" then . else {} end) as $t
-    | [("github", "gitlab", "jira") | select($t[.] != null)] as $providers
-    | if $providers == [$provider] then ($t[$provider].allowed_targets // {}) else {} end
-    | if type == "object" then . else {} end
-  ' <<<"${TRACKER_JSON}" 2>/dev/null || echo '{}')
-  ALLOWED_SCOPES=$(jq -r --arg provider "${TRACKER_PROVIDER}" '
-    (if $provider == "github" then .orgs elif $provider == "gitlab" then .groups else null end)
-    | if type == "array" then .[] | strings else empty end
-  ' <<<"${ALLOWED_TARGETS_JSON}" 2>/dev/null || true)
-  ALLOWED_REPOS=$(jq -r --arg provider "${TRACKER_PROVIDER}" '
-    (if type == "object" then . else {} end) as $t
-    | [("github", "gitlab", "jira") | select($t[.] != null)] as $providers
-    | if $provider == "jira" then
-        if $providers == [$provider] and (.jira | type == "object") then
-          ([.jira.project] + (if (.jira.allowed_targets.projects | type) == "array" then .jira.allowed_targets.projects else [] end) | map(select(type == "string")) | map(ascii_upcase) | unique)
-        else
-          []
-        end | .[]
-    else
-      (if $providers == [$provider] then (($t[$provider].allowed_targets // {}).repos // []) else [] end)
-      | if type == "array" then .[] | strings else empty end
-    end
-  ' <<<"${TRACKER_JSON}" 2>/dev/null || true)
-  if [[ "${TRACKER_PROVIDER}" == "jira" && "${JIRA_ALLOWLIST_STATE}" != "failed" ]]; then
-    if [[ "${TRACKER_JSON}" != "null" && -n "${TRACKER_JSON}" ]]; then
-      # The primary project and the target policy both come from the already
-      # resolved TRACKER_JSON, so the whole-object tracker merge is applied
-      # once and this gate cannot resurrect a base-layer project.
-      JIRA_PRIMARY_PROJECT=$(jq -r '
-        if type == "object" and (.jira | type) == "object" and (.jira.project | type) == "string"
-        then .jira.project | ascii_upcase
-        else ""
-        end
-      ' <<<"${TRACKER_JSON}" 2>/dev/null || echo "")
-      if [[ "${TRACKER_PROVIDERS}" != "jira" ]]; then
-        # A mapping that also names another provider grants no cross-project
-        # targets, but the Jira primary project is not a cross-project grant.
-        JIRA_ALLOWLIST_STATE="unset"
-        ALLOWED_REPOS=""
-      else
-        projects_status=$(jq -r '
-          if type != "object" or (has("jira") | not) or (.jira | type != "object") then
-            "failed"
-          elif (.jira | has("allowed_targets")) then
-            if (.jira.allowed_targets | type == "object") and (.jira.allowed_targets | has("projects")) then
-              if (.jira.allowed_targets.projects | type == "array") then
-                "configured"
-              else
-                "failed"
-              end
-            elif (.jira.allowed_targets == null) then
-              "unset"
-            elif (.jira.allowed_targets | type == "object") and ((.jira.allowed_targets | has("projects")) | not) then
-              "unset"
-            else
-              "failed"
-            end
-          else
-            "unset"
-          end
-        ' <<<"${TRACKER_JSON}" 2>/dev/null || echo "failed")
-        if [[ "${projects_status}" == "configured" ]]; then
-          JIRA_ALLOWLIST_STATE="configured"
-        elif [[ "${projects_status}" == "failed" ]]; then
-          JIRA_ALLOWLIST_STATE="failed"
-        else
-          JIRA_ALLOWLIST_STATE="unset"
-        fi
-      fi
-    else
-      JIRA_ALLOWLIST_STATE="failed"
-    fi
-  fi
-fi
-
-# The originating repo is always implicitly allowed.
-is_target_allowed() {
-  local target_repo="$1"
-  local scope
-
-  if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
-    case "${JIRA_ALLOWLIST_STATE}" in
-      failed)
-        return 1
-        ;;
-      configured)
-        if [[ -n "${ALLOWED_REPOS}" ]] && echo "${ALLOWED_REPOS}" | grep -qiFx "${target_repo}"; then
-          return 0
-        fi
-        [[ -n "${JIRA_PRIMARY_PROJECT}" && "${JIRA_PRIMARY_PROJECT}" == "${target_repo^^}" ]] && return 0
-        return 1
-        ;;
-      unset)
-        [[ -n "${JIRA_PRIMARY_PROJECT}" && "${JIRA_PRIMARY_PROJECT}" == "${target_repo^^}" ]]
-        return $?
-        ;;
-      *)
-        return 1
-        ;;
-    esac
-  fi
-
-  # Source repo is always allowed.
-  if [[ "${target_repo}" == "${ORIGINATING_REPO}" ]]; then
-    return 0
-  fi
-
-  # Check org/group allowlist (a group also covers its subgroups' projects).
-  while IFS= read -r scope; do
-    if [[ -n "${scope}" && "${target_repo}" == "${scope}/"* ]]; then
-      return 0
-    fi
-  done <<<"${ALLOWED_SCOPES}"
-
-  # Check repo allowlist.
-  if [[ -n "${ALLOWED_REPOS}" ]] && echo "${ALLOWED_REPOS}" | grep -qFx "${target_repo}"; then
-    return 0
-  fi
-
-  return 1
-}
+# Issues are created and labeled through the fullsend CLI, which enforces the
+# effective allowed_targets policy (lib/issues-cli.lib.sh). The originating
+# repo is the source repository the CLI always allows.
+# shellcheck disable=SC2034 # read by issues_cli
+ISSUES_CLI_SOURCE_REPO="${ORIGINATING_REPO}"
 
 # File an issue for each proposal.
 PROPOSAL_COUNT=$(jq '.proposals | length' "${RESULT_FILE}")
@@ -2665,25 +2505,6 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
       continue
     fi
 
-    # Allowlist gate: reject proposals targeting repos not in allowed_targets.
-    if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
-      if ! is_target_allowed "${RETRO_JIRA_PROJECT}"; then
-        ALLOWLIST_COUNT=$((ALLOWLIST_COUNT + 1))
-        echo "::warning::Skipping issue creation in Jira project '${RETRO_JIRA_PROJECT}' — not in ${ALLOW_TARGETS_KEY}"
-        SKIPPED_TARGETS="${SKIPPED_TARGETS}
-- **${TITLE}** (\`${RETRO_JIRA_PROJECT}\`)"
-        continue
-      fi
-    else
-      if ! is_target_allowed "${TARGET_REPO}"; then
-        ALLOWLIST_COUNT=$((ALLOWLIST_COUNT + 1))
-        echo "::warning::Skipping issue creation in '${TARGET_REPO}' — not in ${ALLOW_TARGETS_KEY}"
-        SKIPPED_TARGETS="${SKIPPED_TARGETS}
-- **${TITLE}** (\`${TARGET_REPO}\`)"
-        continue
-      fi
-    fi
-
     # Dedup-receipt gate: skip proposals without a well-formed duplicate-search
     # receipt. This is the enforcement for #1730 — related_issues is optional in
     # the schema (a missing/weak receipt must skip only its own proposal, not
@@ -2844,54 +2665,54 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
       fi
     fi
 
-    # Ensure the label exists in the target repo before applying it.
-    # Follows the same pattern as post-review.sh for ready-for-merge.
-    # --force / idempotent creation makes this safe to repeat.
-    if [[ "${FULLSEND_TRACKER}" != "jira" || ",${RETRO_JIRA_LABELS-ready-for-triage}," == *,ready-for-triage,* ]]; then
-      forge_create_label "${TARGET_REPO}" "ready-for-triage" \
-        "Triggers triage agent dispatch" "0E8A16"
-    fi
-
     SAFE_TITLE=$(_gha_sanitize "${TITLE}")
     if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+      ISSUE_TARGET="${RETRO_JIRA_PROJECT}"
       echo "Filing issue in Jira ${RETRO_JIRA_PROJECT}: ${SAFE_TITLE}"
     else
+      ISSUE_TARGET="${TARGET_REPO}"
       echo "Filing issue in ${TARGET_REPO}: ${SAFE_TITLE}"
     fi
 
-    # A failed creation is non-fatal: record it, keep filing the remaining
-    # proposals, and report it in the summary comment.
+    # A refused destination or a failed creation is non-fatal: record it,
+    # keep filing the remaining proposals, and report it in the summary
+    # comment. The CLI exits ISSUES_CLI_DENIED_RC when allowed_targets or the
+    # tracker refuses the destination; that proposal is reported as skipped,
+    # and any other failure as a failed creation.
     CREATE_RC=0
     if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
       ISSUE_LABELS="${RETRO_JIRA_LABELS-ready-for-triage}"
     else
       ISSUE_LABELS="ready-for-triage"
     fi
-    ISSUE_URL=$(forge_create_issue "${TARGET_REPO}" "${TITLE}" "${BODY}" "${ISSUE_LABELS}") || CREATE_RC=$?
-    if [[ ${CREATE_RC} -ne 0 ]]; then
+    ISSUE_URL=$(forge_create_issue "${TARGET_REPO}" "${TITLE}" "${BODY}") || CREATE_RC=$?
+    if [[ ${CREATE_RC} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
+      ALLOWLIST_COUNT=$((ALLOWLIST_COUNT + 1))
+      echo "::warning::Did not create an issue in '$(_gha_sanitize "${ISSUE_TARGET}")' for proposal[$i] (${SAFE_TITLE}) — destination not allowed (see stderr for details)"
+      SKIPPED_TARGETS="${SKIPPED_TARGETS}
+- **${TITLE}** (\`${ISSUE_TARGET}\`)"
+      continue
+    elif [[ ${CREATE_RC} -ne 0 ]]; then
       FAILED_COUNT=$((FAILED_COUNT + 1))
       SAFE_OUTPUT=$(_gha_sanitize "${ISSUE_URL}")
       if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
         echo "::warning::Failed to create Jira issue in ${RETRO_JIRA_PROJECT} for proposal[$i] (${SAFE_TITLE}): ${SAFE_OUTPUT}"
-        FAILED_PROPOSALS="${FAILED_PROPOSALS}
-- **${TITLE}** (\`${RETRO_JIRA_PROJECT}\`)"
       else
         echo "::warning::Failed to create issue in ${TARGET_REPO} for proposal[$i] (${SAFE_TITLE}): ${SAFE_OUTPUT}"
-        FAILED_PROPOSALS="${FAILED_PROPOSALS}
-- **${TITLE}** (\`${TARGET_REPO}\`)"
       fi
+      FAILED_PROPOSALS="${FAILED_PROPOSALS}
+- **${TITLE}** (\`${ISSUE_TARGET}\`)"
       continue
     fi
 
-    # Jira labels are applied here, in this shell, because Jira validates the
-    # update against the issue edit screen: the probe behind it is cached for
-    # the remaining proposals only if it runs outside the create's subshell.
-    # A failed label update leaves the issue filed, so it is only a warning.
-    if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
-      if ! tracker_apply_labels "${ISSUE_URL}" "${ISSUE_LABELS}"; then
-        SAFE_URL=$(_gha_sanitize "${ISSUE_URL}")
-        echo "::warning::Issue created but failed to apply label in Jira for proposal[$i] (${SAFE_TITLE}): ${SAFE_URL}"
-      fi
+    # Labels are applied after the create, in this shell: the label event is
+    # what dispatches triage for the new issue, and Jira's edit-screen probe
+    # is cached for the remaining proposals only outside the create's
+    # subshell. A failed label update leaves the issue filed, so it is only
+    # a warning.
+    if ! tracker_apply_labels "${ISSUE_URL}" "${ISSUE_LABELS}" "${TARGET_REPO}"; then
+      SAFE_URL=$(_gha_sanitize "${ISSUE_URL}")
+      echo "::warning::Issue created but failed to apply label for proposal[$i] (${SAFE_TITLE}): ${SAFE_URL}"
     fi
 
     echo "Created: ${ISSUE_URL}"
@@ -2937,7 +2758,7 @@ if [[ -n "${EVIDENCE_NOTES}" ]]; then
   COMMENT=$(printf '%s\n\n### Evidence notes (not filed as issues)\n%s' "${COMMENT}" "${EVIDENCE_NOTES}")
 fi
 if [[ -n "${SKIPPED_TARGETS}" ]]; then
-  COMMENT=$(printf '%s\n\n### Proposals skipped (target repo not allowed)\n\nFile manually or update `%s` in config.yaml:\n%s' "${COMMENT}" "${ALLOW_TARGETS_KEY}" "${SKIPPED_TARGETS}")
+  COMMENT=$(printf '%s\n\n### Proposals skipped (target repo not allowed)\n\nFile manually, or add the destination to the `allowed_targets` of the tracker connection in config.yaml:\n%s' "${COMMENT}" "${SKIPPED_TARGETS}")
 fi
 if [[ -n "${RECEIPT_SKIPPED}" ]]; then
   COMMENT=$(printf '%s\n\n### Proposals skipped (no dedup receipt)\n\nNot filed because they did not record a valid duplicate search (`related_issues`). Re-run retro, or search for duplicates and file manually:\n%s' "${COMMENT}" "${RECEIPT_SKIPPED}")

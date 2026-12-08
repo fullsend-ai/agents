@@ -61,12 +61,6 @@ forge_require_token() {
   _forge_require_token
 }
 
-# --- Config workspace ---
-
-forge_get_config_workspace() {
-  echo "${GITHUB_WORKSPACE:-/tmp}"
-}
-
 # --- Comment limits ---
 
 _forge_get_comment_max_len() {
@@ -83,17 +77,6 @@ forge_create_label() {
   gh label create "${name}" --repo "${repo}" \
     --description "${description}" --color "${color}" \
     --force 2>/dev/null || true
-}
-
-# --- Issues ---
-
-forge_create_issue() {
-  local repo="$1" title="$2" body="$3" label="$4"
-  gh issue create \
-    --repo "${repo}" \
-    --title "${title}" \
-    --body "${body}" \
-    --label "${label}" 2>&1
 }
 
 # --- Comments ---

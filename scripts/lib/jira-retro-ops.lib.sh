@@ -291,44 +291,6 @@ _retro_jira_api() {
   return "${rc}"
 }
 
-_retro_jira_api_with_status() {
-  local method="$1"
-  shift
-  local endpoint="$1"
-  shift
-  local err_file raw http_code body rest_root="${_RETRO_JIRA_REST_ROOT:-}" rc=0
-  if [[ -z "${rest_root}" ]]; then
-    rest_root=$(_retro_jira_rest_root) || return 1
-  fi
-  err_file=$(mktemp)
-  _retro_jira_xtrace_off
-  raw=$(jira_auth_curl "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
-    --silent --show-error \
-    --connect-timeout 10 --max-time 30 \
-    --header "Content-Type: application/json" \
-    --header "Accept: application/json" \
-    --request "${method}" \
-    --write-out '\n%{http_code}' \
-    "${rest_root}${endpoint}" \
-    "$@" 2>"${err_file}") || rc=$?
-  _retro_jira_xtrace_restore
-  if [[ "${rc}" -ne 0 ]]; then
-    echo "Jira API error: curl failed — $(_gha_sanitize "$(cat "${err_file}")")" >&2
-    rm -f "${err_file}"
-    return 1
-  fi
-  rm -f "${err_file}"
-  http_code=$(printf '%s' "${raw}" | tail -1)
-  body=$(printf '%s' "${raw}" | sed '$d')
-  if [[ "${http_code}" -lt 200 || "${http_code}" -ge 300 ]]; then
-    local errors
-    errors=$(printf '%s' "${body}" | jq -r '(.errorMessages // []) + [(.errors // {} | to_entries[] | "\(.key): \(.value)")] | join("; ")' 2>/dev/null || echo "")
-    echo "Jira API error (HTTP ${http_code}): $(_gha_sanitize "${errors:-${body}}")" >&2
-    return 1
-  fi
-  printf '%s' "${body}"
-}
-
 # --- Originating-issue context for the sandbox ---
 #
 # A Jira-originated retro runs in a sandbox with no route to Atlassian and no
@@ -665,7 +627,7 @@ _retro_jira_labels_editable() {
 
 _retro_jira_add_labels() {
   local key="$1" labels="$2"
-  local labels_json ops
+  local labels_json label rc=0
   if [[ "${RETRO_JIRA_LABELS_CONFIGURED}" == "" ]]; then
     return 0
   fi
@@ -679,8 +641,17 @@ _retro_jira_add_labels() {
   if ! _retro_jira_labels_editable "${key}"; then
     return 0
   fi
-  ops=$(printf '%s' "${labels_json}" | jq '{update:{labels:[.[] | {add:.}]}}')
-  _retro_jira_api_with_status PUT "/issue/${key}" --data "${ops}" > /dev/null
+  # Each label goes through `fullsend issues add-label`, which checks the
+  # issue's project against allowed_targets like the create did.
+  while IFS= read -r label; do
+    _retro_jira_xtrace_off
+    issues_cli add-label --project "${RETRO_JIRA_PROJECT}" --number "${key##*-}" \
+      --label "${label}" > /dev/null || rc=$?
+    _retro_jira_xtrace_restore
+    if [[ ${rc} -ne 0 ]]; then
+      return "${rc}"
+    fi
+  done < <(printf '%s' "${labels_json}" | jq -r '.[]')
 }
 
 _retro_jira_createmeta_all() {
@@ -821,10 +792,10 @@ _retro_jira_record_title() {
 }
 
 forge_create_issue() {
-  # The fourth argument is the label list, which post-retro applies with
+  # Labels are not an argument: post-retro applies them with
   # tracker_apply_labels after the create (labels are an edit-screen field).
   # shellcheck disable=SC2034
-  local _repo="$1" title="$2" body="$3" labels="${4:-ready-for-triage}"
+  local _repo="$1" title="$2" body="$3"
   if [[ -z "${body}" || "${body}" == "-" ]]; then
     body=$(cat)
   fi
@@ -843,7 +814,10 @@ forge_create_issue() {
     --title "${title}" \
     --body -) || rc=$?
   _retro_jira_xtrace_restore
-  if [[ "${rc}" -ne 0 ]]; then
+  if [[ "${rc}" -eq "${ISSUES_CLI_DENIED_RC}" ]]; then
+    echo "ERROR: forge_create_issue: Jira project ${RETRO_JIRA_PROJECT} is not an allowed destination" >&2
+    return "${rc}"
+  elif [[ "${rc}" -ne 0 ]]; then
     echo "ERROR: forge_create_issue: fullsend issues create failed in project ${RETRO_JIRA_PROJECT}" >&2
     return 1
   fi
@@ -866,7 +840,9 @@ forge_create_issue() {
 # forge_create_issue runs in a command substitution, whose variable state does
 # not survive.
 #
-# Usage: tracker_apply_labels <issue-url> <labels>
+# Usage: tracker_apply_labels <issue-url> <labels> [<target-repo>]
+# The target repository is accepted for parity with the forge version and
+# ignored: Jira issues are filed in RETRO_JIRA_PROJECT.
 tracker_apply_labels() {
   local url="$1" labels="$2" key
   key="${url##*/}"
