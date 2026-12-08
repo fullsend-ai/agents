@@ -2148,6 +2148,8 @@ elif ! grep -qF "fullsend-move test-org/test-repo#42 -> allowed-org/allowed-repo
   failure="fullsend issues move not called"
 elif ! grep -qF "**Move failed:** the move to \`allowed-org/allowed-repo\` did not complete" "${GH_LOG}"; then
   failure="no error comment posted"
+elif ! grep -qF "Run \`/fs-triage\` to retry" "${GH_LOG}"; then
+  failure="GitHub retry instruction missing from the comment"
 elif ! grep -qF "fullsend issues move exited 1" "${TMPDIR}/stdout.log"; then
   failure="move failure not logged"
 fi
@@ -2927,6 +2929,29 @@ elif grep -qF "fullsend-label-remove TESTPROJ#42 [ready-to-code]" "${GH_LOG}"; t
   failure="labels were cleared although nothing was moved"
 fi
 cli_case_result "jira-move-denied-keeps-issue-open" "${failure}"
+
+# A CLI failure posts an error comment and fails the step. Jira comments
+# do not start triage, so the retry instruction is the ready-for-triage
+# label, not /fs-triage.
+: > "${JIRA_CURL_LOG}"
+MOCK_CLI_MOVE_FAIL=1 run_cli_case "jira-move-failure-fails-step" "$(move_fixture "OTHERPROJ")"
+failure=""
+if [[ ${CLI_CASE_RC} -eq 0 ]]; then
+  failure="expected failure but got success"
+elif grep -qE -- "--request (POST|PUT)" "${JIRA_CURL_LOG}"; then
+  failure="Jira REST write sent"
+elif ! grep -qF "fullsend-move TESTPROJ-42 -> OTHERPROJ" "${GH_LOG}"; then
+  failure="fullsend issues move not called"
+elif ! grep -qF "**Move failed:** the move to \`OTHERPROJ\` did not complete" "${GH_LOG}"; then
+  failure="no error comment posted"
+elif ! grep -qF "ready-for-triage" "${GH_LOG}"; then
+  failure="Jira retry instruction missing from the comment"
+elif grep -qF "/fs-triage" "${GH_LOG}"; then
+  failure="comment still tells Jira operators to run /fs-triage"
+elif ! grep -qF "fullsend issues move exited 1" "${TMPDIR}/stdout.log"; then
+  failure="move failure not logged"
+fi
+cli_case_result "jira-move-failure-fails-step" "${failure}"
 
 # Untrusted targets that cannot be a Jira project key are rejected before
 # the CLI is called, and nothing is posted.

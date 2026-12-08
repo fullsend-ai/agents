@@ -705,10 +705,16 @@ ${FAILED_DISPATCHES}"
     elif [[ ${MOVE_RC} -ne 0 ]]; then
       # Do not fall back to another move strategy: a retry must call
       # `fullsend issues move` again, which resumes a partly finished move.
+      # Jira comments do not start triage (ADR 0096); a person adds the
+      # label, removing it first if a failed run already applied it.
+      MOVE_RETRY_HINT="Run \`/fs-triage\` to retry"
+      if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+        MOVE_RETRY_HINT="Add the \`ready-for-triage\` label to retry; if the issue already has it, remove it first"
+      fi
       echo "ERROR: failed to move issue to '$(_gha_sanitize "${MOVE_TARGET}")' (fullsend issues move exited ${MOVE_RC})" >&2
       if ! tracker_post_comment "${COMMENT}
 
-**Move failed:** the move to \`${MOVE_TARGET}\` did not complete (see the post-triage logs for the error). Run \`/fs-triage\` to retry; the move resumes where it stopped instead of opening a second issue."; then
+**Move failed:** the move to \`${MOVE_TARGET}\` did not complete (see the post-triage logs for the error). ${MOVE_RETRY_HINT}; the move resumes where it stopped instead of opening a second issue."; then
         echo "::warning::Failed to post the move failure comment"
       fi
       exit 1
