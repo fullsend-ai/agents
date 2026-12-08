@@ -628,7 +628,8 @@ For each selected sub-agent, assemble a context package containing:
 - `changed_since_prior`: files changed since prior review
 - `pr_metadata`: title, author, labels, draft from step-2 metadata
   (`pr-data.json` / `mr-data.json`)
-- `pr_body_path`: step-2 body (`pr-body.txt` / `mr-body.txt`)
+- `pr_body_path`: absolute path to the step-2 body,
+  `/sandbox/workspace/pr-body.txt` (GitHub) or `/sandbox/workspace/mr-body.txt` (GitLab)
 - `issue_context`: fetched title/body/comments; `commit_messages`: untrusted
   path or omitted; `commit_messages_available` and `commit_messages_incomplete`:
   forge status; omit all on an unsupported forge

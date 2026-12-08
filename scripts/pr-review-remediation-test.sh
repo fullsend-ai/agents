@@ -209,6 +209,10 @@ assert_contains "challenger reads the PR body path for description-backed findin
   'Read `pr_body_path`'
 assert_contains "step 2b names the persisted body source" "${SKILL}" \
   '(`pr-body.txt` GitHub, `mr-body.txt` GitLab), and commits'
+assert_contains "pr_body_path is the absolute GitHub body file" "${SKILL}" \
+  '`/sandbox/workspace/pr-body.txt` (GitHub)'
+assert_contains "pr_body_path is the absolute GitLab body file" "${SKILL}" \
+  '`/sandbox/workspace/mr-body.txt` (GitLab)'
 assert_contains "protected-path tool failure stops the run" "${SKILL}" \
   "is missing or zero bytes, stop and produce a failure result"
 assert_contains "protected-path tool failure suppresses the finding" "${SKILL}" \
