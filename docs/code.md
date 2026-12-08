@@ -35,17 +35,17 @@ work items).
 
 On Jira issues `--force` bypasses nothing, and `/fs-code` does not work when
 your fullsend includes fullsend-ai/fullsend#10095 (see [Triggers](#triggers)).
-When the code agent skips a
-Jira issue because open pull requests already address it, close every pull
-request its comment lists, then add the `ready-to-code` label again. When it
-skips because the issue has child issues, add the label to the child issues
-instead. Either way, if the issue already has the label, remove it first.
+When the code agent skips a Jira issue because open pull requests already
+address it, close every pull request its comment lists, then add the
+`ready-to-code` label again, removing it first if it is still on the issue.
+When it skips because the issue has child issues, add the label to the child
+issues instead, removing it first from any child that still has it.
 
 ## Control labels
 
 | Label | Meaning |
 |-------|---------|
-| `ready-to-code` | Triggers the code agent. Applied by the [triage](triage.md) agent for low-risk categories (bug, documentation, performance), or manually by a human for feature work after prioritization. Not applied when the triage result sets `requires_workflow_changes`, since the code agent cannot modify workflow files. Auto-promotion is also subject to `TRIAGE_AUTO_CODE` — see [Ready-to-code promotion](triage.md#ready-to-code-promotion) — and never happens while the issue carries a [skip label](triage.md#skip-labels). |
+| `ready-to-code` | Triggers the code agent (on Jira, only when a person adds it; see [Triggers](#triggers)). Applied by the [triage](triage.md) agent for low-risk categories (bug, documentation, performance), or manually by a human for feature work after prioritization. Not applied when the triage result sets `requires_workflow_changes`, since the code agent cannot modify workflow files. Auto-promotion is also subject to `TRIAGE_AUTO_CODE` — see [Ready-to-code promotion](triage.md#ready-to-code-promotion) — and never happens while the issue carries a [skip label](triage.md#skip-labels). |
 | `ready-for-review` | Applied by the code agent after pushing a PR. In per-repo installs, triggers the [review agent](review.md) when applied to a PR. Also marks workflow state for humans and the [retro agent](retro.md). |
 | `code-agent-failed` | Last-resort fallback applied to the issue when the post-code script fails and cannot post a failure comment even after retrying transient forge errors. Does not trigger or block the agent — it exists purely so the failure stays discoverable when the forge outage also swallows the comment. |
 

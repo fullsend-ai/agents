@@ -46,7 +46,7 @@ These labels are managed by the triage agent based on its assessment of the issu
 | Label | Meaning |
 |-------|---------|
 | `needs-info` | The issue lacks sufficient information. The agent posted clarifying questions. |
-| `ready-to-code` | The issue is fully specified and low-risk (bug, documentation, performance). Bug and documentation categories also receive their eponymous labels (`bug`, `documentation`) automatically. Triggers the [code agent](code.md). This behavior is configurable via [Variables](#variables). Exception: `triaged` is applied instead when `requires_workflow_changes` is set, when `TRIAGE_AUTO_CODE` is `off`/`never`, or when `TRIAGE_AUTO_CODE` is `discretionary` and the agent withholds promotion. |
+| `ready-to-code` | The issue is fully specified and low-risk (bug, documentation, performance). Bug and documentation categories also receive their eponymous labels (`bug`, `documentation`) automatically. Triggers the [code agent](code.md) (on Jira, only when a person adds it; see [Ready-to-code promotion](#ready-to-code-promotion)). This behavior is configurable via [Variables](#variables). Exception: `triaged` is applied instead when `requires_workflow_changes` is set, when `TRIAGE_AUTO_CODE` is `off`/`never`, or when `TRIAGE_AUTO_CODE` is `discretionary` and the agent withholds promotion. |
 | `triaged` | The issue is fully specified but requires human prioritization before coding — a feature or other category, auto-promotion disabled, or a discretionary withhold. |
 | `duplicate` | The issue duplicates an existing open issue (closed issues are never duplicate targets). The agent identified the original and the issue is closed automatically. |
 | `blocked` | The issue depends on another issue or external condition. The agent identified the blocker. |
@@ -262,6 +262,11 @@ and `env.sandbox` values, referenced from `.fullsend/config.yaml`.
 
 Use `discretionary` for workflows such as backlog grooming, where
 triage should still classify issues but must not flood the coding queue.
+
+On Jira, the `ready-to-code` that triage adds starts nothing: fullsend's
+poller drops the events of bot accounts, its own included, before matching.
+To start the code agent there, a person removes the label and adds it back
+(see [Triggers](code.md#triggers)).
 
 #### Skip labels
 
