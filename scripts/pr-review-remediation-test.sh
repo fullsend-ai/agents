@@ -207,10 +207,12 @@ assert_not_contains "dispatch context does not inline the PR body" "${SKILL}" \
   "<title, body, author"
 assert_contains "challenger reads the PR body path for description-backed findings" "${CHALLENGER}" \
   'Read `pr_body_path`'
+assert_contains "step 2b names the persisted body source" "${SKILL}" \
+  '(`pr-body.txt` GitHub, `mr-body.txt` GitLab), and commits'
 assert_contains "protected-path tool failure stops the run" "${SKILL}" \
-  "stop and produce a failure result (reason tool-failure)"
+  "produce a failure result"
 assert_contains "protected-path tool failure suppresses the finding" "${SKILL}" \
-  "emit the protected-path finding"
+  "protected-path finding"
 assert_contains "GitHub comparison writes incremental diff" "${GITHUB_FORGE}" \
   "pr-incremental-diff.txt"
 assert_contains "GitLab comparison writes incremental diff" "${GITLAB_FORGE}" \
@@ -315,7 +317,7 @@ assert_contains "context package names commit-message availability" "${SKILL}" \
 assert_contains "context template names commit-message availability" "${SKILL}" \
   '### Commit messages'
 assert_contains "issue context collects title body and available commit references" "${SKILL}" \
-  'from title/body/commits'
+  'issue URLs from the title, body'
 assert_contains "issue context accepts same-repository URLs" "${SKILL}" \
   'same-repository issue URLs'
 assert_contains "issue context normalizes and deduplicates URLs" "${SKILL}" \

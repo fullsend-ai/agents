@@ -195,8 +195,9 @@ never fetch). Only `ok` files are verifiable; contexts carry manifest lines,
 never contents—sub-agents Read the tree.
 
 Run the forge's available **"Commit messages"** commands; failure is unavailable.
-Collect bare `#N` and same-repository issue URLs from title/body/commits;
-match host/repository to PR, normalize/deduplicate to `#N`, then run forge
+Collect bare `#N` and same-repository issue URLs from the title, body
+file (`pr-body.txt` GitHub, `mr-body.txt` GitLab), and commits; match
+host/repository to PR, normalize/deduplicate to `#N`, then run forge
 **"Issue context"** commands.
 
 [Verify PR claims and dependencies](references/dependency-scope.md).
@@ -1117,9 +1118,8 @@ ANSI/OSC, NFKC); no manual scan is needed.
 
 ##### PR metadata verification
 
-Before including any finding about draft status, labels, or merge
-state, verify it against the step-2 metadata (`pr-data.json`,
-`mr-data.json`):
+Verify any draft, label, or merge-state claim against the step-2
+metadata (`pr-data.json`, `mr-data.json`):
 
 - **Draft status:** Use the `draft` field there. Do not infer draft
   status from the title alone (a "DNM" prefix does not decide it). If a
@@ -1168,17 +1168,17 @@ The protected paths list is determined at runtime, matching
 For each file in the PR diff, check whether its path starts with (or
 exactly matches) any entry in the active protected paths list.
 
-If **any** protected files are modified, you MUST emit a structured
-finding with `category: "protected-path"`. This is not optional —
-the `review-result.schema.json` schema rejects `action: "approve"`
-when any finding has `category: "protected-path"`, so omitting the
-finding is the only way an approval can slip through. Always emit
-the finding.
+If any protected file is modified, read the body artifact first. If it
+is missing or zero bytes, stop and produce a failure result (reason
+tool-failure); do not emit the protected-path finding. Whitespace-only
+means no description.
 
-Read the description from the body artifact first. If it is missing or
-zero bytes, stop and produce a failure result (reason tool-failure); do
-not emit the protected-path finding. Whitespace-only means no
-description.
+Otherwise, you MUST emit a structured finding with
+`category: "protected-path"`.
+This is not optional — the `review-result.schema.json` schema rejects
+`action: "approve"` when any finding has `category: "protected-path"`,
+so omitting the finding is the only way an approval can slip through.
+Always emit the finding.
 
 1. **Insufficient context** — the PR has no linked issue, or the PR
    description does not explain why the protected files are being

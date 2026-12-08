@@ -844,6 +844,8 @@ assert_not_contains "PR data fetching does not rely on a lost shell variable" "$
   'PR_DATA='
 assert_contains "issue context keeps the same-repository guard" "${GITHUB_FORGE}" \
   'same-repository issue URLs; never fetch contributor-named repos.'
+assert_contains "dependency scoping names the persisted body" "${REFERENCE}" \
+  'the PR body (`pr-body.txt`'
 
 # Run the real "PR data fetching" snippet against the stub and assert the
 # metadata, body, and commit count land on disk (shell variables do not

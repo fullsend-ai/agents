@@ -17,7 +17,8 @@ fetching to these commands when `FULLSEND_FORGE=github`.
 ```bash
 # PR metadata: title, body, author, labels, draft status, head SHA.
 # The metadata JSON and body are saved to disk — shell variables do not
-# survive between Bash tool calls; files do. Steps 3d and 6e read them.
+# survive between Bash tool calls; files do. Steps 2b, 3d, 6d, 6e, and
+# dependency scoping read them.
 gh api "repos/$REPO_FULL_NAME/pulls/$PR_NUMBER" > /sandbox/workspace/pr-data.json \
   && jq -e '.head.sha | strings | length > 0' /sandbox/workspace/pr-data.json > /dev/null \
   || { echo "PR metadata unavailable — produce a failure result (reason tool-failure)"; exit 1; }
