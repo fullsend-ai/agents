@@ -21,8 +21,10 @@
 #   JIRA_TOKEN             — Jira API token. Or, instead of it:
 #   FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET — OAuth client
 #                            credentials, mutually exclusive with JIRA_TOKEN
-#   FULLSEND_DIR           — .fullsend directory whose config.yaml holds
-#                            tracker.jira, for fullsend issues shell-outs
+#   FULLSEND_DIR           — .fullsend directory whose config holds the Jira
+#                            connection (connections.jira or the legacy
+#                            tracker.jira), for REST routing and fullsend
+#                            issues shell-outs
 #   RETRO_JIRA_PROJECT     — Jira project key for proposal issues (e.g. "PROJ")
 #
 # Optional env vars:
@@ -56,13 +58,15 @@
 #
 # REST routing mirrors fullsend's Jira Scoped client
 # (internal/forge/jira/scoped.go), as jira-prioritize-ops.lib.sh does:
-# tracker.jira.api_url in FULLSEND_DIR's config is the gateway base (default
+# the api_url of the Jira connection (connections.jira or the legacy
+# tracker.jira) in FULLSEND_DIR's config is the gateway base (default
 # https://api.atlassian.com), the cloud ID is discovered from the site at
-# tracker.jira.base_url (<site>/_edge/tenant_info), and every REST call goes
-# to <api_url>/ex/jira/<cloudId>/rest/api/3/... . A JIRA_API_URL environment
-# variable is not read: the gateway comes only from tracker.jira in the
-# config, as it does for the `fullsend issues` CLI. Configuration is read
-# from FULLSEND_DIR, the same directory the CLI reads.
+# its base_url (<site>/_edge/tenant_info), and every REST call goes to
+# <api_url>/ex/jira/<cloudId>/rest/api/3/... . A JIRA_API_URL environment
+# variable is not read: the gateway comes only from the Jira connection in
+# the config (resolved by jira-config.lib.sh), as it does for the
+# `fullsend issues` CLI. Configuration is read from FULLSEND_DIR, the same
+# directory the CLI reads.
 
 [[ -n "${JIRA_RETRO_OPS_SH_LOADED:-}" ]] && return 0
 JIRA_RETRO_OPS_SH_LOADED=1
@@ -76,6 +80,8 @@ fi
 
 # shellcheck source=jira-auth.lib.sh
 source "${SCRIPT_DIR}/lib/jira-auth.lib.sh"
+# shellcheck source=jira-config.lib.sh
+source "${SCRIPT_DIR}/lib/jira-config.lib.sh"
 
 # Credentials are expanded into curl and CLI arguments below. Turn xtrace
 # off around those expansions so `bash -x` / `set -x` never writes the token
@@ -107,8 +113,8 @@ if [[ "${RETRO_MODE}" != "summary_only" && "${JIRA_AUTH_MODE}" == "none" ]]; the
   exit 1
 fi
 # Client-credentials access tokens are accepted by the Atlassian API
-# gateway, which tracker.jira.api_url points at, so no separate gateway URL
-# is required. The resolved endpoint is validated per call.
+# gateway, which the Jira connection's api_url points at, so no separate
+# gateway URL is required. The resolved endpoint is validated per call.
 
 if [[ -n "${JIRA_BASE_URL:-}" ]]; then
   while [[ "${JIRA_BASE_URL}" == */ ]]; do
@@ -157,39 +163,6 @@ fi
 
 # --- Configuration and REST routing ---
 
-# Print the effective value of tracker.jira.<key> from the configuration in
-# FULLSEND_DIR. The overlay (config.yaml) is composed over config.base.yaml
-# with fullsend's whole-object tracker merge: an overlay that sets tracker
-# replaces the base tracker as a whole object; a missing, null or bare
-# tracker inherits the base. Prints nothing when no layer sets the key.
-# Fails closed (non-zero) when a layer exists but cannot be read, so a yq
-# parse error is never mistaken for "no config" and calls are not routed to
-# the default gateway by accident.
-_retro_jira_config_value() {
-  local key="$1" cfg tracker value=""
-  [[ -n "${FULLSEND_DIR:-}" ]] || return 0
-  [[ -f "${FULLSEND_DIR}/config.yaml" || -f "${FULLSEND_DIR}/config.base.yaml" ]] || return 0
-  if ! command -v yq &>/dev/null; then
-    echo "ERROR: a Jira config file exists under FULLSEND_DIR but yq is not installed — cannot read tracker.jira.${key}" >&2
-    return 1
-  fi
-  for cfg in "${FULLSEND_DIR}/config.yaml" "${FULLSEND_DIR}/config.base.yaml"; do
-    [[ -f "${cfg}" ]] || continue
-    tracker=$(yq -o=json '.tracker' "${cfg}" 2>/dev/null) || {
-      echo "ERROR: failed to parse $(basename "${cfg}") — cannot read tracker.jira.${key}" >&2
-      return 1
-    }
-    # An unset, null or bare tracker inherits the next layer.
-    [[ "${tracker}" == "null" || -z "${tracker}" ]] && continue
-    value=$(yq -r ".tracker.jira.${key} // \"\"" "${cfg}" 2>/dev/null) || {
-      echo "ERROR: failed to parse tracker.jira.${key} from ${cfg}" >&2
-      return 1
-    }
-    break
-  done
-  printf '%s' "${value}"
-}
-
 # Print the argument without trailing slashes.
 _retro_jira_trim_url() {
   local url="$1"
@@ -219,28 +192,29 @@ _retro_jira_cloud_id() {
 }
 
 # Print the REST root for Jira Cloud REST API v3:
-#   <tracker.jira.api_url>/ex/jira/<cloudId>/rest/api/3
-# tracker.jira.api_url is the gateway base (default https://api.atlassian.com)
-# and tracker.jira.base_url, when set, must name the JIRA_BASE_URL tenant so
-# a config cannot route reads to a different site than the CLI writes to.
-# Fails closed when the site or cloud ID cannot be resolved.
+#   <api_url>/ex/jira/<cloudId>/rest/api/3
+# The Jira connection's api_url is the gateway base (default
+# https://api.atlassian.com) and its base_url, when set, must name the
+# JIRA_BASE_URL tenant so a config cannot route reads to a different site
+# than the CLI writes to. Fails closed when the site or cloud ID cannot be
+# resolved.
 _retro_jira_rest_root() {
   local gateway site cfg_base cloud
   [[ -n "${JIRA_BASE_URL:-}" ]] || {
     echo "ERROR: JIRA_BASE_URL is not set" >&2
     return 1
   }
-  gateway=$(_retro_jira_config_value api_url) || return 1
+  gateway=$(jira_config_value api_url) || return 1
   gateway=$(_retro_jira_trim_url "${gateway:-https://api.atlassian.com}")
   if [[ ! "${gateway}" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$ ]]; then
-    echo "ERROR: tracker.jira.api_url is not a plain https URL: $(_gha_sanitize "${gateway}")" >&2
+    echo "ERROR: Jira connection api_url is not a plain https URL: $(_gha_sanitize "${gateway}")" >&2
     return 1
   fi
   site="${JIRA_BASE_URL}"
-  cfg_base=$(_retro_jira_config_value base_url) || return 1
+  cfg_base=$(jira_config_value base_url) || return 1
   cfg_base=$(_retro_jira_trim_url "${cfg_base}")
   if [[ -n "${cfg_base}" && "${cfg_base}" != "${site}" ]]; then
-    echo "ERROR: tracker.jira.base_url ('$(_gha_sanitize "${cfg_base}")') does not match JIRA_BASE_URL ('$(_gha_sanitize "${site}")') — refusing to route Jira calls to a different tenant" >&2
+    echo "ERROR: Jira connection base_url ('$(_gha_sanitize "${cfg_base}")') does not match JIRA_BASE_URL ('$(_gha_sanitize "${site}")') — refusing to route Jira calls to a different tenant" >&2
     return 1
   fi
   cloud=$(_retro_jira_cloud_id "${site}") || return 1

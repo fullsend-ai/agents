@@ -67,8 +67,8 @@ See [Customizing with AGENTS.md](https://fullsend.sh/docs/guides/user/customizin
 | `RETRO_JIRA_LABELS` | Comma-separated Jira labels retro applies to created issues. Set empty to create issues without labels. | `"ready-for-triage"` | Label names of 1–64 characters from letters, digits, `.`, `_`, and `-` |
 | `JIRA_BASE_URL` | Jira Cloud base URL (`https://<site>.atlassian.net`). Required when `FULLSEND_TRACKER=jira` (except forge summary-only runs). | none | Jira Cloud URL (`https://<site>.atlassian.net`) |
 | `JIRA_TOKEN` | Jira API token. Required when `FULLSEND_TRACKER=jira` (except forge summary-only runs), unless using OAuth client credentials. | none | Secret string |
-| `FULLSEND_JIRA_CLIENT_ID` / `FULLSEND_JIRA_CLIENT_SECRET` | OAuth client credentials alternative to `JIRA_TOKEN`. The access token they mint is sent through the Atlassian API gateway (`tracker.jira.api_url`). | none | Secret credentials |
-| `FULLSEND_DIR` | The `.fullsend` directory itself (the directory that holds `config.yaml`), used for CLI issue operations and the `tracker.jira` policy. Required when `FULLSEND_TRACKER=jira` (except forge summary-only runs). | none | Directory path |
+| `FULLSEND_JIRA_CLIENT_ID` / `FULLSEND_JIRA_CLIENT_SECRET` | OAuth client credentials alternative to `JIRA_TOKEN`. The access token they mint is sent through the Atlassian API gateway (`api_url` of `connections.jira` or the legacy `tracker.jira`). | none | Secret credentials |
+| `FULLSEND_DIR` | The `.fullsend` directory itself (the directory that holds `config.yaml`), used for CLI issue operations, Jira REST routing, and the Jira connection policy (`connections.jira` or the legacy `tracker.jira`). Required when `FULLSEND_TRACKER=jira` (except forge summary-only runs). | none | Directory path |
 | `JIRA_USER_EMAIL` | Bot-user email. When set, uses Basic auth with email and token; when unset or empty, uses Bearer auth. | none | Email address |
 | `RETRO_JIRA_MAX_PAGES` | Maximum pages fetched per paginated Jira read. | `50` | Positive integer |
 | `RETRO_JIRA_CONTEXT_FILE` | Host path the pre-script writes the originating Jira issue context to; `harness/retro.yaml` mounts exactly this path into the sandbox. Set it in the environment `fullsend run` starts in (see [Jira-originated runs](#jira-originated-runs)). | none (required for a Jira-originated run) | Absolute host path |
@@ -279,11 +279,11 @@ summary rather than treat the text as complete.
 
 Retro routes its own REST reads and label writes exactly as the `fullsend` CLI routes Jira calls:
 
-- `tracker.jira.api_url` in `FULLSEND_DIR`'s config is the Atlassian gateway base. It defaults to `https://api.atlassian.com`.
-- The cloud ID is discovered from the site at `tracker.jira.base_url` (`<site>/_edge/tenant_info`); the lookup carries no credentials.
+- The Jira connection's `api_url` in `FULLSEND_DIR`'s config is the Atlassian gateway base. It defaults to `https://api.atlassian.com`.
+- The cloud ID is discovered from the site at the connection's `base_url` (`<site>/_edge/tenant_info`); the lookup carries no credentials.
 - Every REST call goes to `<api_url>/ex/jira/<cloudId>/rest/api/3/...`.
 
-No `JIRA_API_URL` environment variable is read. When `tracker.jira.base_url` is set it must equal `JIRA_BASE_URL`, so reads and CLI writes cannot be split across tenants. The configuration is read from `FULLSEND_DIR`, the same directory the CLI reads, and an overlay that sets `tracker` replaces the preset's `tracker` block as a whole.
+The Jira connection is the one the CLI uses with the Jira credentials: `connections.jira`, or the legacy `tracker.jira` block translated to it. No `JIRA_API_URL` environment variable is read. When the connection's `base_url` is set it must equal `JIRA_BASE_URL`, so reads and CLI writes cannot be split across tenants. The configuration is read from `FULLSEND_DIR`, the same directory the CLI reads, with the CLI's layering: `config.yaml` over `config.base.yaml`. A `connections` entry in the overlay replaces the preset entry of the same name as a whole, and an overlay that sets `tracker` replaces the preset's `tracker` block as a whole. Retro fails closed, as the CLI does, when `tracker.jira` is combined with a Jira connection, or when the only Jira connection has a name other than `jira`.
 
 For a PR/MR-close run, fullsend must also hand the Jira credentials to the
 runner: the overlay maps them from `FULLSEND_JIRA_TOKEN` and
