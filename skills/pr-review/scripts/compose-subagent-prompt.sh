@@ -1129,7 +1129,17 @@ render_dispatch() {
 # --- Helpers for dimension prompt rendering (SPC-FR-001, SPC-FR-006) ---
 _extract_body() {
   local file="$1"
-  awk 'NR==1 && $0=="---" {fm=1; next} fm && $0=="---" {fm=0; next} !fm' "$file"
+  # Markdoc body after the frontmatter, stripped of leading and trailing
+  # blank lines: the file's post-frontmatter separator blank is delimiting
+  # syntax, not body content, so parts join with exactly one blank line.
+  awk 'NR==1 && $0=="---" {fm=1; next}
+       fm && $0=="---" {body=1; next}
+       body {lines[++n] = $0}
+       END {
+         s = 1; while (s <= n && lines[s] == "") s++
+         e = n; while (e >= s && lines[e] == "") e--
+         for (i = s; i <= e; i++) print lines[i]
+       }' "$file"
 }
 
 _get_effective_scope() {
@@ -1336,10 +1346,10 @@ _render_dimension_prompt() {
         triage_type="$(jq -r '.sections.security_triage_classification | type' "$mf" 2>/dev/null || echo "string")"
         if [ "$triage_type" = "string" ]; then
           jq -r '.sections.security_triage_classification' "$mf" 2>/dev/null
-          printf '\n\n'
+          printf '\n'
         else
           jq -c '.sections.security_triage_classification' "$mf" 2>/dev/null
-          printf '\n\n'
+          printf '\n'
         fi
       fi
     fi
@@ -1408,9 +1418,10 @@ _render_dimension_prompt() {
     printf 'Prior review provenance:\n'
     if jq -e '.sections.prior_review_provenance != null and (.sections.prior_review_provenance | type == "string")' "$mf" >/dev/null 2>&1; then
       jq -r '.sections.prior_review_provenance' "$mf" 2>/dev/null
-      printf '\n'
     else
-      printf 'none — first review\n'
+      # Template placeholder is <PRIOR_REVIEW_PROVENANCE value>; the runtime
+      # value on a first review is "none" — no other sentinel exists here.
+      printf 'none\n'
     fi
     printf '</untrusted-prior-review-data>\n'
     printf '\n'
@@ -1581,7 +1592,10 @@ _render_dimension_prompt() {
       if [ "$cm_type" = "array" ]; then
         local count idx val
         count="$(jq -r '.sections.commit_messages | length' "$mf" 2>/dev/null || echo "0")"
-        printf '`commit_messages` (%d entries):\n' "$count"
+        # Template heading stays verbatim for both shapes; bounded inline
+        # entries follow one per line (available implied, incomplete false
+        # by the entry bounds).
+        printf '`commit_messages`, `commit_messages_available`, `commit_messages_incomplete`:\n'
         idx=0
         while [ "$idx" -lt "$count" ]; do
           val="$(jq -r ".sections.commit_messages[$idx]" "$mf" 2>/dev/null || echo "")"
@@ -1596,21 +1610,9 @@ _render_dimension_prompt() {
         cm_avail="$(jq -r '.sections.commit_messages.available // empty' "$mf" 2>/dev/null || echo "")"
         cm_incomp="$(jq -r '.sections.commit_messages.incomplete // empty' "$mf" 2>/dev/null || echo "")"
         printf '`commit_messages`, `commit_messages_available`, `commit_messages_incomplete`:\n'
-        if [ -n "$cm_path" ]; then
-          printf '%s\n' "$cm_path"
-        else
-          printf 'omitted\n'
-        fi
-        if [ -n "$cm_avail" ]; then
-          printf '%s\n' "$cm_avail"
-        else
-          printf 'false\n'
-        fi
-        if [ -n "$cm_incomp" ]; then
-          printf '%s\n' "$cm_incomp"
-        else
-          printf 'false\n'
-        fi
+        # Template placeholder: <path or omitted; true/false; true/false> —
+        # a single semicolon-joined tuple line.
+        printf '%s; %s; %s\n' "${cm_path:-omitted}" "${cm_avail:-false}" "${cm_incomp:-false}"
         printf '\n'
       elif [ "$cm_type" = "string" ]; then
         jq -r '.sections.commit_messages' "$mf" 2>/dev/null
@@ -1759,7 +1761,7 @@ _render_risk_assessment_prompt() {
     else
       printf 'none (first review)\n'
     fi
-    printf '\n'
+    # Last section: no trailing blank — the file ends with one newline.
   } >> "$out"
 }
 
@@ -1820,7 +1822,7 @@ _render_security_triage_prompt() {
   } >> "$out"
 
   {
-    printf '## Diff summaries\n\n'
+    printf '## Diff summaries\n'
     if jq -e '.sections.files_to_classify != null and (.sections.files_to_classify | type == "array")' "$mf" >/dev/null 2>&1; then
       local count idx file excerpt
       count="$(jq -r '.sections.files_to_classify | length' "$mf" 2>/dev/null || echo "0")"
