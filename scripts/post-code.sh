@@ -2113,8 +2113,55 @@ TRUSTED_TARGET_SHA=""
 # <fail_fn> is the caller's failure reporter (post_fail_to_pr or
 # post_fail_to_issue); it is called as `<fail_fn> setup-error <detail>` and
 # must not return.
+#
+# The checkout's restored CA keys are carried into the probe subshells only,
+# appended after any inherited GIT_CONFIG_* entries, so callers' environment
+# is never modified by the pin.
+
+# _pin_apply_ca_keys — append the CA keys collected by trusted_target_fetch_pin
+# (in _PIN_CA_*) after any inherited GIT_CONFIG_* entries. Call only inside an
+# isolated probe subshell; the caller's environment is never modified.
+_pin_apply_ca_keys() {
+  [ "${_PIN_CA_COUNT:-0}" -gt 0 ] || return 0
+  local _count="${GIT_CONFIG_COUNT:-0}" _i=0 _name
+  [[ "${_count}" =~ ^[0-9]+$ ]] || _count=0
+  while [ "${_i}" -lt "${_PIN_CA_COUNT}" ]; do
+    _name="_PIN_CA_KEY_${_i}"
+    printf -v "GIT_CONFIG_KEY_${_count}" '%s' "${!_name}"
+    _name="_PIN_CA_VALUE_${_i}"
+    printf -v "GIT_CONFIG_VALUE_${_count}" '%s' "${!_name}"
+    export "GIT_CONFIG_KEY_${_count}" "GIT_CONFIG_VALUE_${_count}"
+    _count=$((_count + 1))
+    _i=$((_i + 1))
+  done
+  export GIT_CONFIG_COUNT="${_count}"
+}
+
+# _pin_release_ca — drop the stashed CA keys from this shell's environment.
+_pin_release_ca() {
+  local _i=0
+  while [ "${_i}" -lt "${_PIN_CA_COUNT:-0}" ]; do
+    unset "_PIN_CA_KEY_${_i}" "_PIN_CA_VALUE_${_i}"
+    _i=$((_i + 1))
+  done
+  unset _PIN_CA_COUNT
+}
+
+# _pin_cleanup_temps — remove the probe's temporary directories and files.
+_pin_cleanup_temps() {
+  local d
+  for d in "$@"; do
+    [ -n "${d}" ] && rm -rf "${d}"
+  done
+  return 0
+}
+
 trusted_target_fetch_pin() {
-  local fail_fn="$1"
+  local fail_fn="${1:-}"
+  if [ -z "${fail_fn}" ]; then
+    echo "trusted_target_fetch_pin: missing <fail_fn> argument" >&2
+    exit 2
+  fi
   local _safe_branch
   _safe_branch="$(sanitize_gha_log_output "${TARGET_BRANCH}")"
   local remote_url ls_dir ls_output ls_err_file ls_err ls_rc fetch_output fetch_rc
@@ -2127,8 +2174,18 @@ trusted_target_fetch_pin() {
   local pin_cfg=(-c core.hooksPath=/dev/null -c core.fsmonitor=false
     -c core.useBuiltinFSMonitor=false -c core.alternateRefsCommand=
     -c protocol.ext.allow=never)
+  # Remove the probe's temporary files even when the ERR trap in the caller
+  # stops the run mid-function; disarmed on the success path.
+  trap '_pin_cleanup_temps "${ls_dir:-}" "${ls_err_file:-}" "${fetch_dir:-}"' EXIT
   if [ -n "${TRUSTED_TARGET_SHA}" ]; then
+    trap - EXIT
     return 0
+  fi
+  if ! git check-ref-format --branch "${TARGET_BRANCH}" >/dev/null 2>&1; then
+    _pin_cleanup_temps "${ls_dir:-}" "${ls_err_file:-}" "${fetch_dir:-}"
+    "${fail_fn}" setup-error \
+      "Target branch name is not valid for refs/heads/."
+    exit 1
   fi
   echo "Fetching target branch ${_safe_branch}..."
   if ! remote_url="$(forge_push_remote_url "${PUSH_TOKEN}")" || [ -z "${remote_url}" ]; then
@@ -2136,19 +2193,19 @@ trusted_target_fetch_pin() {
       "Could not build the push remote URL to fetch target branch '${_safe_branch}'."
     exit 1
   fi
-  # Carry over only the checkout's CA keys (restored from the pre-upload
-  # snapshot) so the isolated probe can still trust the forge. Nothing else
-  # from the checkout's config is passed on.
+  # Collect the checkout's CA keys (restored from the pre-upload snapshot)
+  # for the isolated probes; nothing else from the checkout's config is
+  # passed on. The keys are stashed in _PIN_CA_* and appended inside the
+  # probe subshells only, so this shell's GIT_CONFIG_* — whatever
+  # git_graph_policy_init exported — is never modified.
   local _ci_count=0 _ci_line
   while IFS= read -r -d '' _ci_line; do
-    printf -v "GIT_CONFIG_KEY_${_ci_count}" '%s' "${_ci_line%%$'\n'*}"
-    printf -v "GIT_CONFIG_VALUE_${_ci_count}" '%s' "${_ci_line#*$'\n'}"
-    export "GIT_CONFIG_KEY_${_ci_count}" "GIT_CONFIG_VALUE_${_ci_count}"
+    printf -v "_PIN_CA_KEY_${_ci_count}" '%s' "${_ci_line%%$'\n'*}"
+    printf -v "_PIN_CA_VALUE_${_ci_count}" '%s' "${_ci_line#*$'\n'}"
+    export "_PIN_CA_KEY_${_ci_count}" "_PIN_CA_VALUE_${_ci_count}"
     _ci_count=$((_ci_count + 1))
   done < <(git config --null --get-regexp '^http.*(sslcainfo|sslcapath)$' 2>/dev/null)
-  if [ "${_ci_count}" -gt 0 ]; then
-    export GIT_CONFIG_COUNT="${_ci_count}"
-  fi
+  export _PIN_CA_COUNT="${_ci_count}"
   # Run ls-remote from an empty directory outside the repository, with the
   # repository-locating variables cleared, so no repo-local config is read.
   # The token is in this command's argv, as it is for git push URLs here.
@@ -2158,6 +2215,7 @@ trusted_target_fetch_pin() {
         GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE
       # shellcheck disable=SC2030
       export GIT_CEILING_DIRECTORIES="${ls_dir%/*}"
+      _pin_apply_ca_keys
       forge_retry_transient git -C "${ls_dir}" "${pin_cfg[@]}" ls-remote -- \
         "${remote_url}" "refs/heads/${TARGET_BRANCH}" 2>"${ls_err_file}")"; then
     ls_rc=0
@@ -2167,9 +2225,45 @@ trusted_target_fetch_pin() {
   ls_err="$(cat "${ls_err_file}")"
   rm -f "${ls_err_file}"
   rmdir "${ls_dir}" 2>/dev/null || true
+  ls_err="$(_redact_literal_token "${ls_err}" "${PUSH_TOKEN}")"
+  if [ "${ls_rc}" -ne 0 ]; then
+    print_sanitized_gha_log "${ls_err}" stderr
+    "${fail_fn}" setup-error \
+      "Could not fetch target branch '${_safe_branch}': $(sanitize_gha_log_output "${ls_err}")"
+    exit 1
+  fi
+  # ls-remote patterns match ref-name tails; keep only the exact ref.
+  while IFS= read -r line; do
+    [ -z "${line}" ] && continue
+    sha="${line%%$'\t'*}"
+    ref="${line#*$'\t'}"
+    if [ "${ref}" = "refs/heads/${TARGET_BRANCH}" ]; then
+      matches=$((matches + 1))
+      pinned="${sha}"
+    fi
+  done <<< "${ls_output}"
+  if [ "${matches}" -ne 1 ] || [[ ! "${pinned}" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+    "${fail_fn}" setup-error \
+      "Could not resolve target branch '${_safe_branch}' on the remote to a single commit SHA."
+    exit 1
+  fi
   fetch_rc=0
   fetch_output=""
-  if [ "${ls_rc}" -eq 0 ]; then
+  if git "${pin_cfg[@]}" cat-file -e "${pinned}^{commit}" 2>/dev/null; then
+    # The pinned commit already arrived with the checkout (the agent forked
+    # from this tip), so the isolated download is skipped; only the tracking
+    # ref is refreshed, without the token.
+    if ! git "${pin_cfg[@]}" update-ref "refs/remotes/origin/${TARGET_BRANCH}" "${pinned}"; then
+      "${fail_fn}" setup-error \
+        "Could not update refs/remotes/origin/${_safe_branch} to the pinned target."
+      exit 1
+    fi
+    trap - EXIT
+    _pin_release_ca
+    TRUSTED_TARGET_SHA="${pinned}"
+    echo "Target branch ${_safe_branch} pinned at ${TRUSTED_TARGET_SHA}"
+    return 0
+  else
     # The fetch never runs inside the repository either. The branch is
     # fetched into a bare repository created under a fresh empty directory
     # (its only config is what git init wrote, from an empty template), and
@@ -2186,6 +2280,7 @@ trusted_target_fetch_pin() {
           unset PUSH_TOKEN
           # shellcheck disable=SC2031
           export GIT_CEILING_DIRECTORIES="${fetch_dir%/*}"
+          _pin_apply_ca_keys
           {
             git -C "${fetch_dir}" "${pin_cfg[@]}" init -q --bare \
               --template= -b "${TARGET_BRANCH}" "${bare}" &&
@@ -2208,35 +2303,15 @@ trusted_target_fetch_pin() {
   # failure message: print_sanitized_gha_log only strips GHA workflow-command
   # syntax, not credential values, and forge_mask_token's ::add-mask:: is a
   # documented no-op on GitLab CI.
-  ls_err="$(_redact_literal_token "${ls_err}" "${PUSH_TOKEN}")"
   fetch_output="$(_redact_literal_token "${fetch_output}" "${PUSH_TOKEN}")"
-  if [ "${ls_rc}" -ne 0 ]; then
-    print_sanitized_gha_log "${ls_err}" stderr
-    "${fail_fn}" setup-error \
-      "Could not fetch target branch '${_safe_branch}': $(sanitize_gha_log_output "${ls_err}")"
-    exit 1
-  fi
   if [ "${fetch_rc}" -ne 0 ]; then
     print_sanitized_gha_log "${fetch_output}" stderr
     "${fail_fn}" setup-error \
       "Could not fetch target branch '${_safe_branch}': $(sanitize_gha_log_output "${fetch_output}")"
     exit 1
   fi
-  print_sanitized_gha_log "${fetch_output}"
-  # ls-remote patterns match ref-name tails; keep only the exact ref.
-  while IFS= read -r line; do
-    [ -z "${line}" ] && continue
-    sha="${line%%$'\t'*}"
-    ref="${line#*$'\t'}"
-    if [ "${ref}" = "refs/heads/${TARGET_BRANCH}" ]; then
-      matches=$((matches + 1))
-      pinned="${sha}"
-    fi
-  done <<< "${ls_output}"
-  if [ "${matches}" -ne 1 ] || [[ ! "${pinned}" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
-    "${fail_fn}" setup-error \
-      "Could not resolve target branch '${_safe_branch}' on the remote to a single commit SHA."
-    exit 1
+  if [ -n "${fetch_output}" ]; then
+    print_sanitized_gha_log "${fetch_output}"
   fi
   # Non-zero means the pinned commit is considered absent: the run stops.
   if ! git "${pin_cfg[@]}" cat-file -e "${pinned}^{commit}" 2>/dev/null; then
@@ -2244,6 +2319,8 @@ trusted_target_fetch_pin() {
       "Target branch '${_safe_branch}' commit ${pinned} is not present after the fetch."
     exit 1
   fi
+  trap - EXIT
+  _pin_release_ca
   TRUSTED_TARGET_SHA="${pinned}"
   echo "Target branch ${_safe_branch} pinned at ${TRUSTED_TARGET_SHA}"
 }

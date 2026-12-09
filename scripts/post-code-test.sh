@@ -2195,7 +2195,7 @@ if [[ "\$1" == "remote" && "\$2" == "set-url" ]]; then
   exit 0
 fi
 # The target pin passes the credentialed URL explicitly; map it to the fixture remote.
-case " \$* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" ${REAL_GIT} "\$@" ;; esac
+$(pin_shim_dispatch "${REAL_GIT}")
 exec ${REAL_GIT} "\$@"
 MOCKEOF
 chmod +x "${SEC_CODE_MOCK_BIN}/git"
@@ -2531,6 +2531,14 @@ setup_target_pin_repo() {
   sec_fixture_git -C "${repo}" commit -q -m "fix: add config"
   sec_fixture_git -C "${repo}" rm -q leak.txt
   sec_fixture_git -C "${repo}" commit -q -m "fix: drop config"
+  # Advance the remote's target with a commit the agent's clone does not
+  # have, so the pin's fetch path is exercised rather than skipped.
+  ${REAL_GIT} clone -q "${run_dir}/remote.git" "${run_dir}/upstream-seed"
+  echo "upstream" > "${run_dir}/upstream-seed/upstream.txt"
+  sec_fixture_git -C "${run_dir}/upstream-seed" add upstream.txt
+  sec_fixture_git -C "${run_dir}/upstream-seed" -c user.email=u@example.com -c user.name=U \
+    commit -q -m "upstream: move target"
+  sec_fixture_git -C "${run_dir}/upstream-seed" push -q origin main
 }
 
 # run_target_pin_post_code <run_dir> <log> [extra PATH dir]
@@ -2752,7 +2760,10 @@ mkdir -p "${_pin_ca_bin}"
 cat > "${_pin_ca_bin}/git" <<MOCKEOF
 #!/usr/bin/env bash
 case " \$* " in
-  *" ls-remote "*) env | grep '^GIT_CONFIG_' > "${_pin_ca_dir}/probe-env.txt" || true ;;
+  *" ls-remote "*)
+    env | grep '^GIT_CONFIG_' > "${_pin_ca_dir}/probe-env.txt" || true
+    ${REAL_GIT} config --get core.commitGraph > "${_pin_ca_dir}/graph-policy-value.txt" 2>/dev/null || true
+    ;;
 esac
 exec bash "${PIN_LS_REMOTE_SHIM}" ${REAL_GIT} "\$@"
 MOCKEOF
@@ -2760,18 +2771,61 @@ chmod +x "${_pin_ca_bin}/git"
 _pin_ca_log="${SEC_CODE_TMPDIR}/stdout-target-pin-ca-forward.log"
 _pin_ca_rc="$(run_target_pin_post_code "${_pin_ca_dir}" "${_pin_ca_log}" "${_pin_ca_bin}")"
 if [ "${_pin_ca_rc}" -ne 0 ] \
-   && grep -q '^GIT_CONFIG_COUNT=2$' "${_pin_ca_dir}/probe-env.txt" \
-   && grep -q '^GIT_CONFIG_KEY_0=http.https://github.com/.sslcainfo$' "${_pin_ca_dir}/probe-env.txt" \
-   && grep -q '^GIT_CONFIG_VALUE_0=/etc/org/ca-chain.pem$' "${_pin_ca_dir}/probe-env.txt" \
-   && grep -q '^GIT_CONFIG_KEY_1=http.https://gitlab.example.com:8443.sslcapath$' "${_pin_ca_dir}/probe-env.txt" \
-   && grep -q '^GIT_CONFIG_VALUE_1=/etc/org/ca-dir$' "${_pin_ca_dir}/probe-env.txt"; then
+   && grep -q '^GIT_CONFIG_COUNT=4$' "${_pin_ca_dir}/probe-env.txt" \
+   && grep -q '^GIT_CONFIG_KEY_0=core.commitGraph$' "${_pin_ca_dir}/probe-env.txt" \
+   && grep -q '^GIT_CONFIG_VALUE_0=false$' "${_pin_ca_dir}/probe-env.txt" \
+   && grep -q '^GIT_CONFIG_KEY_1=advice.graftFileDeprecated$' "${_pin_ca_dir}/probe-env.txt" \
+   && grep -q '^GIT_CONFIG_VALUE_1=false$' "${_pin_ca_dir}/probe-env.txt" \
+   && grep -q '^GIT_CONFIG_KEY_2=http.https://github.com/.sslcainfo$' "${_pin_ca_dir}/probe-env.txt" \
+   && grep -q '^GIT_CONFIG_VALUE_2=/etc/org/ca-chain.pem$' "${_pin_ca_dir}/probe-env.txt" \
+   && grep -q '^GIT_CONFIG_KEY_3=http.https://gitlab.example.com:8443.sslcapath$' "${_pin_ca_dir}/probe-env.txt" \
+   && grep -q '^GIT_CONFIG_VALUE_3=/etc/org/ca-dir$' "${_pin_ca_dir}/probe-env.txt" \
+   && grep -q '^false$' "${_pin_ca_dir}/graph-policy-value.txt"; then
   echo "PASS: target-pin-ca-keys-reach-isolated-probe"
 else
   echo "FAIL: target-pin-ca-keys-reach-isolated-probe"
   echo "  exit code:  ${_pin_ca_rc}"
   echo "  probe env:  $(cat "${_pin_ca_dir}/probe-env.txt" 2>/dev/null)"
+  echo "  core.commitGraph in probe: $(cat "${_pin_ca_dir}/graph-policy-value.txt" 2>/dev/null)"
   echo "  pushed:     $(target_pin_branch_pushed "${_pin_ca_dir}")"
   cat "${_pin_ca_log}"
+  FAILURES=$((FAILURES + 1))
+fi
+
+# When the pinned commit already arrived with the checkout, the isolated
+# download is skipped and only the tracking ref is refreshed.
+_pin_skip_dir="${SEC_CODE_TMPDIR}/run-target-pin-skip-fetch"
+setup_sec_code_repo "${_pin_skip_dir}" "agent/99-test-fix"
+export TARGET_PIN_TOKEN="fake-pin-token"
+TARGET_PIN_GIT_CONFIG="${_pin_skip_dir}/gitconfig"
+${REAL_GIT} config -f "${TARGET_PIN_GIT_CONFIG}" \
+  "url.file://${_pin_skip_dir}/remote.git.insteadOf" \
+  "https://x-access-token:${TARGET_PIN_TOKEN}@github.com/test-org/test-repo.git"
+export TARGET_PIN_GIT_CONFIG
+_pin_skip_bin="${_pin_skip_dir}/bin"
+mkdir -p "${_pin_skip_bin}"
+cat > "${_pin_skip_bin}/git" <<MOCKEOF
+#!/usr/bin/env bash
+if printf ' %s ' "\$@" | grep -q ' fetch '; then
+  printf '%s\n' "\$*" >> "${_pin_skip_dir}/fetch-log.txt"
+fi
+exec bash "${PIN_LS_REMOTE_SHIM}" ${REAL_GIT} "\$@"
+MOCKEOF
+chmod +x "${_pin_skip_bin}/git"
+_pin_skip_log="${SEC_CODE_TMPDIR}/stdout-target-pin-skip-fetch.log"
+_pin_skip_rc="$(run_target_pin_post_code "${_pin_skip_dir}" "${_pin_skip_log}" "${_pin_skip_bin}")"
+unset TARGET_PIN_TOKEN TARGET_PIN_GIT_CONFIG
+if [ "${_pin_skip_rc}" -eq 0 ] \
+   && ! grep -q 'heads/main' "${_pin_skip_dir}/fetch-log.txt" 2>/dev/null \
+   && [ "$(target_pin_branch_pushed "${_pin_skip_dir}")" = "yes" ] \
+   && grep -q "Target branch main pinned at" "${_pin_skip_log}"; then
+  echo "PASS: target-pin-skips-fetch-when-commit-present"
+else
+  echo "FAIL: target-pin-skips-fetch-when-commit-present"
+  echo "  exit code:  ${_pin_skip_rc}"
+  echo "  fetches:    $(cat "${_pin_skip_dir}/fetch-log.txt" 2>/dev/null)"
+  echo "  pushed:     $(target_pin_branch_pushed "${_pin_skip_dir}")"
+  cat "${_pin_skip_log}"
   FAILURES=$((FAILURES + 1))
 fi
 
@@ -3056,7 +3110,7 @@ if [[ "\${_args[\$_i]:-}" == "remote" && "\${_args[\$((_i + 1))]:-}" == "set-url
   exit 0
 fi
 # The target pin passes the credentialed URL explicitly; map it to the fixture remote.
-case " \$* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" ${REAL_GIT} "\$@" ;; esac
+$(pin_shim_dispatch "${REAL_GIT}")
 exec ${REAL_GIT} "\$@"
 MOCKEOF
 chmod +x "${SEC_CODE_MOCK_BIN}/git"
@@ -3176,7 +3230,7 @@ if [[ "\$1" == "push" ]]; then
   exec ${REAL_GIT} "\$@"
 fi
 # The target pin passes the credentialed URL explicitly; map it to the fixture remote.
-case " \$* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" ${REAL_GIT} "\$@" ;; esac
+$(pin_shim_dispatch "${REAL_GIT}")
 exec ${REAL_GIT} "\$@"
 MOCKEOF
   chmod +x "${mock_bin}/git"
@@ -4043,7 +4097,7 @@ if [[ "\$1" == "remote" && "\$2" == "set-url" ]]; then
   exit 0
 fi
 # The target pin passes the credentialed URL explicitly; map it to the fixture remote.
-case " \$* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" ${GL_REAL_GIT} "\$@" ;; esac
+$(pin_shim_dispatch "${GL_REAL_GIT}")
 exec ${GL_REAL_GIT} "\$@"
 MOCKEOF
 chmod +x "${GL_INT_MOCK_BIN}/git"
@@ -4238,7 +4292,7 @@ if [[ "\$1" == "push" && -n "\${MOCK_JIRA_PUSH_FAIL:-}" ]]; then
   exit 1
 fi
 # The target pin passes the credentialed URL explicitly; map it to the fixture remote.
-case " \$* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" ${JIRA_REAL_GIT} "\$@" ;; esac
+$(pin_shim_dispatch "${JIRA_REAL_GIT}")
 exec ${JIRA_REAL_GIT} "\$@"
 MOCKEOF
 chmod +x "${JIRA_INT_MOCK_BIN}/git"
