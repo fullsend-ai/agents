@@ -4,6 +4,8 @@ description: Inspect an issue, assess information sufficiency, and produce a str
 # curl: required by GitLab and Jira forges. On GitHub, curl reaches no host.
 # Read: views the issue images the pre-script staged (Step 1a).
 tools: Bash(gh,curl,jq), Read, Skill
+# Headless run: deny wake-up and scheduling tools that keep the process idle.
+disallowedTools: ScheduleWakeup, CronCreate, CronDelete, CronList, Monitor, RemoteTrigger, PushNotification
 model: opus
 skills:
   - issue-labels

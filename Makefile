@@ -113,6 +113,7 @@ script-test:
 	$(call run-timed,bash scripts/validate-code-output-test.sh)
 	$(call run-timed,bash scripts/harness-config-lint-test.sh)
 	$(call run-timed,bash scripts/lint-harnesses-test.sh)
+	$(call run-timed,bash scripts/agent-disallowed-tools-test.sh)
 	$(call run-timed,bash scripts/gitlint-forbidden-type-scope-test.sh)
 	$(call run-timed,bash hack/lint-agent-docs-test.sh)
 	$(call run-timed,bash eval/lint-measurements-test.sh)
