@@ -155,7 +155,8 @@ judges:
       if not raw:
           return False, "fixture-state.json not found — capture-fixture.sh did not run or failed"
       state = json.loads(raw)
-      actual = [l.lower() for l in state.get("labels", [])]
+      # Canonical fs:review:risk/* aliases count as the legacy risk/* labels.
+      actual = [l.lower().replace("fs:review:risk/", "risk/", 1) for l in state.get("labels", [])]
       required = outputs.get("annotations", {}).get("labels", {}).get("required", [])
       if not required:
           return True, "No required labels specified"
@@ -172,7 +173,8 @@ judges:
       if not raw:
           return False, "fixture-state.json not found — capture-fixture.sh did not run or failed"
       state = json.loads(raw)
-      actual = [l.lower() for l in state.get("labels", [])]
+      # Canonical fs:review:risk/* aliases count as the legacy risk/* labels.
+      actual = [l.lower().replace("fs:review:risk/", "risk/", 1) for l in state.get("labels", [])]
       forbidden = outputs.get("annotations", {}).get("labels", {}).get("forbidden", [])
       if not forbidden:
           return True, "No forbidden labels specified"

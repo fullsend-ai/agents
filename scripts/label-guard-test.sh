@@ -6,7 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/label-guard.lib.sh
 source "${SCRIPT_DIR}/lib/label-guard.lib.sh"
 
-failures=0
+FAILURES=0
 expect_status() {
   local expected="$1" name="$2" actual=0
   shift 2
@@ -15,7 +15,7 @@ expect_status() {
     echo "PASS: ${name}"
   else
     echo "FAIL: ${name} (expected ${expected}, got ${actual})"
-    failures=$((failures + 1))
+    FAILURES=$((FAILURES + 1))
   fi
 }
 
@@ -42,9 +42,14 @@ expect_status 1 "single colon" label_has_double_colon 'team:platform'
 actual=$(label_filter_untrusted_json '["area/api","team:platform","customer requested","FS:unknown:future","risk/low","ready-to-code","BUG"," leading","trailing\n","team::platform","area/api,fs:fix:off","area/api\nfs:fix:off",null,1]')
 if [[ "${actual}" != '["area/api","team:platform","customer requested"]' ]]; then
   echo "FAIL: JSON guard preserves boundaries: ${actual}"
-  failures=$((failures + 1))
+  FAILURES=$((FAILURES + 1))
 else
   echo "PASS: JSON guard preserves boundaries"
 fi
 
-[[ "${failures}" -eq 0 ]]
+echo ""
+if [[ ${FAILURES} -gt 0 ]]; then
+  echo "${FAILURES} test(s) failed"
+  exit 1
+fi
+echo "All tests passed"

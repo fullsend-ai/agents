@@ -768,23 +768,21 @@ done
 # Canonical spellings participate in the same cleanup, without changing #1725.
 for stale in documentation feature; do
   run_test "canonical-stale-${stale}-category-cleaned" "${CATEGORY_BUG_FIXTURE}" \
-    "labels/fs%3Atriage%3Acategory%2F${stale} -X DELETE"
+    "fullsend-label-remove test-org/test-repo#42 [fs:triage:category/${stale}]"
 done
 run_test "canonical-triaged-state-cleaned" "${CATEGORY_BUG_FIXTURE}" \
-  "labels/fs%3Atriage%3Atriaged -X DELETE"
+  "fullsend-label-remove test-org/test-repo#42 [fs:triage:triaged]"
 run_test "canonical-blocked-state-cleaned" "${CATEGORY_BUG_FIXTURE}" \
-  "labels/fs%3Atriage%3Ablocked -X DELETE"
+  "fullsend-label-remove test-org/test-repo#42 [fs:triage:blocked]"
 run_test_no_pattern "compatibility-writer-keeps-legacy-category" "${CATEGORY_BUG_FIXTURE}" \
-  "labels[]=fs:"
+  "fullsend-label-add test-org/test-repo#42 [fs:"
 
 for guarded_label in 'fs:future:state' 'FS:Fix:Opt-In' 'skip-triage' ' ready-to-code' 'ready-to-code ' 'triage::run'; do
   for guarded_action in add remove; do
     fixture=$(jq -c --arg label "${guarded_label}" --arg action "${guarded_action}" \
       '.label_actions = {reason: "Untrusted recommendation", actions: [{action: $action, label: $label}]}' <<< "${CATEGORY_BUG_FIXTURE}")
     run_test_stdout "guard-${guarded_action}-${guarded_label//[ :]/_}" "${fixture}" "::warning::Refused"
-    encoded=$(printf '%s' "${guarded_label}" | jq -sRr @uri)
-    if grep -qF -- "labels/${encoded} -X DELETE" "${GH_LOG}" \
-        || grep -qF -- "labels[]=${guarded_label} --silent" "${GH_LOG}"; then
+    if grep -qF -- "fullsend-label-${guarded_action} test-org/test-repo#42 [${guarded_label}]" "${GH_LOG}"; then
       echo "FAIL: untrusted ${guarded_action} reached the labels API: ${guarded_label}"
       FAILURES=$((FAILURES + 1))
     fi
@@ -1497,7 +1495,7 @@ printf '%s\n' "needs-design" > "${MOCK_ISSUE_LABELS_FILE}"
 for skip_state in 'fs:triage:skip' $'skip-triage\nfs:triage:skip'; do
   printf '%s\n' "${skip_state}" > "${MOCK_ISSUE_LABELS_FILE}"
   run_test_no_pattern "canonical-or-mixed-skip-prevents-promotion" \
-    "${AUTO_CODE_BUG_FIXTURE}" "labels[]=ready-to-code"
+    "${AUTO_CODE_BUG_FIXTURE}" "fullsend-label-add test-org/test-repo#42 [ready-to-code"
 done
 printf '%s\n' "needs-design" > "${MOCK_ISSUE_LABELS_FILE}"
 run_test_no_pattern_with_env "configured-skip-label-bug-no-ready-to-code" \

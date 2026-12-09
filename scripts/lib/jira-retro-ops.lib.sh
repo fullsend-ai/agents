@@ -585,7 +585,7 @@ _retro_jira_filter_labels() {
     def parse_raw:
       ($raw | try fromjson catch $raw) | parse_list;
     def parse_allowlist:
-      $allowlist | split(",") | map(select(valid_label)) |
+      $allowlist | split(",") | map(gsub("^\\s+|\\s+$"; "") | select(valid_label)) |
       map(if . == "ready-for-triage" or . == "fs:triage:ready"
           then ["ready-for-triage", "fs:triage:ready"] else [.] end) | add // [];
     (parse_allowlist) as $allowed |
@@ -593,7 +593,10 @@ _retro_jira_filter_labels() {
       | select(type == "string")
       | select(valid_label)
       | select(. as $item | $allowed | index($item))
-    ] | reduce .[] as $item ([]; if index($item) then . else . + [$item] end) | .[0:10]
+    ] | reduce .[] as $item ([]; if index($item) then . else . + [$item] end)
+    # Emit one queue spelling per issue: the legacy one wins.
+    | if index("ready-for-triage") then map(select(. != "fs:triage:ready")) else . end
+    | .[0:10]
   '
 }
 

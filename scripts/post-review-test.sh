@@ -1203,10 +1203,10 @@ run_label_test_stdout "label-actions-mixed-case-risk-high-refused" \
   '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"Tried to set control label.","actions":[{"action":"add","label":"Risk/high"}]}}' \
   "::warning::Refused to add control label 'Risk/high'"
 
-# Non-existent label skipped — label "bug" is not in mock label list
+# Non-existent label skipped — label "area/missing" is not in mock label list
 run_label_test_stdout "label-actions-nonexistent-label-skipped" \
-  '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"Agent recommended a label that does not exist.","actions":[{"action":"add","label":"bug"}]}}' \
-  "::warning::Skipping label 'bug'"
+  '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"Agent recommended a label that does not exist.","actions":[{"action":"add","label":"area/missing"}]}}' \
+  "::warning::Skipping label 'area/missing'"
 
 # Invalid characters refused
 run_label_test_stdout "label-actions-invalid-characters-refused" \

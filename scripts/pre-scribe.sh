@@ -1405,7 +1405,7 @@ _scribe_jira_filter_labels() {
     def valid_label:
       test("^[A-Za-z0-9._:/-]{1,64}$") and (contains("::") | not);
     def parse_allowlist:
-      $allowlist | split(",") | map(select(valid_label));
+      $allowlist | split(",") | map(gsub("^\\s+|\\s+$"; "") | select(valid_label));
     (parse_allowlist) as $allowed |
     [$labels[]
       | select(valid_label)

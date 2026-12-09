@@ -5,14 +5,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=test-lib.sh
 source "${SCRIPT_DIR}/test-lib.sh"
-failures=0
+FAILURES=0
 expect_labels() {
   local name="$1" expected="$2" actual="$3"
   if [[ "${expected}" == "${actual}" ]]; then
     echo "PASS: ${name}"
   else
     echo "FAIL: ${name}: expected '${expected}', got '${actual}'"
-    failures=$((failures + 1))
+    FAILURES=$((FAILURES + 1))
   fi
 }
 
@@ -59,7 +59,7 @@ for forge in github gitlab jira; do
   esac
   if [[ "${payload}" != *"${expected}"* ]] || [[ "${payload}" == *fs:code:ready* || "${payload}" == *risk/low* || "${payload}" == *fullsend-no-fix* ]]; then
     echo "FAIL: ${forge}/write boundary: ${payload}"
-    failures=$((failures + 1))
+    FAILURES=$((FAILURES + 1))
   else
     echo "PASS: ${forge}/write boundary"
   fi
@@ -72,7 +72,7 @@ actual=$(
   source "${SCRIPT_DIR}/lib/jira-scribe-ops.lib.sh"
   forge_normalize_labels '["team:platform","area/api","team-a","team-b"," team:platform","area/api "]' meeting-notes
 )
-expect_labels 'jira/custom allowlist excludes provenance and malformed entries' 'team:platform,area/api' "${actual}"
+expect_labels 'jira/custom allowlist trims operator tokens and rejects padded proposals' 'team:platform,area/api,team-a,team-b' "${actual}"
 
 actual=$(
   export RETRO_MODE=summary_only RETRO_JIRA_LABELS="ready-for-triage,team:platform,area/api,team::platform, team-a,team-b "
@@ -80,6 +80,27 @@ actual=$(
   source "${SCRIPT_DIR}/lib/jira-retro-ops.lib.sh"
   _retro_jira_filter_labels '["ready-for-triage","fs:triage:ready","team:platform","area/api","team::platform"," team:platform","area/api ","team-a","team-b"]'
 )
-expect_labels 'jira/retro aliases and exact valid names' '["ready-for-triage","fs:triage:ready","team:platform","area/api"]' "${actual}"
+expect_labels 'jira/retro one queue spelling and trimmed allowlist' '["ready-for-triage","team:platform","area/api","team-a","team-b"]' "${actual}"
 
-[[ "${failures}" -eq 0 ]]
+actual=$(
+  export RETRO_MODE=summary_only RETRO_JIRA_LABELS="ready-for-triage, fs:triage:ready "
+  # shellcheck source=lib/jira-retro-ops.lib.sh
+  source "${SCRIPT_DIR}/lib/jira-retro-ops.lib.sh"
+  _retro_jira_filter_labels '["fs:triage:ready","ready-for-triage"]'
+)
+expect_labels 'jira/retro both queue spellings emit legacy only' '["ready-for-triage"]' "${actual}"
+
+actual=$(
+  export RETRO_MODE=summary_only RETRO_JIRA_LABELS="fs:triage:ready"
+  # shellcheck source=lib/jira-retro-ops.lib.sh
+  source "${SCRIPT_DIR}/lib/jira-retro-ops.lib.sh"
+  _retro_jira_filter_labels '["fs:triage:ready"]'
+)
+expect_labels 'jira/retro canonical-only queue spelling is kept' '["fs:triage:ready"]' "${actual}"
+
+echo ""
+if [[ ${FAILURES} -gt 0 ]]; then
+  echo "${FAILURES} test(s) failed"
+  exit 1
+fi
+echo "All tests passed"
