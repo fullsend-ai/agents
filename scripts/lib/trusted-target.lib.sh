@@ -33,11 +33,13 @@ TRUSTED_TARGET_SHA=""
 # outside the repository against a URL built here, so the repository's own
 # config (url.*.insteadOf and the like) cannot point it elsewhere.
 #
-# The fetch never runs inside the repository either: the branch is fetched
-# into a bare repository created under a fresh empty directory, and a second,
-# token-free fetch from that path moves the objects into this repository.
-# That second fetch writes refs/remotes/origin/${TARGET_BRANCH} for
-# compatibility, but callers must use TRUSTED_TARGET_SHA for decisions.
+# The credentialed fetch never runs inside the repository: the branch is
+# fetched into a bare repository created under a fresh empty directory. A
+# second, token-free fetch from that path then moves the objects into this
+# repository, locked to the file transport so the checkout's config cannot
+# turn it into a network or program-executing fetch. That second fetch
+# writes refs/remotes/origin/${TARGET_BRANCH} for compatibility, but
+# callers must use TRUSTED_TARGET_SHA for decisions.
 # The pin names the commit the remote reported; the integrity of the
 # downloaded object store is the download boundary's concern, not this
 # helper's.
@@ -196,11 +198,13 @@ trusted_target_fetch_pin() {
     echo "Target branch ${_safe_branch} pinned at ${TRUSTED_TARGET_SHA}"
     return 0
   else
-    # The fetch never runs inside the repository either. The branch is
-    # fetched into a bare repository created under a fresh empty directory
-    # (its only config is what git init wrote, from an empty template), and
-    # a second, token-free fetch from that path moves the objects into this
-    # repository.
+    # The credentialed fetch never runs inside the repository either. The
+    # branch is fetched into a bare repository created under a fresh empty
+    # directory (its only config is what git init wrote, from an empty
+    # template). A second, token-free fetch from that path then moves the
+    # objects into this repository, locked to the file transport — the
+    # checkout's url.insteadOf cannot turn it into ssh/http, and the fetch
+    # shares the redirected group so its output is redacted and sanitized.
     fetch_dir="$(mktemp -d)"
     bare="${fetch_dir}/target.git"
     if fetch_output="$(
@@ -219,11 +223,12 @@ trusted_target_fetch_pin() {
             forge_retry_transient git -C "${fetch_dir}" "${pin_cfg[@]}" \
               --git-dir "${bare}" fetch --no-tags --no-recurse-submodules -- \
               "${remote_url}" \
-              "+refs/heads/${TARGET_BRANCH}:refs/heads/${TARGET_BRANCH}"
-          } 2>&1 &&
-          git "${pin_cfg[@]}" fetch --no-tags --no-recurse-submodules -- \
-            "${bare}" \
-            "+refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"
+              "+refs/heads/${TARGET_BRANCH}:refs/heads/${TARGET_BRANCH}" &&
+            git -c protocol.allow=never -c protocol.file.allow=always \
+              "${pin_cfg[@]}" fetch --no-tags --no-recurse-submodules -- \
+              "${bare}" \
+              "+refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"
+          } 2>&1
         )"; then
       fetch_rc=0
     else

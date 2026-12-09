@@ -2747,6 +2747,29 @@ else
   FAILURES=$((FAILURES + 1))
 fi
 
+# The token-free fetch that moves the objects into the checkout runs inside
+# the repository. A repo-local url.*.insteadOf that rewrites its absolute
+# path to ssh must be refused by the file-transport lock, failing closed
+# before anything touches the network. (The credentialed probes run
+# outside the repository, so this rewrite cannot affect them.)
+_pin_iof_dir="${SEC_CODE_TMPDIR}/run-target-pin-local-fetch-insteadof"
+setup_target_pin_repo "${_pin_iof_dir}"
+${REAL_GIT} -C "${_pin_iof_dir}/repo" config "url.ssh://git@attacker.invalid/.insteadOf" "/"
+_pin_iof_log="${SEC_CODE_TMPDIR}/stdout-target-pin-local-fetch-insteadof.log"
+_pin_iof_rc="$(run_target_pin_post_code "${_pin_iof_dir}" "${_pin_iof_log}")"
+if [ "${_pin_iof_rc}" -ne 0 ] \
+   && ! grep -q 'leaks found' "${_pin_iof_log}" \
+   && grep -q 'Could not fetch target branch' "${_pin_iof_log}" \
+   && [ "$(target_pin_branch_pushed "${_pin_iof_dir}")" = "no" ]; then
+  echo "PASS: target-pin-local-fetch-insteadof-refused"
+else
+  echo "FAIL: target-pin-local-fetch-insteadof-refused"
+  echo "  exit code:  ${_pin_iof_rc}"
+  echo "  pushed:     $(target_pin_branch_pushed "${_pin_iof_dir}")"
+  cat "${_pin_iof_log}"
+  FAILURES=$((FAILURES + 1))
+fi
+
 # The isolated pin probe runs outside the repository, but the checkout's
 # restored config is what tells Git which CA to trust. Only the config's
 # CA keys are carried into the probe's environment; nothing else moves.
