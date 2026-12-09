@@ -67,7 +67,7 @@ NON_ENV_TOKENS=(
   # Git concepts
   HEAD SHA BRANCH COMMITS COMMIT MANIFEST
   # Review procedure output markers
-  SCOPED FAILURE APPROVED CHANGES_REQUESTED CLOSED MERGED OPEN GIT
+  SCOPED FAILURE WROTE APPROVED CHANGES_REQUESTED CLOSED MERGED OPEN GIT
   # File / directory / product names
   AGENTS CLAUDE CONTRIBUTING README SKILL TODO FILL STEP
   SYSTEM HARD CURLRC FILES WORK MESSAGES
@@ -144,6 +144,9 @@ declare -A KNOWN_GAPS=(
   ["pr-review/github:PI_CODING_AGENT_DIR"]="#1672 — pi provides its skill config dir at runtime, not through env.sandbox"
   ["pr-review/github:CLAUDE_CONFIG_DIR"]="#1672 — Claude provides its skill config dir at runtime, not through env.sandbox"
   ["pr-review/github:CODEX_HOME"]="#1672 — Codex provides its skill config dir at runtime, not through env.sandbox"
+  ["pr-review:PI_CODING_AGENT_DIR"]="#1672 — pi provides its skill config dir at runtime, not through env.sandbox"
+  ["pr-review:CLAUDE_CONFIG_DIR"]="#1672 — Claude provides its skill config dir at runtime, not through env.sandbox"
+  ["pr-review:CODEX_HOME"]="#1672 — Codex provides its skill config dir at runtime, not through env.sandbox"
   # Skills below reference these vars as ${VAR} expansions without
   # assigning them, and no delivering harness declares them in
   # env.sandbox.
