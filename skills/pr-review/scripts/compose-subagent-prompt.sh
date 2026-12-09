@@ -2128,10 +2128,16 @@ main() {
   _render_dimension_prompt "${MANIFEST_FILE}" "${PROMPT_TMP}"
 
   # Fence-marker collision detection (SPC-FR-002): exactly-once invariant for dimension
+  # Scan the fully rendered prompt (not just the prior-review region) for literal
+  # fence markers; the composer's own fence is the only occurrence allowed.
+  # Any additional occurrence contributed by any manifest-supplied string
+  # (prior-review payloads, PR title/labels, file names, excerpts, paths,
+  # issue and commit context, context text, override text) fails closed.
+  # Non-fence variants (triage, risk-assessment, challenger) are not scanned.
   local open_count close_count
-  open_count="$(grep -o '<untrusted-prior-review-data>' "$PROMPT_TMP" 2>/dev/null | wc -l | tr -d ' ')"
-  close_count="$(grep -o '</untrusted-prior-review-data>' "$PROMPT_TMP" 2>/dev/null | wc -l | tr -d ' ')"
-  # grep -o returns exit 1 when no match; handle empty via wc -l still 0, but ensure defaults
+  open_count="$(grep -F -o '<untrusted-prior-review-data>' "$PROMPT_TMP" 2>/dev/null | wc -l | tr -d ' ')"
+  close_count="$(grep -F -o '</untrusted-prior-review-data>' "$PROMPT_TMP" 2>/dev/null | wc -l | tr -d ' ')"
+  # grep -F -o returns exit 1 when no match; handle empty via wc -l still 0, but ensure defaults
   open_count="${open_count:-0}"
   close_count="${close_count:-0}"
   if [ "$open_count" != "1" ] || [ "$close_count" != "1" ]; then
