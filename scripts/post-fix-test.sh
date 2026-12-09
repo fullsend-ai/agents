@@ -13,7 +13,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=test-lib.sh
 source "${SCRIPT_DIR}/test-lib.sh"
 # Maps the target pin's out-of-repository ls-remote onto fixture remotes.
-PIN_LS_REMOTE_SHIM="${SCRIPT_DIR}/test-fixtures/pin-ls-remote-shim.sh"
+export PIN_LS_REMOTE_SHIM="${SCRIPT_DIR}/test-fixtures/pin-ls-remote-shim.sh"
 parse_script_test_args "$@"
 
 FAILURES=0
@@ -950,7 +950,7 @@ if [ "\$1" = "remote" ] && [ "\$2" = "set-url" ]; then
   exit 0
 fi
 # The target pin passes the credentialed URL explicitly; map it to the fixture remote.
-case " \$* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" ${REBASE_REAL_GIT} "\$@" ;; esac
+$(pin_shim_dispatch "${REBASE_REAL_GIT}")
 exec ${REBASE_REAL_GIT} "\$@"
 MOCKEOF
 chmod +x "${REBASE_MOCK_BIN}/git"
@@ -1912,7 +1912,7 @@ if [ "\$1" = "remote" ] && [ "\$2" = "set-url" ]; then
   exit 0
 fi
 # The target pin passes the credentialed URL explicitly; map it to the fixture remote.
-case " \$* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" ${PUSH_REBASE_REAL_GIT} "\$@" ;; esac
+$(pin_shim_dispatch "${PUSH_REBASE_REAL_GIT}")
 exec ${PUSH_REBASE_REAL_GIT} "\$@"
 MOCKEOF
 chmod +x "${PUSH_REBASE_MOCK_BIN}/git"
@@ -2042,7 +2042,7 @@ if [[ "\$1" == "push" ]]; then
   exec ${PUSH_REBASE_REAL_GIT} "\$@"
 fi
 # The target pin passes the credentialed URL explicitly; map it to the fixture remote.
-case " \$* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" ${PUSH_REBASE_REAL_GIT} "\$@" ;; esac
+$(pin_shim_dispatch "${PUSH_REBASE_REAL_GIT}")
 exec ${PUSH_REBASE_REAL_GIT} "\$@"
 MOCKEOF
   chmod +x "${mock_bin}/git"
@@ -2254,7 +2254,7 @@ if [ "\$1" = "rev-list" ]; then
   done
 fi
 # The target pin passes the credentialed URL explicitly; map it to the fixture remote.
-case " \$* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" ${PUSH_REBASE_REAL_GIT} "\$@" ;; esac
+$(pin_shim_dispatch "${PUSH_REBASE_REAL_GIT}")
 exec ${PUSH_REBASE_REAL_GIT} "\$@"
 EOF
   chmod +x "${mock_bin}/git"
@@ -2462,7 +2462,7 @@ if [ "\$1" = "fetch" ]; then
   done
 fi
 # The target pin passes the credentialed URL explicitly; map it to the fixture remote.
-case " \$* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" ${fetch_fail_real_git} "\$@" ;; esac
+$(pin_shim_dispatch "${fetch_fail_real_git}")
 exec ${fetch_fail_real_git} "\$@"
 MOCKEOF
   chmod +x "${fetch_fail_bin}/git"
@@ -2525,6 +2525,14 @@ run_push_target_fetch_failure_test() {
   real_a="$(git -C "${base}/seed" rev-parse HEAD)"
 
   git clone -q "${base}/remote.git" "${base}/repo"
+
+  # Advance the remote target past this clone so the pin cannot skip its
+  # fetch as a no-op and the injected fetch failure actually runs.
+  git -C "${base}/seed" checkout -q main
+  echo "upstream" > "${base}/seed/upstream.txt"
+  git -C "${base}/seed" add upstream.txt
+  git -C "${base}/seed" commit -q -m "upstream: move target"
+  git -C "${base}/seed" push -q origin main
   push_rebase_ident "${base}/repo"
   git -C "${base}/repo" checkout -q -B agent/99-test-fix origin/main
   echo "pr-a" > "${base}/repo/file.txt"
@@ -2557,7 +2565,7 @@ if printf ' %s ' "\$@" | grep -q ' fetch '; then
   done
 fi
 # The target pin passes the credentialed URL explicitly; map it to the fixture remote.
-case " \$* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" ${fetch_fail_real_git} "\$@" ;; esac
+$(pin_shim_dispatch "${fetch_fail_real_git}")
 exec ${fetch_fail_real_git} "\$@"
 MOCKEOF
   chmod +x "${fetch_fail_bin}/git"
@@ -8065,7 +8073,7 @@ if [ "\$1" = "fetch" ] && [ "\$2" = "-q" ]; then
   exit 128
 fi
 # The target pin passes the credentialed URL explicitly; map it to the fixture remote.
-case " \$* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" ${PUSH_REBASE_REAL_GIT} "\$@" ;; esac
+$(pin_shim_dispatch "${PUSH_REBASE_REAL_GIT}")
 exec ${PUSH_REBASE_REAL_GIT} "\$@"
 MOCKEOF
   chmod +x "${mock_bin}/gh" "${mock_bin}/git"
