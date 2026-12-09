@@ -56,7 +56,7 @@ These labels are managed by the triage agent based on its assessment of the issu
 | `completed` | The work described in the issue is done (all child issues closed, addressing PRs/MRs merged, acceptance criteria met). The issue is closed with reason "completed". Distinct from `not-planned` (rejected) and from `in-progress` (open PR/MR still in flight). |
 | `pr-open` | An open PR or merge request already addresses this issue. Applied either by the triage agent's `in-progress` action — used when a PR/MR *fixes* the issue, as opposed to `prerequisites`/`blocked` when a PR/MR must merely land first — or by the code agent's pre-check when it finds a human PR before dispatching. No automation clears this label when the linked PR/MR is closed without merging: nothing re-triages on PR/MR close, so the issue keeps `pr-open` — and the in-progress comment stays on the issue — until triage runs again, via an issue edit or a manual `/fs-triage`. |
 
-The `split` action decomposes an issue that bundles multiple independent concerns into separate sub-issues. The agent creates one sub-issue per independent item (in the source repo by default, or in a cross-repo target if allowed by `tracker.<provider>.allowed_targets` in config.yaml), posts a comment listing the new sub-issues, cleans up stale labels (`blocked`, `needs-info`, `ready-to-code`, `pr-open`), and closes the original issue with reason "completed". Each sub-issue is then triaged independently.
+The `split` action decomposes an issue that bundles multiple independent concerns into separate sub-issues. The agent creates one sub-issue per independent item (in the source repo by default, or in a cross-repo target the tracker connection's `allowed_targets` allows; see [Issue filing allowlist](#issue-filing-allowlist)), posts a comment listing the new sub-issues, cleans up stale labels (`blocked`, `needs-info`, `ready-to-code`, `pr-open`), and closes the original issue with reason "completed". Each sub-issue is then triaged independently.
 
 The `issue-labels` skill may also apply contextual labels (e.g., `area/api`,
 `kind/bug`) but these are informational — they do not control agent behavior.
@@ -163,8 +163,17 @@ The skill queries `GET /rest/api/3/project/{key}/components` to discover
 available components, checks the issue's current components, and recommends
 add/remove actions. Recommendations are emitted in the `component_actions`
 field of the triage result, following the same shape as `label_actions`. The
-post-script applies the actions via `PUT /rest/api/3/issue/{key}` with
-`fields.components`.
+post-script reads the issue's current components with `fullsend issues get`
+and applies each action that is not already in place with
+`fullsend issues add-component` or `remove-component`. Each command changes
+only the named component, so the issue's other components, including ones
+changed concurrently, are kept. On trackers without components the CLI
+reports the commands as unsupported, and the post-script skips the actions
+without reporting a change.
+The component commands need a fullsend release that includes them
+([fullsend#10158](https://github.com/fullsend-ai/fullsend/issues/10158)).
+With an older CLI the components cannot be read, so the post-script makes no
+component change and, on Jira, lists the changes as not applied.
 
 ### Variables
 
@@ -233,37 +242,58 @@ own, and not to child issues meant for implementation.
 
 ### Issue filing allowlist
 
-Cross-repo issue creation for prerequisites and split sub-issues is
-governed by `tracker.<provider>.allowed_targets` in `config.yaml`. The
-post-script honors the targets of the `tracker` provider block that
-matches `FULLSEND_TRACKER`:
+The post-script creates prerequisite and split sub-issues, and adds and
+removes labels, with `fullsend issues create`, `add-label` and
+`remove-label`. The CLI checks every destination against the effective
+`allowed_targets` policy of the tracker connection when it writes; the
+post-script does not read the policy itself. The policy comes from
+`connections.<provider>.allowed_targets` or the legacy
+`tracker.<provider>.allowed_targets` in `config.yaml`, layered over a
+`config.base.yaml` preset (see fullsend's
+[allowed destinations](https://github.com/fullsend-ai/fullsend/blob/main/docs/guides/user/issues-commands.md#allowed-destinations)):
 
-- GitHub: `tracker.github.allowed_targets.orgs` and `repos`.
-- GitLab: `tracker.gitlab.allowed_targets.groups` and `repos`. A group also
-  covers its subgroups' projects.
-- Jira: `tracker.jira.allowed_targets.projects` (project keys).
+- GitHub: `orgs` and `repos`.
+- GitLab: `groups` and `repos`. A group also covers its subgroups' projects.
+- Jira: `projects` (project keys). The configured primary project is
+  allowed too.
 
-A `tracker` mapping for another provider, or one with more than one
-provider block, grants no cross-repo targets (the post-script logs a warning
-naming the providers it found). The former `create_issues.allow_targets` key
-is no longer read and logs a warning if present; move `orgs` and `repos` to
-`tracker.github.allowed_targets`, `repos` to `tracker.gitlab.allowed_targets`
-(with `groups` for group-wide access), and `jira_projects` to
-`tracker.jira.allowed_targets.projects`. Issues targeting repos
-outside the allowlist are skipped with a warning and surfaced in the
-summary comment so they can be filed manually.
+The post-script passes the config checkout as `--fullsend-dir`:
+`FULLSEND_DIR` when set, otherwise the workspace (an org config repository)
+or its `.fullsend/` directory (a per-repo config). With no config checkout,
+only the source repo is allowed. The source repo (where the triaged issue
+lives) is always allowed on GitHub and GitLab: the agent job runs in the
+config repository, so the post-script passes the triaged repo to the CLI as
+its source repository (`GITHUB_REPOSITORY` or `CI_PROJECT_PATH`).
 
-A configuration preset (`config.base.yaml`, beside `config.yaml`) is
-composed beneath the overlay with fullsend's whole-object `tracker` merge:
-an overlay without `tracker` (or with a null or bare `tracker:`) inherits
-the base's targets, and an overlay that sets `tracker` (including an
-explicit empty target policy) replaces them. A null or bare `tracker:` that
-inherits base targets prints a warning; to revoke them, set an explicit empty
-`allowed_targets` instead. If either file cannot be parsed, cross-repo issue
-creation is disabled with a warning.
+A destination the CLI refuses (exit code 12) is reported and the run
+continues:
 
-The source repo (where the triaged issue lives) is always implicitly
-allowed.
+- A refused issue is not created. It is listed in the comment under
+  "Not created: destination not allowed" so a human can file it.
+- A refused label change is listed in the comment under "Label changes not
+  made". A refused `ready-to-code` is not announced as applied.
+
+Other failures (validation, credentials, API or transport errors) are
+reported separately: a failed create is listed under "Could not create
+automatically", and a failed label change fails the step. A split whose
+sub-issues were all refused or failed keeps the original issue open.
+
+Labels from `label_actions` are added with `add-label --only-if-exists`, so
+the CLI applies them only when the tracker already knows the label. When it
+does not (exit code 13), the label is skipped with a warning, and on Jira it
+is listed under "Not applied in Jira". Labels the pipeline owns (such as
+`pr-open`, `ready-to-code` and `ready-for-triage`) are added with
+`--description` and `--color`, which the CLI uses only when it creates a
+missing label. An existing label's metadata is not changed. The post-script
+does not look up or create labels itself.
+
+This needs a fullsend release with the authorized `issues add-label` and
+`remove-label` commands and `allowed_targets` checks for every tracker in
+`issues create`
+([fullsend#10131](https://github.com/fullsend-ai/fullsend/issues/10131),
+[fullsend#10132](https://github.com/fullsend-ai/fullsend/issues/10132)),
+and with the `add-label` `--only-if-exists`, `--color` and `--description`
+options ([fullsend#10157](https://github.com/fullsend-ai/fullsend/issues/10157)).
 
 ### GitLab host validation
 
@@ -298,7 +328,7 @@ GitHub/GitLab auth vars:
 | `FULLSEND_JIRA_TOKEN` | Jira API token, set as a repository secret (static-token mode). The harness maps it to `JIRA_TOKEN` in `env.runner` for post-script mutations, and the builtin `jira` provider reads it for sandbox reads; the sandbox receives the provider's opaque placeholder instead of the real token. The legacy `JIRA_TOKEN` secret is no longer read. Leave it unset when using client credentials. |
 | `FULLSEND_JIRA_CLIENT_ID`, `FULLSEND_JIRA_CLIENT_SECRET` | OAuth 2.0 client credentials of an Atlassian service account, set as repository secrets instead of `FULLSEND_JIRA_TOKEN`. The harness maps both to `env.runner` only: the pre- and post-scripts mint a short-lived token for their REST calls (sent to `JIRA_API_URL`, which is then required) and pass the client variables to `fullsend issues`, and `fullsend run` mints and refreshes the sandbox token for the `jira` provider. The secret never reaches the sandbox. Setting them together with `FULLSEND_JIRA_TOKEN`, or setting only one of them, fails the run. |
 | `FULLSEND_JIRA_EMAIL` | Optional repository secret. Email of a bot-user account. When set, requests use Basic auth with email and token; when unset or empty (a service account), Bearer auth with the token. The harness maps it to `JIRA_USER_EMAIL` in `env.runner`, and `fullsend run` sets `JIRA_USER_EMAIL` from it so the sandbox gets it through `env/jira/triage.env`. The legacy `JIRA_USER_EMAIL` secret is no longer read. |
-| `FULLSEND_DIR` | The `.fullsend` directory. The post-script passes it to `fullsend issues post-comment --fullsend-dir`, which reads the Jira site and API gateway from `tracker.jira` in its `config.yaml`. The harness passes `${FULLSEND_DIR}` through to `env.runner` from the host environment, so the operator must set it. |
+| `FULLSEND_DIR` | The `.fullsend` directory. The post-script passes it as `--fullsend-dir` to `fullsend issues post-comment`, `create`, `add-label` and `remove-label`, which read the Jira site, API gateway and target policy from `tracker.jira` (or `connections.jira`) in its `config.yaml`. The harness passes `${FULLSEND_DIR}` through to `env.runner` from the host environment, so the operator must set it. |
 | `JIRA_BASE_URL` | Base URL of the Jira Cloud site (e.g. `https://<site>.atlassian.net`). Used for browse links. |
 | `JIRA_API_URL` | Where the post-script curl helpers and the sandboxed skills send REST calls. `fullsend run` sets it to the Atlassian API gateway for the site (`https://api.atlassian.com/ex/jira/<cloudId>`), which accepts both bot-account and service-account tokens. When it is unset, token mode falls back to `JIRA_BASE_URL` and OAuth mode fails, because the site URL rejects minted tokens. |
 
@@ -331,10 +361,15 @@ If the relevant variable is unset when that action fires, the post-script
 fails loudly rather than silently skipping the close — set all three to the
 same transition name if your Jira workflow doesn't distinguish between them.
 
-Cross-project issue creation for Jira prerequisites is gated by a
-`tracker.jira.allowed_targets.projects` list of Jira project keys in
-`config.yaml` (see [Issue filing allowlist](#issue-filing-allowlist)). The
-issue's own project is always implicitly allowed.
+Cross-project issue creation for Jira prerequisites is checked by the
+fullsend CLI against the Jira connection's `allowed_targets.projects` in
+`FULLSEND_DIR`'s `config.yaml` (see
+[Issue filing allowlist](#issue-filing-allowlist)). Label changes on the
+triaged issue are checked the same way, so its project must be the
+configured primary project or listed there; otherwise the label changes are
+reported in the comment as not made. Created issues use the
+`JIRA_CREATE_ISSUE_TYPE` issue type (default `Task`), and their body is
+converted from Markdown by the CLI.
 
 For Jira-sourced runs (`FULLSEND_WORK_ITEM_SOURCE=jira`), the post-script
 writes results to the issue at `FULLSEND_WORK_ITEM_URL`:
@@ -355,11 +390,13 @@ somewhere else.
 - **Write failures:** a failed Jira write fails the step. This covers label
   adds and removals, component updates, comments and transitions.
 - **Updates that cannot be applied:** these are listed under **Not applied in
-  Jira** in the comment, as well as being logged. Two cases exist:
+  Jira** in the comment, as well as being logged. Three cases exist:
   - a `label_actions` add for a label not used anywhere on the Jira site
     (labels are not auto-created);
   - component changes skipped because the current components could not be
-    read.
+    read;
+  - component changes refused by the Jira connection's `allowed_targets` or
+    by Jira.
 
 Jira Server/Data Center (self-hosted) is out of scope — only Jira Cloud hosts
 (`*.atlassian.net`) are supported.
@@ -401,8 +438,8 @@ If you use `base:` composition to override `harness/triage.yaml`:
   against GitHub, GitLab, and Jira patterns regardless of the active forge.
   This is intentional — the schema is forge-neutral. Cross-forge issue
   creation (`prerequisites.create`) is enforced at runtime (the forge API
-  rejects foreign project paths, and `tracker.<provider>.allowed_targets` gates it
-  further), but comment URLs (`pull_requests[].url`,
+  rejects foreign project paths, and the fullsend CLI checks it against the
+  tracker connection's `allowed_targets`), but comment URLs (`pull_requests[].url`,
   `prerequisites.existing[].url`) are interpolated verbatim and are
   schema-constrained only. The prompt includes examples of the relevant URL
   shape to guide the agent toward the correct format.

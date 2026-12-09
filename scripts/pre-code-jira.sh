@@ -1761,6 +1761,18 @@ esac
 # END bundled: lib/code-ops.lib.sh
 
 # ---------------------------------------------------------------------------
+# Clear staged issue images
+# ---------------------------------------------------------------------------
+# This script replaces pre-code.sh for Jira work items, but on a GitHub target
+# the harness overlay still copies the image slots under
+# ${RUNNER_TEMP}/fullsend-code-images into the sandbox. A runner that reuses
+# its host could hold an earlier GitHub issue run's manifest and images there;
+# Jira work items have none, so remove them.
+if [[ "${FULLSEND_FORGE}" == "github" && -n "${RUNNER_TEMP:-}" ]]; then
+  rm -rf "${RUNNER_TEMP}/fullsend-code-images"
+fi
+
+# ---------------------------------------------------------------------------
 # Existing human-PR and child-issue checks, unless bypassed
 # ---------------------------------------------------------------------------
 # Mirrors pre-code.src.sh for Jira-sourced runs:
@@ -1809,11 +1821,12 @@ if (( _jira_creds_set )); then
 # jira-triage-ops.lib.sh — Jira Cloud tracker operations for triage scripts.
 #
 # Bundled into pre-triage.sh and post-triage.sh via triage-ops.lib.sh.
-# Labels, transitions, and cross-project issue creation use curl against
-# the Jira Cloud REST API v3. Comment posting shells out to
+# Label reads and transitions use curl against the Jira Cloud REST API v3.
+# Comment posting shells out to
 # `fullsend issues post-comment --tracker jira`, which handles Jira's
 # markdown-to-ADF conversion and marker-based find-and-update semantics
-# that raw REST calls would otherwise have to reimplement.
+# that raw REST calls would otherwise have to reimplement. Issue creation,
+# label and component changes go through the fullsend CLI (triage-ops.lib.sh).
 #
 # Jira Cloud only (v1): the issue host must match *.atlassian.net. Jira
 # Server/Data Center is not supported.
@@ -2305,26 +2318,6 @@ tracker_parse_issue_url() {
 
 # --- Labels ---
 
-tracker_add_label() {
-  local label="$1"
-  if ! _jira_api PUT "/issue/${ISSUE_NUMBER}" \
-    --data "$(jq -cn --arg l "${label}" '{update:{labels:[{add:$l}]}}')" > /dev/null; then
-    echo "ERROR: failed to add label '${label}' to issue ${ISSUE_NUMBER} via PUT /issue/${ISSUE_NUMBER}" >&2
-    return 1
-  fi
-}
-
-tracker_remove_label() {
-  local label="$1"
-  # Jira treats removing an absent label as a no-op, so an error here is a
-  # real write failure. Fail the step instead of reporting success.
-  if ! _jira_api PUT "/issue/${ISSUE_NUMBER}" \
-    --data "$(jq -cn --arg l "${label}" '{update:{labels:[{remove:$l}]}}')" > /dev/null; then
-    echo "ERROR: failed to remove label '${label}' from issue ${ISSUE_NUMBER} via PUT /issue/${ISSUE_NUMBER}" >&2
-    return 1
-  fi
-}
-
 tracker_strip_labels() {
   local labels=("$@")
   for label in "${labels[@]}"; do
@@ -2377,63 +2370,6 @@ tracker_list_issue_labels() {
   local issue
   issue=$(_jira_api GET "/issue/${ISSUE_NUMBER}?fields=labels") || return 1
   printf '%s' "${issue}" | jq -r '.fields.labels[]'
-}
-
-# Jira has no per-project label registry like GitHub/GitLab — any string is
-# a valid label with no creation step. As the closest analog to "labels the
-# maintainers already established" (which the "will not auto-create" guard
-# in post-triage.src.sh relies on), this lists labels already used anywhere
-# in the Jira site via the global label-suggestion endpoint.
-tracker_list_repo_labels() {
-  local start_at=0 max_pages=50
-  for _ in $(seq 1 "${max_pages}"); do
-    local batch
-    batch=$(_jira_api GET "/label?startAt=${start_at}&maxResults=200" 2>/dev/null) || break
-    local count
-    count=$(echo "${batch}" | jq '.values | length') || break
-    [[ "${count}" -eq 0 ]] && break
-    echo "${batch}" | jq -r '.values[]'
-    if [[ "$(echo "${batch}" | jq -r '.isLast')" == "true" ]]; then
-      break
-    fi
-    start_at=$((start_at + count))
-  done
-}
-
-# Jira has no label-creation step (see tracker_list_repo_labels) — adding an
-# unused label to an issue works without registering it first.
-tracker_create_label() {
-  :
-}
-
-# Alias used by labels.lib.sh (forge_ensure_label delegates to forge_create_label).
-forge_create_label() {
-  tracker_create_label "$@"
-}
-
-# --- Components ---
-
-# Set components on a Jira issue. Accepts a JSON array of component objects
-# (e.g., [{"name":"backend"},{"name":"frontend"}]) and replaces the issue's
-# component list with that set.
-tracker_set_components() {
-  local components_json="$1"
-  if ! _jira_api PUT "/issue/${ISSUE_NUMBER}" \
-    --data "$(jq -cn --argjson c "${components_json}" '{fields:{components:$c}}')" > /dev/null; then
-    echo "ERROR: failed to set components on issue ${ISSUE_NUMBER} via PUT /issue/${ISSUE_NUMBER}" >&2
-    return 1
-  fi
-}
-
-# Get current components on a Jira issue. Returns a JSON array of component
-# name strings (e.g., ["backend","frontend"]).
-tracker_get_components() {
-  local response
-  response=$(_jira_api GET "/issue/${ISSUE_NUMBER}?fields=components" 2>/dev/null) || {
-    echo "ERROR: failed to get components for issue ${ISSUE_NUMBER}" >&2
-    return 1
-  }
-  echo "${response}" | jq -r '[(.fields.components // [])[].name]'
 }
 
 # --- Comments ---
@@ -2528,106 +2464,6 @@ tracker_close_issue() {
     echo "ERROR: failed to transition issue ${ISSUE_NUMBER} via '${transition_name}'" >&2
     return 1
   fi
-}
-
-_text_to_adf() {
-  # Convert plain text to Atlassian Document Format (ADF) JSON.
-  # Splits on blank lines into separate paragraphs; within a paragraph,
-  # single newlines become hardBreak nodes.
-  local text="$1"
-  jq -cn --arg text "${text}" '
-    # Split into paragraphs on blank lines (two or more consecutive newlines).
-    ($text | split("\n\n")) as $paragraphs |
-    {
-      type: "doc",
-      version: 1,
-      content: [
-        $paragraphs[] |
-        select(length > 0) |
-        # Split each paragraph on single newlines and interleave hardBreak nodes.
-        (split("\n") | map(select(length > 0))) as $lines |
-        select(($lines | length) > 0) |
-        {
-          type: "paragraph",
-          content: (
-            reduce $lines[] as $line (
-              {idx: 0, nodes: []};
-              if .idx > 0 then
-                .nodes += [{type: "hardBreak"}, {type: "text", text: $line}]
-              else
-                .nodes += [{type: "text", text: $line}]
-              end | .idx += 1
-            ) | .nodes
-          )
-        }
-      ]
-    }
-  '
-}
-
-tracker_create_issue() {
-  local target_repo="$1"
-  local title="$2"
-  local body="$3"
-  local issue_type="${JIRA_CREATE_ISSUE_TYPE:-Task}"
-  # Jira Cloud REST v3 requires the description as Atlassian Document
-  # Format, not plain text/markdown. Multi-line bodies are split into
-  # ADF paragraphs (on blank lines) with hardBreak nodes for single
-  # newlines within a paragraph.
-  local description_adf
-  description_adf=$(_text_to_adf "${body}")
-  local response
-  response=$(_jira_api_with_status POST "/issue" \
-    --data "$(jq -cn --arg proj "${target_repo}" --arg title "${title}" \
-      --arg itype "${issue_type}" --argjson desc "${description_adf}" \
-      '{fields:{project:{key:$proj},summary:$title,description:$desc,issuetype:{name:$itype}}}')") || {
-    echo "Jira API error: failed to create issue in ${target_repo}" >&2
-    return 1
-  }
-  local key
-  key=$(echo "${response}" | jq -r '.key // empty' 2>/dev/null)
-  if [[ -z "${key}" ]]; then
-    echo "ERROR: Jira create-issue response for ${target_repo} contained no issue key" >&2
-    return 1
-  fi
-  echo "${JIRA_BASE_URL}/browse/${key}"
-}
-
-# Apply ready-for-triage to a newly created issue so Jira dispatch can
-# pick it up. Failures are non-fatal for the caller.
-#
-# target_project must be the same already-allowlisted project key (checked
-# via is_target_allowed) that created_url's issue was created in. Unlike
-# GitHub/GitLab, the issue key used to address the label PUT (not just a
-# REPO global) has to be derived from created_url, so this validates the
-# URL against the same anchored pattern tracker_validate_issue_url uses and
-# then rebuilds the issue key from target_project plus only the numeric
-# suffix of created_url — rather than trusting the project name parsed out
-# of created_url — before mutating.
-tracker_dispatch_triage() {
-  local created_url="$1"
-  local target_project="$2"
-  local saved_number="${ISSUE_NUMBER}"
-  if [[ ! "${created_url}" =~ ^https://[a-zA-Z0-9.-]+/browse/[A-Z][A-Z0-9]*-[0-9]+$ ]]; then
-    echo "ERROR: created_url does not match expected Jira pattern: $(_gha_sanitize "${created_url}")" >&2
-    return 1
-  fi
-  local parsed_key="${created_url##*/browse/}"
-  if [[ -n "${target_project}" ]]; then
-    # Rebuild the issue key from the already-allowlisted target project
-    # plus only the numeric suffix from created_url, rather than trusting
-    # the project name parsed out of created_url.
-    ISSUE_NUMBER="${target_project}-${parsed_key##*-}"
-  else
-    ISSUE_NUMBER="${parsed_key}"
-  fi
-  local rc=0
-  if ! tracker_add_label "ready-for-triage"; then
-    echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
-    rc=1
-  fi
-  ISSUE_NUMBER="${saved_number}"
-  return "${rc}"
 }
 # END bundled: lib/jira-triage-ops.lib.sh
   (( _jira_load_xtrace )) && set -x

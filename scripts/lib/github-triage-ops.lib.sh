@@ -3,7 +3,8 @@
 # github-triage-ops.lib.sh — GitHub forge operations for triage scripts.
 #
 # Bundled into pre-triage.sh and post-triage.sh via triage-ops.lib.sh.
-# All functions use the gh CLI and the GitHub REST API.
+# All functions use the gh CLI and the GitHub REST API. Issue creation and
+# label changes on issues go through the fullsend CLI (triage-ops.lib.sh).
 #
 # Expected globals (set by tracker_parse_issue_url):
 #   REPO         — owner/repo (e.g., "org/repo")
@@ -52,24 +53,6 @@ tracker_parse_issue_url() {
 
 # --- Labels ---
 
-tracker_add_label() {
-  local label="$1"
-  local endpoint="repos/${REPO}/issues/${ISSUE_NUMBER}/labels"
-  local err_output
-  if ! err_output=$(gh api "${endpoint}" -f "labels[]=${label}" --silent 2>&1); then
-    echo "ERROR: failed to add label '${label}' to issue #${ISSUE_NUMBER} (POST ${endpoint})" >&2
-    [[ -n "${err_output}" ]] && echo "ERROR: ${err_output}" >&2
-    return 1
-  fi
-}
-
-tracker_remove_label() {
-  local label="$1"
-  local encoded
-  encoded=$(printf '%s' "${label}" | jq -sRr @uri)
-  gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/labels/${encoded}" -X DELETE --silent 2>/dev/null || true
-}
-
 tracker_strip_labels() {
   local labels=("$@")
   for label in "${labels[@]}"; do
@@ -105,24 +88,6 @@ tracker_list_issue_labels() {
   gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/labels" --paginate --jq '.[].name'
 }
 
-tracker_list_repo_labels() {
-  gh api "repos/${REPO}/labels" --paginate --jq '.[].name' 2>/dev/null || true
-}
-
-tracker_create_label() {
-  local name="$1"
-  local description="$2"
-  local color="$3"
-  gh label create "${name}" --repo "${REPO}" \
-    --description "${description}" --color "${color}" \
-    --force 2>/dev/null || true
-}
-
-# Alias used by labels.lib.sh (forge_ensure_label delegates to forge_create_label).
-forge_create_label() {
-  tracker_create_label "$@"
-}
-
 # --- Comments ---
 
 tracker_post_comment() {
@@ -141,50 +106,4 @@ tracker_post_sticky_comment() {
 tracker_close_issue() {
   local reason="$1"
   gh issue close "${ISSUE_NUMBER}" --repo "${REPO}" --reason "${reason}"
-}
-
-tracker_create_issue() {
-  local target_repo="$1"
-  local title="$2"
-  local body="$3"
-  local err_file
-  err_file=$(mktemp)
-  local url
-  if ! url=$(gh issue create --repo "${target_repo}" --title "${title}" --body "${body}" 2>"${err_file}"); then
-    local err_msg
-    err_msg=$(cat "${err_file}")
-    rm -f "${err_file}"
-    echo "GitHub API error: failed to create issue in ${target_repo}: ${err_msg}" >&2
-    return 1
-  fi
-  rm -f "${err_file}"
-  echo "${url}"
-}
-
-# Apply ready-for-triage to a newly created issue so the dispatch shim
-# picks it up. issues.opened from a workflow-driven create may not start
-# a new run; issues.labeled does. Failures are non-fatal for the caller.
-#
-# target_repo must be the same already-allowlisted repo (checked via
-# is_target_allowed) that created_url's issue was created in. Mutating
-# against target_repo directly — rather than re-deriving the repo by
-# parsing created_url — avoids trusting an unvalidated/unanchored parse
-# of forge-returned text to pick which repo gets a label mutation.
-tracker_dispatch_triage() {
-  local created_url="$1"
-  local target_repo="$2"
-  local saved_repo="${REPO}"
-  local saved_number="${ISSUE_NUMBER}"
-  REPO="${target_repo}"
-  ISSUE_NUMBER=$(basename "${created_url}")
-  # Ensure the label exists in the target repo (needed for cross-repo splits).
-  tracker_create_label "ready-for-triage" "Triggers triage agent dispatch" "0E8A16"
-  local rc=0
-  if ! tracker_add_label "ready-for-triage"; then
-    echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
-    rc=1
-  fi
-  REPO="${saved_repo}"
-  ISSUE_NUMBER="${saved_number}"
-  return "${rc}"
 }

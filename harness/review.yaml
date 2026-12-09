@@ -88,6 +88,11 @@ env:
   # override these keys via harness `base:` composition.
   runner:
     REVIEW_FINDING_SEVERITY_THRESHOLD: "low"
+    # Whether the reject verdict closes the PR ("true", the historic
+    # behavior) or leaves it open for a human to decide ("false").
+    # Runner-only: read by the post-script, not the agent. Forge-neutral
+    # (GitHub and GitLab). post-review.sh fails closed on other values.
+    REVIEW_CLOSE_ON_REJECT: "true"
     REVIEW_PROTECTED_PATHS: ".claude/,.cursor/,.pi/,.gitattributes,.gitignore,.github/,.pre-commit-config.yaml,AGENTS.md,agents/,api-servers/,CLAUDE.md,CODEOWNERS,Containerfile,Dockerfile,harness/,images/,plugins/,policies/,profiles/,providers/,scripts/,skills/"
     REPO_FULL_NAME: "${REPO_FULL_NAME}"
   sandbox:

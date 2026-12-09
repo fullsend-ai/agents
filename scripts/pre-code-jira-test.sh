@@ -819,6 +819,51 @@ MOCK_FULLSEND_EXIT=${trace_skip_exit}"
   fi
 done
 
+# --- Staged issue images from an earlier run ---
+
+# A runner that reuses RUNNER_TEMP could hold an earlier GitHub issue run's
+# images, and the GitHub overlay in harness/code.yaml copies them into the
+# sandbox, so a Jira-sourced run on a GitHub target removes them.
+STALE_IMG_RUNNER_TEMP="${TMPDIR}/stale-runner-temp"
+STALE_IMG_DIR="${STALE_IMG_RUNNER_TEMP}/fullsend-code-images"
+seed_stale_images() {
+  rm -rf "${STALE_IMG_RUNNER_TEMP}"
+  mkdir -p "${STALE_IMG_DIR}"
+  echo '{"images": []}' > "${STALE_IMG_DIR}/manifest.json"
+  echo stale > "${STALE_IMG_DIR}/image-1"
+  echo keep > "${STALE_IMG_RUNNER_TEMP}/other-file"
+}
+
+seed_stale_images
+run_test "stale-images-github-target-run-succeeds" 0 "Jira source:" \
+  "RUNNER_TEMP=${STALE_IMG_RUNNER_TEMP}"
+for stale_file in manifest.json image-1; do
+  if [[ -e "${STALE_IMG_DIR}/${stale_file}" ]]; then
+    echo "FAIL: stale-images-github-target-removes-${stale_file}"
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "PASS: stale-images-github-target-removes-${stale_file}"
+  fi
+done
+if [[ -f "${STALE_IMG_RUNNER_TEMP}/other-file" ]]; then
+  echo "PASS: stale-images-github-target-keeps-other-runner-temp-files"
+else
+  echo "FAIL: stale-images-github-target-keeps-other-runner-temp-files"
+  FAILURES=$((FAILURES + 1))
+fi
+
+# A GitLab target never copies the image slots, so the directory is left alone.
+seed_stale_images
+run_test "stale-images-gitlab-target-run-succeeds" 0 "Jira source:" \
+  "FULLSEND_FORGE=gitlab
+RUNNER_TEMP=${STALE_IMG_RUNNER_TEMP}"
+if [[ -f "${STALE_IMG_DIR}/manifest.json" ]]; then
+  echo "PASS: stale-images-gitlab-target-leaves-directory"
+else
+  echo "FAIL: stale-images-gitlab-target-leaves-directory"
+  FAILURES=$((FAILURES + 1))
+fi
+
 # --- Summary ---
 
 echo ""

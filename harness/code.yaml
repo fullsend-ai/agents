@@ -58,9 +58,6 @@ host_files:
   - src: env/gcp-vertex.env
     dest: /sandbox/workspace/.env.d/gcp-vertex.env
     expand: true
-  - src: env/ssl-cainfo.env
-    dest: /sandbox/workspace/.env.d/ssl-cainfo.env
-    expand: true
   - src: ${GOOGLE_APPLICATION_CREDENTIALS}
     dest: /tmp/.gcp-credentials.json
     optional: true
@@ -113,19 +110,59 @@ overlays:
   - when: 'runtime.forge == "github"'
     providers:
       - providers/github-code.yaml
-      # Credential-less: lets curl download images attached to the issue
-      # (skills/code-implementation/references/attachments.md).
-      - providers/github-attachments.yaml
     openshell:
       profiles:
         - profiles/fullsend-github-code.yaml
-        - profiles/fullsend-github-attachments.yaml
     skills:
       - skills/github-forge
     host_files:
       - src: env/github/code.env
         dest: /sandbox/workspace/.env.d/forge-code.env
         expand: true
+      # Issue images (skills/code-implementation/references/attachments.md,
+      # #1922). pre-code keeps only images posted by the issue author or by a
+      # user with the admin, maintain or write role, checks the file type on
+      # the downloaded bytes (PNG, JPEG, GIF, WebP), downloads on the runner
+      # and writes them with a manifest under
+      # ${RUNNER_TEMP}/fullsend-code-images
+      # (scripts/lib/github-triage-images.lib.sh). Each entry copies one
+      # fixed file, so there is one optional slot per image, up to 10; a slot
+      # with no file is skipped. The sandbox has no route to the image hosts.
+      # The src is ${VAR}-expanded because fullsend refuses a literal absolute
+      # path in a harness loaded from a URL or used as a `base:`.
+      - src: ${RUNNER_TEMP}/fullsend-code-images/manifest.json
+        dest: /tmp/issue-attachments/manifest.json
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-1
+        dest: /tmp/issue-attachments/image-1
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-2
+        dest: /tmp/issue-attachments/image-2
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-3
+        dest: /tmp/issue-attachments/image-3
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-4
+        dest: /tmp/issue-attachments/image-4
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-5
+        dest: /tmp/issue-attachments/image-5
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-6
+        dest: /tmp/issue-attachments/image-6
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-7
+        dest: /tmp/issue-attachments/image-7
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-8
+        dest: /tmp/issue-attachments/image-8
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-9
+        dest: /tmp/issue-attachments/image-9
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-10
+        dest: /tmp/issue-attachments/image-10
+        optional: true
     env:
       runner:
         ISSUE_URL: "${GITHUB_ISSUE_URL}"
@@ -180,6 +217,9 @@ overlays:
   - when: 'has(event.source) && event.source.system == "jira"'
     providers:
       - jira
+    # Parent Issue recipe for code-implementation's Jira parent read.
+    skills:
+      - skills/jira-forge
     pre_script: scripts/pre-code-jira.sh
     # JIRA_API_URL and JIRA_USER_EMAIL reach the sandbox through an
     # expanded host file, not env.sandbox: a ${VAR} in env.sandbox fails the

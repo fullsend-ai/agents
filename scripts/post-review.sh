@@ -682,8 +682,8 @@ _github_graphql_failure_reason() {
       -e 's/glpat-[A-Za-z0-9_-]{20,}/[REDACTED]/g' \
       -e 's/(x-access-token|oauth2):[^@[:space:]]+/\1:[REDACTED]/g' \
       -e 's|(://[^/:@[:space:]]+):[^@[:space:]/]+@|\1:[REDACTED]@|g' \
-      -e 's/\b(Bearer|Basic)[[:space:]]+[^[:space:]]+/\1 [REDACTED]/gI' \
-      -e 's/\b(token)[[:space:]]+[A-Za-z0-9._-]{20,}/\1 [REDACTED]/gI')"
+      -e 's/(^|[^A-Za-z0-9_])(Bearer|Basic)[[:space:]]+[^[:space:]]+/\1\2 [REDACTED]/gI' \
+      -e 's/(^|[^A-Za-z0-9_])(token)[[:space:]]+[A-Za-z0-9._-]{20,}/\1\2 [REDACTED]/gI')"
   if [[ -n "${REVIEW_TOKEN:-}" ]]; then
     reason="${reason//"${REVIEW_TOKEN}"/[REDACTED]}"
   fi
@@ -1623,7 +1623,10 @@ forge_reconcile_finding_threads() {
 forge_validate_pr_url
 forge_parse_pr_url
 
-echo "::add-mask::${REVIEW_TOKEN}"
+# ::add-mask:: is GHA-specific; skip elsewhere to avoid printing the token
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+  echo "::add-mask::${REVIEW_TOKEN}"
+fi
 
 # Temp file cleanup: accumulate files to remove on exit so later traps
 # don't overwrite earlier ones.
@@ -2184,6 +2187,23 @@ case "${REVIEW_FINDING_SEVERITY_THRESHOLD}" in
        forge_post_review -
      exit 1 ;;
 esac
+
+# ---------------------------------------------------------------------------
+# REVIEW_CLOSE_ON_REJECT — whether the reject verdict closes the PR.
+# Default "true" (historic behavior). "false" leaves the PR open: the
+# rejected label and the sticky prior-reject ledger hold still apply,
+# but a human decides the fate of the PR. Fail closed on any other
+# value. Unset-only default: an explicitly empty value fails validation,
+# consistent with the documented fail-closed behavior.
+# ---------------------------------------------------------------------------
+CLOSE_ON_REJECT="${REVIEW_CLOSE_ON_REJECT-true}"
+if [[ ! "${CLOSE_ON_REJECT}" =~ ^(true|false)$ ]]; then
+  SAFE_CLOSE_ON_REJECT=$(printf '%s' "${CLOSE_ON_REJECT}" | tr -dc '[:print:]')
+  SAFE_CLOSE_ON_REJECT="${SAFE_CLOSE_ON_REJECT//::/}"
+  SAFE_CLOSE_ON_REJECT="${SAFE_CLOSE_ON_REJECT//%/%25}"
+  echo "::error::REVIEW_CLOSE_ON_REJECT='${SAFE_CLOSE_ON_REJECT}' is invalid (expected true|false)"
+  exit 1
+fi
 
 severity_rank() {
   case "$1" in
@@ -3559,9 +3579,15 @@ elif [ "${OUTCOME_LABEL}" = "requires-manual-review" ]; then
   forge_create_label "requires-manual-review" "Review requires human judgment" "FBCA04"
   forge_add_label_edit "requires-manual-review"
 elif [ "${OUTCOME_LABEL}" = "rejected" ]; then
-  echo "Reject disposition — closing PR and applying label"
+  if [ "${CLOSE_ON_REJECT}" = "true" ]; then
+    echo "Reject disposition — closing PR and applying label"
+  else
+    echo "Reject disposition — leaving PR open (REVIEW_CLOSE_ON_REJECT=false)"
+  fi
   forge_create_label "rejected" "Approach rejected by review agent" "B60205"
-  forge_close_pr "Closed by review agent: approach rejected."
+  if [ "${CLOSE_ON_REJECT}" = "true" ]; then
+    forge_close_pr "Closed by review agent: approach rejected."
+  fi
   forge_add_label_edit "rejected"
 elif [ "${ACTION}" = "request-changes" ]; then
   echo "Request-changes disposition — no outcome label (fix agent triggers on event)"
