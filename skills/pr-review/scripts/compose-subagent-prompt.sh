@@ -1126,12 +1126,6 @@ render_dispatch() {
   esac
 }
 
-# Backwards-compatible aliases for the dispatch function (tests may use either name)
-resolve_dispatch() { render_dispatch "$@"; }
-compose_dispatch() { render_dispatch "$@"; }
-get_dispatch() { render_dispatch "$@"; }
-dispatch_for_manifest() { render_dispatch "$@"; }
-
 # --- Helpers for dimension prompt rendering (SPC-FR-001, SPC-FR-006) ---
 _extract_body() {
   local file="$1"
