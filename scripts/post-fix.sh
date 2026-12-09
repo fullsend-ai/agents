@@ -1372,27 +1372,46 @@ _POST_FAILURE_TR="$(_post_failure_system_filter tr)" || { return 1 2>/dev/null |
 [[ -n "${FORGE_TRANSIENT_RETRY_SH_LOADED:-}" ]] && return 0
 FORGE_TRANSIENT_RETRY_SH_LOADED=1
 
+# Resolve the filters this lib needs through the system default PATH, like
+# post-failure-report.lib.sh's guard — diagnostics pass through these, and
+# PATH may include repo-installed tools by this point in the run.
+_forge_retry_system_filter() {
+  local tool="$1" resolved=""
+  if ! resolved="$(command -p -v "${tool}")" || [[ "${resolved}" != /* ]] || [ ! -x "${resolved}" ]; then
+    printf 'ERROR: required system filter %s is unavailable in the system default PATH\n' "${tool}" >&2
+    return 1
+  fi
+  printf '%s' "${resolved}"
+}
+# In executed bundles, return is invalid and exit is reached.
+# shellcheck disable=SC2317
+_FORGE_RETRY_TR="$(_forge_retry_system_filter tr)" || { return 1 2>/dev/null || exit 1; }
+# shellcheck disable=SC2317
+_FORGE_RETRY_GREP="$(_forge_retry_system_filter grep)" || { return 1 2>/dev/null || exit 1; }
+# shellcheck disable=SC2317
+_FORGE_RETRY_CAT="$(_forge_retry_system_filter cat)" || { return 1 2>/dev/null || exit 1; }
+
 forge_is_transient_error() {
   local text="$1"
   local lower
-  lower=$(printf '%s' "${text}" | tr '[:upper:]' '[:lower:]')
+  lower=$(printf '%s' "${text}" | "${_FORGE_RETRY_TR}" '[:upper:]' '[:lower:]')
 
-  if echo "${lower}" | grep -qE \
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
     'http[[:space:]]*5[0-9][0-9]|status([:]|[[:space:]]+code:?)[[:space:]]*5[0-9][0-9]|error:[[:space:]]*5[0-9][0-9]|\(http 5[0-9][0-9]\)'; then
     return 0
   fi
-  if echo "${lower}" | grep -qE \
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
     'internal server error|service unavailable|bad gateway|gateway timeout'; then
     return 0
   fi
-  if echo "${lower}" | grep -qE \
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
     'context deadline exceeded|connection reset|i/o timeout|operation timed out|timed out'; then
     return 0
   fi
   # Go net/http (gh) and curl timeout diagnostics that carry no other marker.
   # Specific phrases only: a bare "timeout" would match branch names such as
   # "agent/42-fix-webhook-timeout".
-  if echo "${lower}" | grep -qE \
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
     'tls handshake timeout|ssl connection timeout|timeout awaiting response headers|connection timeout after|client\.timeout exceeded'; then
     return 0
   fi
@@ -1403,8 +1422,8 @@ forge_is_transient_error() {
 # include this phrase; other 422/400 validation errors do not.
 forge_is_already_exists_error() {
   local lower
-  lower=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
-  grep -qE 'already exists' <<< "${lower}"
+  lower=$(printf '%s' "$1" | "${_FORGE_RETRY_TR}" '[:upper:]' '[:lower:]')
+  "${_FORGE_RETRY_GREP}" -qE 'already exists' <<< "${lower}"
 }
 
 _forge_retry_notice() {
@@ -1434,7 +1453,7 @@ _forge_retry_sanitize() {
     # length-limited PR comment.
     text="$(sanitize_failure_detail "${text}" 0)"
   fi
-  text="$(printf '%s' "${text}" | LC_ALL=C tr -d '\000-\010\013-\037\177')"
+  text="$(printf '%s' "${text}" | LC_ALL=C "${_FORGE_RETRY_TR}" -d '\000-\010\013-\037\177')"
   text="${text//%/%25}"
   text="${text//::/%3A%3A}"
   printf '%s' "${text}"
@@ -1465,11 +1484,11 @@ forge_retry_transient() {
     if [ "${rc}" -eq 0 ]; then
       # shellcheck disable=SC2034
       FORGE_RETRY_LAST_ERROR=""
-      cat "${outfile}"
+      "${_FORGE_RETRY_CAT}" "${outfile}"
       return 0
     fi
 
-    combined=$(cat "${outfile}" "${errfile}")
+    combined=$("${_FORGE_RETRY_CAT}" "${outfile}" "${errfile}")
     if [ "${attempt}" -lt "${max_attempts}" ] && forge_is_transient_error "${combined}"; then
       _forge_retry_notice \
         "Transient forge error (attempt ${attempt}/${max_attempts}); retrying in ${delay}s..."
@@ -2687,9 +2706,10 @@ classify_branch_vs_pr_head() {
 # that ref, and reuse the pinned SHA instead of re-reading the mutable ref.
 #
 # The caller provides forge_push_remote_url (the forge ops lib),
-# _redact_literal_token, print_sanitized_gha_log, gha_echo and
-# forge_retry_transient (post-failure-report.lib.sh), and sets TARGET_BRANCH
-# and PUSH_TOKEN.
+# forge_retry_transient (forge-transient-retry.lib.sh), and
+# _redact_literal_token, print_sanitized_gha_log, sanitize_gha_log_output
+# and _POST_FAILURE_CAT (post-failure-report.lib.sh, loaded first in both
+# post-scripts), and sets TARGET_BRANCH and PUSH_TOKEN.
 
 [[ -n "${TRUSTED_TARGET_SH_LOADED:-}" ]] && return 0
 TRUSTED_TARGET_SH_LOADED=1
@@ -2726,9 +2746,9 @@ TRUSTED_TARGET_SHA=""
 # post_fail_to_issue); it is called as `<fail_fn> setup-error <detail>` and
 # must not return.
 #
-# The checkout's restored CA keys are carried into the probe subshells only,
-# appended after any inherited GIT_CONFIG_* entries, so callers' environment
-# is never modified by the pin.
+# The CA keys Git resolves for the checkout are carried into the probe
+# subshells only, appended after any inherited GIT_CONFIG_* entries, so
+# the caller's environment is never modified by the pin.
 
 # _pin_apply_ca_keys — append the CA keys collected by trusted_target_fetch_pin
 # (in _PIN_CA_*) after any inherited GIT_CONFIG_* entries. Call only inside an
@@ -2787,7 +2807,9 @@ trusted_target_fetch_pin() {
     -c core.useBuiltinFSMonitor=false -c core.alternateRefsCommand=
     -c protocol.ext.allow=never)
   # Remove the probe's temporary files even when the ERR trap in the caller
-  # stops the run mid-function; disarmed on the success path.
+  # stops the run mid-function; disarmed on the success path. Note the
+  # disarm drops any caller EXIT trap — callers set none at top level
+  # today (post-code's only EXIT trap lives inside a subshell).
   trap '_pin_cleanup_temps "${ls_dir:-}" "${ls_err_file:-}" "${fetch_dir:-}"' EXIT
   if [ -n "${TRUSTED_TARGET_SHA}" ]; then
     trap - EXIT
@@ -2805,11 +2827,12 @@ trusted_target_fetch_pin() {
       "Could not build the push remote URL to fetch target branch '${_safe_branch}'."
     exit 1
   fi
-  # Collect the checkout's CA keys (restored from the pre-upload snapshot)
-  # for the isolated probes; nothing else from the checkout's config is
-  # passed on. The keys are stashed in _PIN_CA_* and appended inside the
-  # probe subshells only, so this shell's GIT_CONFIG_* — whatever
-  # git_graph_policy_init exported — is never modified.
+  # Collect the CA keys Git resolves for the checkout — local plus the
+  # host's global/system config, where runner-provided private-CA settings
+  # typically live — for the isolated probes; nothing else that Git would
+  # read is passed on. The keys are stashed in _PIN_CA_* and appended
+  # inside the probe subshells only, so this shell's GIT_CONFIG_* —
+  # whatever git_graph_policy_init exported — is never modified.
   local _ci_count=0 _ci_line
   while IFS= read -r -d '' _ci_line; do
     printf -v "_PIN_CA_KEY_${_ci_count}" '%s' "${_ci_line%%$'\n'*}"
@@ -2834,7 +2857,7 @@ trusted_target_fetch_pin() {
   else
     ls_rc=$?
   fi
-  ls_err="$(cat "${ls_err_file}")"
+  ls_err="$("${_POST_FAILURE_CAT}" "${ls_err_file}")"
   rm -f "${ls_err_file}"
   rmdir "${ls_dir}" 2>/dev/null || true
   ls_err="$(_redact_literal_token "${ls_err}" "${PUSH_TOKEN}")"
@@ -2865,7 +2888,7 @@ trusted_target_fetch_pin() {
     # The pinned commit already arrived with the checkout (the agent forked
     # from this tip), so the isolated download is skipped; only the tracking
     # ref is refreshed, without the token.
-    if ! git "${pin_cfg[@]}" update-ref "refs/remotes/origin/${TARGET_BRANCH}" "${pinned}"; then
+    if ! git "${pin_cfg[@]}" update-ref --no-deref "refs/remotes/origin/${TARGET_BRANCH}" "${pinned}"; then
       "${fail_fn}" setup-error \
         "Could not update refs/remotes/origin/${_safe_branch} to the pinned target."
       exit 1
@@ -3725,7 +3748,7 @@ if [ "${NO_PUSH}" = "false" ]; then
       && ! git merge-base --is-ancestor "origin/${BRANCH}" HEAD 2>/dev/null \
       && ! git merge-base --is-ancestor "${_skip_target}" "origin/${BRANCH}" 2>/dev/null; then
       SKIP_REMOTE_REBASE=true
-      echo "Local HEAD is already based on origin/${TARGET_BRANCH} and has diverged from origin/${BRANCH} (target is ahead of the remote PR tip) — skipping rebase onto origin/${BRANCH} to preserve the agent rebase onto the target"
+      echo "Local HEAD is already based on the pinned target and has diverged from origin/${BRANCH} (target is ahead of the remote PR tip) — skipping rebase onto origin/${BRANCH} to preserve the agent rebase onto the target"
     fi
     # Forge-reported conflict (issue #1518). Bot-triggered runs are not
     # human rebase requests, so HUMAN_REBASE_REQUESTED cannot authorize the
@@ -3795,7 +3818,7 @@ if [ "${NO_PUSH}" = "false" ]; then
             && [ "${MERGE_TARGET_ANCESTOR_OK}" = "true" ] \
             && git merge-base --is-ancestor "origin/${BRANCH}" HEAD 2>/dev/null; then
             SKIP_REMOTE_REBASE=true
-            echo "Local HEAD already contains origin/${TARGET_BRANCH} via a forge-conflict merge — skipping rebase onto origin/${BRANCH} to preserve the merge commit"
+            echo "Local HEAD already contains the pinned target via a forge-conflict merge — skipping rebase onto origin/${BRANCH} to preserve the merge commit"
           # rebased_onto_target: only trust the sandbox-written flag when
           # the runner-computed strategy actually authorizes a rebase, or a
           # human's own /fs-fix text explicitly asked for one. Without this,
@@ -3825,7 +3848,7 @@ if [ "${NO_PUSH}" = "false" ]; then
             && ! git merge-base --is-ancestor "${TRUSTED_TARGET_SHA}" "origin/${BRANCH}" 2>/dev/null \
             && history_rewrite_preserves_remote_human_commits; then
             SKIP_REMOTE_REBASE=true
-            echo "Local HEAD is already based on origin/${TARGET_BRANCH} after a forge-conflict rebase — skipping rebase onto origin/${BRANCH} to preserve the agent rebase onto the target"
+            echo "Local HEAD is already based on the pinned target after a forge-conflict rebase — skipping rebase onto origin/${BRANCH} to preserve the agent rebase onto the target"
           # merged_target / GitLab reconstruction fallback: on GitLab the
           # sandbox cannot git-fetch the real source branch, so it
           # reconstructs BRANCH from API content and the resulting merge
@@ -3992,7 +4015,7 @@ if [ "${NO_PUSH}" = "false" ]; then
             fi
           else
             post_fail_to_pr push-rejected \
-              "Refusing to publish squash: a human /fs-fix squash request must produce exactly one commit ahead of origin/${TARGET_BRANCH} (the whole PR as a single commit), but found ${REWRITE_TARGET_COUNT}."
+              "Refusing to publish squash: a human /fs-fix squash request must produce exactly one commit ahead of the pinned target (the whole PR as a single commit), but found ${REWRITE_TARGET_COUNT}."
           fi
         elif history_rewrite_preserves_remote_human_commits; then
           if [ "${SKIP_REMOTE_REBASE}" = "false" ]; then

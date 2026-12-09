@@ -2819,6 +2819,11 @@ fi
 # download is skipped and only the tracking ref is refreshed.
 _pin_skip_dir="${SEC_CODE_TMPDIR}/run-target-pin-skip-fetch"
 setup_sec_code_repo "${_pin_skip_dir}" "agent/99-test-fix"
+# Plant a symref at the tracking ref the pin refreshes: the skip path must
+# replace it with the pinned commit, not write through it onto the agent
+# branch.
+sec_fixture_git -C "${_pin_skip_dir}/repo" symbolic-ref \
+  refs/remotes/origin/main refs/heads/agent/99-test-fix
 export TARGET_PIN_TOKEN="fake-pin-token"
 TARGET_PIN_GIT_CONFIG="${_pin_skip_dir}/gitconfig"
 ${REAL_GIT} config -f "${TARGET_PIN_GIT_CONFIG}" \
@@ -2841,6 +2846,8 @@ unset TARGET_PIN_TOKEN TARGET_PIN_GIT_CONFIG
 if [ "${_pin_skip_rc}" -eq 0 ] \
    && ! grep -q 'heads/main' "${_pin_skip_dir}/fetch-log.txt" 2>/dev/null \
    && [ "$(target_pin_branch_pushed "${_pin_skip_dir}")" = "yes" ] \
+   && ! ${REAL_GIT} -C "${_pin_skip_dir}/repo" symbolic-ref -q refs/remotes/origin/main 2>/dev/null \
+   && [ "$(${REAL_GIT} -C "${_pin_skip_dir}/repo" rev-parse refs/remotes/origin/main)" = "$(${REAL_GIT} -C "${_pin_skip_dir}/remote.git" rev-parse refs/heads/main)" ] \
    && grep -q "Target branch main pinned at" "${_pin_skip_log}"; then
   echo "PASS: target-pin-skips-fetch-when-commit-present"
 else
