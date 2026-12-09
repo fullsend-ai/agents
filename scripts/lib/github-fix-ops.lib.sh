@@ -103,11 +103,17 @@ forge_get_pr_labels() {
 
 # --- Push operations ---
 
-forge_set_push_remote() {
+# forge_push_remote_url TOKEN — print the credentialed push URL.
+forge_push_remote_url() {
   local token="$1" server
   server=$(_github_server_url) || return 1
-  git remote set-url origin \
-    "https://x-access-token:${token}@${server#https://}/${REPO_FULL_NAME}.git"
+  printf '%s\n' "https://x-access-token:${token}@${server#https://}/${REPO_FULL_NAME}.git"
+}
+
+forge_set_push_remote() {
+  local url
+  url="$(forge_push_remote_url "$1")" || return 1
+  git remote set-url origin "${url}"
 }
 
 forge_setup_push_token() {
