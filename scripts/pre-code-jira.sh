@@ -1493,7 +1493,7 @@ forge_get_default_branch() {
 
 # forge_push_remote_url TOKEN — print the credentialed push URL.
 forge_push_remote_url() {
-  local token="$1"
+  local token="$1" origin
   origin="$(_gitlab_trusted_origin)" || return 1
   printf '%s\n' "https://oauth2:${token}@${origin#https://}/${REPO_FULL_NAME}.git"
 }

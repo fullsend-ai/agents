@@ -1068,7 +1068,7 @@ forge_get_pr_labels() {
 
 # forge_push_remote_url TOKEN — print the credentialed push URL.
 forge_push_remote_url() {
-  local token="$1"
+  local token="$1" origin
   [[ -n "${GITLAB_HOST:-}" ]] || { echo "ERROR: GITLAB_HOST is not set — call forge_parse_pr_url first" >&2; return 1; }
   _validate_gitlab_host "${GITLAB_HOST}" || return 1
   origin="$(_gitlab_trusted_origin)" || return 1
@@ -1505,11 +1505,12 @@ POST_FAILURE_DETAIL_MAX_LINES="${POST_FAILURE_DETAIL_MAX_LINES:-30}"
 
 _sanitize_workflow_value() {
   local value="$1"
+  # Order matters: strip control characters (keeping newlines), neutralize
+  # percent signs, then remove workflow-command markers — no encoding
+  # round-trip can reassemble a command from the output.
+  value="$(printf '%s' "${value}" | tr -d '\000-\010\013-\037\177')"
+  value="${value//%/%25}"
   value="${value//::/}"
-  value="${value//%0A/}"
-  value="${value//%0a/}"
-  value="${value//%0D/}"
-  value="${value//%0d/}"
   printf '%s' "${value}"
 }
 
