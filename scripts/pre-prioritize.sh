@@ -678,8 +678,9 @@ forge_update_project_scores() {
 
 # Posts a new note whose first line is <marker>. Each run appends a new
 # note at the end of the thread; earlier marked notes are never edited
-# (fullsend-ai/fullsend#9334). The open PR fullsend-ai/fullsend#9399 makes
-# the GitHub door append the same way.
+# (fullsend-ai/fullsend#9334). fullsend-ai/fullsend#9399 merged and shipped
+# in v0.58.0, so the GitHub door appends the same way on v0.58.0 and later
+# (CLIs pinned before v0.58.0 still edit in place).
 forge_post_sticky_comment() {
   : "${GITLAB_TOKEN:?GITLAB_TOKEN must be set}"
   local body="$1"
