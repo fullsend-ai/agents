@@ -1502,7 +1502,9 @@ _render_dimension_prompt() {
       local title author is_draft body_path labels_str
       title="$(jq -r '.sections.pr_metadata.title // empty' "$mf" 2>/dev/null || echo "")"
       author="$(jq -r '.sections.pr_metadata.author // empty' "$mf" 2>/dev/null || echo "")"
-      is_draft="$(jq -r '.sections.pr_metadata.is_draft // empty' "$mf" 2>/dev/null || echo "")"
+      # Boolean-safe: jq's // treats false as falsy, which would render
+      # is_draft:false as an empty Draft line — tostring keeps it visible.
+      is_draft="$(jq -r '.sections.pr_metadata.is_draft | if . == null then "" else tostring end' "$mf" 2>/dev/null || echo "")"
       body_path="$(jq -r '.sections.pr_metadata.pr_body_path // empty' "$mf" 2>/dev/null || echo "")"
       labels_str="$(jq -r '.sections.pr_metadata.labels // [] | join(", ")' "$mf" 2>/dev/null || echo "")"
       # Title line
@@ -1844,8 +1846,145 @@ _render_security_triage_prompt() {
   } >> "$out"
 }
 
+_render_challenger_prompt() {
+  local mf="$1"
+  local out="$2"
+  local agent
+  agent="$(jq -r '.agent // empty' "$mf" 2>/dev/null || echo "")"
+
+  local subagent_file="${SUB_AGENTS_DIR}/${agent}.md"
+  if [ ! -f "$subagent_file" ]; then
+    _fail "unknown agent: $(_sanitize_and_truncate "$agent") (no sub-agents/${agent}.md)"
+  fi
+  local definition_body
+  definition_body="$(_extract_body "$subagent_file")"
+  if [ -z "$(printf '%s' "$definition_body" | tr -d '[:space:]')" ]; then
+    _fail "sub-agent body empty: $(_sanitize_and_truncate "$subagent_file")"
+  fi
+
+  local meta_filled
+  meta_filled="$(_fill_meta_prompt "$mf")"
+
+  : > "$out"
+
+  {
+    printf '%s\n\n' "$definition_body"
+  } >> "$out"
+
+  {
+    printf '%s\n\n' "$meta_filled"
+  } >> "$out"
+
+  {
+    printf '## Context\n\n'
+    printf '### Findings to challenge\n'
+    if jq -e '.sections.findings_to_challenge != null and (.sections.findings_to_challenge | type == "array") and (.sections.findings_to_challenge | length > 0)' "$mf" >/dev/null 2>&1; then
+      local count idx rec
+      count="$(jq -r '.sections.findings_to_challenge | length' "$mf" 2>/dev/null || echo "0")"
+      idx=0
+      while [ "$idx" -lt "$count" ]; do
+        rec="$(jq -c ".sections.findings_to_challenge[$idx]" "$mf" 2>/dev/null || echo "")"
+        printf '%s\n' "$rec"
+        idx=$((idx+1))
+      done
+    else
+      printf 'none\n'
+    fi
+    printf '\n'
+
+    printf '### Diff\n'
+    printf 'Read `/sandbox/workspace/pr-diff.txt`; after SCOPED also read `/sandbox/workspace/pr-full-diff.txt` and retain security findings anywhere.\n\n'
+
+    printf '### PR head files\n'
+    printf 'Read `/sandbox/workspace/pr-head/` (PR head); `target-repo/` is BASE.\n'
+    printf 'Status other than `ok`: state that tree verification is unavailable.\n'
+    if jq -e '.sections.pr_head_manifest != null and (.sections.pr_head_manifest | type == "array")' "$mf" >/dev/null 2>&1; then
+      local count idx val
+      count="$(jq -r '.sections.pr_head_manifest | length' "$mf" 2>/dev/null || echo "0")"
+      idx=0
+      while [ "$idx" -lt "$count" ]; do
+        val="$(jq -r ".sections.pr_head_manifest[$idx]" "$mf" 2>/dev/null || echo "")"
+        printf '%s\n' "$val"
+        idx=$((idx+1))
+      done
+    fi
+    printf '\n'
+
+    printf '### Changed files\n'
+    if jq -e '.sections.changed_files != null and (.sections.changed_files | type == "array")' "$mf" >/dev/null 2>&1; then
+      local count idx val
+      count="$(jq -r '.sections.changed_files | length' "$mf" 2>/dev/null || echo "0")"
+      idx=0
+      while [ "$idx" -lt "$count" ]; do
+        val="$(jq -r ".sections.changed_files[$idx]" "$mf" 2>/dev/null || echo "")"
+        printf '%s\n' "$val"
+        idx=$((idx+1))
+      done
+    fi
+    printf '\n'
+
+    printf '### Dependency scope\n'
+    if jq -e '.sections.dependency_scope != null and (.sections.dependency_scope | type == "string")' "$mf" >/dev/null 2>&1; then
+      local dep
+      dep="$(jq -r '.sections.dependency_scope' "$mf" 2>/dev/null || echo "")"
+      if [ -n "$dep" ]; then
+        printf '%s\n\n' "$dep"
+      else
+        printf 'none\n\n'
+      fi
+    else
+      printf 'none\n\n'
+    fi
+
+    printf '### PR metadata\n'
+    if jq -e '.sections.pr_metadata != null and (.sections.pr_metadata | type == "object")' "$mf" >/dev/null 2>&1; then
+      local title author is_draft body_path labels_str
+      title="$(jq -r '.sections.pr_metadata.title // empty' "$mf" 2>/dev/null || echo "")"
+      author="$(jq -r '.sections.pr_metadata.author // empty' "$mf" 2>/dev/null || echo "")"
+      # Boolean-safe: jq's // treats false as falsy, which would render
+      # is_draft:false as an empty Draft line — tostring keeps it visible.
+      is_draft="$(jq -r '.sections.pr_metadata.is_draft | if . == null then "" else tostring end' "$mf" 2>/dev/null || echo "")"
+      body_path="$(jq -r '.sections.pr_metadata.pr_body_path // empty' "$mf" 2>/dev/null || echo "")"
+      labels_str="$(jq -r '.sections.pr_metadata.labels // [] | join(", ")' "$mf" 2>/dev/null || echo "")"
+      if [ -n "$title" ]; then
+        printf 'Title: %s\n' "$title"
+      else
+        printf 'Title: \n'
+      fi
+      if [ -n "$author" ]; then
+        printf 'Author: %s\n' "$author"
+      else
+        printf 'Author: \n'
+      fi
+      if [ -n "$labels_str" ]; then
+        printf 'Labels: %s\n' "$labels_str"
+      else
+        printf 'Labels: \n'
+      fi
+      if [ -n "$is_draft" ]; then
+        printf 'Draft: %s\n' "$is_draft"
+      else
+        printf 'Draft: \n'
+      fi
+      if [ -n "$body_path" ]; then
+        printf 'Body path: %s\n' "$body_path"
+      else
+        printf 'Body path: \n'
+      fi
+      printf '\n'
+    else
+      printf 'none\n\n'
+    fi
+  } >> "$out"
+
+  {
+    printf 'REVIEW_SUB_AGENT_TRUE\n'
+  } >> "$out"
+}
+
 main() {
   parse_args "$@"
+
 
   if ! check_jq_version; then
     exit 1
@@ -1893,11 +2032,33 @@ main() {
   agent_val="$(jq -r '.agent' "${MANIFEST_FILE}" 2>/dev/null || echo "")"
   case "$agent_val" in
     challenger)
-      echo "compose-subagent-prompt.sh: prompt composition not yet implemented for ${agent_val} (tasks 2.3-2.4)" >&2
-      if [ "${OUTPUT}" != "-" ]; then : > "${OUTPUT}" 2>/dev/null || true; fi
-      if [ "${DISPATCH}" != "-" ]; then : > "${DISPATCH}" 2>/dev/null || true; fi
+      local PROMPT_TMP DISPATCH_TMP
+      PROMPT_TMP="$(mktemp /tmp/review-subagent-prompt.XXXXXX.txt)"
+      DISPATCH_TMP="$(mktemp /tmp/review-subagent-dispatch.XXXXXX.json)"
+      _render_challenger_prompt "${MANIFEST_FILE}" "${PROMPT_TMP}"
+      if ! render_dispatch "${MANIFEST_FILE}" > "$DISPATCH_TMP" 2>/dev/null; then
+        rm -f "$PROMPT_TMP" "$DISPATCH_TMP"
+        if [ -n "${MANIFEST_TMP:-}" ] && [ -f "${MANIFEST_TMP}" ]; then rm -f "${MANIFEST_TMP}"; fi
+        _fail "dispatch rendering failed"
+      fi
+      if ! jq empty "$DISPATCH_TMP" 2>/dev/null; then
+        rm -f "$PROMPT_TMP" "$DISPATCH_TMP"
+        if [ -n "${MANIFEST_TMP:-}" ] && [ -f "${MANIFEST_TMP}" ]; then rm -f "${MANIFEST_TMP}"; fi
+        _fail "dispatch output is not valid JSON"
+      fi
+      if [ "${OUTPUT}" = "-" ]; then
+        cat "$PROMPT_TMP"
+      else
+        cat "$PROMPT_TMP" > "${OUTPUT}.tmp" && mv "${OUTPUT}.tmp" "${OUTPUT}"
+      fi
+      if [ "${DISPATCH}" = "-" ]; then
+        cat "$DISPATCH_TMP"
+      else
+        cat "$DISPATCH_TMP" > "${DISPATCH}.tmp" && mv "${DISPATCH}.tmp" "${DISPATCH}"
+      fi
+      rm -f "$PROMPT_TMP" "$DISPATCH_TMP"
       if [ -n "${MANIFEST_TMP:-}" ] && [ -f "${MANIFEST_TMP}" ]; then rm -f "${MANIFEST_TMP}"; fi
-      exit 1
+      exit 0
       ;;
     security-triage)
       local PROMPT_TMP DISPATCH_TMP
