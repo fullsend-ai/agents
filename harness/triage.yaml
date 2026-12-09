@@ -214,6 +214,23 @@ overlays:
       - src: env/jira/triage.env
         dest: /sandbox/workspace/.env.d/triage.env
         expand: true
+      # Component data for skills/jira-components (#2350). pre-triage reads
+      # the project's components and the issue's current components with
+      # the fullsend CLI on the runner and writes them, with a status, to a
+      # directory named for this CI job under
+      # ${RUNNER_TEMP}/fullsend-triage-components
+      # (scripts/lib/triage-components.lib.sh, _triage_components_dir).
+      # GitLab jobs default RUNNER_TEMP to /tmp, which concurrent jobs can
+      # share, so the job identifiers keep one run from replacing or
+      # deleting another's file. Keep this path in step with
+      # _triage_components_dir. The sandbox gets no CLI access to Jira for
+      # this. The src is ${VAR}-expanded because fullsend refuses a literal
+      # absolute path in a harness loaded from a URL or used as a `base:`.
+      # Without RUNNER_TEMP or a job identifier no file exists, the slot is
+      # skipped, and the skill recommends no components.
+      - src: ${RUNNER_TEMP}/fullsend-triage-components/run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}-${CI_JOB_ID}/components.json
+        dest: /tmp/jira-components/components.json
+        optional: true
     env:
       runner:
         ISSUE_URL: ${FULLSEND_WORK_ITEM_URL}
