@@ -107,7 +107,7 @@ SKILL_LOCAL_VARS=(
   COMPARE_COMPLETE_FILTER COMPARE_FILE COMPARE_INCOMPLETE_FILE
   BASE_SHA DEFAULT_BRANCH DEP_BASE DEP_HEAD DEP_N DEPENDENCY_FILES_CHANGED
   DIFF_ACCEPT
-  DISPATCH_ENCODED DISPATCH_REPO DISPATCH_REPO_ENCODED
+  DISPATCH_FILE DISPATCH_ENCODED DISPATCH_REPO DISPATCH_REPO_ENCODED
   ELAPSED EXACT FEATURE_X_ENABLED
   FETCH_END FETCH_START FILE_COUNT FILES_CHANGED GITLAB_HOST
   HEAD_PIPELINE_ID HEAD_PIPELINE_SHA HEAD_SHA
@@ -115,11 +115,11 @@ SKILL_LOCAL_VARS=(
   ISSUE_KEY
   JIRA_AUTH JIRA_AUTH_FLAG JIRA_EMAIL JIRA_TOKEN_NOW
   JOB_ID LAST_DEP LINE_COUNT LINES_CHANGED LOGIN_SELECT
-  MERGE_BASE_FILE MR_DATA MR_IID MR_JSON MR_SHA
+  MANIFEST_FILE MERGE_BASE_FILE MR_DATA MR_IID MR_JSON MR_SHA
   NET_COMPLETE NET_N NOW NUMBER OLD_NAME ORG OTHER OTHER_PROJECT_ID OWN_N
   OTHERPROJ OWNER PIPELINE_ID PKG POLL_INTERVAL
   PID PR_COMMIT_COUNT PR_COMMIT_COUNT_FILE PR_HEAD
-  PR_NUMBER_OR_URL PROJECT_KEY PROTECTED_PATH_COUNT
+  PR_NUMBER_OR_URL PROJECT_KEY PROMPT_FILE PROTECTED_PATH_COUNT
   REMAINING REPO REPO_ENCODED REVIEW_BODY_FILE REVIEW_COMMENT
   REVIEW_SUB_AGENT_TRUE RUN_FALLBACK RUN_ID SAMPLE_FILE
   SECURITY_SENSITIVE_COUNT SHAPE SKIP STATE TARGET_ENCODED TEST_FILE_RATIO
@@ -148,6 +148,12 @@ declare -A KNOWN_GAPS=(
   ["pr-risk-assessment:CLAUDE_CONFIG_DIR"]="#1672 — runtime-specific config dir; needs runtime-neutral skill path"
   ["pr-risk-assessment:CODEX_HOME"]="#1672 — runtime-specific config dir; needs runtime-neutral skill path"
   ["pr-risk-assessment:PI_CODING_AGENT_DIR"]="#1672 — runtime-specific config dir; needs runtime-neutral skill path"
+  # pr-review's composer invocation (skills/pr-review/SKILL.md step 4)
+  # references the runtime-specific config dir the same way the risk
+  # skills' scripts do. No runtime-neutral skill path exists yet.
+  ["pr-review:CLAUDE_CONFIG_DIR"]="#1672 — runtime-specific config dir in the composer invocation; needs runtime-neutral skill path"
+  ["pr-review:PI_CODING_AGENT_DIR"]="#1672 — runtime-specific config dir in the composer invocation; needs runtime-neutral skill path"
+  ["pr-review:CODEX_HOME"]="#1672 — runtime-specific config dir in the composer invocation; needs runtime-neutral skill path"
   ["pr-review/github:PI_CODING_AGENT_DIR"]="#1672 — pi provides its skill config dir at runtime, not through env.sandbox"
   ["pr-review/github:CLAUDE_CONFIG_DIR"]="#1672 — Claude provides its skill config dir at runtime, not through env.sandbox"
   ["pr-review/github:CODEX_HOME"]="#1672 — Codex provides its skill config dir at runtime, not through env.sandbox"
