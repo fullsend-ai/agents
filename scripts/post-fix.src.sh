@@ -315,10 +315,11 @@ fi
 #
 # BRANCH_CHANGED_FILES is the authoritative pre-commit file list, so a
 # publishing run computes it against the pinned target SHA, not the mutable
-# origin/${TARGET_BRANCH} ref. Without a merge-base it falls back to the tree
-# diff against that SHA (a superset of the branch's own changes) and fails
-# closed if even that diff fails. A run that will not push only prints the
-# list, so it keeps the old fallback chain.
+# origin/${TARGET_BRANCH} ref. Without a merge-base it falls back to a tree
+# diff against that SHA. That fallback is best-effort: it can omit a file
+# whose final content already matches the target tip, even if the fix
+# touched it. It fails closed only if the diff itself fails. A run that
+# will not push only prints the list, so it keeps the old fallback chain.
 if [ "${NO_PUSH}" = "false" ]; then
   fetch_trusted_target_sha
   MERGE_BASE="$(git merge-base "${TRUSTED_TARGET_SHA}" HEAD 2>/dev/null)" || MERGE_BASE=""
