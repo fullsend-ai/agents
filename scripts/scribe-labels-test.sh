@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Exercise the Scribe forge boundaries, including allowlisted hostile labels.
+# Each case intentionally runs in a $(...) subshell so exports and mocks do not
+# leak; mock functions are invoked indirectly by the sourced adapters.
+# shellcheck disable=SC2030,SC2031,SC2317
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
