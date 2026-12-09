@@ -948,12 +948,13 @@ echo "Token source: ${PUSH_TOKEN_SOURCE:-unknown}"
 # the secret scan range and the pre-commit file list, so pin the target from
 # a fresh fetch first (lib/trusted-target.lib.sh) and use only the pinned
 # SHA below. Without a merge-base against it there is no trustworthy range
-# to scan, so fail closed rather than guess one.
+# to scan, so fail closed rather than guess one; post-fix deliberately
+# widens here instead — the secret scan is the hard gate.
 # ---------------------------------------------------------------------------
 trusted_target_fetch_pin post_fail_to_issue
 MERGE_BASE="$(git merge-base "${TRUSTED_TARGET_SHA}" HEAD 2>/dev/null)" || MERGE_BASE=""
 if [ -z "${MERGE_BASE}" ]; then
-  _mb_detail="Could not determine the merge-base of the agent branch and ${TARGET_BRANCH} (${TRUSTED_TARGET_SHA}) — refusing to pick a narrower secret scan range."
+  _mb_detail="Could not determine the merge-base of the agent branch and $(sanitize_gha_log_output "${TARGET_BRANCH}") (${TRUSTED_TARGET_SHA}) — refusing to pick a narrower secret scan range."
   if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = "true" ]; then
     _mb_detail="${_mb_detail} The checkout is shallow; its history may not reach the commit the branch started from."
   fi

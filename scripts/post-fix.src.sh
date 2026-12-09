@@ -259,7 +259,8 @@ fetch_trusted_target_sha() {
 # is set by fix.yml to the HEAD SHA before the harness runs, so this diff
 # captures every commit the agent made (including validation_loop retries).
 # A publishing run needs PRE_AGENT_HEAD (both forges' workflows set it);
-# a run that will not push falls back to HEAD~1.
+# a run that will not push falls back to HEAD~1. Direct invocations of this
+# script are unsupported — the harness is the entry point and always sets it.
 if [ -z "${PRE_AGENT_HEAD:-}" ] && [ "${NO_PUSH}" = "false" ]; then
   post_fail_to_pr setup-error \
     "PRE_AGENT_HEAD is not set — cannot determine which commits the agent made."
@@ -324,6 +325,10 @@ if [ "${NO_PUSH}" = "false" ]; then
   if [ -n "${MERGE_BASE}" ]; then
     BRANCH_CHANGED_FILES="$(git diff --name-only "${MERGE_BASE}..HEAD")"
   else
+    # Publishing widens to a tree diff for this state on purpose: there is
+    # no trustworthy merge range here, so a too-small pre-commit list would
+    # just skip checks. post-code fails closed for the same state — its
+    # secret scan is the hard gate.
     gha_echo warning "Could not determine merge-base with ${TARGET_BRANCH} (${TRUSTED_TARGET_SHA}) — using the tree diff against it"
     if ! BRANCH_CHANGED_FILES="$(git diff --name-only "${TRUSTED_TARGET_SHA}" HEAD 2>/dev/null)"; then
       post_fail_to_pr setup-error \

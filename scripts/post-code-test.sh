@@ -2628,7 +2628,7 @@ _pin_hook_main="$(${REAL_GIT} -C "${_pin_hook_dir}/remote.git" rev-parse refs/he
 ${REAL_GIT} -C "${_pin_hook_repo}" update-ref refs/remotes/origin/main "${_pin_hook_c1}"
 cat > "${_pin_hook_repo}/.git/hooks/reference-transaction" <<MOCKEOF
 #!/usr/bin/env bash
-cat >/dev/null
+cat >> "${_pin_hook_dir}/hook-log.txt" 2>/dev/null || true
 [ "\$1" = committed ] || exit 0
 [ -n "\${PIN_HOOK_INNER:-}" ] && exit 0
 PIN_HOOK_INNER=1 git update-ref refs/remotes/origin/main ${_pin_hook_c1} 2>/dev/null || true
@@ -2640,6 +2640,10 @@ _pin_hook_rc="$(run_target_pin_post_code "${_pin_hook_dir}" "${_pin_hook_log}")"
 if ! grep -q "Target branch main pinned at ${_pin_hook_main}" "${_pin_hook_log}"; then
   echo "FAIL: target-pin-reftx-hook-cannot-move-pin — pin is not the remote target tip ${_pin_hook_main}"
   cat "${_pin_hook_log}"
+  FAILURES=$((FAILURES + 1))
+elif [ -f "${_pin_hook_dir}/hook-log.txt" ] && grep -q refs/remotes/origin/main "${_pin_hook_dir}/hook-log.txt"; then
+  echo "FAIL: target-pin-reftx-hook-cannot-move-pin — the hook fired on the pin's fetch"
+  cat "${_pin_hook_dir}/hook-log.txt"
   FAILURES=$((FAILURES + 1))
 else
   check_target_pin_secret_blocked "target-pin-reftx-hook-cannot-move-pin" \
@@ -2732,6 +2736,42 @@ else
   echo "  real tip:   ${_pin_io_main}  agent commit: ${_pin_io_c1}"
   echo "  pushed:     $(target_pin_branch_pushed "${_pin_io_dir}")"
   cat "${_pin_io_log}"
+  FAILURES=$((FAILURES + 1))
+fi
+
+# The isolated pin probe runs outside the repository, but the checkout's
+# restored config is what tells Git which CA to trust. Only the config's
+# CA keys are carried into the probe's environment; nothing else moves.
+_pin_ca_dir="${SEC_CODE_TMPDIR}/run-target-pin-ca-forward"
+setup_target_pin_repo "${_pin_ca_dir}"
+_pin_ca_repo="${_pin_ca_dir}/repo"
+${REAL_GIT} -C "${_pin_ca_repo}" config http.https://github.com/.sslcainfo /etc/org/ca-chain.pem
+${REAL_GIT} -C "${_pin_ca_repo}" config http.https://gitlab.example.com:8443.sslcapath /etc/org/ca-dir
+_pin_ca_bin="${_pin_ca_dir}/bin"
+mkdir -p "${_pin_ca_bin}"
+cat > "${_pin_ca_bin}/git" <<MOCKEOF
+#!/usr/bin/env bash
+case " \$* " in
+  *" ls-remote "*) env | grep '^GIT_CONFIG_' > "${_pin_ca_dir}/probe-env.txt" || true ;;
+esac
+exec bash "${PIN_LS_REMOTE_SHIM}" ${REAL_GIT} "\$@"
+MOCKEOF
+chmod +x "${_pin_ca_bin}/git"
+_pin_ca_log="${SEC_CODE_TMPDIR}/stdout-target-pin-ca-forward.log"
+_pin_ca_rc="$(run_target_pin_post_code "${_pin_ca_dir}" "${_pin_ca_log}" "${_pin_ca_bin}")"
+if [ "${_pin_ca_rc}" -ne 0 ] \
+   && grep -q '^GIT_CONFIG_COUNT=2$' "${_pin_ca_dir}/probe-env.txt" \
+   && grep -q '^GIT_CONFIG_KEY_0=http.https://github.com/.sslcainfo$' "${_pin_ca_dir}/probe-env.txt" \
+   && grep -q '^GIT_CONFIG_VALUE_0=/etc/org/ca-chain.pem$' "${_pin_ca_dir}/probe-env.txt" \
+   && grep -q '^GIT_CONFIG_KEY_1=http.https://gitlab.example.com:8443.sslcapath$' "${_pin_ca_dir}/probe-env.txt" \
+   && grep -q '^GIT_CONFIG_VALUE_1=/etc/org/ca-dir$' "${_pin_ca_dir}/probe-env.txt"; then
+  echo "PASS: target-pin-ca-keys-reach-isolated-probe"
+else
+  echo "FAIL: target-pin-ca-keys-reach-isolated-probe"
+  echo "  exit code:  ${_pin_ca_rc}"
+  echo "  probe env:  $(cat "${_pin_ca_dir}/probe-env.txt" 2>/dev/null)"
+  echo "  pushed:     $(target_pin_branch_pushed "${_pin_ca_dir}")"
+  cat "${_pin_ca_log}"
   FAILURES=$((FAILURES + 1))
 fi
 

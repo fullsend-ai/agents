@@ -1071,7 +1071,8 @@ forge_push_remote_url() {
   local token="$1"
   [[ -n "${GITLAB_HOST:-}" ]] || { echo "ERROR: GITLAB_HOST is not set — call forge_parse_pr_url first" >&2; return 1; }
   _validate_gitlab_host "${GITLAB_HOST}" || return 1
-  printf '%s\n' "https://oauth2:${token}@${GITLAB_HOST}/${REPO_FULL_NAME}.git"
+  origin="$(_gitlab_trusted_origin)" || return 1
+  printf '%s\n' "https://oauth2:${token}@${origin#https://}/${REPO_FULL_NAME}.git"
 }
 
 forge_set_push_remote() {
@@ -2691,6 +2692,8 @@ classify_branch_vs_pr_head() {
 TRUSTED_TARGET_SH_LOADED=1
 
 
+# Set once by a completed pin and reused for the rest of the process; the
+# library is one-shot by contract — callers must not reset it.
 TRUSTED_TARGET_SHA=""
 
 # trusted_target_fetch_pin <fail_fn>
@@ -2719,6 +2722,8 @@ TRUSTED_TARGET_SHA=""
 # must not return.
 trusted_target_fetch_pin() {
   local fail_fn="$1"
+  local _safe_branch
+  _safe_branch="$(sanitize_gha_log_output "${TARGET_BRANCH}")"
   local remote_url ls_dir ls_output ls_err_file ls_err ls_rc fetch_output fetch_rc
   local fetch_dir bare
   local line sha ref pinned="" matches=0
@@ -2732,11 +2737,24 @@ trusted_target_fetch_pin() {
   if [ -n "${TRUSTED_TARGET_SHA}" ]; then
     return 0
   fi
-  echo "Fetching target branch ${TARGET_BRANCH}..."
+  echo "Fetching target branch ${_safe_branch}..."
   if ! remote_url="$(forge_push_remote_url "${PUSH_TOKEN}")" || [ -z "${remote_url}" ]; then
     "${fail_fn}" setup-error \
-      "Could not build the push remote URL to fetch target branch '${TARGET_BRANCH}'."
+      "Could not build the push remote URL to fetch target branch '${_safe_branch}'."
     exit 1
+  fi
+  # Carry over only the checkout's CA keys (restored from the pre-upload
+  # snapshot) so the isolated probe can still trust the forge. Nothing else
+  # from the checkout's config is passed on.
+  local _ci_count=0 _ci_line
+  while IFS= read -r -d '' _ci_line; do
+    printf -v "GIT_CONFIG_KEY_${_ci_count}" '%s' "${_ci_line%%$'\n'*}"
+    printf -v "GIT_CONFIG_VALUE_${_ci_count}" '%s' "${_ci_line#*$'\n'}"
+    export "GIT_CONFIG_KEY_${_ci_count}" "GIT_CONFIG_VALUE_${_ci_count}"
+    _ci_count=$((_ci_count + 1))
+  done < <(git config --null --get-regexp '^http.*(sslcainfo|sslcapath)$' 2>/dev/null)
+  if [ "${_ci_count}" -gt 0 ]; then
+    export GIT_CONFIG_COUNT="${_ci_count}"
   fi
   # Run ls-remote from an empty directory outside the repository, with the
   # repository-locating variables cleared, so no repo-local config is read.
@@ -2802,13 +2820,13 @@ trusted_target_fetch_pin() {
   if [ "${ls_rc}" -ne 0 ]; then
     print_sanitized_gha_log "${ls_err}" stderr
     "${fail_fn}" setup-error \
-      "Could not fetch target branch '${TARGET_BRANCH}': ${ls_err}"
+      "Could not fetch target branch '${_safe_branch}': $(sanitize_gha_log_output "${ls_err}")"
     exit 1
   fi
   if [ "${fetch_rc}" -ne 0 ]; then
     print_sanitized_gha_log "${fetch_output}" stderr
     "${fail_fn}" setup-error \
-      "Could not fetch target branch '${TARGET_BRANCH}': ${fetch_output}"
+      "Could not fetch target branch '${_safe_branch}': $(sanitize_gha_log_output "${fetch_output}")"
     exit 1
   fi
   print_sanitized_gha_log "${fetch_output}"
@@ -2824,16 +2842,17 @@ trusted_target_fetch_pin() {
   done <<< "${ls_output}"
   if [ "${matches}" -ne 1 ] || [[ ! "${pinned}" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
     "${fail_fn}" setup-error \
-      "Could not resolve target branch '${TARGET_BRANCH}' on the remote to a single commit SHA."
+      "Could not resolve target branch '${_safe_branch}' on the remote to a single commit SHA."
     exit 1
   fi
+  # Non-zero means the pinned commit is considered absent: the run stops.
   if ! git "${pin_cfg[@]}" cat-file -e "${pinned}^{commit}" 2>/dev/null; then
     "${fail_fn}" setup-error \
-      "Target branch '${TARGET_BRANCH}' commit ${pinned} is not present after the fetch."
+      "Target branch '${_safe_branch}' commit ${pinned} is not present after the fetch."
     exit 1
   fi
   TRUSTED_TARGET_SHA="${pinned}"
-  echo "Target branch ${TARGET_BRANCH} pinned at ${TRUSTED_TARGET_SHA}"
+  echo "Target branch ${_safe_branch} pinned at ${TRUSTED_TARGET_SHA}"
 }
 # END bundled: lib/trusted-target.lib.sh
 
@@ -3010,7 +3029,8 @@ fetch_trusted_target_sha() {
 # is set by fix.yml to the HEAD SHA before the harness runs, so this diff
 # captures every commit the agent made (including validation_loop retries).
 # A publishing run needs PRE_AGENT_HEAD (both forges' workflows set it);
-# a run that will not push falls back to HEAD~1.
+# a run that will not push falls back to HEAD~1. Direct invocations of this
+# script are unsupported — the harness is the entry point and always sets it.
 if [ -z "${PRE_AGENT_HEAD:-}" ] && [ "${NO_PUSH}" = "false" ]; then
   post_fail_to_pr setup-error \
     "PRE_AGENT_HEAD is not set — cannot determine which commits the agent made."
@@ -3075,6 +3095,10 @@ if [ "${NO_PUSH}" = "false" ]; then
   if [ -n "${MERGE_BASE}" ]; then
     BRANCH_CHANGED_FILES="$(git diff --name-only "${MERGE_BASE}..HEAD")"
   else
+    # Publishing widens to a tree diff for this state on purpose: there is
+    # no trustworthy merge range here, so a too-small pre-commit list would
+    # just skip checks. post-code fails closed for the same state — its
+    # secret scan is the hard gate.
     gha_echo warning "Could not determine merge-base with ${TARGET_BRANCH} (${TRUSTED_TARGET_SHA}) — using the tree diff against it"
     if ! BRANCH_CHANGED_FILES="$(git diff --name-only "${TRUSTED_TARGET_SHA}" HEAD 2>/dev/null)"; then
       post_fail_to_pr setup-error \
