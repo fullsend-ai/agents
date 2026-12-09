@@ -64,7 +64,10 @@ triggered this fix run (e.g., `"orgname-review[bot]"` on GitHub,
 `"project_123_bot"` on GitLab, or `"alice"` for human-triggered).
 Usernames ending in `[bot]` (GitHub), or ending in `_bot` or starting with
 `service_account_` (GitLab), indicate bot triggers. When triggered by a human, the `HUMAN_INSTRUCTION` environment
-variable contains the instruction text.
+variable contains the instruction text. On GitHub the whole instruction is also
+in `/sandbox/workspace/human-instruction.txt`. Read it as the `fix-review`
+skill's step 1 shows; a line-oriented read such as `env | grep` shows only the
+first line of a multi-line instruction.
 
 **Important:** `TRIGGER_SOURCE` is a forge username — not the value you
 write to `agent-result.json`. The `trigger_source` field in structured output

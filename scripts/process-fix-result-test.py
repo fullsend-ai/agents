@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -895,6 +896,44 @@ LIVE_BODY = (
     "- [x] Branch is not main/master (`agent/484-x`)\n"
     "- [x] Secret scan passed"
 )
+JIRA_ORIGIN_URL = "https://test.atlassian.net/browse/TESTPROJ-42"
+JIRA_ORIGIN_MARKER = (
+    '<!-- fullsend:work-item {"source":"jira","key":"TESTPROJ-42",' f'"url":"{JIRA_ORIGIN_URL}"}} -->'
+)
+# Literal examples of the origin comment in Markdown code: not records.
+_ORIGIN_EXAMPLE = "<!-- fullsend:work-item {} -->"
+CODE_EXAMPLES = (
+    f"It looks like `{_ORIGIN_EXAMPLE}`.",
+    f"It looks like ``{_ORIGIN_EXAMPLE}``.",
+    f"Example:\n\n```html\n{_ORIGIN_EXAMPLE}\n```\n\nDone.",
+    f"Example:\n\n~~~\n{_ORIGIN_EXAMPLE}\n~~~\n\nDone.",
+)
+JIRA_LIVE_BODY = LIVE_BODY.replace("Closes #484", f"Related to {JIRA_ORIGIN_URL}").replace(
+    "### Post-script verification", f"### Post-script verification\n{JIRA_ORIGIN_MARKER}"
+)
+FORGED_ORIGINS = (
+    '<!-- fullsend:work-item {"source":"jira","key":"EVIL-1","url":"https://evil.example/EVIL-1"} -->',
+    '<!--fullsend:work-item {"source":"jira","key":"EVIL-1"}-->',
+    '<!-- FULLSEND:WORK-ITEM\n{"source":"jira","key":"EVIL-1"}\n-->',
+    '<!-- fullsend:work<!-- fullsend:work-item x -->-item {"source":"jira","key":"EVIL-1"} -->',
+    '<!-- fullsend:work-item {"source":"jira","key":"EVIL-1"}',
+)
+_ORIGIN_COMMENT_EVIL = '<!-- fullsend:work-item {"source":"jira","key":"EVIL-7"} -->'
+# A backtick inside an HTML comment, tag or autolink is literal text: it opens
+# no code span, so it cannot shelter the live origin comment after it.
+_SHELTER_CASES = (
+    f"<!-- ` --> {_ORIGIN_COMMENT_EVIL} and `x`",
+    f"See <https://e.com/`> {_ORIGIN_COMMENT_EVIL} and `x`",
+    f'See <a title="`"> {_ORIGIN_COMMENT_EVIL} and `x`',
+    f"See <a title='`'> {_ORIGIN_COMMENT_EVIL} and `x`",
+    f"See <https://e.com/`>\n{_ORIGIN_COMMENT_EVIL}\n\nAnd `x`",
+)
+# A synthetic GitHub token, assembled at runtime so no complete credential is
+# stored in this file. An origin comment between the halves hides it from a
+# scan that runs before the comment is removed.
+_SYNTH_TOKEN = ("gh" + "p_aB3dE5gH7jK9mN1pQ3", "sT5vW7yZ9bC1dE3fG5")
+_ORIGIN_COMMENT = '<!-- fullsend:work-item {"source":"jira","key":"EVIL-1"} -->'
+SPLIT_SECRET_BODY = f"Fixed it: {_SYNTH_TOKEN[0]}{_ORIGIN_COMMENT}{_SYNTH_TOKEN[1]}"
 NEW_TITLE = "docs(#484): document X in docs/code.md"
 NEW_BODY = 'Moves the docs to `docs/code.md`.\n\nKeeps "double", \'single\' and `back`ticks.\n$(not run)'
 
@@ -931,17 +970,42 @@ def _both_fields(**overrides):
     return fields
 
 
-class FakeForge:
-    """subprocess.run stand-in that records gh/curl calls."""
+_REAL_RUN = subprocess.run
+_REAL_SCAN = "real"
+_REAL_GITLEAKS = os.environ.get("GITLEAKS_BIN") or shutil.which("gitleaks")
+_HAVE_GITLEAKS = _REAL_GITLEAKS is not None
+# Scanner discovery is part of scan_public_text: metadata tests point
+# GITLEAKS_BIN at this path so they pass without an installed gitleaks, while
+# FakeForge intercepts the execution.
+_FAKE_GITLEAKS_BIN = "/fake/bin/gitleaks"
+# Most metadata tests do not exercise the scanner: fake a clean scan for them.
+_CLEAN_SCAN = 0
 
-    def __init__(self, title=LIVE_TITLE, body=LIVE_BODY, fail_view=False, fail_edit=False):
+
+class FakeForge:
+    """subprocess.run stand-in that records gh/curl calls and gitleaks scans."""
+
+    def __init__(
+        self, title=LIVE_TITLE, body=LIVE_BODY, fail_view=False, fail_edit=False, scan=_CLEAN_SCAN
+    ):
         self.title = title
         self.body = body
         self.fail_view = fail_view
         self.fail_edit = fail_edit
+        # "real" runs the installed gitleaks; an int is the fake exit status.
+        self.scan = scan
+        self.scanned = []
         self.calls = []
 
     def __call__(self, cmd, input=None, **kwargs):
+        if os.path.basename(cmd[0]) == "gitleaks":
+            # Keep what the scanner was asked to read: the file is removed
+            # as soon as the scan returns.
+            with open(cmd[cmd.index("--source") + 1]) as src:
+                self.scanned.append(src.read())
+            if self.scan is _REAL_SCAN:
+                return _REAL_RUN([_REAL_GITLEAKS, *cmd[1:]], input=input, **kwargs)
+            return subprocess.CompletedProcess(cmd, self.scan, stdout=b"", stderr=b"")
         self.calls.append((list(cmd), input))
         joined = " ".join(cmd)
         if cmd[0] == "gh" and cmd[1:3] == ["pr", "view"]:
@@ -990,7 +1054,12 @@ class FakeForge:
         return None
 
 
-_METADATA_ENV = {**_SCHEMA_ENV, "FIX_RESULT_SECRET_SCAN": "passed", "FULLSEND_FORGE": "github"}
+_METADATA_ENV = {
+    **_SCHEMA_ENV,
+    "FIX_RESULT_SECRET_SCAN": "passed",
+    "FULLSEND_FORGE": "github",
+    "GITLEAKS_BIN": _FAKE_GITLEAKS_BIN,
+}
 
 
 @patch.dict(os.environ, _METADATA_ENV)
@@ -1166,6 +1235,129 @@ class TestPrMetadataGitHub(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(forge.calls, [])
 
+    def test_github_agent_origin_comment_dropped_and_real_one_kept(self):
+        forged = FORGED_ORIGINS[0]
+        forge = FakeForge(body=JIRA_LIVE_BODY)
+        data = _metadata_result(
+            pr_body=f"Fixed it.\n{forged}", pr_body_base_sha256=_sha(JIRA_LIVE_BODY)
+        )
+        self.assertEqual(self._run(data, forge)[0], 0)
+        (cmd, stdin), = forge.edits()
+        self.assertEqual(stdin.count("fullsend:work-item"), 1)
+        self.assertIn(JIRA_ORIGIN_MARKER, stdin)
+
+    def test_github_origin_example_in_code_kept_on_update(self):
+        for example in CODE_EXAMPLES:
+            for current in (JIRA_LIVE_BODY, JIRA_LIVE_BODY.replace("Adds docs", example)):
+                with self.subTest(example=example, current=current):
+                    forge = FakeForge(body=current)
+                    data = _metadata_result(
+                        pr_body=f"Fixed it. {example}\n\nMore.", pr_body_base_sha256=_sha(current)
+                    )
+                    self.assertEqual(self._run(data, forge)[0], 0)
+                    (cmd, stdin), = forge.edits()
+                    self.assertIn("--body-file", cmd)
+                    self.assertIn(example, stdin)
+                    self.assertEqual(stdin.count(JIRA_ORIGIN_MARKER), 1)
+                    self.assertIn("More.", stdin)
+
+    def test_github_origin_comment_behind_markup_backtick_dropped_on_update(self):
+        for example in _SHELTER_CASES:
+            with self.subTest(example=example):
+                forge = FakeForge(body=JIRA_LIVE_BODY)
+                data = _metadata_result(
+                    pr_body=f"Fixed it. {example}\n\nMore.", pr_body_base_sha256=_sha(JIRA_LIVE_BODY)
+                )
+                self.assertEqual(self._run(data, forge)[0], 0)
+                (cmd, stdin), = forge.edits()
+                self.assertIn("--body-file", cmd)
+                self.assertEqual(stdin.count("fullsend:work-item"), 1)
+                self.assertNotIn("EVIL-7", stdin)
+                self.assertIn(JIRA_ORIGIN_MARKER, stdin)
+                self.assertIn("More.", stdin)
+
+    def test_github_final_scan_reads_joined_text_and_blocks_body(self):
+        # The scanner is faked, so read the file it was given: the proposal
+        # holds the token halves apart, the scanned text has them joined once
+        # the origin comment is removed, and a finding keeps the body unpublished.
+        token = "".join(_SYNTH_TOKEN)
+        forge = FakeForge(scan=2)
+        data = _metadata_result(**_both_fields(pr_body=SPLIT_SECRET_BODY))
+        self.assertNotIn(token, data["pr_body"])
+        self.assertIn(_ORIGIN_COMMENT, data["pr_body"])
+        self.assertTrue(all(half in data["pr_body"] for half in _SYNTH_TOKEN))
+        rc, log = self._run(data, forge)
+        self.assertEqual(rc, 0)
+        (scanned,) = forge.scanned
+        self.assertIn(token, scanned)
+        self.assertNotIn("fullsend:work-item", scanned)
+        (cmd, stdin), = forge.edits()
+        self.assertNotIn("--body-file", cmd)
+        self.assertNotIn(token, "".join(cmd) + (stdin or "") + log)
+        self.assertIn("final description secret scan did not pass", log)
+
+    def test_final_description_scan_blocks_body_not_title(self):
+        for scan, reason in ((2, "a secret was detected"), (1, "the scan did not run")):
+            with self.subTest(scan=scan):
+                forge = FakeForge(scan=scan)
+                data = _metadata_result(**_both_fields(pr_body="Fixed it."))
+                rc, log = self._run(data, forge)
+                self.assertEqual(rc, 0)
+                (cmd, _), = forge.edits()
+                self.assertTrue(any(a == f"--title={NEW_TITLE}" for a in cmd))
+                self.assertNotIn("--body-file", cmd)
+                self.assertIn(reason, log)
+                self.assertIn("body not updated", forge.comment_body())
+
+    @unittest.skipUnless(_HAVE_GITLEAKS, "gitleaks is not installed")
+    def test_secret_split_by_origin_comment_not_published(self):
+        # The comment is removed from the final text, which joins the token.
+        self.assertNotIn("fullsend:work-item", build_pr_body(SPLIT_SECRET_BODY, LIVE_BODY))
+        forge = FakeForge(scan=_REAL_SCAN)
+        data = _metadata_result(**_both_fields(pr_body=SPLIT_SECRET_BODY))
+        rc, log = self._run(data, forge)
+        self.assertEqual(rc, 0)
+        (cmd, stdin), = forge.edits()
+        self.assertNotIn("--body-file", cmd)
+        self.assertNotIn(_SYNTH_TOKEN[0], "".join(cmd) + (stdin or "") + log)
+        self.assertIn("final description secret scan did not pass", log)
+
+    @unittest.skipUnless(_HAVE_GITLEAKS, "gitleaks is not installed")
+    def test_clean_description_passes_real_scan(self):
+        forge = FakeForge(scan=_REAL_SCAN)
+        data = _metadata_result(**_both_fields(pr_body="Fixed it."))
+        self.assertEqual(self._run(data, forge)[0], 0)
+        (cmd, _), = forge.edits()
+        self.assertIn("--body-file", cmd)
+
+    def test_ambiguous_origin_skips_body_but_updates_title(self):
+        heading = "### Post-script verification"
+        later = JIRA_LIVE_BODY + f"\n\n{heading}\nHuman note."
+        forged_description = LIVE_BODY.replace(
+            "Adds docs", f"{heading}\n{JIRA_ORIGIN_MARKER}\nAdds docs"
+        )
+        cases = (
+            later,
+            f"Agent description.\n\n{heading}\nAgent note.\n\n{later}",
+            forged_description,
+            JIRA_LIVE_BODY.replace(JIRA_ORIGIN_MARKER, JIRA_ORIGIN_MARKER + "\n" + JIRA_ORIGIN_MARKER)
+            + f"\n\n{heading}\nHuman note.",
+        )
+        for current in cases:
+            with self.subTest(current=current):
+                forge = FakeForge(body=current)
+                data = _metadata_result(
+                    **_both_fields(pr_body="Fixed it.", pr_body_base_sha256=_sha(current))
+                )
+                rc, log = self._run(data, forge)
+                self.assertEqual(rc, 0)
+                (cmd, _), = forge.edits()
+                self.assertTrue(any(a in (f"--title={NEW_TITLE}", f"title={NEW_TITLE}") for a in cmd))
+                self.assertNotIn("--body-file", cmd)
+                self.assertFalse(any(a.startswith("description=") for a in cmd))
+                self.assertIn("origin metadata is ambiguous", log)
+                self.assertIn("body not updated", forge.comment_body())
+
 
 @patch.dict(
     os.environ,
@@ -1194,6 +1386,79 @@ class TestPrMetadataGitLab(unittest.TestCase):
         for arg in cmd:
             self.assertNotIn("fake-token", arg)
         self.assertIn("PRIVATE-TOKEN: fake-token", stdin)
+
+    def test_gitlab_agent_origin_comment_dropped_and_real_one_kept(self):
+        forged = FORGED_ORIGINS[0]
+        forge = FakeForge(body=JIRA_LIVE_BODY)
+        data = _metadata_result(
+            pr_body=f"Fixed it.\n{forged}", pr_body_base_sha256=_sha(JIRA_LIVE_BODY)
+        )
+        self.assertEqual(self._run(data, forge)[0], 0)
+        (cmd, stdin), = forge.edits()
+        desc = next(a for a in cmd if a.startswith("description="))
+        self.assertEqual(desc.count("fullsend:work-item"), 1)
+        self.assertIn(JIRA_ORIGIN_MARKER, desc)
+
+    def test_gitlab_origin_example_in_code_kept_on_update(self):
+        for example in CODE_EXAMPLES:
+            for current in (JIRA_LIVE_BODY, JIRA_LIVE_BODY.replace("Adds docs", example)):
+                with self.subTest(example=example, current=current):
+                    forge = FakeForge(body=current)
+                    data = _metadata_result(
+                        pr_body=f"Fixed it. {example}\n\nMore.", pr_body_base_sha256=_sha(current)
+                    )
+                    self.assertEqual(self._run(data, forge)[0], 0)
+                    (cmd, stdin), = forge.edits()
+                    desc = next(a for a in cmd if a.startswith("description="))
+                    self.assertIn(example, desc)
+                    self.assertEqual(desc.count(JIRA_ORIGIN_MARKER), 1)
+                    self.assertIn("More.", desc)
+
+    test_ambiguous_origin_skips_body_but_updates_title = (
+        TestPrMetadataGitHub.test_ambiguous_origin_skips_body_but_updates_title
+    )
+
+    def test_gitlab_origin_comment_behind_markup_backtick_dropped_on_update(self):
+        for example in _SHELTER_CASES:
+            with self.subTest(example=example):
+                forge = FakeForge(body=JIRA_LIVE_BODY)
+                data = _metadata_result(
+                    pr_body=f"Fixed it. {example}\n\nMore.", pr_body_base_sha256=_sha(JIRA_LIVE_BODY)
+                )
+                self.assertEqual(self._run(data, forge)[0], 0)
+                (cmd, stdin), = forge.edits()
+                desc = next(a for a in cmd if a.startswith("description="))
+                self.assertEqual(desc.count("fullsend:work-item"), 1)
+                self.assertNotIn("EVIL-7", desc)
+                self.assertIn(JIRA_ORIGIN_MARKER, desc)
+                self.assertIn("More.", desc)
+
+    def test_gitlab_final_scan_reads_joined_text_and_blocks_body(self):
+        token = "".join(_SYNTH_TOKEN)
+        forge = FakeForge(scan=2)
+        data = _metadata_result(**_both_fields(pr_body=SPLIT_SECRET_BODY))
+        self.assertNotIn(token, data["pr_body"])
+        self.assertTrue(all(half in data["pr_body"] for half in _SYNTH_TOKEN))
+        rc, log = self._run(data, forge)
+        self.assertEqual(rc, 0)
+        (scanned,) = forge.scanned
+        self.assertIn(token, scanned)
+        self.assertNotIn("fullsend:work-item", scanned)
+        (cmd, stdin), = forge.edits()
+        self.assertFalse(any(a.startswith("description=") for a in cmd))
+        self.assertNotIn(token, " ".join(cmd) + (stdin or "") + log)
+        self.assertIn("final description secret scan did not pass", log)
+
+    @unittest.skipUnless(_HAVE_GITLEAKS, "gitleaks is not installed")
+    def test_gitlab_secret_split_by_origin_comment_not_published(self):
+        forge = FakeForge(scan=_REAL_SCAN)
+        data = _metadata_result(**_both_fields(pr_body=SPLIT_SECRET_BODY))
+        rc, log = self._run(data, forge)
+        self.assertEqual(rc, 0)
+        (cmd, stdin), = forge.edits()
+        self.assertFalse(any(a.startswith("description=") for a in cmd))
+        self.assertNotIn(_SYNTH_TOKEN[0], " ".join(cmd) + (stdin or "") + log)
+        self.assertIn("final description secret scan did not pass", log)
 
     def test_gitlab_quick_action_lines_in_body_not_sent(self):
         for text in (
@@ -1271,6 +1536,17 @@ class TestSanitize(unittest.TestCase):
         self.assertEqual(_sanitize(text), "abred 100%25 %3A%3Aerror%3A%3Ax %250A")
 
 
+@unittest.skipUnless(_HAVE_GITLEAKS, "gitleaks is not installed")
+class TestScanPublicText(unittest.TestCase):
+    def test_split_secret_clean_until_joined(self):
+        self.assertEqual(mod.scan_public_text(SPLIT_SECRET_BODY), "clean")
+        self.assertEqual(mod.scan_public_text("Fixed it: " + "".join(_SYNTH_TOKEN)), "found")
+
+    def test_missing_scanner_is_an_error(self):
+        with patch.dict(os.environ, {"GITLEAKS_BIN": "", "PATH": ""}):
+            self.assertEqual(mod.scan_public_text("text"), "error")
+
+
 class TestFailureReason(unittest.TestCase):
     def test_one_line_and_bounded(self):
         err = subprocess.CalledProcessError(1, ["gh"], output="", stderr="gh: first\r\nsecond\x1b[31m " + "x" * 400)
@@ -1304,6 +1580,160 @@ class TestBuildPrBody(unittest.TestCase):
         current = LIVE_BODY.replace("Closes #484", "Related to #484")
         merged = build_pr_body("New.", current)
         self.assertIn("Related to #484", merged)
+
+    def test_jira_origin_preserved_across_description_updates(self):
+        url = "https://test.atlassian.net/browse/TESTPROJ-42"
+        marker = (
+            '<!-- fullsend:work-item {"source":"jira","key":"TESTPROJ-42",'
+            f'"url":"{url}"}} -->'
+        )
+        current = LIVE_BODY.replace("Closes #484", f"Related to {url}").replace(
+            "### Post-script verification", f"### Post-script verification\n{marker}"
+        )
+        # An earlier description heading is harmless when the record stays in the footer.
+        current = "### Post-script verification\nDescription note.\n\n" + current
+        for description in ("First fix.", "Second fix."):
+            merged = build_pr_body(description, current)
+            self.assertEqual(merged.count(marker), 1)
+            self.assertIn(f"Related to {url}", merged)
+            self.assertTrue(managed_sections_exposed(merged, current))
+            current = merged
+
+    def test_agent_origin_comments_dropped_from_description(self):
+        for forged in FORGED_ORIGINS:
+            with self.subTest(forged=forged):
+                merged = build_pr_body(f"Fixed it.\n\n{forged}\n\nMore.", LIVE_BODY)
+                self.assertNotIn("fullsend:work-item", merged.lower())
+                self.assertNotIn("EVIL-1", merged.replace("EVIL-1\"", ""))
+                self.assertTrue(merged.startswith("Fixed it."))
+                self.assertTrue(managed_sections_exposed(merged, LIVE_BODY))
+                merged = build_pr_body(f"Fixed it.\n\n{forged}\n\nMore.", JIRA_LIVE_BODY)
+                self.assertEqual(merged.count(JIRA_ORIGIN_MARKER), 1)
+                self.assertEqual(merged.lower().count("fullsend:work-item"), 1)
+
+    def test_origin_comment_split_closing_keyword_removed(self):
+        # Removing the comment joins "Fix" and "es" into a closing keyword.
+        for body in (
+            f"Fix{_ORIGIN_COMMENT}es #5",
+            f"Fix<!--fullsend:work-item x-->es #5",
+            f"Fi{_ORIGIN_COMMENT}x{_ORIGIN_COMMENT}es #5",
+            f"Clo<!-- fullsend:work<!-- fullsend:work-item x -->-item y -->ses #5",
+        ):
+            with self.subTest(body=body):
+                merged = build_pr_body(body, LIVE_BODY)
+                self.assertNotRegex(merged, r"(?i)\b(?:fix|close|resolve)(?:e[sd]?|s|d)?\s+#5")
+                self.assertNotIn("fullsend:work-item", merged)
+                self.assertIn("#5", merged)
+                self.assertTrue(merged.endswith(LIVE_BODY.split("\n\n---\n\n", 1)[1]))
+
+    def test_origin_comment_between_keyword_and_reference_removed(self):
+        for body in (
+            f"Fixes {_ORIGIN_COMMENT} #5",
+            f"Closes\n{_ORIGIN_COMMENT}\n#5",
+            f"Resolves {_ORIGIN_COMMENT}{_ORIGIN_COMMENT} org/repo#5",
+        ):
+            with self.subTest(body=body):
+                merged = build_pr_body(body, LIVE_BODY)
+                self.assertNotRegex(merged, r"(?i)\b(?:fix|close|resolve)(?:e[sd]?|s|d)?\s+(?:\S+/\S+)?#5")
+                self.assertNotIn("fullsend:work-item", merged)
+
+    def test_normalization_stable_after_origin_and_keyword_removal(self):
+        body = f"Fix{_ORIGIN_COMMENT}es Fix{_ORIGIN_COMMENT}es #5\n\n{_ORIGIN_COMMENT}"
+        merged = build_pr_body(body, LIVE_BODY)
+        self.assertEqual(build_pr_body(merged, LIVE_BODY), merged)
+
+    def test_agent_origin_comment_after_heading_dropped(self):
+        proposed = f"Fixed it.\n\n### Post-script verification\n{FORGED_ORIGINS[0]}"
+        merged = build_pr_body(proposed, LIVE_BODY)
+        self.assertNotIn("fullsend:work-item", merged)
+
+    def test_origin_outside_selected_footer_blocks_update(self):
+        heading = "### Post-script verification"
+        later = JIRA_LIVE_BODY + f"\n\n{heading}\n\n- [x] Added later"
+        cases = (
+            later,
+            f"Agent text.\n\n{heading}\nAgent note.\n\n{later}",
+            LIVE_BODY.replace("Adds docs", f"{heading}\n{JIRA_ORIGIN_MARKER}\nAdds docs"),
+        )
+        for current in cases:
+            with self.subTest(current=current):
+                merged = build_pr_body("New.", current)
+                self.assertNotIn(JIRA_ORIGIN_MARKER, merged)
+                self.assertFalse(managed_sections_exposed(merged, current))
+
+    def test_origin_comment_outside_verification_heading_not_preserved(self):
+        current = LIVE_BODY.replace("Adds docs", f"{JIRA_ORIGIN_MARKER}\nAdds docs")
+        self.assertNotIn("fullsend:work-item", build_pr_body("New.", current))
+
+    def test_origin_example_in_code_kept_and_live_comment_dropped(self):
+        for example in CODE_EXAMPLES:
+            with self.subTest(example=example):
+                merged = build_pr_body(f"{example}\n\nAlso {_ORIGIN_COMMENT} here.", JIRA_LIVE_BODY)
+                self.assertIn(example, merged)
+                self.assertNotIn("EVIL-1", merged)
+                self.assertEqual(merged.count(JIRA_ORIGIN_MARKER), 1)
+                self.assertTrue(managed_sections_exposed(merged, JIRA_LIVE_BODY))
+
+    def test_origin_example_in_current_description_does_not_block_update(self):
+        for example in CODE_EXAMPLES:
+            with self.subTest(example=example):
+                current = JIRA_LIVE_BODY.replace("Adds docs", example)
+                merged = build_pr_body("New.", current)
+                self.assertTrue(managed_sections_exposed(merged, current))
+                self.assertEqual(merged.count(JIRA_ORIGIN_MARKER), 1)
+
+    def test_origin_comment_not_sheltered_by_code_lookalikes(self):
+        # Escaped backticks open no span, a comment may hold a backtick, and an
+        # unclosed fence is not a record: each live comment is still removed.
+        for body in (
+            f"\\`{_ORIGIN_COMMENT}\\`",
+            '<!-- fullsend:work-item {"k":"`"} --> and `x` and `y',
+            f"`a` {_ORIGIN_COMMENT} `b`",
+        ):
+            with self.subTest(body=body):
+                self.assertNotIn("fullsend:work-item", build_pr_body(body, LIVE_BODY))
+
+    def test_origin_comment_not_sheltered_by_markup_with_backtick(self):
+        for body in _SHELTER_CASES:
+            with self.subTest(body=body):
+                self.assertNotIn("fullsend:work-item", build_pr_body(body, LIVE_BODY))
+                # A forged record in the current description is a second
+                # origin, so the update is declined, not waved through.
+                current = JIRA_LIVE_BODY.replace("Adds docs", body)
+                self.assertEqual(len(mod._work_item_origins(current)), 2)
+                merged = build_pr_body("New.", current)
+                self.assertNotIn("EVIL-7", merged)
+                self.assertFalse(managed_sections_exposed(merged, current))
+
+    def test_origin_comment_not_sheltered_by_cmark_pairing_mismatch(self):
+        # A fence closer takes only spaces or tabs after it, and a code span
+        # crosses a single newline but not a blank line, so these comments are
+        # live text in CommonMark and must go.
+        for body in (
+            f'intro\n```\nx\n```~\n```\n\n{_ORIGIN_COMMENT}\n\n```\ny\n```',
+            f'intro\n~~~\nx\n~~~`\n~~~\n\n{_ORIGIN_COMMENT}\n\n~~~\ny\n~~~',
+            f'x `a\nb` {_ORIGIN_COMMENT} `c`',
+        ):
+            with self.subTest(body=body):
+                self.assertNotIn("fullsend:work-item", build_pr_body(body, LIVE_BODY))
+
+    def test_origin_example_in_multiline_code_span_kept(self):
+        body = f"Use `first\nsecond {_ORIGIN_EXAMPLE}` here."
+        self.assertIn(body, build_pr_body(body, LIVE_BODY))
+
+    def test_origin_example_after_markup_backtick_kept(self):
+        # The backtick follows the tag, so the span is real code.
+        for body in (
+            f"<b>`{_ORIGIN_EXAMPLE}`</b>",
+            f"See <https://e.com/> and `{_ORIGIN_EXAMPLE}`.",
+            f'<a title="x"> `{_ORIGIN_EXAMPLE}` </a>',
+        ):
+            with self.subTest(body=body):
+                self.assertIn(body, build_pr_body(body, LIVE_BODY))
+
+    def test_unclosed_fence_with_origin_example_blocks_update(self):
+        merged = build_pr_body(f"```\n{_ORIGIN_EXAMPLE}", JIRA_LIVE_BODY)
+        self.assertFalse(managed_sections_exposed(merged, JIRA_LIVE_BODY))
 
     def test_forged_sections_in_proposal_dropped(self):
         proposed = (

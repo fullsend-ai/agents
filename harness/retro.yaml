@@ -65,6 +65,7 @@ host_files:
 
 skills:
   - skills/retro-analysis
+  - skills/retro-in-flight
   - skills/retro-analysis/jira
   - skills/finding-agent-runs
   - skills/agent-scaffolding
@@ -77,6 +78,12 @@ env:
   runner:
     ORIGINATING_URL: "${ORIGINATING_URL}"
     REPO_FULL_NAME: "${REPO_FULL_NAME}"
+    # Keep overrides identical in runner and sandbox: the agent discovers
+    # evidence and the post-script checks it against the same policy.
+    RETRO_INFLIGHT_PR_FRESHNESS_DAYS: "30"
+    RETRO_ARCH_DOC_WINDOW_DAYS: "90"
+    RETRO_ARCH_DOC_PATHS: "docs/ADRs,docs/problems"
+    RETRO_INFLIGHT_MAX_CANDIDATES: "6"
   sandbox:
     ORIGINATING_URL: "${ORIGINATING_URL}"
     RETRO_COMMENT: "${RETRO_COMMENT}"
@@ -84,6 +91,10 @@ env:
     # Read-only copy of the originating Jira issue and its comments, written
     # by pre-retro and mounted by host_files above. Absent on forge runs.
     RETRO_JIRA_CONTEXT: /sandbox/workspace/jira-origin.json
+    RETRO_INFLIGHT_PR_FRESHNESS_DAYS: "30"
+    RETRO_ARCH_DOC_WINDOW_DAYS: "90"
+    RETRO_ARCH_DOC_PATHS: "docs/ADRs,docs/problems"
+    RETRO_INFLIGHT_MAX_CANDIDATES: "6"
 
 validation_loop:
   script: scripts/validate-output-schema.sh

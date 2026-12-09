@@ -29,6 +29,195 @@ case "${FULLSEND_TRACKER:-}" in
     ;;
 esac
 
+# shellcheck source=issues-cli.lib.sh
+source "${SCRIPT_DIR}/lib/issues-cli.lib.sh"
+
+# --- Issue creation and label changes (fullsend CLI) ---
+#
+# The CLI checks every destination against the effective allowed_targets
+# policy. A refused change is reported and the run continues; any other
+# failure stays fatal for label changes and is returned to the caller for
+# issue creation. Call after tracker_parse_issue_url, with
+# ISSUES_CLI_SOURCE_REPO set to REPO.
+
+# Label changes the CLI refused on the triaged issue, one "- ..." line each.
+TRIAGE_DENIED_LABELS=""
+# "true" when the last label change was refused.
+TRIAGE_LABEL_DENIED=false
+# "true" when the last tracker_add_existing_label found no such label in the
+# tracker and left the issue unchanged.
+TRIAGE_LABEL_SKIPPED=false
+
+# Print the CLI --number of the triaged issue: the numeric suffix of the Jira
+# key, or the GitHub/GitLab issue number.
+_triage_cli_number() {
+  if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+    printf '%s\n' "${JIRA_ISSUE_NUM}"
+  else
+    printf '%s\n' "${ISSUE_NUMBER}"
+  fi
+}
+
+# _triage_label_change add|remove LABEL [CLI_ARGS...] — change LABEL on the
+# triaged issue, passing CLI_ARGS to the CLI. Returns 0 when the change was
+# made, refused (a refusal is logged and recorded in TRIAGE_DENIED_LABELS),
+# or skipped by --only-if-exists (TRIAGE_LABEL_SKIPPED), 1 on any other
+# failure. Adding a label the issue has, or removing one it lacks, succeeds
+# without an update.
+_triage_label_change() {
+  local verb="$1" label="$2" rc=0
+  shift 2
+  TRIAGE_LABEL_DENIED=false
+  TRIAGE_LABEL_SKIPPED=false
+  issues_cli "${verb}-label" --project "${REPO}" --number "$(_triage_cli_number)" \
+    --label "${label}" "$@" > /dev/null || rc=$?
+  if [[ ${rc} -eq 0 ]]; then
+    return 0
+  fi
+  if [[ "${verb}" == "add" && ${rc} -eq ${ISSUES_CLI_SKIPPED_RC} ]]; then
+    # shellcheck disable=SC2034 # read by post-triage after a label change
+    TRIAGE_LABEL_SKIPPED=true
+    return 0
+  fi
+  if [[ ${rc} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
+    # shellcheck disable=SC2034 # read by post-triage after a label change
+    TRIAGE_LABEL_DENIED=true
+    echo "::warning::Did not ${verb} label '$(_gha_sanitize "${label}")' on issue $(_gha_sanitize "${ISSUE_NUMBER}"): refused by allowed_targets or the tracker (see stderr for details)"
+    TRIAGE_DENIED_LABELS="${TRIAGE_DENIED_LABELS}
+- \`${label}\` (${verb})"
+    return 0
+  fi
+  echo "ERROR: failed to ${verb} label '${label}' on issue ${ISSUE_NUMBER} (fullsend issues ${verb}-label exited ${rc})" >&2
+  return 1
+}
+
+# tracker_add_label LABEL [DESCRIPTION COLOR] — add LABEL, creating it when
+# the tracker does not know it. DESCRIPTION and COLOR (six hex digits) apply
+# only when the label is created; Jira labels have neither.
+tracker_add_label() {
+  local label="$1" description="${2:-}" color="${3:-}"
+  local meta_args=()
+  [[ -n "${description}" ]] && meta_args+=(--description "${description}")
+  [[ -n "${color}" ]] && meta_args+=(--color "${color}")
+  _triage_label_change add "${label}" ${meta_args[@]+"${meta_args[@]}"}
+}
+
+# tracker_add_existing_label LABEL — add LABEL only when the tracker already
+# knows it (a repository, project or group label, or one in use on the Jira
+# site). Otherwise the issue is left unchanged and TRIAGE_LABEL_SKIPPED is
+# set to "true".
+tracker_add_existing_label() {
+  _triage_label_change add "$1" --only-if-exists
+}
+
+tracker_remove_label() {
+  _triage_label_change remove "$1"
+}
+
+# --- Components (fullsend CLI) ---
+#
+# Only Jira has project components. The CLI's component commands exit with
+# ISSUES_CLI_UNSUPPORTED_RC, sending no request, on GitHub and GitLab, so the
+# same calls run on every tracker.
+
+# Outcome of the last tracker_change_component: "changed", "denied" or
+# "unsupported".
+TRIAGE_COMPONENT_RESULT=""
+
+# tracker_check_components — check that the tracker has project components by
+# listing the triaged issue's project components (output discarded). Returns
+# 0 when it does, ISSUES_CLI_UNSUPPORTED_RC when the tracker has none, and
+# another non-zero status when they cannot be read.
+tracker_check_components() {
+  issues_cli list-components --project "${REPO}" > /dev/null
+}
+
+# tracker_get_components — print the triaged issue's current component names
+# as a JSON array. Fails when they cannot be read.
+tracker_get_components() {
+  local issue
+  issue=$(issues_cli get --project "${REPO}" --number "$(_triage_cli_number)") || return 1
+  if ! jq -ce '.components | select(type == "array" and all(.[]; type == "string"))' \
+      <<<"${issue}" 2>/dev/null; then
+    echo "ERROR: fullsend issues get returned no components for issue ${ISSUE_NUMBER}" >&2
+    return 1
+  fi
+}
+
+# tracker_change_component add|remove COMPONENT — add COMPONENT to the
+# triaged issue or remove it, keeping its other components. Sets
+# TRIAGE_COMPONENT_RESULT and returns 0 when the change was made, refused by
+# allowed_targets or the tracker ("denied", logged), or not supported by the
+# tracker ("unsupported"); returns 1 on any other failure.
+# shellcheck disable=SC2034 # TRIAGE_COMPONENT_RESULT is read by post-triage
+tracker_change_component() {
+  local verb="$1" component="$2" rc=0
+  TRIAGE_COMPONENT_RESULT=""
+  issues_cli "${verb}-component" --project "${REPO}" --number "$(_triage_cli_number)" \
+    --component "${component}" > /dev/null || rc=$?
+  if [[ ${rc} -eq 0 ]]; then
+    TRIAGE_COMPONENT_RESULT="changed"
+    return 0
+  fi
+  if [[ ${rc} -eq ${ISSUES_CLI_UNSUPPORTED_RC} ]]; then
+    TRIAGE_COMPONENT_RESULT="unsupported"
+    return 0
+  fi
+  if [[ ${rc} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
+    TRIAGE_COMPONENT_RESULT="denied"
+    echo "::warning::Did not ${verb} component '$(_gha_sanitize "${component}")' on issue $(_gha_sanitize "${ISSUE_NUMBER}"): refused by allowed_targets or the tracker (see stderr for details)"
+    return 0
+  fi
+  echo "ERROR: failed to ${verb} component '${component}' on issue ${ISSUE_NUMBER} (fullsend issues ${verb}-component exited ${rc})" >&2
+  return 1
+}
+
+# tracker_create_issue TARGET TITLE BODY — create an issue in TARGET (an
+# owner/repo, GitLab project path, or Jira project key) and print the CLI's
+# JSON result, which carries the new issue's number and url. Returns
+# ISSUES_CLI_DENIED_RC when the destination is refused, non-zero otherwise
+# on failure.
+tracker_create_issue() {
+  local target="$1" title="$2" body="$3" response rc=0
+  local type_args=()
+  if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+    type_args=(--type "${JIRA_CREATE_ISSUE_TYPE:-Task}")
+  fi
+  response=$(printf '%s' "${body}" | issues_cli create --project "${target}" \
+    ${type_args[@]+"${type_args[@]}"} --title "${title}" --body -) || rc=$?
+  if [[ ${rc} -ne 0 ]]; then
+    return "${rc}"
+  fi
+  if ! jq -e '(.number | type == "number") and (.url | type == "string" and length > 0)' \
+      <<<"${response}" > /dev/null 2>&1; then
+    echo "ERROR: fullsend issues create returned no issue number and URL for ${target}" >&2
+    return 1
+  fi
+  printf '%s\n' "${response}"
+}
+
+# tracker_dispatch_triage TARGET NUMBER CREATED_URL — apply ready-for-triage
+# to an issue this run created, so the dispatch shim picks it up:
+# issues.opened from a workflow-driven create may not start a new run, while
+# issues.labeled does. TARGET and NUMBER are the create's destination and the
+# number the CLI returned, not values parsed from CREATED_URL, which is used
+# only in messages. Failures are non-fatal for the caller.
+tracker_dispatch_triage() {
+  local target="$1" number="$2" created_url="$3" rc=0
+  # A label missing from the target (e.g. after a cross-repo split) is
+  # created with its dispatch description and color.
+  issues_cli add-label --project "${target}" --number "${number}" \
+    --label "ready-for-triage" \
+    --description "Triggers triage agent dispatch" --color "0E8A16" > /dev/null || rc=$?
+  if [[ ${rc} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
+    echo "::warning::ready-for-triage was not added to $(_gha_sanitize "${created_url}"): refused by allowed_targets or the tracker" >&2
+    return 1
+  elif [[ ${rc} -ne 0 ]]; then
+    echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
+    return 1
+  fi
+}
+
 # triage_find_skip_label — print the first skip label on the issue (#2076).
 # A skip label keeps an issue with a planning process: the built-in
 # skip-triage or fs:triage:skip, plus each label in TRIAGE_SKIP_LABELS.
