@@ -1767,6 +1767,83 @@ _render_risk_assessment_prompt() {
   } >> "$out"
 }
 
+_render_security_triage_prompt() {
+  local mf="$1"
+  local out="$2"
+  local agent
+  agent="$(jq -r '.agent // empty' "$mf" 2>/dev/null || echo "")"
+
+  local subagent_file="${SUB_AGENTS_DIR}/${agent}.md"
+  if [ ! -f "$subagent_file" ]; then
+    _fail "unknown agent: $(_sanitize_and_truncate "$agent") (no sub-agents/${agent}.md)"
+  fi
+  local definition_body
+  definition_body="$(_extract_body "$subagent_file")"
+  if [ -z "$(printf '%s' "$definition_body" | tr -d '[:space:]')" ]; then
+    _fail "sub-agent body empty: $(_sanitize_and_truncate "$subagent_file")"
+  fi
+
+  : > "$out"
+
+  {
+    printf '%s\n\n' "$definition_body"
+  } >> "$out"
+
+  {
+    printf '## Active governance paths\n'
+    if jq -e '.sections.governance_paths != null and (.sections.governance_paths | type == "array")' "$mf" >/dev/null 2>&1; then
+      local count idx val
+      count="$(jq -r '.sections.governance_paths | length' "$mf" 2>/dev/null || echo "0")"
+      idx=0
+      while [ "$idx" -lt "$count" ]; do
+        val="$(jq -r ".sections.governance_paths[$idx]" "$mf" 2>/dev/null || echo "")"
+        printf -- '- %s\n' "$val"
+        idx=$((idx+1))
+      done
+    fi
+    printf '\n'
+  } >> "$out"
+
+  {
+    printf '## Files to classify\n\n'
+    printf '| File | Additions | Deletions |\n'
+    printf '|------|-----------|-----------|\n'
+    if jq -e '.sections.files_to_classify != null and (.sections.files_to_classify | type == "array")' "$mf" >/dev/null 2>&1; then
+      local count idx file additions deletions
+      count="$(jq -r '.sections.files_to_classify | length' "$mf" 2>/dev/null || echo "0")"
+      idx=0
+      while [ "$idx" -lt "$count" ]; do
+        file="$(jq -r ".sections.files_to_classify[$idx].file // empty" "$mf" 2>/dev/null || echo "")"
+        additions="$(jq -r ".sections.files_to_classify[$idx].additions // empty" "$mf" 2>/dev/null || echo "")"
+        deletions="$(jq -r ".sections.files_to_classify[$idx].deletions // empty" "$mf" 2>/dev/null || echo "")"
+        printf '| %s | %s | %s |\n' "$file" "$additions" "$deletions"
+        idx=$((idx+1))
+      done
+    fi
+    printf '\n'
+  } >> "$out"
+
+  {
+    printf '## Diff summaries\n\n'
+    if jq -e '.sections.files_to_classify != null and (.sections.files_to_classify | type == "array")' "$mf" >/dev/null 2>&1; then
+      local count idx file excerpt
+      count="$(jq -r '.sections.files_to_classify | length' "$mf" 2>/dev/null || echo "0")"
+      idx=0
+      while [ "$idx" -lt "$count" ]; do
+        file="$(jq -r ".sections.files_to_classify[$idx].file // empty" "$mf" 2>/dev/null || echo "")"
+        excerpt="$(jq -r ".sections.files_to_classify[$idx].excerpt // empty" "$mf" 2>/dev/null || echo "")"
+        printf '### %s\n' "$file"
+        if [ -n "$excerpt" ]; then
+          printf '%s\n' "$excerpt"
+        else
+          printf '\n'
+        fi
+        idx=$((idx+1))
+      done
+    fi
+  } >> "$out"
+}
+
 main() {
   parse_args "$@"
 
@@ -1815,12 +1892,41 @@ main() {
   local agent_val
   agent_val="$(jq -r '.agent' "${MANIFEST_FILE}" 2>/dev/null || echo "")"
   case "$agent_val" in
-    security-triage|challenger)
+    challenger)
       echo "compose-subagent-prompt.sh: prompt composition not yet implemented for ${agent_val} (tasks 2.3-2.4)" >&2
       if [ "${OUTPUT}" != "-" ]; then : > "${OUTPUT}" 2>/dev/null || true; fi
       if [ "${DISPATCH}" != "-" ]; then : > "${DISPATCH}" 2>/dev/null || true; fi
       if [ -n "${MANIFEST_TMP:-}" ] && [ -f "${MANIFEST_TMP}" ]; then rm -f "${MANIFEST_TMP}"; fi
       exit 1
+      ;;
+    security-triage)
+      local PROMPT_TMP DISPATCH_TMP
+      PROMPT_TMP="$(mktemp /tmp/review-subagent-prompt.XXXXXX.txt)"
+      DISPATCH_TMP="$(mktemp /tmp/review-subagent-dispatch.XXXXXX.json)"
+      _render_security_triage_prompt "${MANIFEST_FILE}" "${PROMPT_TMP}"
+      if ! render_dispatch "${MANIFEST_FILE}" > "$DISPATCH_TMP" 2>/dev/null; then
+        rm -f "$PROMPT_TMP" "$DISPATCH_TMP"
+        if [ -n "${MANIFEST_TMP:-}" ] && [ -f "${MANIFEST_TMP}" ]; then rm -f "${MANIFEST_TMP}"; fi
+        _fail "dispatch rendering failed"
+      fi
+      if ! jq empty "$DISPATCH_TMP" 2>/dev/null; then
+        rm -f "$PROMPT_TMP" "$DISPATCH_TMP"
+        if [ -n "${MANIFEST_TMP:-}" ] && [ -f "${MANIFEST_TMP}" ]; then rm -f "${MANIFEST_TMP}"; fi
+        _fail "dispatch output is not valid JSON"
+      fi
+      if [ "${OUTPUT}" = "-" ]; then
+        cat "$PROMPT_TMP"
+      else
+        cat "$PROMPT_TMP" > "${OUTPUT}.tmp" && mv "${OUTPUT}.tmp" "${OUTPUT}"
+      fi
+      if [ "${DISPATCH}" = "-" ]; then
+        cat "$DISPATCH_TMP"
+      else
+        cat "$DISPATCH_TMP" > "${DISPATCH}.tmp" && mv "${DISPATCH}.tmp" "${DISPATCH}"
+      fi
+      rm -f "$PROMPT_TMP" "$DISPATCH_TMP"
+      if [ -n "${MANIFEST_TMP:-}" ] && [ -f "${MANIFEST_TMP}" ]; then rm -f "${MANIFEST_TMP}"; fi
+      exit 0
       ;;
     risk-assessment)
       local PROMPT_TMP DISPATCH_TMP
