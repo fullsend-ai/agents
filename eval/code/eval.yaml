@@ -72,11 +72,15 @@ execution:
     #
     # This fixture is a 2-line arithmetic bug and completes in well under a
     # minute in practice, so this number essentially never fires. If a
-    # genuine hang did occur: a single-iteration hang gets caught here and
-    # fullsend still runs its root-span deferred finalizer before returning
-    # (see run.go's rootSpanEndAttrs call, reached from the same deferred
-    # block as the error-path writeMetricsJSON), giving an inconclusive but
-    # readable "fullsend.num_turns not present"-adjacent judge failure; a
+    # genuine hang did occur: a single-iteration hang gets caught here (by
+    # the "timeout" wrapper in run-fullsend.sh, SIGTERM). fullsend's
+    # run.go sets runCount to the iteration number as soon as that
+    # iteration starts, and its deferred telemetry block writes the root
+    # span's fullsend.num_turns/cost_usd whenever runCount > 0 - including
+    # on this SIGTERM/cancel path - so a hung single iteration reports
+    # partial (possibly zero) turns and cost, and the max_turns/max_cost
+    # judges (which only check an upper bound) are likely to PASS rather
+    # than fail; a hang is not reliably caught by these judges. A
     # multi-iteration hang, or CI overhead pushing total time past 45min,
     # gets a hard GitHub Actions job timeout with no artifacts at all. This
     # ladder is a best-effort local-run affordance, not a guaranteed
