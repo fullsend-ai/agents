@@ -1249,11 +1249,6 @@ tier2_banding_tests() {
   run_test "tier2-band-code-age-181" "$(band_code_age_days 181)" "5"
   run_test "tier2-band-code-age-0" "$(band_code_age_days 0)" "1"
   run_test "tier2-band-code-age-500" "$(band_code_age_days 500)" "5"
-  # Fractional per-file averages band by whole days
-  run_test "tier2-band-code-age-6.5" "$(band_code_age_days 6.5)" "1"
-  run_test "tier2-band-code-age-30.5" "$(band_code_age_days 30.5)" "2"
-  run_test "tier2-band-code-age-90.5" "$(band_code_age_days 90.5)" "3"
-  run_test "tier2-band-code-age-180.5" "$(band_code_age_days 180.5)" "4"
 
   # Change coupling (change_coupling_count): [0,0]→1, [1,1]→2, [2,3]→3, [4,6]→4, [7,∞)→5
   run_test "tier2-band-coupling-0" "$(band_change_coupling_count 0)" "1"
@@ -1285,12 +1280,30 @@ tier2_banding_tests() {
   run_test "tier2-band-sentiment-7" "$(band_sentiment_commits_90d 7)" "5"
   run_test "tier2-band-sentiment-20" "$(band_sentiment_commits_90d 20)" "5"
 
-  # No pre-rounding: transmitted decimals band directly (design §7)
-  # e.g. 1.9 must not round to 2 before banding; it stays in [0,2)
-  run_test "tier2-band-no-preround-1.9" "$(band_recent_commit_frequency_30d 1.9)" "1"
-  run_test "tier2-band-no-preround-5.9" "$(band_recent_commit_frequency_30d 5.9)" "2"
-  run_test "tier2-band-no-preround-1.5-authors" "$(band_distinct_authors_90d 1.5)" "2"
-  run_test "tier2-band-dispatch-churn" "$(band_tier2_dimension recent_commit_frequency_30d 5.9 && echo "${TIER2_BANDED['recent_commit_frequency_30d']}")" "2"
+  # The band functions band whatever number they are given
+  run_test "tier2-band-raw-churn-1.9" "$(band_recent_commit_frequency_30d 1.9)" "1"
+  run_test "tier2-band-raw-churn-5.9" "$(band_recent_commit_frequency_30d 5.9)" "2"
+
+  # The dispatcher rounds each per-file average half-up to the nearest
+  # integer before banding, as the skill did before extraction (#2372)
+  t2_dispatch() { band_tier2_dimension "$1" "$2" && echo "${TIER2_BANDED[$1]}"; }
+  run_test "tier2-round-churn-5.9" "$(t2_dispatch recent_commit_frequency_30d 5.9)" "3"
+  run_test "tier2-round-churn-5.5-half-up" "$(t2_dispatch recent_commit_frequency_30d 5.5)" "3"
+  run_test "tier2-round-churn-5.49" "$(t2_dispatch recent_commit_frequency_30d 5.49)" "2"
+  run_test "tier2-round-churn-1.9" "$(t2_dispatch recent_commit_frequency_30d 1.9)" "2"
+  run_test "tier2-round-churn-1.4" "$(t2_dispatch recent_commit_frequency_30d 1.4)" "1"
+  run_test "tier2-round-authors-1.5" "$(t2_dispatch distinct_authors_90d 1.5)" "2"
+  run_test "tier2-round-authors-1.49" "$(t2_dispatch distinct_authors_90d 1.49)" "1"
+  run_test "tier2-round-fix-revert-0.5" "$(t2_dispatch fix_revert_commits_90d 0.5)" "2"
+  run_test "tier2-round-fix-revert-0.4" "$(t2_dispatch fix_revert_commits_90d 0.4)" "1"
+  run_test "tier2-round-code-age-6.4" "$(t2_dispatch code_age_days 6.4)" "1"
+  run_test "tier2-round-code-age-6.5" "$(t2_dispatch code_age_days 6.5)" "2"
+  run_test "tier2-round-code-age-30.5" "$(t2_dispatch code_age_days 30.5)" "3"
+  run_test "tier2-round-code-age-90.5" "$(t2_dispatch code_age_days 90.5)" "4"
+  run_test "tier2-round-code-age-180.5" "$(t2_dispatch code_age_days 180.5)" "5"
+  run_test "tier2-round-coupling-3.5" "$(t2_dispatch change_coupling_count 3.5)" "4"
+  run_test "tier2-round-revert-1.5" "$(t2_dispatch revert_frequency 1.5)" "3"
+  run_test "tier2-round-sentiment-6.5" "$(t2_dispatch sentiment_commits_90d 6.5)" "5"
 }
 
 # ---------------------------------------------------------------------------
@@ -1306,9 +1319,9 @@ tier2_composite_tests() {
   compute_tier2_banding
   run_test "tier2-composite-partial-count" "$TIER2_DIM_COUNT" "2"
   run_test "tier2-composite-partial-available" "$TIER2_AVAILABLE" "true"
-  # 1.9→1, 30→2 => avg 1.5
-  run_test "tier2-composite-partial-value" "$TIER2_COMPOSITE" "1.5"
-  run_test "tier2-composite-partial-banded-churn" "${TIER2_BANDED['recent_commit_frequency_30d']}" "1"
+  # 1.9 rounds to 2→2, 30→2 => avg 2
+  run_test "tier2-composite-partial-value" "$TIER2_COMPOSITE" "2"
+  run_test "tier2-composite-partial-banded-churn" "${TIER2_BANDED['recent_commit_frequency_30d']}" "2"
   run_test "tier2-composite-partial-banded-age" "${TIER2_BANDED['code_age_days']}" "2"
 
   # Full 7-dimension average
@@ -1643,6 +1656,17 @@ EOF
   run_test "final-e2e-baseline-weighted" "$FINAL_WEIGHTED_COMPOSITE" "3"
   run_test "final-e2e-baseline-score" "$FINAL_SCORE" "3"
   run_test "final-e2e-baseline-level" "$FINAL_LEVEL" "elevated"
+
+  # Tier 2 per-file averages round half-up before banding (#2372): code age
+  # 6.5 days rounds to 7 => band 2, so Tier 2 alone scores 2/moderate
+  printf 'code_age_days=6.5\n' > "${tmpdir}/tier2_round.txt"
+  OPT_TIER1_FILE=""
+  OPT_TIER2_FILE="${tmpdir}/tier2_round.txt"
+  OPT_TIER3_FILE=""
+  score_mode > /dev/null
+  run_test "final-e2e-tier2-round-banded" "${TIER2_BANDED['code_age_days']}" "2"
+  run_test "final-e2e-tier2-round-score" "$FINAL_SCORE" "2"
+  run_test "final-e2e-tier2-round-level" "$FINAL_LEVEL" "moderate"
 
   # Three-tier e2e via files: all minimal => composites 1,1,1 => 1/low
   cat > "${tmpdir}/tier1_min.txt" <<'EOF'
