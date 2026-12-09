@@ -132,6 +132,6 @@ skill's step 8.
   `$(mktemp /tmp/risk-tier1.XXXXXX.input)`); every other file write
   is prohibited
 - Do not generate review findings
-- Do not read files beyond the Tier 1 signals file, what is needed for
-  git history analysis, and `pr_body_path`
+- Do not read files beyond the Tier 1 signals file, anything
+  needed for git history analysis and `pr_body_path`
 - Return raw JSON only — no markdown fences
