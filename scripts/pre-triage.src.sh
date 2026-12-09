@@ -11,7 +11,9 @@
 # unless TRIAGE_SKIP_LABEL_OVERRIDE is "true" (#2076).
 #
 # On GitHub it then stages the issue's authorized images for the sandbox
-# (scripts/lib/github-triage-images.lib.sh, #2172).
+# (scripts/lib/github-triage-images.lib.sh, #2172). Last, it stages the
+# project's and the issue's components for the jira-components skill
+# (scripts/lib/triage-components.lib.sh, #2350).
 #
 # Required env vars:
 #   ISSUE_URL        — HTML URL of the issue
@@ -20,7 +22,10 @@
 # Optional env vars:
 #   TRIAGE_SKIP_LABELS          — comma-separated extra skip labels
 #   TRIAGE_SKIP_LABEL_OVERRIDE  — "true" for a human /fs-triage request
-#   RUNNER_TEMP                 — GitHub: directory the issue images are staged in
+#   RUNNER_TEMP                 — directory the issue images (GitHub) and the
+#                                 component data are staged in
+#   FULLSEND_DIR                — .fullsend directory for the `fullsend issues`
+#                                 component reads (see lib/issues-cli.lib.sh)
 #
 # IMPORTANT: Uses the labels API directly (DELETE /issues/{number}/labels/{name})
 # instead of gh issue edit. gh issue edit uses PATCH /issues/{number}
@@ -40,6 +45,8 @@ source "${SCRIPT_DIR}/lib/prescript-output.lib.sh"
 source "${SCRIPT_DIR}/lib/triage-ops.lib.sh"
 # shellcheck source=lib/github-triage-images.lib.sh
 source "${SCRIPT_DIR}/lib/github-triage-images.lib.sh"
+# shellcheck source=lib/triage-components.lib.sh
+source "${SCRIPT_DIR}/lib/triage-components.lib.sh"
 
 tracker_validate_issue_url
 echo "::notice::🔗 Triage target: $(_gha_sanitize "${ISSUE_URL}")"
@@ -82,3 +89,13 @@ echo "Label reset complete."
 if [[ "${FULLSEND_TRACKER}" == "github" ]]; then
   triage_stage_issue_images
 fi
+
+# Components (#2350): read the project's components and the issue's current
+# components with the fullsend CLI on the runner, for harness/triage.yaml to
+# copy into the sandbox. The jira-components skill reads that file; the
+# sandbox has no tracker access for it. Never fails the run.
+# The triaged issue's repository is the source repository the CLI always
+# allows (lib/issues-cli.lib.sh).
+# shellcheck disable=SC2034 # read by issues_cli
+ISSUES_CLI_SOURCE_REPO="${REPO}"
+triage_stage_components

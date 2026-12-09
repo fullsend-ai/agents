@@ -153,15 +153,34 @@ where every agent would pay the context cost.
 ### Skill: `jira-components`
 
 The Jira overlay of the triage harness includes a `jira-components` skill that
-discovers available project components via the Jira Cloud REST API and
 recommends component assignments based on issue content. This skill is
 registered only for the Jira forge — GitHub and GitLab do not have a native
 component concept, so the skill is not loaded and any `component_actions` in
 the triage result are ignored on those trackers.
 
-The skill queries `GET /rest/api/3/project/{key}/components` to discover
-available components, checks the issue's current components, and recommends
-add/remove actions. Recommendations are emitted in the `component_actions`
+The skill does not call Jira. Before the sandbox starts, the pre-script reads
+the project's components with `fullsend issues list-components` and the
+issue's current components with `fullsend issues get`. These reads use the
+same connection, credentials and `allowed_targets` as the post-script. The
+pre-script writes the result to
+`${RUNNER_TEMP}/fullsend-triage-components/components.json`, and the harness
+copies it into the sandbox at `/tmp/jira-components/components.json`. The
+file holds tracker data only, never credentials or configuration. Its
+`status` field tells the skill what happened:
+
+| `status` | Meaning |
+|----------|---------|
+| `ok` | Both reads succeeded. `available` lists the project's components (empty when it has none) and `current` lists the issue's components. |
+| `unsupported` | The tracker has no components (GitHub, GitLab). |
+| `denied` | A read was refused by `allowed_targets` or by Jira. `read` says which one. |
+| `failed` | A read failed or returned data in an unexpected shape. `read` says which one. |
+
+The pre-script never fails the run over component data. The skill emits
+`component_actions` only when `status` is `ok`, the data is valid and the
+project has components. When the file is missing (for example without
+`RUNNER_TEMP`) or holds any other status, no components are recommended.
+
+Recommendations are emitted in the `component_actions`
 field of the triage result, following the same shape as `label_actions`. The
 post-script reads the issue's current components with `fullsend issues get`
 and applies each action that is not already in place with
@@ -171,9 +190,12 @@ changed concurrently, are kept. On trackers without components the CLI
 reports the commands as unsupported, and the post-script skips the actions
 without reporting a change.
 The component commands need a fullsend release that includes them
-([fullsend#10158](https://github.com/fullsend-ai/fullsend/issues/10158)).
-With an older CLI the components cannot be read, so the post-script makes no
-component change and, on Jira, lists the changes as not applied.
+([fullsend#10158](https://github.com/fullsend-ai/fullsend/issues/10158),
+merged in [fullsend#10160](https://github.com/fullsend-ai/fullsend/pull/10160)
+after v0.58.0). With an older CLI the components cannot be read: the
+pre-script stages the `failed` status, so the skill recommends no components,
+and the post-script makes no component change and, on Jira, lists any
+changes as not applied.
 
 ### Variables
 
