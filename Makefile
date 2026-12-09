@@ -97,6 +97,7 @@ script-test:
 	$(call run-timed,bash scripts/pr-review-remediation-test.sh)
 	$(call run-timed,bash scripts/pr-review-dependency-scope-test.sh)
 	$(call run-timed,bash scripts/pr-review-sub-agent-prompts-test.sh)
+	$(call run-timed,bash scripts/compose-subagent-prompt-test.sh)
 	$(call run-timed,bash scripts/post-review-test.sh)
 	$(call run-timed,bash scripts/risk-tier1-test.sh)
 	$(call run-timed,bash scripts/risk-score-test.sh)
