@@ -158,7 +158,7 @@ forge_get_pr_labels() {
 
 # forge_push_remote_url TOKEN — print the credentialed push URL.
 forge_push_remote_url() {
-  local token="$1"
+  local token="$1" origin
   [[ -n "${GITLAB_HOST:-}" ]] || { echo "ERROR: GITLAB_HOST is not set — call forge_parse_pr_url first" >&2; return 1; }
   _validate_gitlab_host "${GITLAB_HOST}" || return 1
   origin="$(_gitlab_trusted_origin)" || return 1
