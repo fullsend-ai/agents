@@ -22,15 +22,9 @@ mkdir -p "${MOCK_BIN}"
 printf '#!/usr/bin/env bash\nexit 0\n' > "${MOCK_BIN}/gh"
 chmod +x "${MOCK_BIN}/gh"
 
-# Mock curl: return bot user identity for /user, accept everything else.
+# Mock curl: accept everything.
 cat > "${MOCK_BIN}/curl" <<'CURLMOCK'
 #!/usr/bin/env bash
-for arg in "$@"; do
-  if [[ "${arg}" =~ /user$ ]]; then
-    echo '{"username":"fullsend-bot","id":12345}'
-    exit 0
-  fi
-done
 exit 0
 CURLMOCK
 chmod +x "${MOCK_BIN}/curl"
