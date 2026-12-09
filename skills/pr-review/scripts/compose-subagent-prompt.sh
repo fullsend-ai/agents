@@ -101,6 +101,22 @@ SKILL_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 SUB_AGENTS_DIR="${SKILL_DIR}/sub-agents"
 META_PROMPT_FILE="${SKILL_DIR}/meta-prompt.md"
 
+# --- Sibling input validation (SPC-FR-004) ---
+# A missing or unreadable sibling input (meta-prompt.md or a linked skill)
+# must fail closed with a diagnostic and no prompt. This helper is called
+# from main() before manifest validation so the pre-commit shellcheck gate
+# sees META_PROMPT_FILE as used and the spec's fail-closed contract holds
+# for the current hard-gate phase; rendering tasks 2.1-2.5 will keep this
+# check and add real consumption of the sibling files.
+_validate_sibling_inputs() {
+  if [ ! -f "${META_PROMPT_FILE}" ]; then
+    _fail "sibling input not found: $(_sanitize_and_truncate "${META_PROMPT_FILE}")"
+  fi
+  if [ ! -r "${META_PROMPT_FILE}" ]; then
+    _fail "sibling input not readable: $(_sanitize_and_truncate "${META_PROMPT_FILE}")"
+  fi
+}
+
 # Supported jq range (SPC-FR-003): 1.6 ≤ version < 2.0
 JQ_MIN_MAJOR=1
 JQ_MIN_MINOR=6
@@ -1117,6 +1133,8 @@ main() {
   if ! check_jq_version; then
     exit 1
   fi
+
+  _validate_sibling_inputs
 
     # Resolve manifest file (handle stdin)
   if [ "${MANIFEST}" = "-" ]; then
