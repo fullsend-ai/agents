@@ -9,9 +9,10 @@
 # that ref, and reuse the pinned SHA instead of re-reading the mutable ref.
 #
 # The caller provides forge_push_remote_url (the forge ops lib),
-# _redact_literal_token, print_sanitized_gha_log, gha_echo and
-# forge_retry_transient (post-failure-report.lib.sh), and sets TARGET_BRANCH
-# and PUSH_TOKEN.
+# forge_retry_transient (forge-transient-retry.lib.sh), and
+# _redact_literal_token, print_sanitized_gha_log, sanitize_gha_log_output
+# and _POST_FAILURE_CAT (post-failure-report.lib.sh, loaded first in both
+# post-scripts), and sets TARGET_BRANCH and PUSH_TOKEN.
 
 [[ -n "${TRUSTED_TARGET_SH_LOADED:-}" ]] && return 0
 TRUSTED_TARGET_SH_LOADED=1
@@ -48,9 +49,9 @@ TRUSTED_TARGET_SHA=""
 # post_fail_to_issue); it is called as `<fail_fn> setup-error <detail>` and
 # must not return.
 #
-# The checkout's restored CA keys are carried into the probe subshells only,
-# appended after any inherited GIT_CONFIG_* entries, so callers' environment
-# is never modified by the pin.
+# The CA keys Git resolves for the checkout are carried into the probe
+# subshells only, appended after any inherited GIT_CONFIG_* entries, so
+# the caller's environment is never modified by the pin.
 
 # _pin_apply_ca_keys — append the CA keys collected by trusted_target_fetch_pin
 # (in _PIN_CA_*) after any inherited GIT_CONFIG_* entries. Call only inside an
@@ -109,7 +110,9 @@ trusted_target_fetch_pin() {
     -c core.useBuiltinFSMonitor=false -c core.alternateRefsCommand=
     -c protocol.ext.allow=never)
   # Remove the probe's temporary files even when the ERR trap in the caller
-  # stops the run mid-function; disarmed on the success path.
+  # stops the run mid-function; disarmed on the success path. Note the
+  # disarm drops any caller EXIT trap — callers set none at top level
+  # today (post-code's only EXIT trap lives inside a subshell).
   trap '_pin_cleanup_temps "${ls_dir:-}" "${ls_err_file:-}" "${fetch_dir:-}"' EXIT
   if [ -n "${TRUSTED_TARGET_SHA}" ]; then
     trap - EXIT
@@ -127,11 +130,12 @@ trusted_target_fetch_pin() {
       "Could not build the push remote URL to fetch target branch '${_safe_branch}'."
     exit 1
   fi
-  # Collect the checkout's CA keys (restored from the pre-upload snapshot)
-  # for the isolated probes; nothing else from the checkout's config is
-  # passed on. The keys are stashed in _PIN_CA_* and appended inside the
-  # probe subshells only, so this shell's GIT_CONFIG_* — whatever
-  # git_graph_policy_init exported — is never modified.
+  # Collect the CA keys Git resolves for the checkout — local plus the
+  # host's global/system config, where runner-provided private-CA settings
+  # typically live — for the isolated probes; nothing else that Git would
+  # read is passed on. The keys are stashed in _PIN_CA_* and appended
+  # inside the probe subshells only, so this shell's GIT_CONFIG_* —
+  # whatever git_graph_policy_init exported — is never modified.
   local _ci_count=0 _ci_line
   while IFS= read -r -d '' _ci_line; do
     printf -v "_PIN_CA_KEY_${_ci_count}" '%s' "${_ci_line%%$'\n'*}"
@@ -156,7 +160,7 @@ trusted_target_fetch_pin() {
   else
     ls_rc=$?
   fi
-  ls_err="$(cat "${ls_err_file}")"
+  ls_err="$("${_POST_FAILURE_CAT}" "${ls_err_file}")"
   rm -f "${ls_err_file}"
   rmdir "${ls_dir}" 2>/dev/null || true
   ls_err="$(_redact_literal_token "${ls_err}" "${PUSH_TOKEN}")"
@@ -187,7 +191,7 @@ trusted_target_fetch_pin() {
     # The pinned commit already arrived with the checkout (the agent forked
     # from this tip), so the isolated download is skipped; only the tracking
     # ref is refreshed, without the token.
-    if ! git "${pin_cfg[@]}" update-ref "refs/remotes/origin/${TARGET_BRANCH}" "${pinned}"; then
+    if ! git "${pin_cfg[@]}" update-ref --no-deref "refs/remotes/origin/${TARGET_BRANCH}" "${pinned}"; then
       "${fail_fn}" setup-error \
         "Could not update refs/remotes/origin/${_safe_branch} to the pinned target."
       exit 1

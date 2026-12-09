@@ -870,7 +870,7 @@ if [ "${NO_PUSH}" = "false" ]; then
       && ! git merge-base --is-ancestor "origin/${BRANCH}" HEAD 2>/dev/null \
       && ! git merge-base --is-ancestor "${_skip_target}" "origin/${BRANCH}" 2>/dev/null; then
       SKIP_REMOTE_REBASE=true
-      echo "Local HEAD is already based on origin/${TARGET_BRANCH} and has diverged from origin/${BRANCH} (target is ahead of the remote PR tip) — skipping rebase onto origin/${BRANCH} to preserve the agent rebase onto the target"
+      echo "Local HEAD is already based on the pinned target and has diverged from origin/${BRANCH} (target is ahead of the remote PR tip) — skipping rebase onto origin/${BRANCH} to preserve the agent rebase onto the target"
     fi
     # Forge-reported conflict (issue #1518). Bot-triggered runs are not
     # human rebase requests, so HUMAN_REBASE_REQUESTED cannot authorize the
@@ -940,7 +940,7 @@ if [ "${NO_PUSH}" = "false" ]; then
             && [ "${MERGE_TARGET_ANCESTOR_OK}" = "true" ] \
             && git merge-base --is-ancestor "origin/${BRANCH}" HEAD 2>/dev/null; then
             SKIP_REMOTE_REBASE=true
-            echo "Local HEAD already contains origin/${TARGET_BRANCH} via a forge-conflict merge — skipping rebase onto origin/${BRANCH} to preserve the merge commit"
+            echo "Local HEAD already contains the pinned target via a forge-conflict merge — skipping rebase onto origin/${BRANCH} to preserve the merge commit"
           # rebased_onto_target: only trust the sandbox-written flag when
           # the runner-computed strategy actually authorizes a rebase, or a
           # human's own /fs-fix text explicitly asked for one. Without this,
@@ -970,7 +970,7 @@ if [ "${NO_PUSH}" = "false" ]; then
             && ! git merge-base --is-ancestor "${TRUSTED_TARGET_SHA}" "origin/${BRANCH}" 2>/dev/null \
             && history_rewrite_preserves_remote_human_commits; then
             SKIP_REMOTE_REBASE=true
-            echo "Local HEAD is already based on origin/${TARGET_BRANCH} after a forge-conflict rebase — skipping rebase onto origin/${BRANCH} to preserve the agent rebase onto the target"
+            echo "Local HEAD is already based on the pinned target after a forge-conflict rebase — skipping rebase onto origin/${BRANCH} to preserve the agent rebase onto the target"
           # merged_target / GitLab reconstruction fallback: on GitLab the
           # sandbox cannot git-fetch the real source branch, so it
           # reconstructs BRANCH from API content and the resulting merge
@@ -1137,7 +1137,7 @@ if [ "${NO_PUSH}" = "false" ]; then
             fi
           else
             post_fail_to_pr push-rejected \
-              "Refusing to publish squash: a human /fs-fix squash request must produce exactly one commit ahead of origin/${TARGET_BRANCH} (the whole PR as a single commit), but found ${REWRITE_TARGET_COUNT}."
+              "Refusing to publish squash: a human /fs-fix squash request must produce exactly one commit ahead of the pinned target (the whole PR as a single commit), but found ${REWRITE_TARGET_COUNT}."
           fi
         elif history_rewrite_preserves_remote_human_commits; then
           if [ "${SKIP_REMOTE_REBASE}" = "false" ]; then
