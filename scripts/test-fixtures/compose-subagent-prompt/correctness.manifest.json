@@ -1,0 +1,107 @@
+{
+  "version": 1,
+  "agent": "correctness",
+  "pr": {
+    "number": 128,
+    "owner": "fullsend-ai",
+    "repo": "agents"
+  },
+  "runtime_note": {
+    "kind": "pi",
+    "personas": [
+      "correctness",
+      "security"
+    ]
+  },
+  "scope_constraint": {
+    "level": "none",
+    "text": null
+  },
+  "sections": {
+    "diff_path": "/sandbox/workspace/pr-diff.txt",
+    "pr_head_manifest": [
+      "ok src/app.go",
+      "ok src/util.go",
+      "ok src/auth/mint.go",
+      "ok harness/review.yaml"
+    ],
+    "changed_files": [
+      "src/app.go",
+      "src/util.go",
+      "src/auth/mint.go"
+    ],
+    "changed_files_stats": [
+      {
+        "file": "src/app.go",
+        "additions": 42,
+        "deletions": 5
+      },
+      {
+        "file": "src/util.go",
+        "additions": 10,
+        "deletions": 2
+      },
+      {
+        "file": "src/auth/mint.go",
+        "additions": 8,
+        "deletions": 1
+      }
+    ],
+    "dependency_scope": "PR #128 depends on fullsend-ai/agents#127 [linked] (base: abc123def456), excludes deadbeef123456 via dependency scope",
+    "prior_findings": [
+      {
+        "severity": "high",
+        "category": "logic-error",
+        "file": "src/app.go",
+        "line": 42,
+        "id": "f_abc123",
+        "status": "open"
+      },
+      {
+        "severity": "medium",
+        "category": "nil-deref",
+        "file": "src/util.go",
+        "line": 17,
+        "id": "f_def456",
+        "status": "addressed"
+      }
+    ],
+    "remediation_candidates": [
+      {
+        "category": "logic-error",
+        "finding_file": "src/app.go",
+        "candidate_file": "src/app.go"
+      }
+    ],
+    "prior_review_provenance": "app-verified",
+    "prior_review_sha": "deadbeef1234567890abcdef1234567890abcdef12",
+    "incremental_diff": "/sandbox/workspace/pr-incremental-diff.txt",
+    "changed_since_prior": [
+      "src/app.go"
+    ],
+    "pr_metadata": {
+      "title": "Fix widget handling in app layer",
+      "author": "jflowers",
+      "labels": [
+        "bug",
+        "needs-review"
+      ],
+      "is_draft": false,
+      "pr_body_path": "/sandbox/workspace/pr-body.txt"
+    },
+    "issue_context": "Issue #42: Widget fails when input is null. See linked design doc at docs/design.md.",
+    "commit_messages": {
+      "path": "/sandbox/workspace/commit-messages.txt",
+      "available": true,
+      "incomplete": false
+    },
+    "security_triage_classification": "2 security-critical, 1 standard",
+    "pr_head_security_critical": [
+      "ok src/auth/mint.go"
+    ],
+    "pr_head_standard": [
+      "ok src/app.go",
+      "ok src/util.go"
+    ]
+  }
+}
