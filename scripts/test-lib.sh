@@ -25,6 +25,17 @@ resolve_agent_script() {
   fi
 }
 
+# Publish runs require PRE_AGENT_HEAD; workflows always set it. Default it
+# to the commit before the agent's last one, as the script did when unset.
+ensure_pre_agent_head_default() {
+  if [ -n "${TEST_UNSET_PRE_AGENT_HEAD:-}" ]; then
+    unset PRE_AGENT_HEAD
+  else
+    : "${PRE_AGENT_HEAD:=$(git -C "${REPO_DIR}" rev-parse HEAD~1 2>/dev/null || true)}"
+    export PRE_AGENT_HEAD
+  fi
+}
+
 parse_script_test_args() {
   for arg in "$@"; do
     case "${arg}" in

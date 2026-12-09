@@ -703,14 +703,7 @@ run_postfix_integration_test() {
     export FULLSEND_FORGE="github"
     export GITHUB_SIGNED_COMMITS="true"
     export FULLSEND_VALIDATED_ITERATION_DIR="${validated_dir}"
-    # Workflows always set PRE_AGENT_HEAD; default it to the commit before
-    # the agent's last one, as the script itself did when it was unset.
-    if [ -n "${TEST_UNSET_PRE_AGENT_HEAD:-}" ]; then
-      unset PRE_AGENT_HEAD
-    else
-      : "${PRE_AGENT_HEAD:=$(git -C "${REPO_DIR}" rev-parse HEAD~1 2>/dev/null || true)}"
-      export PRE_AGENT_HEAD
-    fi
+    ensure_pre_agent_head_default
     bash "${POST_SCRIPT}"
   ) > "${INTEGRATION_TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
 
@@ -1024,14 +1017,7 @@ Signed-off-by: Human User <human@example.com>" -q
     export GITHUB_SIGNED_COMMITS="true"
     export TARGET_BRANCH="main"
     export PRE_AGENT_HEAD="${pre_rebase_head}"
-    # Workflows always set PRE_AGENT_HEAD; default it to the commit before
-    # the agent's last one, as the script itself did when it was unset.
-    if [ -n "${TEST_UNSET_PRE_AGENT_HEAD:-}" ]; then
-      unset PRE_AGENT_HEAD
-    else
-      : "${PRE_AGENT_HEAD:=$(git -C "${REPO_DIR}" rev-parse HEAD~1 2>/dev/null || true)}"
-      export PRE_AGENT_HEAD
-    fi
+    ensure_pre_agent_head_default
     bash "${POST_SCRIPT}"
   ) > "${stdout_log}" 2>&1 || exit_code=$?
 
@@ -1116,14 +1102,7 @@ run_sec_postfix_test() {
     export REPO_DIR="repo"
     export FULLSEND_FORGE="github"
     export GITHUB_SIGNED_COMMITS="true"
-    # Workflows always set PRE_AGENT_HEAD; default it to the commit before
-    # the agent's last one, as the script itself did when it was unset.
-    if [ -n "${TEST_UNSET_PRE_AGENT_HEAD:-}" ]; then
-      unset PRE_AGENT_HEAD
-    else
-      : "${PRE_AGENT_HEAD:=$(git -C "${REPO_DIR}" rev-parse HEAD~1 2>/dev/null || true)}"
-      export PRE_AGENT_HEAD
-    fi
+    ensure_pre_agent_head_default
     bash "${POST_SCRIPT}"
   ) > "${SEC_TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
 
@@ -1237,14 +1216,7 @@ run_gitlab_postfix_test() {
     export REPO_DIR="repo"
     export FULLSEND_FORGE="gitlab"
     export GL_MOCK_DIR="${mock_dir}"
-    # Workflows always set PRE_AGENT_HEAD; default it to the commit before
-    # the agent's last one, as the script itself did when it was unset.
-    if [ -n "${TEST_UNSET_PRE_AGENT_HEAD:-}" ]; then
-      unset PRE_AGENT_HEAD
-    else
-      : "${PRE_AGENT_HEAD:=$(git -C "${REPO_DIR}" rev-parse HEAD~1 2>/dev/null || true)}"
-      export PRE_AGENT_HEAD
-    fi
+    ensure_pre_agent_head_default
     bash "${POST_SCRIPT}"
   ) > "${GL_TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
 
@@ -1314,14 +1286,7 @@ run_gitlab_postfix_pr_url_test() {
     export REPO_DIR="repo"
     export FULLSEND_FORGE="gitlab"
     export GL_MOCK_DIR="${mock_dir}"
-    # Workflows always set PRE_AGENT_HEAD; default it to the commit before
-    # the agent's last one, as the script itself did when it was unset.
-    if [ -n "${TEST_UNSET_PRE_AGENT_HEAD:-}" ]; then
-      unset PRE_AGENT_HEAD
-    else
-      : "${PRE_AGENT_HEAD:=$(git -C "${REPO_DIR}" rev-parse HEAD~1 2>/dev/null || true)}"
-      export PRE_AGENT_HEAD
-    fi
+    ensure_pre_agent_head_default
     bash "${POST_SCRIPT}"
   ) > "${GL_TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
 
@@ -1379,14 +1344,7 @@ run_gitlab_postfix_host_mismatch_test() {
     export REPO_DIR="repo"
     export FULLSEND_FORGE="gitlab"
     export GL_MOCK_DIR="${mock_dir}"
-    # Workflows always set PRE_AGENT_HEAD; default it to the commit before
-    # the agent's last one, as the script itself did when it was unset.
-    if [ -n "${TEST_UNSET_PRE_AGENT_HEAD:-}" ]; then
-      unset PRE_AGENT_HEAD
-    else
-      : "${PRE_AGENT_HEAD:=$(git -C "${REPO_DIR}" rev-parse HEAD~1 2>/dev/null || true)}"
-      export PRE_AGENT_HEAD
-    fi
+    ensure_pre_agent_head_default
     bash "${POST_SCRIPT}"
   ) > "${GL_TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
 
@@ -1458,14 +1416,7 @@ run_gitlab_postfix_invalid_host_test() {
     export REPO_DIR="repo"
     export FULLSEND_FORGE="gitlab"
     export GL_MOCK_DIR="${mock_dir}"
-    # Workflows always set PRE_AGENT_HEAD; default it to the commit before
-    # the agent's last one, as the script itself did when it was unset.
-    if [ -n "${TEST_UNSET_PRE_AGENT_HEAD:-}" ]; then
-      unset PRE_AGENT_HEAD
-    else
-      : "${PRE_AGENT_HEAD:=$(git -C "${REPO_DIR}" rev-parse HEAD~1 2>/dev/null || true)}"
-      export PRE_AGENT_HEAD
-    fi
+    ensure_pre_agent_head_default
     bash "${POST_SCRIPT}"
   ) > "${GL_TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
 
@@ -2018,14 +1969,7 @@ run_push_rebase_postfix() {
     # for the tests here that never populate that file.
     export FULLSEND_OUTPUT_SCHEMA="${SCRIPT_DIR}/../schemas/fix-result.schema.json"
     export GIT_BOT_EMAIL="${GIT_BOT_EMAIL:-}"
-    # Workflows always set PRE_AGENT_HEAD; default it to the commit before
-    # the agent's last one, as the script itself did when it was unset.
-    if [ -n "${TEST_UNSET_PRE_AGENT_HEAD:-}" ]; then
-      unset PRE_AGENT_HEAD
-    else
-      : "${PRE_AGENT_HEAD:=$(git -C "${REPO_DIR}" rev-parse HEAD~1 2>/dev/null || true)}"
-      export PRE_AGENT_HEAD
-    fi
+    ensure_pre_agent_head_default
     bash "${POST_SCRIPT}"
   ) > "${stdout_log}" 2>&1 || exit_code=$?
   return "${exit_code}"
@@ -8404,14 +8348,7 @@ run_postfix_budget_test() {
     PRE_AGENT_HEAD="$(git -C "${base}/repo" rev-parse HEAD)"
     export PRE_AGENT_HEAD
     unset GITHUB_PATH FULLSEND_VALIDATED_ITERATION_DIR
-    # Workflows always set PRE_AGENT_HEAD; default it to the commit before
-    # the agent's last one, as the script itself did when it was unset.
-    if [ -n "${TEST_UNSET_PRE_AGENT_HEAD:-}" ]; then
-      unset PRE_AGENT_HEAD
-    else
-      : "${PRE_AGENT_HEAD:=$(git -C "${REPO_DIR}" rev-parse HEAD~1 2>/dev/null || true)}"
-      export PRE_AGENT_HEAD
-    fi
+    ensure_pre_agent_head_default
     bash "${POST_SCRIPT}"
   ) > "${stdout_log}" 2>&1 || exit_code=$?
 
@@ -8589,14 +8526,7 @@ MOCKEOF
       export PR_URL="https://gitlab.com/test-org/test-repo/-/merge_requests/99"
       export GITLAB_TOKEN="fake-gitlab-token"
     fi
-    # Workflows always set PRE_AGENT_HEAD; default it to the commit before
-    # the agent's last one, as the script itself did when it was unset.
-    if [ -n "${TEST_UNSET_PRE_AGENT_HEAD:-}" ]; then
-      unset PRE_AGENT_HEAD
-    else
-      : "${PRE_AGENT_HEAD:=$(git -C "${REPO_DIR}" rev-parse HEAD~1 2>/dev/null || true)}"
-      export PRE_AGENT_HEAD
-    fi
+    ensure_pre_agent_head_default
     bash "${POST_SCRIPT}"
   ) > "${log}" 2>&1 || exit_code=$?
 
