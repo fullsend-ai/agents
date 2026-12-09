@@ -419,8 +419,13 @@ a comment do not include. Reading the comments with their properties
 (`expand=properties`) needs `read:jira-work`, or with granular scopes
 `read:comment.property:jira` among the comment-listing scopes (Atlassian's
 "Set comment property" and "Get comments" references; the granular scopes
-are Beta). Without the permission or the scope, the property write fails
-the run after the comment is posted; the next run reads that comment as
+are Beta). Finding the comment just posted also resolves the posting
+account (`GET /myself`), which on a scoped token needs `read:jira-user`,
+or with granular scopes all four of `read:application-role:jira`,
+`read:group:jira`, `read:user:jira` and `read:avatar:jira` (Atlassian's
+"Get current user" reference; the granular set is Beta), the same scope
+step 2e's trust lookup needs. Without the permission or a scope, the run
+fails after the comment is posted; the next run reads that comment as
 claims (step 2e) on top of the older state.
 
 Before fullsend-ai/fullsend#9399, fullsend edits the earlier comment in place, so a run cancelled after the
