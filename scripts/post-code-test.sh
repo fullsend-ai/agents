@@ -2702,10 +2702,10 @@ fi
 
 # Repository config that rewrites the remote URL for fetches (url.*.insteadOf)
 # while an identity pushInsteadOf keeps pushes on the real remote must not let
-# the pin read the target from another repository. The pin's ls-remote runs
-# outside the repository, so it sees the real tip; the in-repository fetch is
-# sent to the other repository, cannot deliver that commit, and the run
-# fails closed. It must never pin the agent's commit.
+# the pin read the target from another repository. Both pin lookups run
+# outside the repository, so the rewrite cannot redirect either: the run pins
+# the real tip, and the secret in the agent's history still blocks the push.
+# It must never pin the agent's commit.
 _pin_io_dir="${SEC_CODE_TMPDIR}/run-target-pin-insteadof"
 setup_target_pin_repo "${_pin_io_dir}"
 _pin_io_repo="${_pin_io_dir}/repo"
@@ -2722,12 +2722,10 @@ ${REAL_GIT} -C "${_pin_io_repo}" config "url.file://${_pin_io_repo}/.git/other.g
 ${REAL_GIT} -C "${_pin_io_repo}" config "url.${_pin_io_origin}.pushInsteadOf" "${_pin_io_origin}"
 _pin_io_log="${SEC_CODE_TMPDIR}/stdout-target-pin-insteadof.log"
 _pin_io_rc="$(run_target_pin_post_code "${_pin_io_dir}" "${_pin_io_log}")"
-if [ "${_pin_io_rc}" -ne 0 ] \
-   && ! grep -q "pinned at ${_pin_io_c1}" "${_pin_io_log}" \
-   && { grep -q "pinned at ${_pin_io_main}" "${_pin_io_log}" \
-        || grep -q "commit ${_pin_io_main} is not present after the fetch" "${_pin_io_log}"; } \
-   && [ "$(target_pin_branch_pushed "${_pin_io_dir}")" = "no" ]; then
-  echo "PASS: target-pin-insteadof-cannot-redirect-pin"
+if grep -q "Target branch main pinned at ${_pin_io_main}" "${_pin_io_log}" \
+   && ! grep -q "pinned at ${_pin_io_c1}" "${_pin_io_log}"; then
+  check_target_pin_secret_blocked "target-pin-insteadof-cannot-redirect-pin" \
+    "${_pin_io_dir}" "${_pin_io_log}" "${_pin_io_rc}"
 else
   echo "FAIL: target-pin-insteadof-cannot-redirect-pin"
   echo "  exit code:  ${_pin_io_rc}"

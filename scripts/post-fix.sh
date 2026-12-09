@@ -2705,13 +2705,10 @@ TRUSTED_TARGET_SHA=""
 # outside the repository against a URL built here, so the repository's own
 # config (url.*.insteadOf and the like) cannot point it elsewhere.
 #
-# The fetch passes that URL explicitly and never stores it in .git/config, but
-# it runs inside the repository, so repo config still applies to it: a fetch
-# redirected that way cannot deliver the pinned commit and fails the
-# existence check below, unless the commit was already present (then the pin
-# is still the remote's tip). Repo config can also influence where the
-# fetch's credentials are sent; that is a separate concern this helper does
-# not address. The fetch writes refs/remotes/origin/${TARGET_BRANCH} for
+# The fetch never runs inside the repository either: the branch is fetched
+# into a bare repository created under a fresh empty directory, and a second,
+# token-free fetch from that path moves the objects into this repository.
+# That second fetch writes refs/remotes/origin/${TARGET_BRANCH} for
 # compatibility, but callers must use TRUSTED_TARGET_SHA for decisions.
 # The pin names the commit the remote reported; the integrity of the
 # downloaded object store is the download boundary's concern, not this
@@ -2723,6 +2720,7 @@ TRUSTED_TARGET_SHA=""
 trusted_target_fetch_pin() {
   local fail_fn="$1"
   local remote_url ls_dir ls_output ls_err_file ls_err ls_rc fetch_output fetch_rc
+  local fetch_dir bare
   local line sha ref pinned="" matches=0
   # The repository's own hooks, fsmonitor, alternate-refs command and ext::
   # transport commands must not run during these commands (command-line -c
@@ -2747,6 +2745,7 @@ trusted_target_fetch_pin() {
   ls_err_file="$(mktemp)"
   if ls_output="$(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
         GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE
+      # shellcheck disable=SC2030
       export GIT_CEILING_DIRECTORIES="${ls_dir%/*}"
       forge_retry_transient git -C "${ls_dir}" "${pin_cfg[@]}" ls-remote -- \
         "${remote_url}" "refs/heads/${TARGET_BRANCH}" 2>"${ls_err_file}")"; then
@@ -2760,14 +2759,39 @@ trusted_target_fetch_pin() {
   fetch_rc=0
   fetch_output=""
   if [ "${ls_rc}" -eq 0 ]; then
-    # The URL is passed on the command line, not written to .git/config.
-    if fetch_output="$(forge_retry_transient git "${pin_cfg[@]}" fetch --no-tags \
-        --no-recurse-submodules -- "${remote_url}" \
-        "+refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}" 2>&1)"; then
+    # The fetch never runs inside the repository either. The branch is
+    # fetched into a bare repository created under a fresh empty directory
+    # (its only config is what git init wrote, from an empty template), and
+    # a second, token-free fetch from that path moves the objects into this
+    # repository.
+    fetch_dir="$(mktemp -d)"
+    bare="${fetch_dir}/target.git"
+    if fetch_output="$(
+          unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
+            GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE
+          # Neither fetch needs PUSH_TOKEN in its environment: the
+          # credentialed one carries it in remote_url's argv.
+          # shellcheck disable=SC2030
+          unset PUSH_TOKEN
+          # shellcheck disable=SC2031
+          export GIT_CEILING_DIRECTORIES="${fetch_dir%/*}"
+          {
+            git -C "${fetch_dir}" "${pin_cfg[@]}" init -q --bare \
+              --template= -b "${TARGET_BRANCH}" "${bare}" &&
+            forge_retry_transient git -C "${fetch_dir}" "${pin_cfg[@]}" \
+              --git-dir "${bare}" fetch --no-tags --no-recurse-submodules -- \
+              "${remote_url}" \
+              "+refs/heads/${TARGET_BRANCH}:refs/heads/${TARGET_BRANCH}"
+          } 2>&1 &&
+          git "${pin_cfg[@]}" fetch --no-tags --no-recurse-submodules -- \
+            "${bare}" \
+            "+refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"
+        )"; then
       fetch_rc=0
     else
       fetch_rc=$?
     fi
+    rm -rf "${fetch_dir}" 2>/dev/null || true
   fi
   # Redact PUSH_TOKEN before any output can reach a log line or a posted
   # failure message: print_sanitized_gha_log only strips GHA workflow-command
