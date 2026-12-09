@@ -1207,14 +1207,18 @@ signoff_strip_range() {
 }
 
 # ---------------------------------------------------------------------------
-# precommit_install_deps <target_branch>
+# precommit_install_deps <target_branch> [<target_rev>]
 #
 # Auto-install pre-commit tool dependencies from .pre-commit-tools.yaml.
+# The target branch's copy of .pre-commit-tools.yaml is read from
+# <target_rev> (default: origin/<target_branch>); publishing callers pass
+# the SHA they pinned from a fresh fetch of the target.
 # Looks for resolve-precommit-tools.py and install-precommit-tools.sh
 # relative to the calling script, then in workspace fallback paths.
 # ---------------------------------------------------------------------------
 precommit_install_deps() {
   local _pid_target_branch="${1:-main}"
+  local _pid_target_rev="${2:-origin/${_pid_target_branch}}"
 
   if [ ! -f .pre-commit-config.yaml ]; then
     return 0
@@ -1263,7 +1267,7 @@ precommit_install_deps() {
   _pid_manifest="$(mktemp)"
   _pid_local_reg="$(mktemp)"
   local _pid_args=(".")
-  if git show "origin/${_pid_target_branch}:.pre-commit-tools.yaml" \
+  if git show "${_pid_target_rev}:.pre-commit-tools.yaml" \
        > "${_pid_local_reg}" 2>/dev/null; then
     _pid_args+=("--local-registry" "${_pid_local_reg}")
   fi
@@ -1279,7 +1283,7 @@ precommit_install_deps() {
 }
 
 # ---------------------------------------------------------------------------
-# precommit_run_gate <changed_files_var> <scan_range> <target_branch> <merge_base>
+# precommit_run_gate <changed_files_var> <scan_range> <target_branch> <merge_base> [<target_rev>]
 #
 # Run pre-commit on changed files with optional auto-fix retry.
 #
@@ -1292,6 +1296,9 @@ precommit_install_deps() {
 #        stripped before use — they add --first-parent internally instead.
 #   $3 — target branch name (for fallback diff derivation)
 #   $4 — merge-base commit (for diff derivation after auto-fix)
+#   $5 — optional target revision for the fallback diff when $4 is empty
+#        (default: origin/<target_branch>); publishing callers pass the SHA
+#        they pinned from a fresh fetch of the target
 #
 # The function always returns 0.  Callers inspect the output variables to
 # decide what to do (post_fail_to_issue, exit 1, etc.).
@@ -1306,6 +1313,8 @@ precommit_run_gate() {
   local _pg_scan_range="$2"
   local _pg_target_branch="$3"
   local _pg_merge_base="$4"
+  local _pg_target_rev="${5:-origin/${_pg_target_branch}}"
+  local _pg_target_pinned="${5:+true}"
   # signoff_* helpers take a plain git-rev-list range and add --first-parent
   # themselves; strip any "--first-parent " prefix a caller folded into $2
   # for the gitleaks --log-opts use below, so the two don't fight over quoting.
@@ -1428,9 +1437,14 @@ precommit_run_gate() {
     if [ -n "${_pg_merge_base}" ]; then
       _pg_new_changed="$(git diff --name-only "${_pg_merge_base}..HEAD")"
     else
-      _pg_new_changed="$(git diff --name-only \
-        "origin/${_pg_target_branch}..HEAD" 2>/dev/null \
-        || git diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+      if [ "${_pg_target_pinned}" = "true" ]; then
+        # A pinned target leaves no reason to guess a narrower range.
+        _pg_new_changed="$(git diff --name-only "${_pg_target_rev}..HEAD" 2>/dev/null || true)"
+      else
+        _pg_new_changed="$(git diff --name-only \
+          "${_pg_target_rev}..HEAD" 2>/dev/null \
+          || git diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+      fi
     fi
 
     if [ -z "${_pg_new_changed}" ]; then
@@ -2051,6 +2065,147 @@ jira_auth_fullsend() {
   fi
 }
 # END bundled: lib/jira-auth.lib.sh
+# shellcheck source=lib/trusted-target.lib.sh
+# BEGIN bundled: lib/trusted-target.lib.sh
+# shellcheck shell=bash
+# trusted-target.lib.sh — fetch the target branch fresh and pin its SHA once.
+#
+# refs/remotes/origin/<target> in the downloaded repository is a local ref
+# that the sandbox could have moved or deleted. The post-scripts size the
+# authoritative secret scan and the pre-commit file list from the target
+# branch, so they read it from a fresh fetch over the push remote, never from
+# that ref, and reuse the pinned SHA instead of re-reading the mutable ref.
+#
+# The caller provides forge_push_remote_url (the forge ops lib),
+# _redact_literal_token, print_sanitized_gha_log, gha_echo and
+# forge_retry_transient (post-failure-report.lib.sh), and sets TARGET_BRANCH
+# and PUSH_TOKEN.
+
+[[ -n "${TRUSTED_TARGET_SH_LOADED:-}" ]] && return 0
+TRUSTED_TARGET_SH_LOADED=1
+
+
+TRUSTED_TARGET_SHA=""
+
+# trusted_target_fetch_pin <fail_fn>
+#
+# Read the tip of refs/heads/${TARGET_BRANCH} from the remote, fetch that
+# branch, and set TRUSTED_TARGET_SHA to the tip ls-remote observed. Later
+# calls reuse the pinned SHA without fetching again.
+#
+# The SHA comes from the ls-remote output parsed in this shell, never from a
+# file or ref read back from the repository afterwards: files under .git can
+# be rewritten by processes this script does not control. ls-remote runs
+# outside the repository against a URL built here, so the repository's own
+# config (url.*.insteadOf and the like) cannot point it elsewhere.
+#
+# The fetch passes that URL explicitly and never stores it in .git/config, but
+# it runs inside the repository, so repo config still applies to it: a fetch
+# redirected that way cannot deliver the pinned commit and fails the
+# existence check below, unless the commit was already present (then the pin
+# is still the remote's tip). Repo config can also influence where the
+# fetch's credentials are sent; that is a separate concern this helper does
+# not address. The fetch writes refs/remotes/origin/${TARGET_BRANCH} for
+# compatibility, but callers must use TRUSTED_TARGET_SHA for decisions.
+# The pin names the commit the remote reported; the integrity of the
+# downloaded object store is the download boundary's concern, not this
+# helper's.
+#
+# <fail_fn> is the caller's failure reporter (post_fail_to_pr or
+# post_fail_to_issue); it is called as `<fail_fn> setup-error <detail>` and
+# must not return.
+trusted_target_fetch_pin() {
+  local fail_fn="$1"
+  local remote_url ls_dir ls_output ls_err_file ls_err ls_rc fetch_output fetch_rc
+  local line sha ref pinned="" matches=0
+  # The repository's own hooks, fsmonitor, alternate-refs command and ext::
+  # transport commands must not run during these commands (command-line -c
+  # wins over repo config). Same hook/fsmonitor keys as uncommitted_work_status
+  # in post-code.
+  local pin_cfg=(-c core.hooksPath=/dev/null -c core.fsmonitor=false
+    -c core.useBuiltinFSMonitor=false -c core.alternateRefsCommand=
+    -c protocol.ext.allow=never)
+  if [ -n "${TRUSTED_TARGET_SHA}" ]; then
+    return 0
+  fi
+  echo "Fetching target branch ${TARGET_BRANCH}..."
+  if ! remote_url="$(forge_push_remote_url "${PUSH_TOKEN}")" || [ -z "${remote_url}" ]; then
+    "${fail_fn}" setup-error \
+      "Could not build the push remote URL to fetch target branch '${TARGET_BRANCH}'."
+    exit 1
+  fi
+  # Run ls-remote from an empty directory outside the repository, with the
+  # repository-locating variables cleared, so no repo-local config is read.
+  # The token is in this command's argv, as it is for git push URLs here.
+  ls_dir="$(mktemp -d)"
+  ls_err_file="$(mktemp)"
+  if ls_output="$(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
+        GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE
+      export GIT_CEILING_DIRECTORIES="${ls_dir%/*}"
+      forge_retry_transient git -C "${ls_dir}" "${pin_cfg[@]}" ls-remote -- \
+        "${remote_url}" "refs/heads/${TARGET_BRANCH}" 2>"${ls_err_file}")"; then
+    ls_rc=0
+  else
+    ls_rc=$?
+  fi
+  ls_err="$(cat "${ls_err_file}")"
+  rm -f "${ls_err_file}"
+  rmdir "${ls_dir}" 2>/dev/null || true
+  fetch_rc=0
+  fetch_output=""
+  if [ "${ls_rc}" -eq 0 ]; then
+    # The URL is passed on the command line, not written to .git/config.
+    if fetch_output="$(forge_retry_transient git "${pin_cfg[@]}" fetch --no-tags \
+        --no-recurse-submodules -- "${remote_url}" \
+        "+refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}" 2>&1)"; then
+      fetch_rc=0
+    else
+      fetch_rc=$?
+    fi
+  fi
+  # Redact PUSH_TOKEN before any output can reach a log line or a posted
+  # failure message: print_sanitized_gha_log only strips GHA workflow-command
+  # syntax, not credential values, and forge_mask_token's ::add-mask:: is a
+  # documented no-op on GitLab CI.
+  ls_err="$(_redact_literal_token "${ls_err}" "${PUSH_TOKEN}")"
+  fetch_output="$(_redact_literal_token "${fetch_output}" "${PUSH_TOKEN}")"
+  if [ "${ls_rc}" -ne 0 ]; then
+    print_sanitized_gha_log "${ls_err}" stderr
+    "${fail_fn}" setup-error \
+      "Could not fetch target branch '${TARGET_BRANCH}': ${ls_err}"
+    exit 1
+  fi
+  if [ "${fetch_rc}" -ne 0 ]; then
+    print_sanitized_gha_log "${fetch_output}" stderr
+    "${fail_fn}" setup-error \
+      "Could not fetch target branch '${TARGET_BRANCH}': ${fetch_output}"
+    exit 1
+  fi
+  print_sanitized_gha_log "${fetch_output}"
+  # ls-remote patterns match ref-name tails; keep only the exact ref.
+  while IFS= read -r line; do
+    [ -z "${line}" ] && continue
+    sha="${line%%$'\t'*}"
+    ref="${line#*$'\t'}"
+    if [ "${ref}" = "refs/heads/${TARGET_BRANCH}" ]; then
+      matches=$((matches + 1))
+      pinned="${sha}"
+    fi
+  done <<< "${ls_output}"
+  if [ "${matches}" -ne 1 ] || [[ ! "${pinned}" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+    "${fail_fn}" setup-error \
+      "Could not resolve target branch '${TARGET_BRANCH}' on the remote to a single commit SHA."
+    exit 1
+  fi
+  if ! git "${pin_cfg[@]}" cat-file -e "${pinned}^{commit}" 2>/dev/null; then
+    "${fail_fn}" setup-error \
+      "Target branch '${TARGET_BRANCH}' commit ${pinned} is not present after the fetch."
+    exit 1
+  fi
+  TRUSTED_TARGET_SHA="${pinned}"
+  echo "Target branch ${TARGET_BRANCH} pinned at ${TRUSTED_TARGET_SHA}"
+}
+# END bundled: lib/trusted-target.lib.sh
 
 # SCRIPT_DIR is used by code-ops.lib.sh dispatcher to locate forge-specific
 # ops libraries. Not directly referenced in this file.
@@ -2696,11 +2851,17 @@ forge_get_default_branch() {
   GH_TOKEN="${token}" gh api "repos/${REPO_FULL_NAME}" --jq '.default_branch' 2>/dev/null || echo 'main'
 }
 
-forge_set_push_remote() {
+# forge_push_remote_url TOKEN — print the credentialed push URL.
+forge_push_remote_url() {
   local token="$1" server
   server=$(_github_server_url) || return 1
-  git remote set-url origin \
-    "https://x-access-token:${token}@${server#https://}/${REPO_FULL_NAME}.git"
+  printf '%s\n' "https://x-access-token:${token}@${server#https://}/${REPO_FULL_NAME}.git"
+}
+
+forge_set_push_remote() {
+  local url
+  url="$(forge_push_remote_url "$1")" || return 1
+  git remote set-url origin "${url}"
 }
 
 forge_check_remote_branch() {
@@ -3252,10 +3413,20 @@ forge_get_default_branch() {
   echo "${project_json}" | jq -r '.default_branch // "main"' 2>/dev/null || echo 'main'
 }
 
-forge_set_push_remote() {
+# forge_push_remote_url TOKEN — print the credentialed push URL.
+forge_push_remote_url() {
   local token="$1"
-  git remote set-url origin \
-    "https://oauth2:${token}@${GITLAB_HOST}/${REPO_FULL_NAME}.git"
+  # post-code already derives GITLAB_HOST from a validated URL; check again
+  # here, as gitlab-fix-ops does, since the token goes to this host.
+  [[ -n "${GITLAB_HOST:-}" ]] || { echo "ERROR: GITLAB_HOST is not set" >&2; return 1; }
+  _validate_gitlab_host "${GITLAB_HOST}" || return 1
+  printf '%s\n' "https://oauth2:${token}@${GITLAB_HOST}/${REPO_FULL_NAME}.git"
+}
+
+forge_set_push_remote() {
+  local url
+  url="$(forge_push_remote_url "$1")" || return 1
+  git remote set-url origin "${url}"
 }
 
 # forge_push_branch BRANCH [--force-with-lease] — plain git push.
@@ -4350,15 +4521,24 @@ echo "Token source: ${PUSH_TOKEN_SOURCE:-unknown}"
 
 # ---------------------------------------------------------------------------
 # 2. Compute changed files
+#
+# origin/${TARGET_BRANCH} came down with the sandbox's repository, so it is
+# whatever the sandbox left there. MERGE_BASE sizes the changed-file list,
+# the secret scan range and the pre-commit file list, so pin the target from
+# a fresh fetch first (lib/trusted-target.lib.sh) and use only the pinned
+# SHA below. Without a merge-base against it there is no trustworthy range
+# to scan, so fail closed rather than guess one.
 # ---------------------------------------------------------------------------
-MERGE_BASE="$(git merge-base "origin/${TARGET_BRANCH}" HEAD 2>/dev/null)" || MERGE_BASE=""
-if [ -n "${MERGE_BASE}" ]; then
-  CHANGED_FILES="$(git diff --name-only "${MERGE_BASE}..HEAD")"
-else
-  gha_echo warning "Could not determine merge-base — trying origin/${TARGET_BRANCH}..HEAD"
-  CHANGED_FILES="$(git diff --name-only "origin/${TARGET_BRANCH}..HEAD" 2>/dev/null \
-    || git diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+trusted_target_fetch_pin post_fail_to_issue
+MERGE_BASE="$(git merge-base "${TRUSTED_TARGET_SHA}" HEAD 2>/dev/null)" || MERGE_BASE=""
+if [ -z "${MERGE_BASE}" ]; then
+  _mb_detail="Could not determine the merge-base of the agent branch and ${TARGET_BRANCH} (${TRUSTED_TARGET_SHA}) — refusing to pick a narrower secret scan range."
+  if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = "true" ]; then
+    _mb_detail="${_mb_detail} The checkout is shallow; its history may not reach the commit the branch started from."
+  fi
+  post_fail_to_issue setup-error "${_mb_detail}"
 fi
+CHANGED_FILES="$(git diff --name-only "${MERGE_BASE}..HEAD")"
 
 if [ -z "${CHANGED_FILES}" ]; then
   fail_if_uncommitted_work "no changed files in agent's commit(s)"
@@ -4425,11 +4605,7 @@ if ! install_gitleaks; then
   post_fail_to_issue setup-error "Failed to install gitleaks v${GITLEAKS_VERSION}"
 fi
 
-if [ -n "${MERGE_BASE}" ]; then
-  SCAN_RANGE="${MERGE_BASE}..HEAD"
-else
-  SCAN_RANGE="HEAD~1..HEAD"
-fi
+SCAN_RANGE="${MERGE_BASE}..HEAD"
 
 if ! GITLEAKS_OUTPUT="$(gitleaks detect --source . --log-opts="${SCAN_RANGE}" --redact 2>&1)"; then
   print_sanitized_gha_log "${GITLEAKS_OUTPUT}" stderr
@@ -4471,7 +4647,7 @@ fi
 # ---------------------------------------------------------------------------
 # 4. Auto-install pre-commit tool dependencies
 # ---------------------------------------------------------------------------
-precommit_install_deps "${TARGET_BRANCH}"
+precommit_install_deps "${TARGET_BRANCH}" "${TRUSTED_TARGET_SHA}"
 export PATH="${HOME}/.local/bin:${PATH}"
 
 # ---------------------------------------------------------------------------
@@ -4484,7 +4660,7 @@ while IFS= read -r _changed_line; do
   changed_array+=("${_changed_line}")
 done <<< "${CHANGED_FILES}"
 
-precommit_run_gate changed_array "${SCAN_RANGE}" "${TARGET_BRANCH}" "${MERGE_BASE}"
+precommit_run_gate changed_array "${SCAN_RANGE}" "${TARGET_BRANCH}" "${MERGE_BASE}" "${TRUSTED_TARGET_SHA}"
 
 if [ "${PRECOMMIT_GATE_SECRET_FAIL}" = "true" ]; then
   post_fail_to_issue secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
@@ -4670,11 +4846,7 @@ echo "Creating PR..."
 # When the agent made multiple commits, the first commit is typically the
 # primary work and the last may be a minor follow-up (e.g. lint fix). Use
 # the first commit's subject for the PR title in that case.
-if [ -n "${MERGE_BASE}" ]; then
-  COMMIT_COUNT="$(git rev-list --count "${MERGE_BASE}..HEAD")"
-else
-  COMMIT_COUNT=1
-fi
+COMMIT_COUNT="$(git rev-list --count "${MERGE_BASE}..HEAD")"
 if [ "${COMMIT_COUNT}" -gt 1 ]; then
   COMMIT_SUBJECT="$(git log --format='%s' --reverse "${MERGE_BASE}..HEAD" | sed -n '1p')"
 else

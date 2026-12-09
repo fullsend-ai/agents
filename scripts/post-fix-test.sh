@@ -12,6 +12,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=test-lib.sh
 source "${SCRIPT_DIR}/test-lib.sh"
+# Maps the target pin's out-of-repository ls-remote onto fixture remotes.
+PIN_LS_REMOTE_SHIM="${SCRIPT_DIR}/test-fixtures/pin-ls-remote-shim.sh"
 parse_script_test_args "$@"
 
 FAILURES=0
@@ -701,6 +703,14 @@ run_postfix_integration_test() {
     export FULLSEND_FORGE="github"
     export GITHUB_SIGNED_COMMITS="true"
     export FULLSEND_VALIDATED_ITERATION_DIR="${validated_dir}"
+    # Workflows always set PRE_AGENT_HEAD; default it to the commit before
+    # the agent's last one, as the script itself did when it was unset.
+    if [ -n "${TEST_UNSET_PRE_AGENT_HEAD:-}" ]; then
+      unset PRE_AGENT_HEAD
+    else
+      : "${PRE_AGENT_HEAD:=$(git -C "${REPO_DIR}" rev-parse HEAD~1 2>/dev/null || true)}"
+      export PRE_AGENT_HEAD
+    fi
     bash "${POST_SCRIPT}"
   ) > "${INTEGRATION_TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
 
@@ -946,6 +956,8 @@ cat > "${REBASE_MOCK_BIN}/git" <<MOCKEOF
 if [ "\$1" = "remote" ] && [ "\$2" = "set-url" ]; then
   exit 0
 fi
+# The target pin passes the credentialed URL explicitly; map it to the fixture remote.
+case " \$* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" ${REBASE_REAL_GIT} "\$@" ;; esac
 exec ${REBASE_REAL_GIT} "\$@"
 MOCKEOF
 chmod +x "${REBASE_MOCK_BIN}/git"
@@ -1012,6 +1024,14 @@ Signed-off-by: Human User <human@example.com>" -q
     export GITHUB_SIGNED_COMMITS="true"
     export TARGET_BRANCH="main"
     export PRE_AGENT_HEAD="${pre_rebase_head}"
+    # Workflows always set PRE_AGENT_HEAD; default it to the commit before
+    # the agent's last one, as the script itself did when it was unset.
+    if [ -n "${TEST_UNSET_PRE_AGENT_HEAD:-}" ]; then
+      unset PRE_AGENT_HEAD
+    else
+      : "${PRE_AGENT_HEAD:=$(git -C "${REPO_DIR}" rev-parse HEAD~1 2>/dev/null || true)}"
+      export PRE_AGENT_HEAD
+    fi
     bash "${POST_SCRIPT}"
   ) > "${stdout_log}" 2>&1 || exit_code=$?
 
@@ -1096,6 +1116,14 @@ run_sec_postfix_test() {
     export REPO_DIR="repo"
     export FULLSEND_FORGE="github"
     export GITHUB_SIGNED_COMMITS="true"
+    # Workflows always set PRE_AGENT_HEAD; default it to the commit before
+    # the agent's last one, as the script itself did when it was unset.
+    if [ -n "${TEST_UNSET_PRE_AGENT_HEAD:-}" ]; then
+      unset PRE_AGENT_HEAD
+    else
+      : "${PRE_AGENT_HEAD:=$(git -C "${REPO_DIR}" rev-parse HEAD~1 2>/dev/null || true)}"
+      export PRE_AGENT_HEAD
+    fi
     bash "${POST_SCRIPT}"
   ) > "${SEC_TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
 
@@ -1209,6 +1237,14 @@ run_gitlab_postfix_test() {
     export REPO_DIR="repo"
     export FULLSEND_FORGE="gitlab"
     export GL_MOCK_DIR="${mock_dir}"
+    # Workflows always set PRE_AGENT_HEAD; default it to the commit before
+    # the agent's last one, as the script itself did when it was unset.
+    if [ -n "${TEST_UNSET_PRE_AGENT_HEAD:-}" ]; then
+      unset PRE_AGENT_HEAD
+    else
+      : "${PRE_AGENT_HEAD:=$(git -C "${REPO_DIR}" rev-parse HEAD~1 2>/dev/null || true)}"
+      export PRE_AGENT_HEAD
+    fi
     bash "${POST_SCRIPT}"
   ) > "${GL_TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
 
@@ -1278,6 +1314,14 @@ run_gitlab_postfix_pr_url_test() {
     export REPO_DIR="repo"
     export FULLSEND_FORGE="gitlab"
     export GL_MOCK_DIR="${mock_dir}"
+    # Workflows always set PRE_AGENT_HEAD; default it to the commit before
+    # the agent's last one, as the script itself did when it was unset.
+    if [ -n "${TEST_UNSET_PRE_AGENT_HEAD:-}" ]; then
+      unset PRE_AGENT_HEAD
+    else
+      : "${PRE_AGENT_HEAD:=$(git -C "${REPO_DIR}" rev-parse HEAD~1 2>/dev/null || true)}"
+      export PRE_AGENT_HEAD
+    fi
     bash "${POST_SCRIPT}"
   ) > "${GL_TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
 
@@ -1335,6 +1379,14 @@ run_gitlab_postfix_host_mismatch_test() {
     export REPO_DIR="repo"
     export FULLSEND_FORGE="gitlab"
     export GL_MOCK_DIR="${mock_dir}"
+    # Workflows always set PRE_AGENT_HEAD; default it to the commit before
+    # the agent's last one, as the script itself did when it was unset.
+    if [ -n "${TEST_UNSET_PRE_AGENT_HEAD:-}" ]; then
+      unset PRE_AGENT_HEAD
+    else
+      : "${PRE_AGENT_HEAD:=$(git -C "${REPO_DIR}" rev-parse HEAD~1 2>/dev/null || true)}"
+      export PRE_AGENT_HEAD
+    fi
     bash "${POST_SCRIPT}"
   ) > "${GL_TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
 
@@ -1406,6 +1458,14 @@ run_gitlab_postfix_invalid_host_test() {
     export REPO_DIR="repo"
     export FULLSEND_FORGE="gitlab"
     export GL_MOCK_DIR="${mock_dir}"
+    # Workflows always set PRE_AGENT_HEAD; default it to the commit before
+    # the agent's last one, as the script itself did when it was unset.
+    if [ -n "${TEST_UNSET_PRE_AGENT_HEAD:-}" ]; then
+      unset PRE_AGENT_HEAD
+    else
+      : "${PRE_AGENT_HEAD:=$(git -C "${REPO_DIR}" rev-parse HEAD~1 2>/dev/null || true)}"
+      export PRE_AGENT_HEAD
+    fi
     bash "${POST_SCRIPT}"
   ) > "${GL_TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
 
@@ -1900,6 +1960,8 @@ cat > "${PUSH_REBASE_MOCK_BIN}/git" <<MOCKEOF
 if [ "\$1" = "remote" ] && [ "\$2" = "set-url" ]; then
   exit 0
 fi
+# The target pin passes the credentialed URL explicitly; map it to the fixture remote.
+case " \$* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" ${PUSH_REBASE_REAL_GIT} "\$@" ;; esac
 exec ${PUSH_REBASE_REAL_GIT} "\$@"
 MOCKEOF
 chmod +x "${PUSH_REBASE_MOCK_BIN}/git"
@@ -1956,6 +2018,14 @@ run_push_rebase_postfix() {
     # for the tests here that never populate that file.
     export FULLSEND_OUTPUT_SCHEMA="${SCRIPT_DIR}/../schemas/fix-result.schema.json"
     export GIT_BOT_EMAIL="${GIT_BOT_EMAIL:-}"
+    # Workflows always set PRE_AGENT_HEAD; default it to the commit before
+    # the agent's last one, as the script itself did when it was unset.
+    if [ -n "${TEST_UNSET_PRE_AGENT_HEAD:-}" ]; then
+      unset PRE_AGENT_HEAD
+    else
+      : "${PRE_AGENT_HEAD:=$(git -C "${REPO_DIR}" rev-parse HEAD~1 2>/dev/null || true)}"
+      export PRE_AGENT_HEAD
+    fi
     bash "${POST_SCRIPT}"
   ) > "${stdout_log}" 2>&1 || exit_code=$?
   return "${exit_code}"
@@ -2027,6 +2097,8 @@ if [[ "\$1" == "push" ]]; then
   fi
   exec ${PUSH_REBASE_REAL_GIT} "\$@"
 fi
+# The target pin passes the credentialed URL explicitly; map it to the fixture remote.
+case " \$* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" ${PUSH_REBASE_REAL_GIT} "\$@" ;; esac
 exec ${PUSH_REBASE_REAL_GIT} "\$@"
 MOCKEOF
   chmod +x "${mock_bin}/git"
@@ -2237,6 +2309,8 @@ if [ "\$1" = "rev-list" ]; then
     esac
   done
 fi
+# The target pin passes the credentialed URL explicitly; map it to the fixture remote.
+case " \$* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" ${PUSH_REBASE_REAL_GIT} "\$@" ;; esac
 exec ${PUSH_REBASE_REAL_GIT} "\$@"
 EOF
   chmod +x "${mock_bin}/git"
@@ -2443,6 +2517,8 @@ if [ "\$1" = "fetch" ]; then
     esac
   done
 fi
+# The target pin passes the credentialed URL explicitly; map it to the fixture remote.
+case " \$* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" ${fetch_fail_real_git} "\$@" ;; esac
 exec ${fetch_fail_real_git} "\$@"
 MOCKEOF
   chmod +x "${fetch_fail_bin}/git"
@@ -2525,7 +2601,7 @@ run_push_target_fetch_failure_test() {
 if [ "\$1" = "remote" ] && [ "\$2" = "set-url" ]; then
   exit 0
 fi
-if [ "\$1" = "fetch" ]; then
+if printf ' %s ' "\$@" | grep -q ' fetch '; then
   # Only the trusted-target fetch fails; everything else runs for real.
   for arg in "\$@"; do
     case "\${arg}" in
@@ -2536,6 +2612,8 @@ if [ "\$1" = "fetch" ]; then
     esac
   done
 fi
+# The target pin passes the credentialed URL explicitly; map it to the fixture remote.
+case " \$* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" ${fetch_fail_real_git} "\$@" ;; esac
 exec ${fetch_fail_real_git} "\$@"
 MOCKEOF
   chmod +x "${fetch_fail_bin}/git"
@@ -4862,6 +4940,129 @@ run_push_preserves_unflagged_target_merge_test conflict
 run_push_rebase_conflict_test
 run_push_rebase_fetch_failure_test
 run_push_target_fetch_failure_test
+
+# The authoritative pre-commit file list on a publishing run comes from the
+# target pinned by a fresh fetch, not from the local origin/main ref the
+# sandbox could have moved. The PR's earlier commit touched pr.txt and the
+# agent's commit touches fix.txt; moving the local ref onto the earlier PR
+# commit must not drop pr.txt from the list pre-commit receives.
+run_push_precommit_list_pinned_target_test() {
+  local test_name="push-precommit-file-list-uses-pinned-target"
+  local base="${PUSH_REBASE_TMPDIR}/${test_name}"
+  mkdir -p "${base}"
+
+  git init -q --bare -b main "${base}/remote.git"
+  git init -q -b main "${base}/seed"
+  push_rebase_ident "${base}/seed"
+  echo "repos: []" > "${base}/seed/.pre-commit-config.yaml"
+  git -C "${base}/seed" add .pre-commit-config.yaml
+  git -C "${base}/seed" commit -q -m "init"
+  git -C "${base}/seed" remote add origin "${base}/remote.git"
+  git -C "${base}/seed" push -q -u origin main
+  git -C "${base}/seed" checkout -q -b agent/99-test-fix
+  echo "pr" > "${base}/seed/pr.txt"
+  git -C "${base}/seed" add pr.txt
+  git -C "${base}/seed" commit -q -m "pr A"
+  git -C "${base}/seed" push -q -u origin agent/99-test-fix
+
+  git clone -q "${base}/remote.git" "${base}/repo"
+  push_rebase_ident "${base}/repo"
+  git -C "${base}/repo" checkout -q agent/99-test-fix
+  echo "fixed" > "${base}/repo/fix.txt"
+  git -C "${base}/repo" add fix.txt
+  git -C "${base}/repo" commit -q -m "fix: agent change"
+  git -C "${base}/repo" update-ref refs/remotes/origin/main HEAD~1
+
+  local mock_bin="${base}/mock-bin"
+  local precommit_log="${base}/pre-commit-args.log"
+  mkdir -p "${mock_bin}"
+  cp "${PUSH_REBASE_MOCK_BIN}/gh" "${PUSH_REBASE_MOCK_BIN}/gitleaks" \
+    "${PUSH_REBASE_MOCK_BIN}/sleep" "${PUSH_REBASE_MOCK_BIN}/git" "${mock_bin}/"
+  cat > "${mock_bin}/pre-commit" <<MOCKEOF
+#!/usr/bin/env bash
+printf '%s\n' "\$@" >> "${precommit_log}"
+exit 0
+MOCKEOF
+  chmod +x "${mock_bin}/pre-commit"
+
+  local stdout_log="${PUSH_REBASE_TMPDIR}/stdout-${test_name}.log"
+  local exit_code=0
+  # shellcheck disable=SC2030,SC2031
+  (
+    export GITHUB_SIGNED_COMMITS=false
+    run_push_rebase_postfix "${base}" "${stdout_log}" "${mock_bin}"
+  ) || exit_code=$?
+
+  if [ "${exit_code}" -ne 0 ]; then
+    echo "FAIL: ${test_name} — exit ${exit_code}, want 0"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  if ! grep -qx 'pr.txt' "${precommit_log}" 2>/dev/null \
+     || ! grep -qx 'fix.txt' "${precommit_log}" 2>/dev/null; then
+    echo "FAIL: ${test_name} — pre-commit did not receive both pr.txt and fix.txt"
+    echo "  pre-commit args: $(tr '\n' ' ' < "${precommit_log}" 2>/dev/null)"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  echo "PASS: ${test_name}"
+}
+
+run_push_precommit_list_pinned_target_test
+
+# A publishing run without PRE_AGENT_HEAD cannot tell which commits the agent
+# made, so it stops with a setup error instead of guessing HEAD~1.
+run_push_pre_agent_head_unset_test() {
+  local test_name="push-pre-agent-head-unset-fails-closed"
+  local base="${PUSH_REBASE_TMPDIR}/${test_name}"
+  mkdir -p "${base}"
+  git init -q --bare -b main "${base}/remote.git"
+  git init -q -b main "${base}/seed"
+  push_rebase_ident "${base}/seed"
+  echo "base" > "${base}/seed/file.txt"
+  git -C "${base}/seed" add file.txt
+  git -C "${base}/seed" commit -q -m "init"
+  git -C "${base}/seed" remote add origin "${base}/remote.git"
+  git -C "${base}/seed" push -q -u origin main
+  git -C "${base}/seed" checkout -q -b agent/99-test-fix
+  echo "pr" > "${base}/seed/pr.txt"
+  git -C "${base}/seed" add pr.txt
+  git -C "${base}/seed" commit -q -m "pr A"
+  git -C "${base}/seed" push -q -u origin agent/99-test-fix
+  local before
+  before="$(git -C "${base}/seed" rev-parse HEAD)"
+  git clone -q "${base}/remote.git" "${base}/repo"
+  push_rebase_ident "${base}/repo"
+  git -C "${base}/repo" checkout -q agent/99-test-fix
+  echo "fixed" > "${base}/repo/fix.txt"
+  git -C "${base}/repo" add fix.txt
+  git -C "${base}/repo" commit -q -m "fix: agent change"
+
+  local stdout_log="${PUSH_REBASE_TMPDIR}/stdout-${test_name}.log"
+  local exit_code=0
+  # shellcheck disable=SC2030,SC2031
+  (
+    export GITHUB_SIGNED_COMMITS=false
+    export TEST_UNSET_PRE_AGENT_HEAD=1
+    run_push_rebase_postfix "${base}" "${stdout_log}"
+  ) || exit_code=$?
+
+  local after
+  after="$(git --git-dir="${base}/remote.git" rev-parse refs/heads/agent/99-test-fix)"
+  if [ "${exit_code}" -ne 0 ] \
+     && grep -q "PRE_AGENT_HEAD is not set" "${stdout_log}" \
+     && [ "${after}" = "${before}" ]; then
+    echo "PASS: ${test_name}"
+  else
+    echo "FAIL: ${test_name} — exit ${exit_code}, remote ${after} (want ${before})"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+
+run_push_pre_agent_head_unset_test
 run_push_rebase_preserves_agent_rebase_onto_target_test
 run_push_rebase_reconstructed_target_advanced_test
 run_push_rebase_bot_trigger_ignores_marker_test
@@ -7919,6 +8120,8 @@ if [ "\$1" = "fetch" ] && [ "\$2" = "-q" ]; then
   echo "fatal: unable to access remote" >&2
   exit 128
 fi
+# The target pin passes the credentialed URL explicitly; map it to the fixture remote.
+case " \$* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" ${PUSH_REBASE_REAL_GIT} "\$@" ;; esac
 exec ${PUSH_REBASE_REAL_GIT} "\$@"
 MOCKEOF
   chmod +x "${mock_bin}/gh" "${mock_bin}/git"
@@ -8201,6 +8404,14 @@ run_postfix_budget_test() {
     PRE_AGENT_HEAD="$(git -C "${base}/repo" rev-parse HEAD)"
     export PRE_AGENT_HEAD
     unset GITHUB_PATH FULLSEND_VALIDATED_ITERATION_DIR
+    # Workflows always set PRE_AGENT_HEAD; default it to the commit before
+    # the agent's last one, as the script itself did when it was unset.
+    if [ -n "${TEST_UNSET_PRE_AGENT_HEAD:-}" ]; then
+      unset PRE_AGENT_HEAD
+    else
+      : "${PRE_AGENT_HEAD:=$(git -C "${REPO_DIR}" rev-parse HEAD~1 2>/dev/null || true)}"
+      export PRE_AGENT_HEAD
+    fi
     bash "${POST_SCRIPT}"
   ) > "${stdout_log}" 2>&1 || exit_code=$?
 
@@ -8377,6 +8588,14 @@ MOCKEOF
       export CI_SERVER_HOST="gitlab.com"
       export PR_URL="https://gitlab.com/test-org/test-repo/-/merge_requests/99"
       export GITLAB_TOKEN="fake-gitlab-token"
+    fi
+    # Workflows always set PRE_AGENT_HEAD; default it to the commit before
+    # the agent's last one, as the script itself did when it was unset.
+    if [ -n "${TEST_UNSET_PRE_AGENT_HEAD:-}" ]; then
+      unset PRE_AGENT_HEAD
+    else
+      : "${PRE_AGENT_HEAD:=$(git -C "${REPO_DIR}" rev-parse HEAD~1 2>/dev/null || true)}"
+      export PRE_AGENT_HEAD
     fi
     bash "${POST_SCRIPT}"
   ) > "${log}" 2>&1 || exit_code=$?

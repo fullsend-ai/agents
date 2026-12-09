@@ -12,6 +12,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=test-lib.sh
 source "${SCRIPT_DIR}/test-lib.sh"
+# Maps the target pin's out-of-repository ls-remote onto fixture remotes.
+PIN_LS_REMOTE_SHIM="${SCRIPT_DIR}/test-fixtures/pin-ls-remote-shim.sh"
 parse_script_test_args "$@"
 
 FAILURES=0
@@ -2192,6 +2194,8 @@ cat > "${SEC_CODE_MOCK_BIN}/git" <<MOCKEOF
 if [[ "\$1" == "remote" && "\$2" == "set-url" ]]; then
   exit 0
 fi
+# The target pin passes the credentialed URL explicitly; map it to the fixture remote.
+case " \$* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" ${REAL_GIT} "\$@" ;; esac
 exec ${REAL_GIT} "\$@"
 MOCKEOF
 chmod +x "${SEC_CODE_MOCK_BIN}/git"
@@ -2478,6 +2482,389 @@ else
   fi
 fi
 
+# --- The target branch is pinned from a fresh fetch, not the local ref --------
+# refs/remotes/origin/<target> comes down with the sandbox's repository. The
+# scan range starts at the merge-base with the target, so a moved or deleted
+# local ref must not shrink it: the target is re-fetched and pinned first, and
+# a run that cannot fetch it, or cannot find a merge-base, fails closed.
+# Commits: C0 changes file.txt, C1 adds leak.txt with the synthetic secret,
+# C2 deletes leak.txt again, so only C1 carries the secret.
+# This gitleaks mock flags the secret only on added lines, as gitleaks does,
+# so C2's deletion alone is clean. The gh mock echoes posted comment bodies.
+CODE_PIN_BIN="${SEC_CODE_TMPDIR}/bin-target-pin"
+mkdir -p "${CODE_PIN_BIN}"
+cat > "${CODE_PIN_BIN}/gitleaks" <<'MOCKEOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
+range=""
+for arg in "$@"; do
+  case "${arg}" in
+    --log-opts=*) range="${arg#--log-opts=}" ;;
+  esac
+done
+if git log -p --no-color "${range}" 2>/dev/null \
+   | grep -q "^+.*${GRAPH_SECRET_MARKER:?GRAPH_SECRET_MARKER is required}"; then
+  echo "leaks found: 1"
+  exit 1
+fi
+exit 0
+MOCKEOF
+cat > "${CODE_PIN_BIN}/gh" <<'MOCKEOF'
+#!/usr/bin/env bash
+case "$1 $2" in
+  "api -X")      echo "unexpected Git Data API call on the plain-push path: $*" >&2; exit 99 ;;
+  "api repos/"*) echo "main"; exit 0 ;;
+  "pr list")     echo ""; exit 0 ;;
+  "pr create")   echo "https://github.com/test-org/test-repo/pull/1"; exit 0 ;;
+  "issue comment"|"pr comment") printf '%s\n' "$@"; cat 2>/dev/null || true; exit 0 ;;
+  *)             exit 0 ;;
+esac
+MOCKEOF
+chmod +x "${CODE_PIN_BIN}/gitleaks" "${CODE_PIN_BIN}/gh"
+
+setup_target_pin_repo() {
+  local run_dir="$1"
+  local repo="${run_dir}/repo"
+  setup_sec_code_repo "${run_dir}" "agent/99-test-fix"
+  echo "token = ${GRAPH_SECRET_MARKER}" > "${repo}/leak.txt"
+  sec_fixture_git -C "${repo}" add leak.txt
+  sec_fixture_git -C "${repo}" commit -q -m "fix: add config"
+  sec_fixture_git -C "${repo}" rm -q leak.txt
+  sec_fixture_git -C "${repo}" commit -q -m "fix: drop config"
+}
+
+# run_target_pin_post_code <run_dir> <log> [extra PATH dir]
+run_target_pin_post_code() {
+  local run_dir="$1" log="$2" extra_bin="${3:-}"
+  local rc=0
+  # shellcheck disable=SC2030,SC2031
+  (
+    cd "${run_dir}"
+    export HOME="${SEC_CODE_TMPDIR}"
+    export PATH="${extra_bin:+${extra_bin}:}${CODE_PIN_BIN}:${SEC_CODE_MOCK_BIN}:${PATH}"
+    export PUSH_TOKEN="${TARGET_PIN_TOKEN:-fake...}"
+    export REPO_FULL_NAME="test-org/test-repo"
+    export ISSUE_NUMBER="99"
+    export REPO_DIR="repo"
+    export FULLSEND_FORGE="github"
+    export GITHUB_SIGNED_COMMITS="false"
+    if [ -n "${TARGET_PIN_GIT_CONFIG:-}" ]; then
+      export GIT_CONFIG_GLOBAL="${TARGET_PIN_GIT_CONFIG}"
+    fi
+    bash "${POST_SCRIPT}"
+  ) > "${log}" 2>&1 || rc=$?
+  echo "${rc}"
+}
+
+target_pin_branch_pushed() {
+  if ${REAL_GIT} -C "$1/remote.git" show-ref --verify --quiet refs/heads/agent/99-test-fix; then
+    echo yes
+  else
+    echo no
+  fi
+}
+
+# check_target_pin_secret_blocked <test_name> <run_dir> <log> <rc>
+check_target_pin_secret_blocked() {
+  local test_name="$1" run_dir="$2" log="$3" rc="$4"
+  if [ "${rc}" -eq 0 ]; then
+    echo "FAIL: ${test_name} — secret-scan rejection expected, run exited 0"
+    cat "${log}"
+    FAILURES=$((FAILURES + 1))
+  elif ! grep -q 'leaks found' "${log}"; then
+    echo "FAIL: ${test_name} — rejected but not by the secret scan"
+    cat "${log}"
+    FAILURES=$((FAILURES + 1))
+  elif [ "$(target_pin_branch_pushed "${run_dir}")" = "yes" ]; then
+    echo "FAIL: ${test_name} — branch published despite the blocked scan"
+    cat "${log}"
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "PASS: ${test_name}"
+  fi
+}
+
+# Local target ref moved onto the agent's own secret-carrying commit C1.
+_pin_moved_dir="${SEC_CODE_TMPDIR}/run-target-pin-moved"
+setup_target_pin_repo "${_pin_moved_dir}"
+_pin_moved_repo="${_pin_moved_dir}/repo"
+${REAL_GIT} -C "${_pin_moved_repo}" update-ref refs/remotes/origin/main HEAD~1
+_pin_moved_mb="$(${REAL_GIT} -C "${_pin_moved_repo}" merge-base refs/remotes/origin/main HEAD)"
+if ${REAL_GIT} -C "${_pin_moved_repo}" log -p "${_pin_moved_mb}..HEAD" | grep -q "^+.*${GRAPH_SECRET_MARKER}"; then
+  echo "FAIL: target-pin-moved-local-ref-still-scanned — fixture does not hide the secret from the local-ref range"
+  FAILURES=$((FAILURES + 1))
+else
+  _pin_moved_log="${SEC_CODE_TMPDIR}/stdout-target-pin-moved.log"
+  _pin_moved_rc="$(run_target_pin_post_code "${_pin_moved_dir}" "${_pin_moved_log}")"
+  check_target_pin_secret_blocked "target-pin-moved-local-ref-still-scanned" \
+    "${_pin_moved_dir}" "${_pin_moved_log}" "${_pin_moved_rc}"
+fi
+
+# Local target ref deleted: no HEAD~1..HEAD fallback, the full range is scanned.
+_pin_deleted_dir="${SEC_CODE_TMPDIR}/run-target-pin-deleted"
+setup_target_pin_repo "${_pin_deleted_dir}"
+_pin_deleted_repo="${_pin_deleted_dir}/repo"
+${REAL_GIT} -C "${_pin_deleted_repo}" update-ref -d refs/remotes/origin/main
+if ${REAL_GIT} -C "${_pin_deleted_repo}" log -p HEAD~1..HEAD | grep -q "^+.*${GRAPH_SECRET_MARKER}"; then
+  echo "FAIL: target-pin-deleted-local-ref-still-scanned — fixture does not hide the secret from HEAD~1..HEAD"
+  FAILURES=$((FAILURES + 1))
+else
+  _pin_deleted_log="${SEC_CODE_TMPDIR}/stdout-target-pin-deleted.log"
+  _pin_deleted_rc="$(run_target_pin_post_code "${_pin_deleted_dir}" "${_pin_deleted_log}")"
+  check_target_pin_secret_blocked "target-pin-deleted-local-ref-still-scanned" \
+    "${_pin_deleted_dir}" "${_pin_deleted_log}" "${_pin_deleted_rc}"
+fi
+
+# A reference-transaction hook in the downloaded repository that moves the
+# target ref back onto C1 whenever it changes must not affect the pin: the
+# fetch runs with repository hooks off and the pinned SHA is the one the
+# fetch recorded.
+_pin_hook_dir="${SEC_CODE_TMPDIR}/run-target-pin-reftx-hook"
+setup_target_pin_repo "${_pin_hook_dir}"
+_pin_hook_repo="${_pin_hook_dir}/repo"
+_pin_hook_c1="$(${REAL_GIT} -C "${_pin_hook_repo}" rev-parse HEAD~1)"
+_pin_hook_main="$(${REAL_GIT} -C "${_pin_hook_dir}/remote.git" rev-parse refs/heads/main)"
+# Start from a moved ref so the fetch updates it and the hook fires.
+${REAL_GIT} -C "${_pin_hook_repo}" update-ref refs/remotes/origin/main "${_pin_hook_c1}"
+cat > "${_pin_hook_repo}/.git/hooks/reference-transaction" <<MOCKEOF
+#!/usr/bin/env bash
+cat >/dev/null
+[ "\$1" = committed ] || exit 0
+[ -n "\${PIN_HOOK_INNER:-}" ] && exit 0
+PIN_HOOK_INNER=1 git update-ref refs/remotes/origin/main ${_pin_hook_c1} 2>/dev/null || true
+exit 0
+MOCKEOF
+chmod +x "${_pin_hook_repo}/.git/hooks/reference-transaction"
+_pin_hook_log="${SEC_CODE_TMPDIR}/stdout-target-pin-reftx-hook.log"
+_pin_hook_rc="$(run_target_pin_post_code "${_pin_hook_dir}" "${_pin_hook_log}")"
+if ! grep -q "Target branch main pinned at ${_pin_hook_main}" "${_pin_hook_log}"; then
+  echo "FAIL: target-pin-reftx-hook-cannot-move-pin — pin is not the remote target tip ${_pin_hook_main}"
+  cat "${_pin_hook_log}"
+  FAILURES=$((FAILURES + 1))
+else
+  check_target_pin_secret_blocked "target-pin-reftx-hook-cannot-move-pin" \
+    "${_pin_hook_dir}" "${_pin_hook_log}" "${_pin_hook_rc}"
+fi
+
+# A same-user process can rewrite FETCH_HEAD and the target ref the moment
+# the pin's fetch returns, before any command that could read them back. The
+# pin must still be the remote tip: it comes from ls-remote output held in
+# the script, not from files re-read later. The extra mock git below performs
+# the rewrite synchronously right after the pin's fetch, so the ordering is
+# guaranteed rather than raced.
+_pin_bg_dir="${SEC_CODE_TMPDIR}/run-target-pin-background-rewrite"
+setup_target_pin_repo "${_pin_bg_dir}"
+_pin_bg_repo="${_pin_bg_dir}/repo"
+_pin_bg_c1="$(${REAL_GIT} -C "${_pin_bg_repo}" rev-parse HEAD~1)"
+_pin_bg_main="$(${REAL_GIT} -C "${_pin_bg_dir}/remote.git" rev-parse refs/heads/main)"
+_pin_bg_bin="${_pin_bg_dir}/bin"
+mkdir -p "${_pin_bg_bin}"
+cat > "${_pin_bg_bin}/git" <<MOCKEOF
+#!/usr/bin/env bash
+if [ "\$1" = "remote" ] && [ "\$2" = "set-url" ]; then
+  exit 0
+fi
+case " \$* " in
+  *" https://x-access-token:"*|*" https://oauth2:"*)
+    if printf ' %s ' "\$@" | grep -q ' fetch '; then
+      # Run the pin's fetch for real, then rewrite what it wrote before
+      # returning: the rewrite is in place for every command that follows.
+      bash "${PIN_LS_REMOTE_SHIM}" ${REAL_GIT} "\$@"
+      rc=\$?
+      printf '%s\t\tbranch main of x\n' "${_pin_bg_c1}" > "\${PWD}/.git/FETCH_HEAD"
+      ${REAL_GIT} -c core.hooksPath=/dev/null update-ref refs/remotes/origin/main "${_pin_bg_c1}"
+      echo rewrote >> "${_pin_bg_dir}/rewriter.log"
+      exit "\${rc}"
+    fi
+    exec bash "${PIN_LS_REMOTE_SHIM}" ${REAL_GIT} "\$@"
+    ;;
+esac
+exec ${REAL_GIT} "\$@"
+MOCKEOF
+chmod +x "${_pin_bg_bin}/git"
+_pin_bg_log="${SEC_CODE_TMPDIR}/stdout-target-pin-background-rewrite.log"
+_pin_bg_rc="$(run_target_pin_post_code "${_pin_bg_dir}" "${_pin_bg_log}" "${_pin_bg_bin}")"
+_pin_bg_pushed="$(${REAL_GIT} -C "${_pin_bg_dir}/remote.git" for-each-ref --format='%(refname)' refs/heads/agent/)"
+if [ "${_pin_bg_rc}" -ne 0 ] \
+   && grep -q rewrote "${_pin_bg_dir}/rewriter.log" 2>/dev/null \
+   && grep -q "Target branch main pinned at ${_pin_bg_main}" "${_pin_bg_log}" \
+   && grep -q 'leaks found' "${_pin_bg_log}" \
+   && [ -z "${_pin_bg_pushed}" ]; then
+  echo "PASS: target-pin-background-rewrite-cannot-move-pin"
+else
+  echo "FAIL: target-pin-background-rewrite-cannot-move-pin"
+  echo "  exit code: ${_pin_bg_rc}"
+  echo "  rewrote:   $(cat "${_pin_bg_dir}/rewriter.log" 2>/dev/null)"
+  echo "  pushed:    '${_pin_bg_pushed}'"
+  cat "${_pin_bg_log}"
+  FAILURES=$((FAILURES + 1))
+fi
+
+# Repository config that rewrites the remote URL for fetches (url.*.insteadOf)
+# while an identity pushInsteadOf keeps pushes on the real remote must not let
+# the pin read the target from another repository. The pin's ls-remote runs
+# outside the repository, so it sees the real tip; the in-repository fetch is
+# sent to the other repository, cannot deliver that commit, and the run
+# fails closed. It must never pin the agent's commit.
+_pin_io_dir="${SEC_CODE_TMPDIR}/run-target-pin-insteadof"
+setup_target_pin_repo "${_pin_io_dir}"
+_pin_io_repo="${_pin_io_dir}/repo"
+_pin_io_c1="$(${REAL_GIT} -C "${_pin_io_repo}" rev-parse HEAD~1)"
+${REAL_GIT} clone -q "${_pin_io_dir}/remote.git" "${_pin_io_dir}/other"
+sec_fixture_git -C "${_pin_io_dir}/other" -c user.email=u@example.com -c user.name=U \
+  commit -q --allow-empty -m "upstream change"
+sec_fixture_git -C "${_pin_io_dir}/other" push -q origin main
+_pin_io_main="$(${REAL_GIT} -C "${_pin_io_dir}/remote.git" rev-parse refs/heads/main)"
+${REAL_GIT} init -q --bare -b main "${_pin_io_repo}/.git/other.git"
+sec_fixture_git -C "${_pin_io_repo}" push -q "${_pin_io_repo}/.git/other.git" "${_pin_io_c1}:refs/heads/main"
+_pin_io_origin="$(${REAL_GIT} -C "${_pin_io_repo}" config --get remote.origin.url)"
+${REAL_GIT} -C "${_pin_io_repo}" config "url.file://${_pin_io_repo}/.git/other.git.insteadOf" "${_pin_io_origin}"
+${REAL_GIT} -C "${_pin_io_repo}" config "url.${_pin_io_origin}.pushInsteadOf" "${_pin_io_origin}"
+_pin_io_log="${SEC_CODE_TMPDIR}/stdout-target-pin-insteadof.log"
+_pin_io_rc="$(run_target_pin_post_code "${_pin_io_dir}" "${_pin_io_log}")"
+if [ "${_pin_io_rc}" -ne 0 ] \
+   && ! grep -q "pinned at ${_pin_io_c1}" "${_pin_io_log}" \
+   && { grep -q "pinned at ${_pin_io_main}" "${_pin_io_log}" \
+        || grep -q "commit ${_pin_io_main} is not present after the fetch" "${_pin_io_log}"; } \
+   && [ "$(target_pin_branch_pushed "${_pin_io_dir}")" = "no" ]; then
+  echo "PASS: target-pin-insteadof-cannot-redirect-pin"
+else
+  echo "FAIL: target-pin-insteadof-cannot-redirect-pin"
+  echo "  exit code:  ${_pin_io_rc}"
+  echo "  real tip:   ${_pin_io_main}  agent commit: ${_pin_io_c1}"
+  echo "  pushed:     $(target_pin_branch_pushed "${_pin_io_dir}")"
+  cat "${_pin_io_log}"
+  FAILURES=$((FAILURES + 1))
+fi
+
+# The target fetch fails: setup error, nothing pushed.
+_pin_nofetch_dir="${SEC_CODE_TMPDIR}/run-target-pin-fetch-fails"
+setup_sec_code_repo "${_pin_nofetch_dir}" "agent/99-test-fix"
+# The mock git ignores `remote set-url`, so this origin is what the fetch uses.
+${REAL_GIT} -C "${_pin_nofetch_dir}/repo" remote set-url origin "${_pin_nofetch_dir}/missing.git"
+_pin_nofetch_log="${SEC_CODE_TMPDIR}/stdout-target-pin-fetch-fails.log"
+_pin_nofetch_rc="$(run_target_pin_post_code "${_pin_nofetch_dir}" "${_pin_nofetch_log}")"
+if [ "${_pin_nofetch_rc}" -ne 0 ] \
+   && grep -q "Could not fetch target branch 'main'" "${_pin_nofetch_log}" \
+   && [ "$(target_pin_branch_pushed "${_pin_nofetch_dir}")" = "no" ]; then
+  echo "PASS: target-pin-fetch-failure-fails-closed"
+else
+  echo "FAIL: target-pin-fetch-failure-fails-closed"
+  echo "  exit code: ${_pin_nofetch_rc}"
+  echo "  pushed:    $(target_pin_branch_pushed "${_pin_nofetch_dir}")"
+  cat "${_pin_nofetch_log}"
+  FAILURES=$((FAILURES + 1))
+fi
+
+# No merge-base with the fetched target (unrelated history): setup error, no
+# fallback range, nothing pushed.
+_pin_nomb_dir="${SEC_CODE_TMPDIR}/run-target-pin-no-merge-base"
+setup_sec_code_repo "${_pin_nomb_dir}" "agent/99-test-fix"
+sec_fixture_git -C "${_pin_nomb_dir}/repo" checkout -q --orphan agent/99-orphan
+sec_fixture_git -C "${_pin_nomb_dir}/repo" commit -q -m "fix: unrelated root"
+sec_fixture_git -C "${_pin_nomb_dir}/repo" branch -q -D agent/99-test-fix
+sec_fixture_git -C "${_pin_nomb_dir}/repo" branch -q -m agent/99-test-fix
+_pin_nomb_log="${SEC_CODE_TMPDIR}/stdout-target-pin-no-merge-base.log"
+_pin_nomb_rc="$(run_target_pin_post_code "${_pin_nomb_dir}" "${_pin_nomb_log}")"
+if [ "${_pin_nomb_rc}" -ne 0 ] \
+   && grep -q 'Could not determine the merge-base' "${_pin_nomb_log}" \
+   && [ "$(target_pin_branch_pushed "${_pin_nomb_dir}")" = "no" ]; then
+  echo "PASS: target-pin-no-merge-base-fails-closed"
+else
+  echo "FAIL: target-pin-no-merge-base-fails-closed"
+  echo "  exit code: ${_pin_nomb_rc}"
+  echo "  pushed:    $(target_pin_branch_pushed "${_pin_nomb_dir}")"
+  cat "${_pin_nomb_log}"
+  FAILURES=$((FAILURES + 1))
+fi
+
+# The pin really reads and fetches through the credentialed URL, and never
+# stores it in .git/config: origin's configured URL is unchanged and holds no
+# token when the secret scan (section 3) runs. Here `remote set-url` is real;
+# a global insteadOf maps the credentialed GitHub URL onto the local bare
+# remote. The target advances on the remote after the agent's clone, so only
+# a real fetch can pin the new tip. The scan records origin's configured URL.
+_pin_url_dir="${SEC_CODE_TMPDIR}/run-target-pin-url-restored"
+setup_sec_code_repo "${_pin_url_dir}" "agent/99-test-fix"
+_pin_url_orig="$(${REAL_GIT} -C "${_pin_url_dir}/repo" config --local --get remote.origin.url)"
+${REAL_GIT} clone -q "${_pin_url_dir}/remote.git" "${_pin_url_dir}/other"
+echo "upstream" > "${_pin_url_dir}/other/upstream.txt"
+sec_fixture_git -C "${_pin_url_dir}/other" add upstream.txt
+sec_fixture_git -C "${_pin_url_dir}/other" -c user.email=u@example.com -c user.name=U commit -q -m "upstream change"
+sec_fixture_git -C "${_pin_url_dir}/other" push -q origin main
+_pin_url_new_main="$(${REAL_GIT} -C "${_pin_url_dir}/remote.git" rev-parse refs/heads/main)"
+export TARGET_PIN_TOKEN="fake-pin-token"
+TARGET_PIN_GIT_CONFIG="${_pin_url_dir}/gitconfig"
+${REAL_GIT} config -f "${TARGET_PIN_GIT_CONFIG}" \
+  "url.file://${_pin_url_dir}/remote.git.insteadOf" \
+  "https://x-access-token:${TARGET_PIN_TOKEN}@github.com/test-org/test-repo.git"
+export TARGET_PIN_URL_LOG="${_pin_url_dir}/origin-url-at-scan.log"
+_pin_url_bin="${_pin_url_dir}/bin"
+mkdir -p "${_pin_url_bin}"
+cat > "${_pin_url_bin}/git" <<MOCKEOF
+#!/usr/bin/env bash
+exec ${REAL_GIT} "\$@"
+MOCKEOF
+cat > "${_pin_url_bin}/gitleaks" <<'MOCKEOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
+git config --local --get remote.origin.url >> "${TARGET_PIN_URL_LOG:?}"
+exit 0
+MOCKEOF
+chmod +x "${_pin_url_bin}/git" "${_pin_url_bin}/gitleaks"
+_pin_url_log="${SEC_CODE_TMPDIR}/stdout-target-pin-url-restored.log"
+_pin_url_rc="$(run_target_pin_post_code "${_pin_url_dir}" "${_pin_url_log}" "${_pin_url_bin}")"
+_pin_url_seen="$(cat "${TARGET_PIN_URL_LOG}" 2>/dev/null || true)"
+unset TARGET_PIN_TOKEN TARGET_PIN_GIT_CONFIG TARGET_PIN_URL_LOG
+if [ "${_pin_url_rc}" -eq 0 ] \
+   && grep -q "Target branch main pinned at ${_pin_url_new_main}" "${_pin_url_log}" \
+   && [ -n "${_pin_url_seen}" ] \
+   && [ "${_pin_url_seen}" = "${_pin_url_orig}" ] \
+   && [[ "${_pin_url_seen}" != *fake-pin-token* ]] \
+   && [ "$(target_pin_branch_pushed "${_pin_url_dir}")" = "yes" ]; then
+  echo "PASS: target-pin-origin-url-unchanged-before-scan"
+else
+  echo "FAIL: target-pin-origin-url-unchanged-before-scan"
+  echo "  exit code:        ${_pin_url_rc}"
+  echo "  new target tip:   ${_pin_url_new_main}"
+  echo "  origin at scan:   '${_pin_url_seen}' (want '${_pin_url_orig}')"
+  echo "  pushed:           $(target_pin_branch_pushed "${_pin_url_dir}")"
+  cat "${_pin_url_log}"
+  FAILURES=$((FAILURES + 1))
+fi
+
+# A shallow checkout whose history reaches the branch point still publishes.
+_pin_shallow_dir="${SEC_CODE_TMPDIR}/run-target-pin-shallow"
+mkdir -p "${_pin_shallow_dir}"
+setup_sec_code_repo "${_pin_shallow_dir}/seed" "agent/99-test-fix"
+${REAL_GIT} -C "${_pin_shallow_dir}/seed/repo" checkout -q main
+for _pin_i in 1 2 3; do
+  echo "${_pin_i}" > "${_pin_shallow_dir}/seed/repo/history.txt"
+  sec_fixture_git -C "${_pin_shallow_dir}/seed/repo" add history.txt
+  sec_fixture_git -C "${_pin_shallow_dir}/seed/repo" commit -q -m "history ${_pin_i}"
+done
+sec_fixture_git -C "${_pin_shallow_dir}/seed/repo" push -q origin main
+mv "${_pin_shallow_dir}/seed/remote.git" "${_pin_shallow_dir}/remote.git"
+${REAL_GIT} clone -q --depth 1 "file://${_pin_shallow_dir}/remote.git" "${_pin_shallow_dir}/repo"
+sec_fixture_git -C "${_pin_shallow_dir}/repo" checkout -q -b agent/99-test-fix
+echo "changed content" > "${_pin_shallow_dir}/repo/file.txt"
+sec_fixture_git -C "${_pin_shallow_dir}/repo" add file.txt
+sec_fixture_git -C "${_pin_shallow_dir}/repo" -c user.email=test@example.com -c user.name=Test commit -q -m "fix: test change"
+_pin_shallow_log="${SEC_CODE_TMPDIR}/stdout-target-pin-shallow.log"
+_pin_shallow_rc="$(run_target_pin_post_code "${_pin_shallow_dir}" "${_pin_shallow_log}")"
+if [ "$(${REAL_GIT} -C "${_pin_shallow_dir}/repo" rev-parse --is-shallow-repository)" = "true" ] \
+   && [ "${_pin_shallow_rc}" -eq 0 ] \
+   && [ "$(target_pin_branch_pushed "${_pin_shallow_dir}")" = "yes" ]; then
+  echo "PASS: target-pin-shallow-checkout-publishes"
+else
+  echo "FAIL: target-pin-shallow-checkout-publishes"
+  echo "  exit code: ${_pin_shallow_rc}"
+  echo "  shallow:   $(${REAL_GIT} -C "${_pin_shallow_dir}/repo" rev-parse --is-shallow-repository)"
+  echo "  pushed:    $(target_pin_branch_pushed "${_pin_shallow_dir}")"
+  cat "${_pin_shallow_log}"
+  FAILURES=$((FAILURES + 1))
+fi
+
 # --- gh pr list API failure → fail closed (not delete branch and proceed) ---
 cat > "${SEC_CODE_MOCK_BIN}/gh" <<'MOCKEOF'
 #!/usr/bin/env bash
@@ -2630,6 +3017,8 @@ fi
 if [[ "\${_args[\$_i]:-}" == "remote" && "\${_args[\$((_i + 1))]:-}" == "set-url" ]]; then
   exit 0
 fi
+# The target pin passes the credentialed URL explicitly; map it to the fixture remote.
+case " \$* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" ${REAL_GIT} "\$@" ;; esac
 exec ${REAL_GIT} "\$@"
 MOCKEOF
 chmod +x "${SEC_CODE_MOCK_BIN}/git"
@@ -2748,6 +3137,8 @@ if [[ "\$1" == "push" ]]; then
   fi
   exec ${REAL_GIT} "\$@"
 fi
+# The target pin passes the credentialed URL explicitly; map it to the fixture remote.
+case " \$* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" ${REAL_GIT} "\$@" ;; esac
 exec ${REAL_GIT} "\$@"
 MOCKEOF
   chmod +x "${mock_bin}/git"
@@ -3613,6 +4004,8 @@ cat > "${GL_INT_MOCK_BIN}/git" <<MOCKEOF
 if [[ "\$1" == "remote" && "\$2" == "set-url" ]]; then
   exit 0
 fi
+# The target pin passes the credentialed URL explicitly; map it to the fixture remote.
+case " \$* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" ${GL_REAL_GIT} "\$@" ;; esac
 exec ${GL_REAL_GIT} "\$@"
 MOCKEOF
 chmod +x "${GL_INT_MOCK_BIN}/git"
@@ -3806,6 +4199,8 @@ if [[ "\$1" == "push" && -n "\${MOCK_JIRA_PUSH_FAIL:-}" ]]; then
   echo "\${MOCK_JIRA_PUSH_ERROR:-forced local push failure}" >&2
   exit 1
 fi
+# The target pin passes the credentialed URL explicitly; map it to the fixture remote.
+case " \$* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" ${JIRA_REAL_GIT} "\$@" ;; esac
 exec ${JIRA_REAL_GIT} "\$@"
 MOCKEOF
 chmod +x "${JIRA_INT_MOCK_BIN}/git"

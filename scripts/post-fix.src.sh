@@ -83,6 +83,8 @@ source "${SCRIPT_DIR_POST}/lib/gitleaks-install.lib.sh"
 source "${SCRIPT_DIR_POST}/lib/precommit-gate.lib.sh"
 # shellcheck source=lib/branch-guard.lib.sh
 source "${SCRIPT_DIR_POST}/lib/branch-guard.lib.sh"
+# shellcheck source=lib/trusted-target.lib.sh
+source "${SCRIPT_DIR_POST}/lib/trusted-target.lib.sh"
 
 
 # ---------------------------------------------------------------------------
@@ -246,56 +248,22 @@ fi
 # Every publishing run fetches and pins the target before the authoritative
 # secret scan. Subsequent calls reuse the pinned SHA without fetching again.
 # ---------------------------------------------------------------------------
-TRUSTED_TARGET_SHA=""
+# trusted_target_fetch_pin (lib/trusted-target.lib.sh) fetches by an
+# explicit URL that is never written to .git/config, and redacts PUSH_TOKEN
+# from its output.
 fetch_trusted_target_sha() {
-  local _trusted_target_restore_url TARGET_FETCH_OUTPUT TARGET_FETCH_RC
-  if [ -n "${TRUSTED_TARGET_SHA}" ]; then
-    return 0
-  fi
-  # Credential origin only for the duration of this fetch, then restore the
-  # unauthenticated URL immediately — mirroring pre-fix.src.sh's own
-  # conflict-branch fetch. On publishing runs, this fetch completes before the
-  # authoritative secret scan and before sections 2/3 run repo-defined,
-  # PR-controlled pre-commit hooks and tool installers. Those must never see a
-  # credentialed origin remote (readable via `git remote get-url origin`).
-  # Restore failure is fatal, not warn-and-continue: leaving the credentialed
-  # URL in place would expose it to that untrusted code.
-  _trusted_target_restore_url="$(git remote get-url origin 2>/dev/null || true)"
-  forge_set_push_remote "${PUSH_TOKEN}"
-  echo "Fetching target branch ${TARGET_BRANCH}..."
-  if TARGET_FETCH_OUTPUT="$(git fetch origin "+refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}" 2>&1)"; then
-    TARGET_FETCH_RC=0
-  else
-    TARGET_FETCH_RC=$?
-  fi
-  if [ -n "${_trusted_target_restore_url}" ]; then
-    if ! git remote set-url origin "${_trusted_target_restore_url}"; then
-      gha_echo error "Could not restore original origin URL after fetching target branch '${TARGET_BRANCH}' — refusing to continue with a credentialed origin URL exposed to pre-commit hooks and tool installers"
-      exit 1
-    fi
-  fi
-  # Redact PUSH_TOKEN from the fetch output before it can reach a log line
-  # or a posted failure message: print_sanitized_gha_log only strips GHA
-  # workflow-command syntax, not credential values, and forge_mask_token's
-  # ::add-mask:: is a documented no-op on GitLab CI.
-  TARGET_FETCH_OUTPUT="$(_redact_literal_token "${TARGET_FETCH_OUTPUT}" "${PUSH_TOKEN}")"
-  if [ "${TARGET_FETCH_RC}" -ne 0 ]; then
-    print_sanitized_gha_log "${TARGET_FETCH_OUTPUT}" stderr
-    post_fail_to_pr setup-error \
-      "Could not fetch target branch '${TARGET_BRANCH}': ${TARGET_FETCH_OUTPUT}"
-  fi
-  print_sanitized_gha_log "${TARGET_FETCH_OUTPUT}"
-  TRUSTED_TARGET_SHA="$(git rev-parse "refs/remotes/origin/${TARGET_BRANCH}" 2>/dev/null)" || TRUSTED_TARGET_SHA=""
-  if [ -z "${TRUSTED_TARGET_SHA}" ]; then
-    post_fail_to_pr setup-error \
-      "Could not resolve freshly fetched target branch '${TARGET_BRANCH}' to a commit SHA."
-  fi
+  trusted_target_fetch_pin post_fail_to_pr
 }
 
 # Scope to the agent's commit(s) only — not the entire branch. PRE_AGENT_HEAD
 # is set by fix.yml to the HEAD SHA before the harness runs, so this diff
 # captures every commit the agent made (including validation_loop retries).
-# Falls back to HEAD~1 if PRE_AGENT_HEAD is unset (shouldn't happen in CI).
+# A publishing run needs PRE_AGENT_HEAD (both forges' workflows set it);
+# a run that will not push falls back to HEAD~1.
+if [ -z "${PRE_AGENT_HEAD:-}" ] && [ "${NO_PUSH}" = "false" ]; then
+  post_fail_to_pr setup-error \
+    "PRE_AGENT_HEAD is not set — cannot determine which commits the agent made."
+fi
 DIFF_BASE="${PRE_AGENT_HEAD:-$(git rev-parse HEAD~1 2>/dev/null || echo HEAD)}"
 
 # After a rebase, PRE_AGENT_HEAD is no longer an ancestor of HEAD — the rebase
@@ -307,8 +275,12 @@ DIFF_BASE="${PRE_AGENT_HEAD:-$(git rev-parse HEAD~1 2>/dev/null || echo HEAD)}"
 if ! git merge-base --is-ancestor "${DIFF_BASE}" HEAD 2>/dev/null; then
   if [ "${NO_PUSH}" = "false" ]; then
     fetch_trusted_target_sha
+    _rebase_target="${TRUSTED_TARGET_SHA}"
+  else
+    # Nothing is published on this path; the local ref is informational.
+    _rebase_target="origin/${TARGET_BRANCH}"
   fi
-  _rebase_mb="$(git merge-base HEAD "${TRUSTED_TARGET_SHA}" 2>/dev/null)" || _rebase_mb=""
+  _rebase_mb="$(git merge-base HEAD "${_rebase_target}" 2>/dev/null)" || _rebase_mb=""
   if [ -n "${_rebase_mb}" ]; then
     echo "PRE_AGENT_HEAD is not an ancestor of HEAD (history rewrite detected) — using merge-base for DIFF_BASE"
     DIFF_BASE="${_rebase_mb}"
@@ -339,15 +311,34 @@ fi
 # changes (the rebase rewrites history so the old SHA is no longer an
 # ancestor). The merge-base diff isolates only what the branch itself
 # contributes — the same diff that will appear in the PR.
-# Fallback chain mirrors post-code.sh: warn, try origin/TARGET..HEAD,
-# then HEAD~1..HEAD. This keeps the two post-scripts aligned.
-MERGE_BASE="$(git merge-base "origin/${TARGET_BRANCH}" HEAD 2>/dev/null)" || MERGE_BASE=""
-if [ -n "${MERGE_BASE}" ]; then
-  BRANCH_CHANGED_FILES="$(git diff --name-only "${MERGE_BASE}..HEAD")"
+#
+# BRANCH_CHANGED_FILES is the authoritative pre-commit file list, so a
+# publishing run computes it against the pinned target SHA, not the mutable
+# origin/${TARGET_BRANCH} ref. Without a merge-base it falls back to the tree
+# diff against that SHA (a superset of the branch's own changes) and fails
+# closed if even that diff fails. A run that will not push only prints the
+# list, so it keeps the old fallback chain.
+if [ "${NO_PUSH}" = "false" ]; then
+  fetch_trusted_target_sha
+  MERGE_BASE="$(git merge-base "${TRUSTED_TARGET_SHA}" HEAD 2>/dev/null)" || MERGE_BASE=""
+  if [ -n "${MERGE_BASE}" ]; then
+    BRANCH_CHANGED_FILES="$(git diff --name-only "${MERGE_BASE}..HEAD")"
+  else
+    gha_echo warning "Could not determine merge-base with ${TARGET_BRANCH} (${TRUSTED_TARGET_SHA}) — using the tree diff against it"
+    if ! BRANCH_CHANGED_FILES="$(git diff --name-only "${TRUSTED_TARGET_SHA}" HEAD 2>/dev/null)"; then
+      post_fail_to_pr setup-error \
+        "Could not compute the branch's changed files against ${TARGET_BRANCH} (${TRUSTED_TARGET_SHA})."
+    fi
+  fi
 else
-  gha_echo warning "Could not determine merge-base — trying origin/${TARGET_BRANCH}..HEAD"
-  BRANCH_CHANGED_FILES="$(git diff --name-only "origin/${TARGET_BRANCH}..HEAD" 2>/dev/null \
-    || git diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+  MERGE_BASE="$(git merge-base "origin/${TARGET_BRANCH}" HEAD 2>/dev/null)" || MERGE_BASE=""
+  if [ -n "${MERGE_BASE}" ]; then
+    BRANCH_CHANGED_FILES="$(git diff --name-only "${MERGE_BASE}..HEAD")"
+  else
+    gha_echo warning "Could not determine merge-base — trying origin/${TARGET_BRANCH}..HEAD"
+    BRANCH_CHANGED_FILES="$(git diff --name-only "origin/${TARGET_BRANCH}..HEAD" 2>/dev/null \
+      || git diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+  fi
 fi
 
 if [ "${NO_PUSH}" = "false" ]; then
@@ -567,7 +558,7 @@ fi
 # ---------------------------------------------------------------------------
 # 2. Auto-install pre-commit tool dependencies
 # ---------------------------------------------------------------------------
-precommit_install_deps "${TARGET_BRANCH}"
+precommit_install_deps "${TARGET_BRANCH}" "${TRUSTED_TARGET_SHA:-origin/${TARGET_BRANCH}}"
 export PATH="${HOME}/.local/bin:${PATH}"
 
 # ---------------------------------------------------------------------------
@@ -591,7 +582,7 @@ if [ "${NO_PUSH}" = "false" ]; then
   if [ -n "${MERGE_COMMITS_IN_RANGE}" ]; then
     PRECOMMIT_SCAN_RANGE="--first-parent ${SCAN_RANGE}"
   fi
-  precommit_run_gate changed_array "${PRECOMMIT_SCAN_RANGE}" "${TARGET_BRANCH}" "${MERGE_BASE}"
+  precommit_run_gate changed_array "${PRECOMMIT_SCAN_RANGE}" "${TARGET_BRANCH}" "${MERGE_BASE}" "${TRUSTED_TARGET_SHA}"
 
   if [ "${PRECOMMIT_GATE_SECRET_FAIL}" = "true" ]; then
     post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
@@ -758,7 +749,7 @@ history_rewrite_preserves_remote_human_commits() {
     return 1
   fi
   remote_ref="origin/${BRANCH}"
-  target_ref="origin/${TARGET_BRANCH}"
+  target_ref="${TRUSTED_TARGET_SHA:-origin/${TARGET_BRANCH}}"
   mb="$(git merge-base "${target_ref}" "${remote_ref}" 2>/dev/null)" || {
     echo "history-rewrite: could not compute merge-base of ${target_ref} and ${remote_ref}" >&2
     return 1
@@ -865,12 +856,13 @@ if [ "${NO_PUSH}" = "false" ]; then
     # must not authorize this skip (see "Rebase onto the target branch" in
     # agents/fix.md).
     SKIP_REMOTE_REBASE=false
+    _skip_target="${TRUSTED_TARGET_SHA:-origin/${TARGET_BRANCH}}"
     if [ "${AGENT_REBASED_ONTO_TARGET}" = "true" ] \
       && [ "${HUMAN_REBASE_REQUESTED}" = "true" ] \
-      && git rev-parse --verify "origin/${TARGET_BRANCH}" >/dev/null 2>&1 \
-      && git merge-base --is-ancestor "origin/${TARGET_BRANCH}" HEAD 2>/dev/null \
+      && git rev-parse --verify "${_skip_target}" >/dev/null 2>&1 \
+      && git merge-base --is-ancestor "${_skip_target}" HEAD 2>/dev/null \
       && ! git merge-base --is-ancestor "origin/${BRANCH}" HEAD 2>/dev/null \
-      && ! git merge-base --is-ancestor "origin/${TARGET_BRANCH}" "origin/${BRANCH}" 2>/dev/null; then
+      && ! git merge-base --is-ancestor "${_skip_target}" "origin/${BRANCH}" 2>/dev/null; then
       SKIP_REMOTE_REBASE=true
       echo "Local HEAD is already based on origin/${TARGET_BRANCH} and has diverged from origin/${BRANCH} (target is ahead of the remote PR tip) — skipping rebase onto origin/${BRANCH} to preserve the agent rebase onto the target"
     fi
