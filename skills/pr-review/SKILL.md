@@ -580,7 +580,7 @@ be absent from the result JSON.
 
 3. Do not spawn it here. Step 4 item 2 builds it (only `--agent`,
    `--skill`, and `--context` for Part 3) and dispatches it with the
-   step 4 dimension sub-agents, in its dispatch shape (persona
+   dimension sub-agents, in its dispatch shape (persona
    `risk-assessment`). Nothing in step 4 consumes its output
    (it only goes into `agent-result.json`, step 7).
 
@@ -707,13 +707,13 @@ For each selected **dimension** sub-agent (from step 3c — excludes
 runs in step 6d; `risk-assessment`, composed in 3c-2, is dispatched
 here):
 
-1. The spawn prompt's parts (item 2 writes them to a file):
+1. Prompt parts (item 2 writes them to a file):
 
    **Part 0 — Scope constraint (conditional):** If step 3e's
    `scope_constraint` is not `"none"`, it comes first, under
    `## Scope constraint (HARD LIMIT — set by orchestrator)`.
 
-   **Part 1 — Sub-agent definition:** the persona's roster `path`
+   **Part 1 — Sub-agent definition:** its roster `path`
 
    **Part 2 — Meta-prompt:** `meta-prompt.md`, its "You are reviewing
    PR" template filled in
@@ -981,7 +981,7 @@ budget section), skip the challenger: keep the merged finding set from
 <n>s remaining`, and continue to 6e. On Codex, recheck before each
 wait: under 240, close it; with no `completed` message, apply item 4.
 
-1. The spawn prompt's parts (item 2 writes them to a file):
+1. Prompt parts (item 2 writes them to a file):
 
    **Part 1 — Sub-agent definition:** its roster `path`
 
