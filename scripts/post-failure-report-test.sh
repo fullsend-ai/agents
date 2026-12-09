@@ -1340,7 +1340,7 @@ done
 
 # Even a hostile PATH present before library loading must not select filters.
 _filter_tmp="$(mktemp -d)"
-for _filter in sed awk tail cat grep; do
+for _filter in sed awk tail cat grep tr; do
   printf '#!/usr/bin/env bash\nprintf "untrusted filter invoked\\n" >> "%s"\nexit 99\n' \
     "${_filter_tmp}/invocations" > "${_filter_tmp}/${_filter}"
   chmod +x "${_filter_tmp}/${_filter}"

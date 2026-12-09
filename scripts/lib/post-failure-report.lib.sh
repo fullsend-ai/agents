@@ -36,6 +36,8 @@ _POST_FAILURE_CAT="$(_post_failure_system_filter cat)" || { return 1 2>/dev/null
 # In executed bundles, return is invalid and exit is reached.
 # shellcheck disable=SC2317
 _POST_FAILURE_GREP="$(_post_failure_system_filter grep)" || { return 1 2>/dev/null || exit 1; }
+# shellcheck disable=SC2317
+_POST_FAILURE_TR="$(_post_failure_system_filter tr)" || { return 1 2>/dev/null || exit 1; }
 
 # shellcheck source=forge-transient-retry.lib.sh
 source "${BASH_SOURCE[0]%/*}/forge-transient-retry.lib.sh"
@@ -56,7 +58,7 @@ _sanitize_workflow_value() {
   # Order matters: strip control characters (keeping newlines), neutralize
   # percent signs, then remove workflow-command markers — no encoding
   # round-trip can reassemble a command from the output.
-  value="$(printf '%s' "${value}" | tr -d '\000-\010\013-\037\177')"
+  value="$(printf '%s' "${value}" | "${_POST_FAILURE_TR}" -d '\000-\010\013-\037\177')"
   value="${value//%/%25}"
   value="${value//::/}"
   printf '%s' "${value}"
