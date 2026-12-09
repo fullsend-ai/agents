@@ -75,6 +75,7 @@ script-test:
 	$(call run-timed,bash scripts/scribe-labels-test.sh)
 	$(call run-timed,bash scripts/env-files-test.sh)
 	$(call run-timed,bash scripts/post-triage-test.sh)
+	$(call run-timed,bash scripts/triage-state-lib-test.sh)
 	$(call run-timed,bash scripts/pre-triage-test.sh)
 	$(call run-timed,bash scripts/pre-prioritize-test.sh)
 	$(call run-timed,bash scripts/post-prioritize-test.sh)
