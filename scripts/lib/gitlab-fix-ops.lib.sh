@@ -161,7 +161,8 @@ forge_push_remote_url() {
   local token="$1"
   [[ -n "${GITLAB_HOST:-}" ]] || { echo "ERROR: GITLAB_HOST is not set — call forge_parse_pr_url first" >&2; return 1; }
   _validate_gitlab_host "${GITLAB_HOST}" || return 1
-  printf '%s\n' "https://oauth2:${token}@${GITLAB_HOST}/${REPO_FULL_NAME}.git"
+  origin="$(_gitlab_trusted_origin)" || return 1
+  printf '%s\n' "https://oauth2:${token}@${origin#https://}/${REPO_FULL_NAME}.git"
 }
 
 forge_set_push_remote() {
