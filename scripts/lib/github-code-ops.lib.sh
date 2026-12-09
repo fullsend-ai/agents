@@ -17,6 +17,8 @@ GITHUB_CODE_OPS_SH_LOADED=1
 
 # shellcheck source=forge-transient-retry.lib.sh
 source "${BASH_SOURCE[0]%/*}/forge-transient-retry.lib.sh"
+# shellcheck source=forge-push-url.lib.sh
+source "${BASH_SOURCE[0]%/*}/forge-push-url.lib.sh"
 # forge_push_branch: a plain git push, or with GITHUB_SIGNED_COMMITS=true the
 # API publish that gets the commits signed by GitHub.
 # shellcheck source=github-signed-push.lib.sh
@@ -242,7 +244,7 @@ forge_get_default_branch() {
 forge_push_remote_url() {
   local token="$1" server
   server=$(_github_server_url) || return 1
-  printf '%s\n' "https://x-access-token:${token}@${server#https://}/${REPO_FULL_NAME}.git"
+  _forge_push_url_build x-access-token "${server#https://}" "${token}"
 }
 
 forge_set_push_remote() {

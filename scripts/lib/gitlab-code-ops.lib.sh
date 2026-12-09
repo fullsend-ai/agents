@@ -23,6 +23,8 @@ GITLAB_CODE_OPS_SH_LOADED=1
 
 # shellcheck source=gitlab-host-validation.lib.sh
 source "${BASH_SOURCE[0]%/*}/gitlab-host-validation.lib.sh"
+# shellcheck source=forge-push-url.lib.sh
+source "${BASH_SOURCE[0]%/*}/forge-push-url.lib.sh"
 # shellcheck source=forge-transient-retry.lib.sh
 source "${BASH_SOURCE[0]%/*}/forge-transient-retry.lib.sh"
 
@@ -349,7 +351,7 @@ forge_get_default_branch() {
 forge_push_remote_url() {
   local token="$1" origin
   origin="$(_gitlab_trusted_origin)" || return 1
-  printf '%s\n' "https://oauth2:${token}@${origin#https://}/${REPO_FULL_NAME}.git"
+  _forge_push_url_build oauth2 "${origin#https://}" "${token}"
 }
 
 forge_set_push_remote() {

@@ -23,6 +23,8 @@ GITLAB_FIX_OPS_SH_LOADED=1
 
 # shellcheck source=gitlab-host-validation.lib.sh
 source "${BASH_SOURCE[0]%/*}/gitlab-host-validation.lib.sh"
+# shellcheck source=forge-push-url.lib.sh
+source "${BASH_SOURCE[0]%/*}/forge-push-url.lib.sh"
 
 if ! declare -F gha_echo >/dev/null 2>&1; then
   gha_echo() {
@@ -162,7 +164,7 @@ forge_push_remote_url() {
   [[ -n "${GITLAB_HOST:-}" ]] || { echo "ERROR: GITLAB_HOST is not set — call forge_parse_pr_url first" >&2; return 1; }
   _validate_gitlab_host "${GITLAB_HOST}" || return 1
   origin="$(_gitlab_trusted_origin)" || return 1
-  printf '%s\n' "https://oauth2:${token}@${origin#https://}/${REPO_FULL_NAME}.git"
+  _forge_push_url_build oauth2 "${origin#https://}" "${token}"
 }
 
 forge_set_push_remote() {
