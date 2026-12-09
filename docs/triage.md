@@ -387,8 +387,9 @@ Re-running triage posts the result differently per tracker:
 - **GitLab:** every run, a retry included, posts the `sufficient` or
   `in-progress` result as a new note and never edits an earlier one.
 - **GitHub and Jira:** the `sufficient` and `in-progress` results edit the
-  earlier marked comment. The open PR fullsend-ai/fullsend#9399 makes them
-  post a new comment each run as well.
+  earlier marked comment on CLIs pinned before fullsend v0.58.0.
+  fullsend-ai/fullsend#9399 merged and shipped in v0.58.0, so on v0.58.0
+  and later every tracker posts a new comment on each run.
 
 Because triage also runs when an issue is edited, an issue that is edited
 often collects one triage note per run on GitLab. fullsend-ai/fullsend#9334
@@ -460,9 +461,13 @@ The run stops before any write if `FULLSEND_WORK_ITEM_KEY` does not match
 that URL, or if an explicit `FULLSEND_TRACKER` or `ISSUE_URL` points
 somewhere else.
 
-- **Retries:** every run, including a re-run of the same workflow or
-  pipeline, posts a new comment (see
-  [Comments and closing](#comments-and-closing)).
+- **Retries:** on fullsend v0.58.0 and later, every run posts a new
+  comment, so a retry never edits an earlier one (see [Multi-forge
+  support](#multi-forge-support)). CLIs pinned before v0.58.0 still edit
+  in place: sticky comments (`sufficient`, `in-progress`) each use their
+  own fixed marker, and other comments use one scoped to the CI run
+  (`GITHUB_RUN_ID` or `CI_PIPELINE_ID`), so a re-run of the same workflow
+  or pipeline edits its earlier comment.
 - **Write failures:** a failed Jira write fails the step. This covers label
   adds and removals, component updates, comments and transitions.
 - **Updates that cannot be applied:** these are listed under **Not applied in
