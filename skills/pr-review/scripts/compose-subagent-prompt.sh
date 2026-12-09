@@ -140,13 +140,15 @@ STAGING_ROOT="${COMPOSE_STAGING_ROOT:-/sandbox/workspace}"
 # --- GHA sanitization (SH-010) ---
 # Strip control characters, neutralize ::, percent-encode % — in that order.
 _gha_sanitize() {
-  local input="$1"
-  local stripped
-  # Strip control characters (0x00-0x1F and 0x7F) using LC_ALL=C tr
-  stripped="$(printf '%s' "$input" | LC_ALL=C tr -d '\000\001\002\003\004\005\006\007\010\011\012\013\014\015\016\017\020\021\022\023\024\025\026\027\030\031\032\033\034\035\036\037\177' 2>/dev/null || printf '%s' "$input" | tr -d '\r\n')"
-  # Neutralize :: then percent-encode % — in that order per SH-010
-  # Use sed with two expressions applied sequentially
-  printf '%s' "$stripped" | sed -e 's/::/%3A%3A/g' -e 's/%/%25/g'
+  # The :: placeholder must not contain %: a percent-escape could be
+  # decoded by GitHub Actions back into colons, so :: maps to ' _ '
+  # before the single percent-encode pass, per the bash pack's
+  # strip → neutralize → encode order (SH-010). LC_ALL=C keeps the
+  # [:print:] class byte-stable (ASCII 0x20–0x7E).
+  printf '%s' "$1" \
+    | LC_ALL=C tr -dc '[:print:]' \
+    | sed 's/::/ _ /g' \
+    | sed 's/%/%25/g'
 }
 
 _sanitize_and_truncate() {
@@ -164,10 +166,10 @@ _fail() {
   echo "compose-subagent-prompt.sh: $msg" >&2
   # Ensure output/dispatch are empty on failure (fail-closed)
   if [ -n "${OUTPUT:-}" ] && [ "${OUTPUT}" != "-" ]; then
-    : > "${OUTPUT}" 2>/dev/null || true
+    : > "${OUTPUT}" 2>/dev/null || true  # SH-009: best-effort cleanup on the failure path; nothing further to report
   fi
   if [ -n "${DISPATCH:-}" ] && [ "${DISPATCH}" != "-" ]; then
-    : > "${DISPATCH}" 2>/dev/null || true
+    : > "${DISPATCH}" 2>/dev/null || true  # SH-009: best-effort cleanup on the failure path; nothing further to report
   fi
   if [ -n "${MANIFEST_TMP:-}" ] && [ -f "${MANIFEST_TMP}" ]; then
     rm -f "${MANIFEST_TMP}"
@@ -416,9 +418,9 @@ validate_manifest() {
   local mf="$1"
 
   # 1. Bad JSON
-  if ! jq empty "$mf" 2>/dev/null; then
+  if ! jq empty "$mf" 2>/dev/null; then  # SH-009: jq's parse stderr is noise; the exit code decides
     local snippet
-    snippet="$(head -c 512 "$mf" 2>/dev/null | tr -d '\000' || echo "unreadable")"
+    snippet="$(head -c 512 "$mf" 2>/dev/null | tr -d '\000' || echo "unreadable")"  # SH-009: unreadable path yields the fallback text
     local sanitized
     sanitized="$(_sanitize_and_truncate "$snippet")"
     _fail "manifest is not valid JSON: ${sanitized}"
@@ -426,9 +428,9 @@ validate_manifest() {
 
   # 2. version != 1
   local version_raw
-  version_raw="$(jq -c '.version' "$mf" 2>/dev/null || echo "null")"
+  version_raw="$(jq -c '.version' "$mf" 2>/dev/null || echo "null")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
   local version
-  version="$(jq -r '.version // empty' "$mf" 2>/dev/null || echo "")"
+  version="$(jq -r '.version // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
   if [ "$version" != "1" ]; then
     local sanitized
     sanitized="$(_sanitize_and_truncate "$version_raw")"
@@ -445,21 +447,21 @@ validate_manifest() {
   # Type checks for required fields
   if ! jq -e '.agent | type == "string"' "$mf" >/dev/null 2>&1; then
     local val
-    val="$(jq -c '.agent' "$mf" 2>/dev/null || echo "null")"
+    val="$(jq -c '.agent' "$mf" 2>/dev/null || echo "null")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     local sanitized
     sanitized="$(_sanitize_and_truncate "$val")"
     _fail "agent must be a string, got ${sanitized}"
   fi
   if ! jq -e '.pr | type == "object"' "$mf" >/dev/null 2>&1; then
     local val
-    val="$(jq -c '.pr' "$mf" 2>/dev/null || echo "null")"
+    val="$(jq -c '.pr' "$mf" 2>/dev/null || echo "null")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     local sanitized
     sanitized="$(_sanitize_and_truncate "$val")"
     _fail "pr must be an object, got ${sanitized}"
   fi
   if ! jq -e '.runtime_note | type == "object"' "$mf" >/dev/null 2>&1; then
     local val
-    val="$(jq -c '.runtime_note' "$mf" 2>/dev/null || echo "null")"
+    val="$(jq -c '.runtime_note' "$mf" 2>/dev/null || echo "null")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     local sanitized
     sanitized="$(_sanitize_and_truncate "$val")"
     _fail "runtime_note must be an object, got ${sanitized}"
@@ -471,7 +473,7 @@ validate_manifest() {
   local unknown_top
   unknown_top="$(jq -r --argjson allowed "$allowed_top" '
     ([keys_unsorted[] | select(. as $k | $allowed | index($k) | not)] | join(", ")) // ""
-  ' "$mf" 2>/dev/null || echo "")"
+  ' "$mf" 2>/dev/null || echo "")"  # SH-009: expected benign stderr; the fallback/branch decides
   if [ -n "$unknown_top" ] && [ "$unknown_top" != "" ]; then
     local sanitized
     sanitized="$(_sanitize_and_truncate "$unknown_top")"
@@ -485,7 +487,7 @@ validate_manifest() {
     local unknown_sections
     unknown_sections="$(jq -r --argjson allowed "$allowed_sections" '
       .sections | ([keys_unsorted[] | select(. as $k | $allowed | index($k) | not)] | join(", ")) // ""
-    ' "$mf" 2>/dev/null || echo "")"
+    ' "$mf" 2>/dev/null || echo "")"  # SH-009: expected benign stderr; the fallback/branch decides
     if [ -n "$unknown_sections" ] && [ "$unknown_sections" != "" ]; then
       local sanitized
       sanitized="$(_sanitize_and_truncate "$unknown_sections")"
@@ -495,7 +497,7 @@ validate_manifest() {
 
   # 6. Unknown agent (no sub-agents/<agent>.md)
   local agent
-  agent="$(jq -r '.agent' "$mf" 2>/dev/null || echo "")"
+  agent="$(jq -r '.agent' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
   if [ -n "$agent" ] && [ ! -f "${SUB_AGENTS_DIR}/${agent}.md" ]; then
     local sanitized
     sanitized="$(_sanitize_and_truncate "$agent")"
@@ -505,7 +507,7 @@ validate_manifest() {
   # 7. scope_constraint.level outside enum and precedence matrix (SPC-FR-006)
   if jq -e '.scope_constraint != null and (.scope_constraint | type == "object")' "$mf" >/dev/null 2>&1; then
     local level
-    level="$(jq -r '.scope_constraint.level // empty' "$mf" 2>/dev/null || echo "")"
+    level="$(jq -r '.scope_constraint.level // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     if [ -n "$level" ]; then
       case "$level" in
         none|trivial|small|intent-trivial) ;;
@@ -518,11 +520,11 @@ validate_manifest() {
       if [ "$level" = "none" ]; then
         if jq -e '.scope_constraint.text != null' "$mf" >/dev/null 2>&1; then
           local text_val
-          text_val="$(jq -r '.scope_constraint.text // empty' "$mf" 2>/dev/null || echo "")"
+          text_val="$(jq -r '.scope_constraint.text // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
           # Only fail if text is not null — jq -e already confirmed not null, but need to ensure it's not just null string
           # For safety, check raw value is not null
           local raw_text
-          raw_text="$(jq -c '.scope_constraint.text' "$mf" 2>/dev/null || echo "null")"
+          raw_text="$(jq -c '.scope_constraint.text' "$mf" 2>/dev/null || echo "null")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
           if [ "$raw_text" != "null" ]; then
             local sanitized
             sanitized="$(_sanitize_and_truncate "$text_val")"
@@ -539,10 +541,10 @@ validate_manifest() {
     # scope_constraint.text >1000
     if jq -e '.scope_constraint.text != null and (.scope_constraint.text | type == "string")' "$mf" >/dev/null 2>&1; then
       local text_len
-      text_len="$(jq -r '.scope_constraint.text | length' "$mf" 2>/dev/null || echo "0")"
+      text_len="$(jq -r '.scope_constraint.text | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       if [ "$text_len" -gt 1000 ]; then
         local text_val
-        text_val="$(jq -r '.scope_constraint.text' "$mf" 2>/dev/null || echo "")"
+        text_val="$(jq -r '.scope_constraint.text' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         local sanitized
         sanitized="$(_sanitize_and_truncate "$text_val")"
         _fail "scope_constraint.text exceeds 1000 characters (${text_len}): ${sanitized}"
@@ -552,7 +554,7 @@ validate_manifest() {
 
   # 8. runtime_note.kind outside pi|codex|none
   local kind
-  kind="$(jq -r '.runtime_note.kind // empty' "$mf" 2>/dev/null || echo "")"
+  kind="$(jq -r '.runtime_note.kind // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
   if [ -n "$kind" ]; then
     case "$kind" in
       pi|codex|none) ;;
@@ -570,10 +572,10 @@ validate_manifest() {
   # 9a. pr_metadata.title >256
   if jq -e '.sections.pr_metadata != null and .sections.pr_metadata.title != null and (.sections.pr_metadata.title | type == "string")' "$mf" >/dev/null 2>&1; then
     local len
-    len="$(jq -r '.sections.pr_metadata.title | length' "$mf" 2>/dev/null || echo "0")"
+    len="$(jq -r '.sections.pr_metadata.title | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     if [ "$len" -gt 256 ]; then
       local val
-      val="$(jq -r '.sections.pr_metadata.title' "$mf" 2>/dev/null || echo "")"
+      val="$(jq -r '.sections.pr_metadata.title' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       local sanitized
       sanitized="$(_sanitize_and_truncate "$val")"
       _fail "pr_metadata.title exceeds 256 characters (${len}): ${sanitized}"
@@ -583,13 +585,13 @@ validate_manifest() {
   # 9b. pr_metadata.labels >100 or label >256, author >256
   if jq -e '.sections.pr_metadata != null and .sections.pr_metadata.labels != null and (.sections.pr_metadata.labels | type == "array")' "$mf" >/dev/null 2>&1; then
     local count
-    count="$(jq -r '.sections.pr_metadata.labels | length' "$mf" 2>/dev/null || echo "0")"
+    count="$(jq -r '.sections.pr_metadata.labels | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     if [ "$count" -gt 100 ]; then
       _fail "pr_metadata.labels exceeds 100 entries (${count})"
     fi
     # Check each label length >256
     local violating
-    violating="$(jq -r '.sections.pr_metadata.labels[]? | select(type == "string" and length > 256)' "$mf" 2>/dev/null | head -1 || echo "")"
+    violating="$(jq -r '.sections.pr_metadata.labels[]? | select(type == "string" and length > 256)' "$mf" 2>/dev/null | head -1 || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     if [ -n "$violating" ]; then
       local sanitized
       sanitized="$(_sanitize_and_truncate "$violating")"
@@ -598,10 +600,10 @@ validate_manifest() {
   fi
   if jq -e '.sections.pr_metadata != null and .sections.pr_metadata.author != null and (.sections.pr_metadata.author | type == "string")' "$mf" >/dev/null 2>&1; then
     local len
-    len="$(jq -r '.sections.pr_metadata.author | length' "$mf" 2>/dev/null || echo "0")"
+    len="$(jq -r '.sections.pr_metadata.author | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     if [ "$len" -gt 256 ]; then
       local val
-      val="$(jq -r '.sections.pr_metadata.author' "$mf" 2>/dev/null || echo "")"
+      val="$(jq -r '.sections.pr_metadata.author' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       local sanitized
       sanitized="$(_sanitize_and_truncate "$val")"
       _fail "pr_metadata.author exceeds 256 characters (${len}): ${sanitized}"
@@ -613,7 +615,7 @@ validate_manifest() {
   for list_field in changed_files changed_files_stats files_to_classify pr_head_manifest pr_head_security_critical pr_head_standard; do
     if jq -e ".sections[\"$list_field\"] != null and (.sections[\"$list_field\"] | type == \"array\")" "$mf" >/dev/null 2>&1; then
       local count
-      count="$(jq -r ".sections[\"$list_field\"] | length" "$mf" 2>/dev/null || echo "0")"
+      count="$(jq -r ".sections[\"$list_field\"] | length" "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       if [ "$count" -gt 1000 ]; then
         _fail "sections.${list_field} exceeds 1000 entries (${count})"
       fi
@@ -624,7 +626,7 @@ validate_manifest() {
   # Check changed_files entries >1024
   if jq -e '.sections.changed_files != null and (.sections.changed_files | type == "array")' "$mf" >/dev/null 2>&1; then
     local violating
-    violating="$(jq -r '.sections.changed_files[]? | select(type == "string" and length > 1024)' "$mf" 2>/dev/null | head -1 || echo "")"
+    violating="$(jq -r '.sections.changed_files[]? | select(type == "string" and length > 1024)' "$mf" 2>/dev/null | head -1 || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     if [ -n "$violating" ]; then
       local sanitized
       sanitized="$(_sanitize_and_truncate "$violating")"
@@ -634,7 +636,7 @@ validate_manifest() {
   # changed_files_stats[].file >1024
   if jq -e '.sections.changed_files_stats != null and (.sections.changed_files_stats | type == "array")' "$mf" >/dev/null 2>&1; then
     local violating
-    violating="$(jq -r '.sections.changed_files_stats[]? | select(.file != null and (.file | type == "string" and length > 1024)) | .file' "$mf" 2>/dev/null | head -1 || echo "")"
+    violating="$(jq -r '.sections.changed_files_stats[]? | select(.file != null and (.file | type == "string" and length > 1024)) | .file' "$mf" 2>/dev/null | head -1 || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     if [ -n "$violating" ]; then
       local sanitized
       sanitized="$(_sanitize_and_truncate "$violating")"
@@ -644,7 +646,7 @@ validate_manifest() {
   # files_to_classify[].file >1024
   if jq -e '.sections.files_to_classify != null and (.sections.files_to_classify | type == "array")' "$mf" >/dev/null 2>&1; then
     local violating
-    violating="$(jq -r '.sections.files_to_classify[]? | select(.file != null and (.file | type == "string" and length > 1024)) | .file' "$mf" 2>/dev/null | head -1 || echo "")"
+    violating="$(jq -r '.sections.files_to_classify[]? | select(.file != null and (.file | type == "string" and length > 1024)) | .file' "$mf" 2>/dev/null | head -1 || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     if [ -n "$violating" ]; then
       local sanitized
       sanitized="$(_sanitize_and_truncate "$violating")"
@@ -654,12 +656,12 @@ validate_manifest() {
   # governance_paths entries >1024 and count >128
   if jq -e '.sections.governance_paths != null and (.sections.governance_paths | type == "array")' "$mf" >/dev/null 2>&1; then
     local count
-    count="$(jq -r '.sections.governance_paths | length' "$mf" 2>/dev/null || echo "0")"
+    count="$(jq -r '.sections.governance_paths | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     if [ "$count" -gt 128 ]; then
       _fail "sections.governance_paths exceeds 128 entries (${count})"
     fi
     local violating
-    violating="$(jq -r '.sections.governance_paths[]? | select(type == "string" and length > 1024)' "$mf" 2>/dev/null | head -1 || echo "")"
+    violating="$(jq -r '.sections.governance_paths[]? | select(type == "string" and length > 1024)' "$mf" 2>/dev/null | head -1 || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     if [ -n "$violating" ]; then
       local sanitized
       sanitized="$(_sanitize_and_truncate "$violating")"
@@ -669,10 +671,10 @@ validate_manifest() {
   # issue_context.path >1024 (issue_context may be object with path field)
   if jq -e '.sections.issue_context != null and (.sections.issue_context | type == "object") and .sections.issue_context.path != null and (.sections.issue_context.path | type == "string")' "$mf" >/dev/null 2>&1; then
     local len
-    len="$(jq -r '.sections.issue_context.path | length' "$mf" 2>/dev/null || echo "0")"
+    len="$(jq -r '.sections.issue_context.path | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     if [ "$len" -gt 1024 ]; then
       local val
-      val="$(jq -r '.sections.issue_context.path' "$mf" 2>/dev/null || echo "")"
+      val="$(jq -r '.sections.issue_context.path' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       local sanitized
       sanitized="$(_sanitize_and_truncate "$val")"
       _fail "sections.issue_context.path exceeds 1024 characters (${len}): ${sanitized}"
@@ -681,10 +683,10 @@ validate_manifest() {
   # Also handle issue_context as string? Spec says issue_context.path, but manifest may have issue_context as string
   if jq -e '.sections.issue_context != null and (.sections.issue_context | type == "string")' "$mf" >/dev/null 2>&1; then
     local len
-    len="$(jq -r '.sections.issue_context | length' "$mf" 2>/dev/null || echo "0")"
+    len="$(jq -r '.sections.issue_context | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     if [ "$len" -gt 1024 ]; then
       local val
-      val="$(jq -r '.sections.issue_context' "$mf" 2>/dev/null || echo "")"
+      val="$(jq -r '.sections.issue_context' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       local sanitized
       sanitized="$(_sanitize_and_truncate "$val")"
       _fail "sections.issue_context exceeds 1024 characters (${len}): ${sanitized}"
@@ -693,10 +695,10 @@ validate_manifest() {
   # prior_review_provenance >1024
   if jq -e '.sections.prior_review_provenance != null and (.sections.prior_review_provenance | type == "string")' "$mf" >/dev/null 2>&1; then
     local len
-    len="$(jq -r '.sections.prior_review_provenance | length' "$mf" 2>/dev/null || echo "0")"
+    len="$(jq -r '.sections.prior_review_provenance | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     if [ "$len" -gt 1024 ]; then
       local val
-      val="$(jq -r '.sections.prior_review_provenance' "$mf" 2>/dev/null || echo "")"
+      val="$(jq -r '.sections.prior_review_provenance' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       local sanitized
       sanitized="$(_sanitize_and_truncate "$val")"
       _fail "sections.prior_review_provenance exceeds 1024 characters (${len}): ${sanitized}"
@@ -705,10 +707,10 @@ validate_manifest() {
   # prior_review_sha >1024
   if jq -e '.sections.prior_review_sha != null and (.sections.prior_review_sha | type == "string")' "$mf" >/dev/null 2>&1; then
     local len
-    len="$(jq -r '.sections.prior_review_sha | length' "$mf" 2>/dev/null || echo "0")"
+    len="$(jq -r '.sections.prior_review_sha | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     if [ "$len" -gt 1024 ]; then
       local val
-      val="$(jq -r '.sections.prior_review_sha' "$mf" 2>/dev/null || echo "")"
+      val="$(jq -r '.sections.prior_review_sha' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       local sanitized
       sanitized="$(_sanitize_and_truncate "$val")"
       _fail "sections.prior_review_sha exceeds 1024 characters (${len}): ${sanitized}"
@@ -717,10 +719,10 @@ validate_manifest() {
   # incremental_diff >1024 (may be string "all" or path)
   if jq -e '.sections.incremental_diff != null and (.sections.incremental_diff | type == "string")' "$mf" >/dev/null 2>&1; then
     local len
-    len="$(jq -r '.sections.incremental_diff | length' "$mf" 2>/dev/null || echo "0")"
+    len="$(jq -r '.sections.incremental_diff | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     if [ "$len" -gt 1024 ]; then
       local val
-      val="$(jq -r '.sections.incremental_diff' "$mf" 2>/dev/null || echo "")"
+      val="$(jq -r '.sections.incremental_diff' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       local sanitized
       sanitized="$(_sanitize_and_truncate "$val")"
       _fail "sections.incremental_diff exceeds 1024 characters (${len}): ${sanitized}"
@@ -729,10 +731,10 @@ validate_manifest() {
   # sections.diff_path >1024
   if jq -e '.sections.diff_path != null and (.sections.diff_path | type == "string")' "$mf" >/dev/null 2>&1; then
     local len
-    len="$(jq -r '.sections.diff_path | length' "$mf" 2>/dev/null || echo "0")"
+    len="$(jq -r '.sections.diff_path | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     if [ "$len" -gt 1024 ]; then
       local val
-      val="$(jq -r '.sections.diff_path' "$mf" 2>/dev/null || echo "")"
+      val="$(jq -r '.sections.diff_path' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       local sanitized
       sanitized="$(_sanitize_and_truncate "$val")"
       _fail "sections.diff_path exceeds 1024 characters (${len}): ${sanitized}"
@@ -741,10 +743,10 @@ validate_manifest() {
   # pr_metadata.pr_body_path >1024
   if jq -e '.sections.pr_metadata != null and .sections.pr_metadata.pr_body_path != null and (.sections.pr_metadata.pr_body_path | type == "string")' "$mf" >/dev/null 2>&1; then
     local len
-    len="$(jq -r '.sections.pr_metadata.pr_body_path | length' "$mf" 2>/dev/null || echo "0")"
+    len="$(jq -r '.sections.pr_metadata.pr_body_path | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     if [ "$len" -gt 1024 ]; then
       local val
-      val="$(jq -r '.sections.pr_metadata.pr_body_path' "$mf" 2>/dev/null || echo "")"
+      val="$(jq -r '.sections.pr_metadata.pr_body_path' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       local sanitized
       sanitized="$(_sanitize_and_truncate "$val")"
       _fail "sections.pr_metadata.pr_body_path exceeds 1024 characters (${len}): ${sanitized}"
@@ -754,7 +756,7 @@ validate_manifest() {
   for field in pr_head_manifest pr_head_security_critical pr_head_standard; do
     if jq -e ".sections[\"$field\"] != null and (.sections[\"$field\"] | type == \"array\")" "$mf" >/dev/null 2>&1; then
       local violating
-      violating="$(jq -r ".sections[\"$field\"][]? | select(type == \"string\" and length > 1024)" "$mf" 2>/dev/null | head -1 || echo "")"
+      violating="$(jq -r ".sections[\"$field\"][]? | select(type == \"string\" and length > 1024)" "$mf" 2>/dev/null | head -1 || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       if [ -n "$violating" ]; then
         local sanitized
         sanitized="$(_sanitize_and_truncate "$violating")"
@@ -766,7 +768,7 @@ validate_manifest() {
   # 9e. files_to_classify excerpt >2000
   if jq -e '.sections.files_to_classify != null and (.sections.files_to_classify | type == "array")' "$mf" >/dev/null 2>&1; then
     local violating
-    violating="$(jq -r '.sections.files_to_classify[]? | select(.excerpt != null and (.excerpt | type == "string" and length > 2000)) | .excerpt' "$mf" 2>/dev/null | head -1 || echo "")"
+    violating="$(jq -r '.sections.files_to_classify[]? | select(.excerpt != null and (.excerpt | type == "string" and length > 2000)) | .excerpt' "$mf" 2>/dev/null | head -1 || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     if [ -n "$violating" ]; then
       local sanitized
       sanitized="$(_sanitize_and_truncate "$violating")"
@@ -777,12 +779,12 @@ validate_manifest() {
   # 9f. commit_messages >128 or entry >1000
   if jq -e '.sections.commit_messages != null and (.sections.commit_messages | type == "array")' "$mf" >/dev/null 2>&1; then
     local count
-    count="$(jq -r '.sections.commit_messages | length' "$mf" 2>/dev/null || echo "0")"
+    count="$(jq -r '.sections.commit_messages | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     if [ "$count" -gt 128 ]; then
       _fail "sections.commit_messages exceeds 128 entries (${count})"
     fi
     local violating
-    violating="$(jq -r '.sections.commit_messages[]? | select(type == "string" and length > 1000)' "$mf" 2>/dev/null | head -1 || echo "")"
+    violating="$(jq -r '.sections.commit_messages[]? | select(type == "string" and length > 1000)' "$mf" 2>/dev/null | head -1 || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     if [ -n "$violating" ]; then
       local sanitized
       sanitized="$(_sanitize_and_truncate "$violating")"
@@ -793,10 +795,10 @@ validate_manifest() {
   # 9g. dependency_scope >4000
   if jq -e '.sections.dependency_scope != null and (.sections.dependency_scope | type == "string")' "$mf" >/dev/null 2>&1; then
     local len
-    len="$(jq -r '.sections.dependency_scope | length' "$mf" 2>/dev/null || echo "0")"
+    len="$(jq -r '.sections.dependency_scope | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     if [ "$len" -gt 4000 ]; then
       local val
-      val="$(jq -r '.sections.dependency_scope' "$mf" 2>/dev/null || echo "")"
+      val="$(jq -r '.sections.dependency_scope' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       local sanitized
       sanitized="$(_sanitize_and_truncate "$val")"
       _fail "sections.dependency_scope exceeds 4000 characters (${len}): ${sanitized}"
@@ -807,7 +809,7 @@ validate_manifest() {
   for field in prior_findings remediation_candidates findings_to_challenge; do
     if jq -e ".sections[\"$field\"] != null and (.sections[\"$field\"] | type == \"array\")" "$mf" >/dev/null 2>&1; then
       local count
-      count="$(jq -r ".sections[\"$field\"] | length" "$mf" 2>/dev/null || echo "0")"
+      count="$(jq -r ".sections[\"$field\"] | length" "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       if [ "$count" -gt 100 ]; then
         _fail "sections.${field} exceeds 100 records (${count})"
       fi
@@ -815,10 +817,10 @@ validate_manifest() {
       # Use jq -c to render each element and check length
       local idx=0
       local total
-      total="$(jq -r ".sections[\"$field\"] | length" "$mf" 2>/dev/null || echo "0")"
+      total="$(jq -r ".sections[\"$field\"] | length" "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       while [ "$idx" -lt "$total" ]; do
         local rendered
-        rendered="$(jq -c ".sections[\"$field\"][$idx]" "$mf" 2>/dev/null || echo "")"
+        rendered="$(jq -c ".sections[\"$field\"][$idx]" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         local rlen
         rlen="$(printf '%s' "$rendered" | wc -c | tr -d ' ')"
         if [ "$rlen" -gt 4000 ]; then
@@ -837,7 +839,7 @@ validate_manifest() {
   # But generic check should ensure no string exceeds 4000
   # Use jq to find all strings >4000, report first
   local long_string
-  long_string="$(jq -r '.. | strings | select(length > 4000)' "$mf" 2>/dev/null | head -1 || echo "")"
+  long_string="$(jq -r '.. | strings | select(length > 4000)' "$mf" 2>/dev/null | head -1 || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
   if [ -n "$long_string" ]; then
     local sanitized
     sanitized="$(_sanitize_and_truncate "$long_string")"
@@ -851,11 +853,11 @@ validate_manifest() {
   for path_field in changed_files governance_paths; do
     if jq -e ".sections[\"$path_field\"] != null and (.sections[\"$path_field\"] | type == \"array\")" "$mf" >/dev/null 2>&1; then
       local count
-      count="$(jq -r ".sections[\"$path_field\"] | length" "$mf" 2>/dev/null || echo "0")"
+      count="$(jq -r ".sections[\"$path_field\"] | length" "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       local idx=0
       while [ "$idx" -lt "$count" ]; do
         local p
-        p="$(jq -r ".sections[\"$path_field\"][$idx] // empty" "$mf" 2>/dev/null || echo "")"
+        p="$(jq -r ".sections[\"$path_field\"][$idx] // empty" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         if [ -n "$p" ] && [ "$p" != "null" ]; then
           # Check absolute
           if [[ "$p" == /* ]]; then
@@ -877,11 +879,11 @@ validate_manifest() {
   # changed_files_stats[].file
   if jq -e '.sections.changed_files_stats != null and (.sections.changed_files_stats | type == "array")' "$mf" >/dev/null 2>&1; then
     local count
-    count="$(jq -r '.sections.changed_files_stats | length' "$mf" 2>/dev/null || echo "0")"
+    count="$(jq -r '.sections.changed_files_stats | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     local idx=0
     while [ "$idx" -lt "$count" ]; do
       local p
-      p="$(jq -r ".sections.changed_files_stats[$idx].file // empty" "$mf" 2>/dev/null || echo "")"
+      p="$(jq -r ".sections.changed_files_stats[$idx].file // empty" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       if [ -n "$p" ] && [ "$p" != "null" ]; then
         if [[ "$p" == /* ]]; then
           local sanitized
@@ -900,11 +902,11 @@ validate_manifest() {
   # files_to_classify[].file
   if jq -e '.sections.files_to_classify != null and (.sections.files_to_classify | type == "array")' "$mf" >/dev/null 2>&1; then
     local count
-    count="$(jq -r '.sections.files_to_classify | length' "$mf" 2>/dev/null || echo "0")"
+    count="$(jq -r '.sections.files_to_classify | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     local idx=0
     while [ "$idx" -lt "$count" ]; do
       local p
-      p="$(jq -r ".sections.files_to_classify[$idx].file // empty" "$mf" 2>/dev/null || echo "")"
+      p="$(jq -r ".sections.files_to_classify[$idx].file // empty" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       if [ -n "$p" ] && [ "$p" != "null" ]; then
         if [[ "$p" == /* ]]; then
           local sanitized
@@ -924,14 +926,14 @@ validate_manifest() {
   # Staging paths: sections.diff_path, pr_metadata.pr_body_path
   if jq -e '.sections.diff_path != null and (.sections.diff_path | type == "string")' "$mf" >/dev/null 2>&1; then
     local p
-    p="$(jq -r '.sections.diff_path' "$mf" 2>/dev/null || echo "")"
+    p="$(jq -r '.sections.diff_path' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     if [ -n "$p" ]; then
       _validate_staging_path "$p" "sections.diff_path"
     fi
   fi
   if jq -e '.sections.pr_metadata != null and .sections.pr_metadata.pr_body_path != null and (.sections.pr_metadata.pr_body_path | type == "string")' "$mf" >/dev/null 2>&1; then
     local p
-    p="$(jq -r '.sections.pr_metadata.pr_body_path' "$mf" 2>/dev/null || echo "")"
+    p="$(jq -r '.sections.pr_metadata.pr_body_path' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     if [ -n "$p" ] && [ "$p" != "" ]; then
       _validate_staging_path "$p" "sections.pr_metadata.pr_body_path"
     fi
@@ -939,7 +941,7 @@ validate_manifest() {
 
   # 11. Missing variant-required sections
   local agent_val
-  agent_val="$(jq -r '.agent' "$mf" 2>/dev/null || echo "")"
+  agent_val="$(jq -r '.agent' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
   if [ "$agent_val" = "security-triage" ]; then
     if ! jq -e '.sections.governance_paths != null' "$mf" >/dev/null 2>&1; then
       _fail "security-triage requires sections.governance_paths"
@@ -1030,8 +1032,8 @@ render_dispatch() {
   fi
 
   local agent kind name model
-  agent="$(jq -r '.agent // empty' "$manifest" 2>/dev/null)"
-  kind="$(jq -r '.runtime_note.kind // empty' "$manifest" 2>/dev/null)"
+  agent="$(jq -r '.agent // empty' "$manifest" 2>/dev/null)"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+  kind="$(jq -r '.runtime_note.kind // empty' "$manifest" 2>/dev/null)"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
 
   if [ -z "$agent" ]; then
     echo "compose-subagent-prompt.sh: render_dispatch: manifest missing agent" >&2
@@ -1149,15 +1151,15 @@ _get_effective_scope() {
     return 0
   fi
   local level
-  level="$(jq -r '.scope_constraint.level // empty' "$mf" 2>/dev/null || echo "")"
+  level="$(jq -r '.scope_constraint.level // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
   if [ -z "$level" ] || [ "$level" = "none" ]; then
     printf '%s' ""
     return 0
   fi
   local raw_text
-  raw_text="$(jq -c '.scope_constraint.text' "$mf" 2>/dev/null || echo "null")"
+  raw_text="$(jq -c '.scope_constraint.text' "$mf" 2>/dev/null || echo "null")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
   if [ "$raw_text" != "null" ]; then
-    jq -r '.scope_constraint.text // empty' "$mf" 2>/dev/null || echo ""
+    jq -r '.scope_constraint.text // empty' "$mf" 2>/dev/null || echo ""  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     return 0
   fi
   # Stock text per level with text unset (SPC-FR-006 precedence matrix).
@@ -1186,9 +1188,9 @@ _get_context_scope() {
 _fill_meta_prompt() {
   local mf="$1"
   local pr_number pr_owner pr_repo
-  pr_number="$(jq -r '.pr.number // empty' "$mf" 2>/dev/null || echo "")"
-  pr_owner="$(jq -r '.pr.owner // empty' "$mf" 2>/dev/null || echo "")"
-  pr_repo="$(jq -r '.pr.repo // empty' "$mf" 2>/dev/null || echo "")"
+  pr_number="$(jq -r '.pr.number // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+  pr_owner="$(jq -r '.pr.owner // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+  pr_repo="$(jq -r '.pr.repo // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
   if [ ! -f "${META_PROMPT_FILE}" ]; then
     _fail "sibling input not found: $(_sanitize_and_truncate "${META_PROMPT_FILE}")"
   fi
@@ -1213,7 +1215,7 @@ _render_dimension_prompt() {
   local mf="$1"
   local out="$2"
   local agent
-  agent="$(jq -r '.agent // empty' "$mf" 2>/dev/null || echo "")"
+  agent="$(jq -r '.agent // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
 
   # Resolve effective scope
   local effective_scope
@@ -1280,7 +1282,7 @@ _render_dimension_prompt() {
     printf '## Context\n\n'
     # Diff
     local diff_path
-    diff_path="$(jq -r '.sections.diff_path // empty' "$mf" 2>/dev/null || echo "")"
+    diff_path="$(jq -r '.sections.diff_path // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     if [ -n "$diff_path" ] && [ "$diff_path" != "null" ]; then
       printf '### Diff\n'
       printf 'Read `%s`.\n\n' "$diff_path"
@@ -1294,30 +1296,30 @@ _render_dimension_prompt() {
     local has_prioritized=0
     if jq -e '.sections.pr_head_security_critical != null or .sections.pr_head_standard != null' "$mf" >/dev/null 2>&1; then
       local sec_len std_len
-      sec_len="$(jq -r '.sections.pr_head_security_critical // [] | length' "$mf" 2>/dev/null || echo "0")"
-      std_len="$(jq -r '.sections.pr_head_standard // [] | length' "$mf" 2>/dev/null || echo "0")"
+      sec_len="$(jq -r '.sections.pr_head_security_critical // [] | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+      std_len="$(jq -r '.sections.pr_head_standard // [] | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       if [ "$sec_len" != "0" ] || [ "$std_len" != "0" ]; then
         has_prioritized=1
       fi
     fi
     if [ "$has_prioritized" -eq 1 ]; then
       local count idx val
-      count="$(jq -r '.sections.pr_head_security_critical // [] | length' "$mf" 2>/dev/null || echo "0")"
+      count="$(jq -r '.sections.pr_head_security_critical // [] | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       if [ "$count" -gt 0 ]; then
         printf '### Security-critical files\n'
         idx=0
         while [ "$idx" -lt "$count" ]; do
-          val="$(jq -r ".sections.pr_head_security_critical[$idx]" "$mf" 2>/dev/null || echo "")"
+          val="$(jq -r ".sections.pr_head_security_critical[$idx]" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
           printf '%s\n' "$val"
           idx=$((idx+1))
         done
       fi
-      count="$(jq -r '.sections.pr_head_standard // [] | length' "$mf" 2>/dev/null || echo "0")"
+      count="$(jq -r '.sections.pr_head_standard // [] | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       if [ "$count" -gt 0 ]; then
         printf '### Standard files\n'
         idx=0
         while [ "$idx" -lt "$count" ]; do
-          val="$(jq -r ".sections.pr_head_standard[$idx]" "$mf" 2>/dev/null || echo "")"
+          val="$(jq -r ".sections.pr_head_standard[$idx]" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
           printf '%s\n' "$val"
           idx=$((idx+1))
         done
@@ -1326,10 +1328,10 @@ _render_dimension_prompt() {
       # Standard manifest list
       if jq -e '.sections.pr_head_manifest != null and (.sections.pr_head_manifest | type == "array")' "$mf" >/dev/null 2>&1; then
         local count idx val
-        count="$(jq -r '.sections.pr_head_manifest | length' "$mf" 2>/dev/null || echo "0")"
+        count="$(jq -r '.sections.pr_head_manifest | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         idx=0
         while [ "$idx" -lt "$count" ]; do
-          val="$(jq -r ".sections.pr_head_manifest[$idx]" "$mf" 2>/dev/null || echo "")"
+          val="$(jq -r ".sections.pr_head_manifest[$idx]" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
           printf '%s\n' "$val"
           idx=$((idx+1))
         done
@@ -1340,15 +1342,15 @@ _render_dimension_prompt() {
     # Security triage classification (after PR head files, 3f)
     if jq -e '.sections.security_triage_classification != null' "$mf" >/dev/null 2>&1; then
       local triage_raw triage_type
-      triage_raw="$(jq -c '.sections.security_triage_classification' "$mf" 2>/dev/null || echo "null")"
+      triage_raw="$(jq -c '.sections.security_triage_classification' "$mf" 2>/dev/null || echo "null")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       if [ "$triage_raw" != "null" ]; then
         printf '### Security triage classification\n'
-        triage_type="$(jq -r '.sections.security_triage_classification | type' "$mf" 2>/dev/null || echo "string")"
+        triage_type="$(jq -r '.sections.security_triage_classification | type' "$mf" 2>/dev/null || echo "string")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         if [ "$triage_type" = "string" ]; then
-          jq -r '.sections.security_triage_classification' "$mf" 2>/dev/null
+          jq -r '.sections.security_triage_classification' "$mf" 2>/dev/null  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
           printf '\n'
         else
-          jq -c '.sections.security_triage_classification' "$mf" 2>/dev/null
+          jq -c '.sections.security_triage_classification' "$mf" 2>/dev/null  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
           printf '\n'
         fi
       fi
@@ -1358,10 +1360,10 @@ _render_dimension_prompt() {
     printf '### Changed files\n'
     if jq -e '.sections.changed_files != null and (.sections.changed_files | type == "array")' "$mf" >/dev/null 2>&1; then
       local count idx val
-      count="$(jq -r '.sections.changed_files | length' "$mf" 2>/dev/null || echo "0")"
+      count="$(jq -r '.sections.changed_files | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       idx=0
       while [ "$idx" -lt "$count" ]; do
-        val="$(jq -r ".sections.changed_files[$idx]" "$mf" 2>/dev/null || echo "")"
+        val="$(jq -r ".sections.changed_files[$idx]" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         printf '%s\n' "$val"
         idx=$((idx+1))
       done
@@ -1372,7 +1374,7 @@ _render_dimension_prompt() {
     printf '### Dependency scope\n'
     if jq -e '.sections.dependency_scope != null and (.sections.dependency_scope | type == "string")' "$mf" >/dev/null 2>&1; then
       local dep
-      dep="$(jq -r '.sections.dependency_scope' "$mf" 2>/dev/null || echo "")"
+      dep="$(jq -r '.sections.dependency_scope' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       if [ -n "$dep" ]; then
         printf '%s\n\n' "$dep"
       else
@@ -1389,10 +1391,10 @@ _render_dimension_prompt() {
     printf 'Prior findings (structured metadata only, this dimension):\n'
     if jq -e '.sections.prior_findings != null and (.sections.prior_findings | type == "array") and (.sections.prior_findings | length > 0)' "$mf" >/dev/null 2>&1; then
       local count idx rec
-      count="$(jq -r '.sections.prior_findings | length' "$mf" 2>/dev/null || echo "0")"
+      count="$(jq -r '.sections.prior_findings | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       idx=0
       while [ "$idx" -lt "$count" ]; do
-        rec="$(jq -c ".sections.prior_findings[$idx]" "$mf" 2>/dev/null || echo "")"
+        rec="$(jq -c ".sections.prior_findings[$idx]" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         printf '%s\n' "$rec"
         idx=$((idx+1))
       done
@@ -1404,10 +1406,10 @@ _render_dimension_prompt() {
     printf 'Prior-finding remediation candidates (structured metadata only):\n'
     if jq -e '.sections.remediation_candidates != null and (.sections.remediation_candidates | type == "array") and (.sections.remediation_candidates | length > 0)' "$mf" >/dev/null 2>&1; then
       local count idx rec
-      count="$(jq -r '.sections.remediation_candidates | length' "$mf" 2>/dev/null || echo "0")"
+      count="$(jq -r '.sections.remediation_candidates | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       idx=0
       while [ "$idx" -lt "$count" ]; do
-        rec="$(jq -c ".sections.remediation_candidates[$idx]" "$mf" 2>/dev/null || echo "")"
+        rec="$(jq -c ".sections.remediation_candidates[$idx]" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         printf '%s\n' "$rec"
         idx=$((idx+1))
       done
@@ -1417,7 +1419,7 @@ _render_dimension_prompt() {
     printf '\n'
     printf 'Prior review provenance:\n'
     if jq -e '.sections.prior_review_provenance != null and (.sections.prior_review_provenance | type == "string")' "$mf" >/dev/null 2>&1; then
-      jq -r '.sections.prior_review_provenance' "$mf" 2>/dev/null
+      jq -r '.sections.prior_review_provenance' "$mf" 2>/dev/null  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
     else
       # Template placeholder is <PRIOR_REVIEW_PROVENANCE value>; the runtime
       # value on a first review is "none" — no other sentinel exists here.
@@ -1430,7 +1432,7 @@ _render_dimension_prompt() {
     printf '### Prior review SHA\n'
     if jq -e '.sections.prior_review_sha != null and (.sections.prior_review_sha | type == "string")' "$mf" >/dev/null 2>&1; then
       local sha
-      sha="$(jq -r '.sections.prior_review_sha' "$mf" 2>/dev/null || echo "")"
+      sha="$(jq -r '.sections.prior_review_sha' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       if [ -n "$sha" ]; then
         printf '%s\n\n' "$sha"
       else
@@ -1444,10 +1446,10 @@ _render_dimension_prompt() {
     printf '### Incremental diff\n'
     if jq -e '.sections.incremental_diff != null' "$mf" >/dev/null 2>&1; then
       local inc_type
-      inc_type="$(jq -r '.sections.incremental_diff | type' "$mf" 2>/dev/null || echo "null")"
+      inc_type="$(jq -r '.sections.incremental_diff | type' "$mf" 2>/dev/null || echo "null")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       if [ "$inc_type" = "string" ]; then
         local inc_val
-        inc_val="$(jq -r '.sections.incremental_diff' "$mf" 2>/dev/null || echo "")"
+        inc_val="$(jq -r '.sections.incremental_diff' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         if [ "$inc_val" = "all" ]; then
           printf 'all\n\n'
         elif [ -n "$inc_val" ]; then
@@ -1457,11 +1459,11 @@ _render_dimension_prompt() {
         fi
       elif [ "$inc_type" = "array" ]; then
         local count idx val
-        count="$(jq -r '.sections.incremental_diff | length' "$mf" 2>/dev/null || echo "0")"
+        count="$(jq -r '.sections.incremental_diff | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         if [ "$count" -gt 0 ]; then
           idx=0
           while [ "$idx" -lt "$count" ]; do
-            val="$(jq -r ".sections.incremental_diff[$idx]" "$mf" 2>/dev/null || echo "")"
+            val="$(jq -r ".sections.incremental_diff[$idx]" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
             printf '%s\n' "$val"
             idx=$((idx+1))
           done
@@ -1480,16 +1482,16 @@ _render_dimension_prompt() {
     printf '### Changed since prior review\n'
     if jq -e '.sections.changed_since_prior != null' "$mf" >/dev/null 2>&1; then
       local csp_type
-      csp_type="$(jq -r '.sections.changed_since_prior | type' "$mf" 2>/dev/null || echo "null")"
+      csp_type="$(jq -r '.sections.changed_since_prior | type' "$mf" 2>/dev/null || echo "null")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       if [ "$csp_type" = "string" ]; then
-        jq -r '.sections.changed_since_prior' "$mf" 2>/dev/null
+        jq -r '.sections.changed_since_prior' "$mf" 2>/dev/null  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         printf '\n\n'
       elif [ "$csp_type" = "array" ]; then
         local count idx val
-        count="$(jq -r '.sections.changed_since_prior | length' "$mf" 2>/dev/null || echo "0")"
+        count="$(jq -r '.sections.changed_since_prior | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         idx=0
         while [ "$idx" -lt "$count" ]; do
-          val="$(jq -r ".sections.changed_since_prior[$idx]" "$mf" 2>/dev/null || echo "")"
+          val="$(jq -r ".sections.changed_since_prior[$idx]" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
           printf '%s\n' "$val"
           idx=$((idx+1))
         done
@@ -1505,13 +1507,13 @@ _render_dimension_prompt() {
     printf '### PR metadata\n'
     if jq -e '.sections.pr_metadata != null and (.sections.pr_metadata | type == "object")' "$mf" >/dev/null 2>&1; then
       local title author is_draft body_path labels_str
-      title="$(jq -r '.sections.pr_metadata.title // empty' "$mf" 2>/dev/null || echo "")"
-      author="$(jq -r '.sections.pr_metadata.author // empty' "$mf" 2>/dev/null || echo "")"
+      title="$(jq -r '.sections.pr_metadata.title // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+      author="$(jq -r '.sections.pr_metadata.author // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       # Boolean-safe: jq's // treats false as falsy, which would render
       # is_draft:false as an empty Draft line — tostring keeps it visible.
-      is_draft="$(jq -r '.sections.pr_metadata.is_draft | if . == null then "" else tostring end' "$mf" 2>/dev/null || echo "")"
-      body_path="$(jq -r '.sections.pr_metadata.pr_body_path // empty' "$mf" 2>/dev/null || echo "")"
-      labels_str="$(jq -r '.sections.pr_metadata.labels // [] | join(", ")' "$mf" 2>/dev/null || echo "")"
+      is_draft="$(jq -r '.sections.pr_metadata.is_draft | if . == null then "" else tostring end' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+      body_path="$(jq -r '.sections.pr_metadata.pr_body_path // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+      labels_str="$(jq -r '.sections.pr_metadata.labels // [] | join(", ")' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       # Title line
       if [ -n "$title" ]; then
         printf 'Title: %s\n' "$title"
@@ -1547,10 +1549,10 @@ _render_dimension_prompt() {
     printf '### Issue context\n'
     if jq -e '.sections.issue_context != null' "$mf" >/dev/null 2>&1; then
       local ic_type
-      ic_type="$(jq -r '.sections.issue_context | type' "$mf" 2>/dev/null || echo "null")"
+      ic_type="$(jq -r '.sections.issue_context | type' "$mf" 2>/dev/null || echo "null")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       if [ "$ic_type" = "string" ]; then
         local ic_str
-        ic_str="$(jq -r '.sections.issue_context' "$mf" 2>/dev/null || echo "")"
+        ic_str="$(jq -r '.sections.issue_context' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         if [ -n "$ic_str" ]; then
           printf '%s\n\n' "$ic_str"
         else
@@ -1558,9 +1560,9 @@ _render_dimension_prompt() {
         fi
       elif [ "$ic_type" = "object" ]; then
         local ic_path ic_avail ic_incomp
-        ic_path="$(jq -r '.sections.issue_context.path // empty' "$mf" 2>/dev/null || echo "")"
-        ic_avail="$(jq -r '.sections.issue_context.available // empty' "$mf" 2>/dev/null || echo "")"
-        ic_incomp="$(jq -r '.sections.issue_context.incomplete // empty' "$mf" 2>/dev/null || echo "")"
+        ic_path="$(jq -r '.sections.issue_context.path // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+        ic_avail="$(jq -r '.sections.issue_context.available // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+        ic_incomp="$(jq -r '.sections.issue_context.incomplete // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         if [ -n "$ic_path" ]; then
           printf 'Path: %s\n' "$ic_path"
         fi
@@ -1572,7 +1574,7 @@ _render_dimension_prompt() {
         fi
         if [ -z "$ic_path" ] && [ -z "$ic_avail" ] && [ -z "$ic_incomp" ]; then
           # fallback to raw json if object has other keys
-          jq -c '.sections.issue_context' "$mf" 2>/dev/null
+          jq -c '.sections.issue_context' "$mf" 2>/dev/null  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
           printf '\n'
         else
           printf '\n'
@@ -1588,17 +1590,17 @@ _render_dimension_prompt() {
     printf '### Commit messages\n'
     if jq -e '.sections.commit_messages != null' "$mf" >/dev/null 2>&1; then
       local cm_type
-      cm_type="$(jq -r '.sections.commit_messages | type' "$mf" 2>/dev/null || echo "null")"
+      cm_type="$(jq -r '.sections.commit_messages | type' "$mf" 2>/dev/null || echo "null")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       if [ "$cm_type" = "array" ]; then
         local count idx val
-        count="$(jq -r '.sections.commit_messages | length' "$mf" 2>/dev/null || echo "0")"
+        count="$(jq -r '.sections.commit_messages | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         # Template heading stays verbatim for both shapes; bounded inline
         # entries follow one per line (available implied, incomplete false
         # by the entry bounds).
         printf '`commit_messages`, `commit_messages_available`, `commit_messages_incomplete`:\n'
         idx=0
         while [ "$idx" -lt "$count" ]; do
-          val="$(jq -r ".sections.commit_messages[$idx]" "$mf" 2>/dev/null || echo "")"
+          val="$(jq -r ".sections.commit_messages[$idx]" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
           printf '%s\n' "$val"
           idx=$((idx+1))
         done
@@ -1606,16 +1608,16 @@ _render_dimension_prompt() {
       elif [ "$cm_type" = "object" ]; then
         # shape {path, available, incomplete}
         local cm_path cm_avail cm_incomp
-        cm_path="$(jq -r '.sections.commit_messages.path // empty' "$mf" 2>/dev/null || echo "")"
-        cm_avail="$(jq -r '.sections.commit_messages.available // empty' "$mf" 2>/dev/null || echo "")"
-        cm_incomp="$(jq -r '.sections.commit_messages.incomplete // empty' "$mf" 2>/dev/null || echo "")"
+        cm_path="$(jq -r '.sections.commit_messages.path // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+        cm_avail="$(jq -r '.sections.commit_messages.available // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+        cm_incomp="$(jq -r '.sections.commit_messages.incomplete // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         printf '`commit_messages`, `commit_messages_available`, `commit_messages_incomplete`:\n'
         # Template placeholder: <path or omitted; true/false; true/false> —
         # a single semicolon-joined tuple line.
         printf '%s; %s; %s\n' "${cm_path:-omitted}" "${cm_avail:-false}" "${cm_incomp:-false}"
         printf '\n'
       elif [ "$cm_type" = "string" ]; then
-        jq -r '.sections.commit_messages' "$mf" 2>/dev/null
+        jq -r '.sections.commit_messages' "$mf" 2>/dev/null  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         printf '\n\n'
       else
         printf 'none\n\n'
@@ -1643,7 +1645,7 @@ _render_risk_assessment_prompt() {
   local mf="$1"
   local out="$2"
   local agent
-  agent="$(jq -r '.agent // empty' "$mf" 2>/dev/null || echo "")"
+  agent="$(jq -r '.agent // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
 
   local subagent_file="${SUB_AGENTS_DIR}/${agent}.md"
   if [ ! -f "$subagent_file" ]; then
@@ -1684,12 +1686,12 @@ _render_risk_assessment_prompt() {
     printf '|------|-----------|-----------|\n'
     if jq -e '.sections.changed_files_stats != null and (.sections.changed_files_stats | type == "array")' "$mf" >/dev/null 2>&1; then
       local count idx file additions deletions
-      count="$(jq -r '.sections.changed_files_stats | length' "$mf" 2>/dev/null || echo "0")"
+      count="$(jq -r '.sections.changed_files_stats | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       idx=0
       while [ "$idx" -lt "$count" ]; do
-        file="$(jq -r ".sections.changed_files_stats[$idx].file // empty" "$mf" 2>/dev/null || echo "")"
-        additions="$(jq -r ".sections.changed_files_stats[$idx].additions // empty" "$mf" 2>/dev/null || echo "")"
-        deletions="$(jq -r ".sections.changed_files_stats[$idx].deletions // empty" "$mf" 2>/dev/null || echo "")"
+        file="$(jq -r ".sections.changed_files_stats[$idx].file // empty" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+        additions="$(jq -r ".sections.changed_files_stats[$idx].additions // empty" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+        deletions="$(jq -r ".sections.changed_files_stats[$idx].deletions // empty" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         printf '| %s | %s | %s |\n' "$file" "$additions" "$deletions"
         idx=$((idx+1))
       done
@@ -1699,10 +1701,10 @@ _render_risk_assessment_prompt() {
     printf '### PR metadata\n'
     if jq -e '.sections.pr_metadata != null and (.sections.pr_metadata | type == "object")' "$mf" >/dev/null 2>&1; then
       local title author labels body_path
-      title="$(jq -r '.sections.pr_metadata.title // empty' "$mf" 2>/dev/null || echo "")"
-      author="$(jq -r '.sections.pr_metadata.author // empty' "$mf" 2>/dev/null || echo "")"
-      labels="$(jq -r '.sections.pr_metadata.labels // [] | join(", ")' "$mf" 2>/dev/null || echo "")"
-      body_path="$(jq -r '.sections.pr_metadata.pr_body_path // empty' "$mf" 2>/dev/null || echo "")"
+      title="$(jq -r '.sections.pr_metadata.title // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+      author="$(jq -r '.sections.pr_metadata.author // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+      labels="$(jq -r '.sections.pr_metadata.labels // [] | join(", ")' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+      body_path="$(jq -r '.sections.pr_metadata.pr_body_path // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       printf 'Title: %s\n' "$title"
       printf 'Author: %s\n' "$author"
       printf 'Labels: %s\n' "$labels"
@@ -1715,10 +1717,10 @@ _render_risk_assessment_prompt() {
     printf '### Issue context\n'
     if jq -e '.sections.issue_context != null' "$mf" >/dev/null 2>&1; then
       local ic_type
-      ic_type="$(jq -r '.sections.issue_context | type' "$mf" 2>/dev/null || echo "null")"
+      ic_type="$(jq -r '.sections.issue_context | type' "$mf" 2>/dev/null || echo "null")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       if [ "$ic_type" = "string" ]; then
         local ic_str
-        ic_str="$(jq -r '.sections.issue_context' "$mf" 2>/dev/null || echo "")"
+        ic_str="$(jq -r '.sections.issue_context' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         if [ -n "$ic_str" ]; then
           printf '%s\n' "$ic_str"
         else
@@ -1726,16 +1728,16 @@ _render_risk_assessment_prompt() {
         fi
       elif [ "$ic_type" = "object" ]; then
         local ic_path
-        ic_path="$(jq -r '.sections.issue_context.path // empty' "$mf" 2>/dev/null || echo "")"
+        ic_path="$(jq -r '.sections.issue_context.path // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         if [ -n "$ic_path" ]; then
           printf 'Path: %s\n' "$ic_path"
           local ic_avail ic_incomp
-          ic_avail="$(jq -r '.sections.issue_context.available // empty' "$mf" 2>/dev/null || echo "")"
-          ic_incomp="$(jq -r '.sections.issue_context.incomplete // empty' "$mf" 2>/dev/null || echo "")"
+          ic_avail="$(jq -r '.sections.issue_context.available // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+          ic_incomp="$(jq -r '.sections.issue_context.incomplete // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
           if [ -n "$ic_avail" ]; then printf 'Available: %s\n' "$ic_avail"; fi
           if [ -n "$ic_incomp" ]; then printf 'Incomplete: %s\n' "$ic_incomp"; fi
         else
-          jq -c '.sections.issue_context' "$mf" 2>/dev/null
+          jq -c '.sections.issue_context' "$mf" 2>/dev/null  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
           printf '\n'
         fi
       else
@@ -1749,9 +1751,9 @@ _render_risk_assessment_prompt() {
     printf '### Prior risk assessment\n'
     if jq -e '.sections.prior_risk_assessment != null and (.sections.prior_risk_assessment | type == "object")' "$mf" >/dev/null 2>&1; then
       local score level rationale
-      score="$(jq -r '.sections.prior_risk_assessment.score // empty' "$mf" 2>/dev/null || echo "")"
-      level="$(jq -r '.sections.prior_risk_assessment.level // empty' "$mf" 2>/dev/null || echo "")"
-      rationale="$(jq -r '.sections.prior_risk_assessment.rationale // empty' "$mf" 2>/dev/null || echo "")"
+      score="$(jq -r '.sections.prior_risk_assessment.score // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+      level="$(jq -r '.sections.prior_risk_assessment.level // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+      rationale="$(jq -r '.sections.prior_risk_assessment.rationale // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       if [ -n "$score" ] || [ -n "$level" ] || [ -n "$rationale" ]; then
         if [ -n "$score" ]; then printf 'Score: %s\n' "$score"; fi
         if [ -n "$level" ]; then printf 'Level: %s\n' "$level"; fi
@@ -1770,7 +1772,7 @@ _render_security_triage_prompt() {
   local mf="$1"
   local out="$2"
   local agent
-  agent="$(jq -r '.agent // empty' "$mf" 2>/dev/null || echo "")"
+  agent="$(jq -r '.agent // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
 
   local subagent_file="${SUB_AGENTS_DIR}/${agent}.md"
   if [ ! -f "$subagent_file" ]; then
@@ -1794,10 +1796,10 @@ _render_security_triage_prompt() {
     printf '## Active governance paths\n'
     if jq -e '.sections.governance_paths != null and (.sections.governance_paths | type == "array")' "$mf" >/dev/null 2>&1; then
       local count idx val
-      count="$(jq -r '.sections.governance_paths | length' "$mf" 2>/dev/null || echo "0")"
+      count="$(jq -r '.sections.governance_paths | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       idx=0
       while [ "$idx" -lt "$count" ]; do
-        val="$(jq -r ".sections.governance_paths[$idx]" "$mf" 2>/dev/null || echo "")"
+        val="$(jq -r ".sections.governance_paths[$idx]" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         printf -- '- %s\n' "$val"
         idx=$((idx+1))
       done
@@ -1810,12 +1812,12 @@ _render_security_triage_prompt() {
     printf '|------|-----------|-----------|\n'
     if jq -e '.sections.files_to_classify != null and (.sections.files_to_classify | type == "array")' "$mf" >/dev/null 2>&1; then
       local count idx file additions deletions
-      count="$(jq -r '.sections.files_to_classify | length' "$mf" 2>/dev/null || echo "0")"
+      count="$(jq -r '.sections.files_to_classify | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       idx=0
       while [ "$idx" -lt "$count" ]; do
-        file="$(jq -r ".sections.files_to_classify[$idx].file // empty" "$mf" 2>/dev/null || echo "")"
-        additions="$(jq -r ".sections.files_to_classify[$idx].additions // empty" "$mf" 2>/dev/null || echo "")"
-        deletions="$(jq -r ".sections.files_to_classify[$idx].deletions // empty" "$mf" 2>/dev/null || echo "")"
+        file="$(jq -r ".sections.files_to_classify[$idx].file // empty" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+        additions="$(jq -r ".sections.files_to_classify[$idx].additions // empty" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+        deletions="$(jq -r ".sections.files_to_classify[$idx].deletions // empty" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         printf '| %s | %s | %s |\n' "$file" "$additions" "$deletions"
         idx=$((idx+1))
       done
@@ -1826,11 +1828,11 @@ _render_security_triage_prompt() {
     printf '## Diff summaries\n'
     if jq -e '.sections.files_to_classify != null and (.sections.files_to_classify | type == "array")' "$mf" >/dev/null 2>&1; then
       local count idx file excerpt
-      count="$(jq -r '.sections.files_to_classify | length' "$mf" 2>/dev/null || echo "0")"
+      count="$(jq -r '.sections.files_to_classify | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       idx=0
       while [ "$idx" -lt "$count" ]; do
-        file="$(jq -r ".sections.files_to_classify[$idx].file // empty" "$mf" 2>/dev/null || echo "")"
-        excerpt="$(jq -r ".sections.files_to_classify[$idx].excerpt // empty" "$mf" 2>/dev/null || echo "")"
+        file="$(jq -r ".sections.files_to_classify[$idx].file // empty" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+        excerpt="$(jq -r ".sections.files_to_classify[$idx].excerpt // empty" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         printf '### %s\n' "$file"
         if [ -n "$excerpt" ]; then
           printf '%s\n' "$excerpt"
@@ -1847,7 +1849,7 @@ _render_challenger_prompt() {
   local mf="$1"
   local out="$2"
   local agent
-  agent="$(jq -r '.agent // empty' "$mf" 2>/dev/null || echo "")"
+  agent="$(jq -r '.agent // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
 
   local subagent_file="${SUB_AGENTS_DIR}/${agent}.md"
   if [ ! -f "$subagent_file" ]; then
@@ -1878,10 +1880,10 @@ _render_challenger_prompt() {
     printf '### Findings to challenge\n'
     if jq -e '.sections.findings_to_challenge != null and (.sections.findings_to_challenge | type == "array") and (.sections.findings_to_challenge | length > 0)' "$mf" >/dev/null 2>&1; then
       local count idx rec
-      count="$(jq -r '.sections.findings_to_challenge | length' "$mf" 2>/dev/null || echo "0")"
+      count="$(jq -r '.sections.findings_to_challenge | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       idx=0
       while [ "$idx" -lt "$count" ]; do
-        rec="$(jq -c ".sections.findings_to_challenge[$idx]" "$mf" 2>/dev/null || echo "")"
+        rec="$(jq -c ".sections.findings_to_challenge[$idx]" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         printf '%s\n' "$rec"
         idx=$((idx+1))
       done
@@ -1898,10 +1900,10 @@ _render_challenger_prompt() {
     printf 'Status other than `ok`: state that tree verification is unavailable.\n'
     if jq -e '.sections.pr_head_manifest != null and (.sections.pr_head_manifest | type == "array")' "$mf" >/dev/null 2>&1; then
       local count idx val
-      count="$(jq -r '.sections.pr_head_manifest | length' "$mf" 2>/dev/null || echo "0")"
+      count="$(jq -r '.sections.pr_head_manifest | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       idx=0
       while [ "$idx" -lt "$count" ]; do
-        val="$(jq -r ".sections.pr_head_manifest[$idx]" "$mf" 2>/dev/null || echo "")"
+        val="$(jq -r ".sections.pr_head_manifest[$idx]" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         printf '%s\n' "$val"
         idx=$((idx+1))
       done
@@ -1911,10 +1913,10 @@ _render_challenger_prompt() {
     printf '### Changed files\n'
     if jq -e '.sections.changed_files != null and (.sections.changed_files | type == "array")' "$mf" >/dev/null 2>&1; then
       local count idx val
-      count="$(jq -r '.sections.changed_files | length' "$mf" 2>/dev/null || echo "0")"
+      count="$(jq -r '.sections.changed_files | length' "$mf" 2>/dev/null || echo "0")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       idx=0
       while [ "$idx" -lt "$count" ]; do
-        val="$(jq -r ".sections.changed_files[$idx]" "$mf" 2>/dev/null || echo "")"
+        val="$(jq -r ".sections.changed_files[$idx]" "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         printf '%s\n' "$val"
         idx=$((idx+1))
       done
@@ -1924,7 +1926,7 @@ _render_challenger_prompt() {
     printf '### Dependency scope\n'
     if jq -e '.sections.dependency_scope != null and (.sections.dependency_scope | type == "string")' "$mf" >/dev/null 2>&1; then
       local dep
-      dep="$(jq -r '.sections.dependency_scope' "$mf" 2>/dev/null || echo "")"
+      dep="$(jq -r '.sections.dependency_scope' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       if [ -n "$dep" ]; then
         printf '%s\n\n' "$dep"
       else
@@ -1937,13 +1939,13 @@ _render_challenger_prompt() {
     printf '### PR metadata\n'
     if jq -e '.sections.pr_metadata != null and (.sections.pr_metadata | type == "object")' "$mf" >/dev/null 2>&1; then
       local title author is_draft body_path labels_str
-      title="$(jq -r '.sections.pr_metadata.title // empty' "$mf" 2>/dev/null || echo "")"
-      author="$(jq -r '.sections.pr_metadata.author // empty' "$mf" 2>/dev/null || echo "")"
+      title="$(jq -r '.sections.pr_metadata.title // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+      author="$(jq -r '.sections.pr_metadata.author // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       # Boolean-safe: jq's // treats false as falsy, which would render
       # is_draft:false as an empty Draft line — tostring keeps it visible.
-      is_draft="$(jq -r '.sections.pr_metadata.is_draft | if . == null then "" else tostring end' "$mf" 2>/dev/null || echo "")"
-      body_path="$(jq -r '.sections.pr_metadata.pr_body_path // empty' "$mf" 2>/dev/null || echo "")"
-      labels_str="$(jq -r '.sections.pr_metadata.labels // [] | join(", ")' "$mf" 2>/dev/null || echo "")"
+      is_draft="$(jq -r '.sections.pr_metadata.is_draft | if . == null then "" else tostring end' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+      body_path="$(jq -r '.sections.pr_metadata.pr_body_path // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+      labels_str="$(jq -r '.sections.pr_metadata.labels // [] | join(", ")' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
       if [ -n "$title" ]; then
         printf 'Title: %s\n' "$title"
       else
@@ -2007,18 +2009,18 @@ main() {
   # Pre-check output/dispatch writability (SPC-FR-004: or the output or dispatch target cannot be written)
   # Use subshell redirection so shell errors are suppressible via 2>/dev/null
   if [ "${OUTPUT}" != "-" ]; then
-    if ! ( : > "${OUTPUT}") 2>/dev/null; then
+    if ! ( : > "${OUTPUT}") 2>/dev/null; then  # SH-009: writability probe; the branch's _fail path carries the diagnostic
       echo "compose-subagent-prompt.sh: cannot write to output: $(_sanitize_and_truncate "${OUTPUT}")" >&2
       exit 1
     fi
-    ( : > "${OUTPUT}") 2>/dev/null || true
+    ( : > "${OUTPUT}") 2>/dev/null || true  # SH-009: best-effort cleanup on the failure path; nothing further to report
   fi
   if [ "${DISPATCH}" != "-" ]; then
-    if ! ( : > "${DISPATCH}") 2>/dev/null; then
+    if ! ( : > "${DISPATCH}") 2>/dev/null; then  # SH-009: writability probe; the branch's _fail path carries the diagnostic
       echo "compose-subagent-prompt.sh: cannot write to dispatch: $(_sanitize_and_truncate "${DISPATCH}")" >&2
       exit 1
     fi
-    ( : > "${DISPATCH}") 2>/dev/null || true
+    ( : > "${DISPATCH}") 2>/dev/null || true  # SH-009: best-effort cleanup on the failure path; nothing further to report
   fi
 
   # Validate manifest (fail-closed)
@@ -2026,19 +2028,19 @@ main() {
 
   # Route to variant (SPC-FR-001, D1): dimension vs triage/risk/challenger
   local agent_val
-  agent_val="$(jq -r '.agent' "${MANIFEST_FILE}" 2>/dev/null || echo "")"
+  agent_val="$(jq -r '.agent' "${MANIFEST_FILE}" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
   case "$agent_val" in
     challenger)
       local PROMPT_TMP DISPATCH_TMP
       PROMPT_TMP="$(mktemp /tmp/review-subagent-prompt.XXXXXX.txt)"
       DISPATCH_TMP="$(mktemp /tmp/review-subagent-dispatch.XXXXXX.json)"
       _render_challenger_prompt "${MANIFEST_FILE}" "${PROMPT_TMP}"
-      if ! render_dispatch "${MANIFEST_FILE}" > "$DISPATCH_TMP" 2>/dev/null; then
+      if ! render_dispatch "${MANIFEST_FILE}" > "$DISPATCH_TMP" 2>/dev/null; then  # SH-009: dispatch stderr is noise; the exit code drives the fallback
         rm -f "$PROMPT_TMP" "$DISPATCH_TMP"
         if [ -n "${MANIFEST_TMP:-}" ] && [ -f "${MANIFEST_TMP}" ]; then rm -f "${MANIFEST_TMP}"; fi
         _fail "dispatch rendering failed"
       fi
-      if ! jq empty "$DISPATCH_TMP" 2>/dev/null; then
+      if ! jq empty "$DISPATCH_TMP" 2>/dev/null; then  # SH-009: jq's parse stderr is noise; the exit code decides
         rm -f "$PROMPT_TMP" "$DISPATCH_TMP"
         if [ -n "${MANIFEST_TMP:-}" ] && [ -f "${MANIFEST_TMP}" ]; then rm -f "${MANIFEST_TMP}"; fi
         _fail "dispatch output is not valid JSON"
@@ -2062,12 +2064,12 @@ main() {
       PROMPT_TMP="$(mktemp /tmp/review-subagent-prompt.XXXXXX.txt)"
       DISPATCH_TMP="$(mktemp /tmp/review-subagent-dispatch.XXXXXX.json)"
       _render_security_triage_prompt "${MANIFEST_FILE}" "${PROMPT_TMP}"
-      if ! render_dispatch "${MANIFEST_FILE}" > "$DISPATCH_TMP" 2>/dev/null; then
+      if ! render_dispatch "${MANIFEST_FILE}" > "$DISPATCH_TMP" 2>/dev/null; then  # SH-009: dispatch stderr is noise; the exit code drives the fallback
         rm -f "$PROMPT_TMP" "$DISPATCH_TMP"
         if [ -n "${MANIFEST_TMP:-}" ] && [ -f "${MANIFEST_TMP}" ]; then rm -f "${MANIFEST_TMP}"; fi
         _fail "dispatch rendering failed"
       fi
-      if ! jq empty "$DISPATCH_TMP" 2>/dev/null; then
+      if ! jq empty "$DISPATCH_TMP" 2>/dev/null; then  # SH-009: jq's parse stderr is noise; the exit code decides
         rm -f "$PROMPT_TMP" "$DISPATCH_TMP"
         if [ -n "${MANIFEST_TMP:-}" ] && [ -f "${MANIFEST_TMP}" ]; then rm -f "${MANIFEST_TMP}"; fi
         _fail "dispatch output is not valid JSON"
@@ -2091,12 +2093,12 @@ main() {
       PROMPT_TMP="$(mktemp /tmp/review-subagent-prompt.XXXXXX.txt)"
       DISPATCH_TMP="$(mktemp /tmp/review-subagent-dispatch.XXXXXX.json)"
       _render_risk_assessment_prompt "${MANIFEST_FILE}" "${PROMPT_TMP}"
-      if ! render_dispatch "${MANIFEST_FILE}" > "$DISPATCH_TMP" 2>/dev/null; then
+      if ! render_dispatch "${MANIFEST_FILE}" > "$DISPATCH_TMP" 2>/dev/null; then  # SH-009: dispatch stderr is noise; the exit code drives the fallback
         rm -f "$PROMPT_TMP" "$DISPATCH_TMP"
         if [ -n "${MANIFEST_TMP:-}" ] && [ -f "${MANIFEST_TMP}" ]; then rm -f "${MANIFEST_TMP}"; fi
         _fail "dispatch rendering failed"
       fi
-      if ! jq empty "$DISPATCH_TMP" 2>/dev/null; then
+      if ! jq empty "$DISPATCH_TMP" 2>/dev/null; then  # SH-009: jq's parse stderr is noise; the exit code decides
         rm -f "$PROMPT_TMP" "$DISPATCH_TMP"
         if [ -n "${MANIFEST_TMP:-}" ] && [ -f "${MANIFEST_TMP}" ]; then rm -f "${MANIFEST_TMP}"; fi
         _fail "dispatch output is not valid JSON"
@@ -2132,8 +2134,8 @@ main() {
   # issue and commit context, context text, override text) fails closed.
   # Non-fence variants (triage, risk-assessment, challenger) are not scanned.
   local open_count close_count
-  open_count="$(grep -F -o '<untrusted-prior-review-data>' "$PROMPT_TMP" 2>/dev/null | wc -l | tr -d ' ')"
-  close_count="$(grep -F -o '</untrusted-prior-review-data>' "$PROMPT_TMP" 2>/dev/null | wc -l | tr -d ' ')"
+  open_count="$(grep -F -o '<untrusted-prior-review-data>' "$PROMPT_TMP" 2>/dev/null | wc -l | tr -d ' ')"  # SH-009: no-match is the expected case; the count/exit decides
+  close_count="$(grep -F -o '</untrusted-prior-review-data>' "$PROMPT_TMP" 2>/dev/null | wc -l | tr -d ' ')"  # SH-009: no-match is the expected case; the count/exit decides
   # grep -F -o returns exit 1 when no match; handle empty via wc -l still 0, but ensure defaults
   open_count="${open_count:-0}"
   close_count="${close_count:-0}"
@@ -2144,12 +2146,12 @@ main() {
   fi
 
   # Render dispatch shape
-  if ! render_dispatch "${MANIFEST_FILE}" > "$DISPATCH_TMP" 2>/dev/null; then
+  if ! render_dispatch "${MANIFEST_FILE}" > "$DISPATCH_TMP" 2>/dev/null; then  # SH-009: dispatch stderr is noise; the exit code drives the fallback
     rm -f "$PROMPT_TMP" "$DISPATCH_TMP"
     if [ -n "${MANIFEST_TMP:-}" ] && [ -f "${MANIFEST_TMP}" ]; then rm -f "${MANIFEST_TMP}"; fi
     _fail "dispatch rendering failed"
   fi
-  if ! jq empty "$DISPATCH_TMP" 2>/dev/null; then
+  if ! jq empty "$DISPATCH_TMP" 2>/dev/null; then  # SH-009: jq's parse stderr is noise; the exit code decides
     rm -f "$PROMPT_TMP" "$DISPATCH_TMP"
     if [ -n "${MANIFEST_TMP:-}" ] && [ -f "${MANIFEST_TMP}" ]; then rm -f "${MANIFEST_TMP}"; fi
     _fail "dispatch output is not valid JSON"

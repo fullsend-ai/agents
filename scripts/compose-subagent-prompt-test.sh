@@ -646,8 +646,9 @@ open('${TMPDIR}/sanitize-manifest.json','w').write(json.dumps(m))
   bash "${COMPOSE}" --manifest "${TMPDIR}/sanitize-manifest.json" --output "${TMPDIR}/sanitize.out.txt" --dispatch "${TMPDIR}/sanitize.disp.json" >"${TMPDIR}/sanitize.stdout.txt" 2>"${TMPDIR}/sanitize.stderr.txt" || rc=$?
   assert_nonzero "sanitization exit" "${rc}"
   stderr_content="$(cat "${TMPDIR}/sanitize.stderr.txt" 2>/dev/null || echo "")"
-  # After SH-010: :: → %3A%3A, then % → %25, so :: becomes %253A%253A
-  assert_contains "sanitization neutralizes ::" "%253A%253A" "${stderr_content}"
+  # After SH-010: :: → ' _ ' (a non-% placeholder the final encode pass
+  # cannot re-encode), then % → %25.
+  assert_contains "sanitization neutralizes ::" "evil _ payload" "${stderr_content}"
   assert_contains "sanitization percent-encodes %" "%25" "${stderr_content}"
   # Newline (control char 0x0A) must be stripped — verify "with" and "newline"
   # are concatenated without the intervening newline (SH-010 strip order).
