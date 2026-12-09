@@ -261,10 +261,17 @@ tracker_list_issue_labels() {
 # "2026-11-17T10:00:00.000+0100"; RFC 3339 "Z" and "+01:00" forms, with or
 # without fractional seconds, are accepted too (fullsend's
 # jiraTimestampFormats). A time that does not parse is an error.
+# GET /myself needs the read:jira-user scope on a scoped token (or the
+# granular read:application-role:jira, read:group:jira, read:user:jira and
+# read:avatar:jira scopes), which the scopes for posting a comment do not
+# include.
 _jira_own_marked_comments() {
   local marker="$1"
   local self
-  self=$(_jira_api_with_status GET "/myself" | jq -r '.accountId // empty') || return 1
+  if ! self=$(_jira_api_with_status GET "/myself" | jq -r '.accountId // empty'); then
+    echo "ERROR: cannot resolve the posting account: GET /myself failed — on a scoped token it needs the read:jira-user scope (or the granular read:application-role:jira, read:group:jira, read:user:jira and read:avatar:jira scopes)" >&2
+    return 1
+  fi
   if [[ -z "${self}" ]]; then
     echo "ERROR: GET /myself returned no accountId" >&2
     return 1

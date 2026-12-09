@@ -953,10 +953,17 @@ tracker_list_issue_labels() {
 # "2026-11-17T10:00:00.000+0100"; RFC 3339 "Z" and "+01:00" forms, with or
 # without fractional seconds, are accepted too (fullsend's
 # jiraTimestampFormats). A time that does not parse is an error.
+# GET /myself needs the read:jira-user scope on a scoped token (or the
+# granular read:application-role:jira, read:group:jira, read:user:jira and
+# read:avatar:jira scopes), which the scopes for posting a comment do not
+# include.
 _jira_own_marked_comments() {
   local marker="$1"
   local self
-  self=$(_jira_api_with_status GET "/myself" | jq -r '.accountId // empty') || return 1
+  if ! self=$(_jira_api_with_status GET "/myself" | jq -r '.accountId // empty'); then
+    echo "ERROR: cannot resolve the posting account: GET /myself failed — on a scoped token it needs the read:jira-user scope (or the granular read:application-role:jira, read:group:jira, read:user:jira and read:avatar:jira scopes)" >&2
+    return 1
+  fi
   if [[ -z "${self}" ]]; then
     echo "ERROR: GET /myself returned no accountId" >&2
     return 1
@@ -1629,7 +1636,15 @@ triage_state_dropped() {
 # them either. None of this text holds a <details> block or an HTML
 # comment of the post-script's own.
 triage_state_compose() {
-  jq -rn --argjson state "$1" --arg agent_in "$2" --arg footer_raw "$3" \
+  # The agent comment and the footer are read from temp files, never passed
+  # as arguments: Linux caps one argv string at 128 KiB (MAX_ARG_STRLEN),
+  # and an agent comment carrying an issue body can be longer.
+  local agent_file footer_file
+  agent_file=$(mktemp) || return 1
+  footer_file=$(mktemp) || { rm -f "${agent_file}"; return 1; }
+  printf '%s' "$2" > "${agent_file}" || { rm -f "${agent_file}" "${footer_file}"; return 1; }
+  printf '%s' "$3" > "${footer_file}" || { rm -f "${agent_file}" "${footer_file}"; return 1; }
+  jq -rn --argjson state "$1" --rawfile agent_in "${agent_file}" --rawfile footer_raw "${footer_file}" \
     --argjson cap "${TRIAGE_STATE_READABLE_CAP}" \
     --argjson extra_max "${TRIAGE_STATE_MAX_EXTRA_FOOTER}" '
     def nofold: gsub("(?i)<(?=(summary|details)\\b)"; "&lt;");
@@ -1718,7 +1733,8 @@ triage_state_compose() {
         ($cap - ($lists | length) - ($footer | length) - 2 - (note | length)) as $keep
         | ($agent | cut_closed($keep)) + note + "\n\n" + $lists + $footer
       end
-  '
+  ' || { rm -f "${agent_file}" "${footer_file}"; return 1; }
+  rm -f "${agent_file}" "${footer_file}"
 }
 
 # triage_state_marker STATE_JSON — print the hidden marker for GitHub/GitLab.
@@ -1733,8 +1749,11 @@ triage_state_marker() {
 # the only live marker in a posted comment is the one the post-script adds,
 # and every "Previous run" fold summary (TRIAGE_STATE_FOLD_RE).
 triage_state_neutralize() {
-  jq -rn --arg t "$1" --arg fold_re "${TRIAGE_STATE_FOLD_RE}" \
-    '$t | gsub("(?i)<(?=!--+\\s*triage-state)"; "&lt;") | gsub($fold_re; "&lt;")'
+  # The text is read on stdin, never passed as an argument: Linux caps one
+  # argv string at 128 KiB (MAX_ARG_STRLEN), and an agent comment carrying
+  # an issue body can be longer.
+  printf '%s' "$1" | jq -rRs --arg fold_re "${TRIAGE_STATE_FOLD_RE}" \
+    'gsub("(?i)<(?=!--+\\s*triage-state)"; "&lt;") | gsub($fold_re; "&lt;")'
 }
 # END bundled: lib/triage-state.lib.sh
 
