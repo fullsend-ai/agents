@@ -232,6 +232,27 @@ forge_retry_transient() {
   return 1
 }
 # END bundled: lib/forge-transient-retry.lib.sh
+# shellcheck source=forge-push-url.lib.sh
+# BEGIN bundled: lib/forge-push-url.lib.sh
+# forge-push-url.lib.sh — Shared builder for the credentialed push URL.
+#
+# GitHub uses x-access-token with the server URL; GitLab uses oauth2 with the
+# trusted origin. The shape is identical otherwise, so both forge families
+# build through _forge_push_url_build instead of duplicating the format.
+
+# shellcheck shell=bash
+
+[[ -n "${FORGE_PUSH_URL_SH_LOADED:-}" ]] && return 0
+FORGE_PUSH_URL_SH_LOADED=1
+
+# _forge_push_url_build <user> <host> <token> — print
+#   https://<user>:<token>@<host>/<REPO_FULL_NAME>.git
+# <host> must carry no scheme. REPO_FULL_NAME comes from the environment.
+_forge_push_url_build() {
+  local user="$1" host="$2" token="$3"
+  printf '%s\n' "https://${user}:${token}@${host}/${REPO_FULL_NAME}.git"
+}
+# END bundled: lib/forge-push-url.lib.sh
 
 case "${FULLSEND_FORGE:-}" in
   github)
@@ -254,6 +275,8 @@ GITHUB_CODE_OPS_SH_LOADED=1
 
 # shellcheck source=forge-transient-retry.lib.sh
 # (already bundled: lib/forge-transient-retry.lib.sh)
+# shellcheck source=forge-push-url.lib.sh
+# (already bundled: lib/forge-push-url.lib.sh)
 # forge_push_branch: a plain git push, or with GITHUB_SIGNED_COMMITS=true the
 # API publish that gets the commits signed by GitHub.
 # shellcheck source=github-signed-push.lib.sh
@@ -860,7 +883,7 @@ forge_get_default_branch() {
 forge_push_remote_url() {
   local token="$1" server
   server=$(_github_server_url) || return 1
-  printf '%s\n' "https://x-access-token:${token}@${server#https://}/${REPO_FULL_NAME}.git"
+  _forge_push_url_build x-access-token "${server#https://}" "${token}"
 }
 
 forge_set_push_remote() {
@@ -1096,6 +1119,8 @@ _validate_gitlab_origin() {
   fi
 }
 # END bundled: lib/gitlab-host-validation.lib.sh
+# shellcheck source=forge-push-url.lib.sh
+# (already bundled: lib/forge-push-url.lib.sh)
 # shellcheck source=forge-transient-retry.lib.sh
 # (already bundled: lib/forge-transient-retry.lib.sh)
 
@@ -1422,7 +1447,7 @@ forge_get_default_branch() {
 forge_push_remote_url() {
   local token="$1" origin
   origin="$(_gitlab_trusted_origin)" || return 1
-  printf '%s\n' "https://oauth2:${token}@${origin#https://}/${REPO_FULL_NAME}.git"
+  _forge_push_url_build oauth2 "${origin#https://}" "${token}"
 }
 
 forge_set_push_remote() {

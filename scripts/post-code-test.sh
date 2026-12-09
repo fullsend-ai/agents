@@ -2755,11 +2755,17 @@ fi
 _pin_iof_dir="${SEC_CODE_TMPDIR}/run-target-pin-local-fetch-insteadof"
 setup_target_pin_repo "${_pin_iof_dir}"
 ${REAL_GIT} -C "${_pin_iof_dir}/repo" config "url.ssh://git@attacker.invalid/.insteadOf" "/"
+# A protocol.ssh.allow override and a program-naming core.sshCommand, so a
+# rewrite of the bare path would execute the command — GIT_ALLOW_PROTOCOL
+# must stop the fetch before that.
+${REAL_GIT} -C "${_pin_iof_dir}/repo" config "protocol.ssh.allow" always
+${REAL_GIT} -C "${_pin_iof_dir}/repo" config "core.sshCommand" "touch ${_pin_iof_dir}/sshcommand-ran"
 _pin_iof_log="${SEC_CODE_TMPDIR}/stdout-target-pin-local-fetch-insteadof.log"
 _pin_iof_rc="$(run_target_pin_post_code "${_pin_iof_dir}" "${_pin_iof_log}")"
 if [ "${_pin_iof_rc}" -ne 0 ] \
    && ! grep -q 'leaks found' "${_pin_iof_log}" \
    && grep -q 'Could not fetch target branch' "${_pin_iof_log}" \
+   && [ ! -e "${_pin_iof_dir}/sshcommand-ran" ] \
    && [ "$(target_pin_branch_pushed "${_pin_iof_dir}")" = "no" ]; then
   echo "PASS: target-pin-local-fetch-insteadof-refused"
 else
@@ -2812,6 +2818,66 @@ else
   echo "  core.commitGraph in probe: $(cat "${_pin_ca_dir}/graph-policy-value.txt" 2>/dev/null)"
   echo "  pushed:     $(target_pin_branch_pushed "${_pin_ca_dir}")"
   cat "${_pin_ca_log}"
+  FAILURES=$((FAILURES + 1))
+fi
+
+# The remote force-pushes (orphan rewrite) between the pin's ls-remote and
+# its fetch: the observed tip is then not in the fetched history, the pin
+# re-observes and resolves to the new tip instead of failing on the stale
+# SHA. (This is the insteadOf-fetch race, not a redirect: content after
+# the rewrite is served by the same remote.)
+_pin_mv_dir="${SEC_CODE_TMPDIR}/run-target-pin-moved-mid-fetch"
+setup_target_pin_repo "${_pin_mv_dir}"
+# Also plant a symref where a ":FETCH_HEAD" refspec destination would land:
+# the download path must write no ref at all — neither following the symref
+# onto its target nor replacing it with a fetched-tip branch.
+_pin_mv_main="$(${REAL_GIT} -C "${_pin_mv_dir}/repo" rev-parse refs/heads/main)"
+sec_fixture_git -C "${_pin_mv_dir}/repo" symbolic-ref \
+  refs/heads/FETCH_HEAD refs/heads/main
+_pin_mv_old="$(${REAL_GIT} -C "${_pin_mv_dir}/remote.git" rev-parse refs/heads/main)"
+_pin_mv_bin="${_pin_mv_dir}/bin"
+mkdir -p "${_pin_mv_bin}"
+cat > "${_pin_mv_bin}/git" <<MOCKEOF
+#!/usr/bin/env bash
+if [ "\$1" = "remote" ] && [ "\$2" = "set-url" ]; then
+  exit 0
+fi
+case " \$* " in
+  *" https://x-access-token:"*|*" https://oauth2:"*)
+    if printf ' %s ' "\$@" | grep -q ' fetch ' && [ ! -e "${_pin_mv_dir}/advanced" ]; then
+      # Orphan-rewrite the target branch the moment the pin's fetch runs, so
+      # the observed tip is unreachable from what the fetch downloads.
+      ${REAL_GIT} clone -q "${_pin_mv_dir}/remote.git" "${_pin_mv_dir}/rewrite-seed"
+      ${REAL_GIT} -C "${_pin_mv_dir}/rewrite-seed" checkout -q --orphan rewrite
+      echo "orphan upstream" > "${_pin_mv_dir}/rewrite-seed/upstream.txt"
+      ${REAL_GIT} -C "${_pin_mv_dir}/rewrite-seed" add upstream.txt
+      ${REAL_GIT} -c user.email=u@example.com -c user.name=U \
+        -C "${_pin_mv_dir}/rewrite-seed" commit -q -m "upstream: rewrite target"
+      ${REAL_GIT} -C "${_pin_mv_dir}/rewrite-seed" push -q -f origin rewrite:main
+      touch "${_pin_mv_dir}/advanced"
+    fi
+    exec bash "${PIN_LS_REMOTE_SHIM}" ${REAL_GIT} "\$@"
+    ;;
+esac
+exec ${REAL_GIT} "\$@"
+MOCKEOF
+chmod +x "${_pin_mv_bin}/git"
+_pin_mv_log="${SEC_CODE_TMPDIR}/stdout-target-pin-moved-mid-fetch.log"
+_pin_mv_rc="$(run_target_pin_post_code "${_pin_mv_dir}" "${_pin_mv_log}" "${_pin_mv_bin}")"
+_pin_mv_new="$(${REAL_GIT} -C "${_pin_mv_dir}/remote.git" rev-parse refs/heads/main)"
+if [ "${_pin_mv_rc}" -ne 0 ] \
+   && grep -q "Target branch main pinned at ${_pin_mv_new}" "${_pin_mv_log}" \
+   && ! grep -q "Target branch main pinned at ${_pin_mv_old}" "${_pin_mv_log}" \
+   && [ "$(${REAL_GIT} -C "${_pin_mv_dir}/repo" symbolic-ref refs/heads/FETCH_HEAD)" = "refs/heads/main" ] \
+   && [ "$(${REAL_GIT} -C "${_pin_mv_dir}/repo" rev-parse refs/heads/main)" = "${_pin_mv_main}" ]; then
+  echo "PASS: target-pin-moved-mid-fetch-re-resolves"
+else
+  echo "FAIL: target-pin-moved-mid-fetch-re-resolves"
+  echo "  exit code:  ${_pin_mv_rc}"
+  echo "  old tip:    ${_pin_mv_old}"
+  echo "  new tip:    ${_pin_mv_new}"
+  echo "  pushed:     $(target_pin_branch_pushed "${_pin_mv_dir}")"
+  cat "${_pin_mv_log}"
   FAILURES=$((FAILURES + 1))
 fi
 
@@ -2943,6 +3009,7 @@ if [ "${_pin_url_rc}" -eq 0 ] \
    && [ -n "${_pin_url_seen}" ] \
    && [ "${_pin_url_seen}" = "${_pin_url_orig}" ] \
    && [[ "${_pin_url_seen}" != *fake-pin-token* ]] \
+   && ! ${REAL_GIT} -C "${_pin_url_dir}/repo" show-ref --verify --quiet refs/heads/FETCH_HEAD 2>/dev/null \
    && [ "$(target_pin_branch_pushed "${_pin_url_dir}")" = "yes" ]; then
   echo "PASS: target-pin-origin-url-unchanged-before-scan"
 else

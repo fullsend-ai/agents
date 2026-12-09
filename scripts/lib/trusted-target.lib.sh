@@ -19,7 +19,9 @@ TRUSTED_TARGET_SH_LOADED=1
 
 
 # Set once by a completed pin and reused for the rest of the process; the
-# library is one-shot by contract — callers must not reset it.
+# library is one-shot by contract — callers must not reset it. The single
+# exception is the controlled re-entry inside the library itself for the
+# moved-target race (see the cat-file check at the end).
 TRUSTED_TARGET_SHA=""
 
 # trusted_target_fetch_pin <fail_fn>
@@ -37,10 +39,13 @@ TRUSTED_TARGET_SHA=""
 # The credentialed fetch never runs inside the repository: the branch is
 # fetched into a bare repository created under a fresh empty directory. A
 # second, token-free fetch from that path then moves the objects into this
-# repository, locked to the file transport so the checkout's config cannot
-# turn it into a network or program-executing fetch. That second fetch
-# writes refs/remotes/origin/${TARGET_BRANCH} for compatibility, but
-# callers must use TRUSTED_TARGET_SHA for decisions.
+# repository, locked to the file transport via GIT_ALLOW_PROTOCOL=file so no
+# protocol.*.allow config, including one planted by the checkout, can allow
+# anything else. The objects land via the FETCH_HEAD file — the refspec has
+# no destination, so no ref is written — and
+# refs/remotes/origin/${TARGET_BRANCH} is then refreshed
+# with update-ref --no-deref for compatibility, but callers must use
+# TRUSTED_TARGET_SHA for decisions.
 # The pin names the commit the remote reported; the integrity of the
 # downloaded object store is the download boundary's concern, not this
 # helper's.
@@ -133,9 +138,17 @@ trusted_target_fetch_pin() {
   # Collect the CA keys Git resolves for the checkout — local plus the
   # host's global/system config, where runner-provided private-CA settings
   # typically live — for the isolated probes; nothing else that Git would
-  # read is passed on. The keys are stashed in _PIN_CA_* and appended
-  # inside the probe subshells only, so this shell's GIT_CONFIG_* —
-  # whatever git_graph_policy_init exported — is never modified.
+  # read is passed on. Local-scope keys are deliberate: the fullsend
+  # download boundary verifies them — it rebuilds the checkout's local
+  # config from the trusted pre-upload snapshot, with http.* CA keys an
+  # explicit allowlist entry and nothing copied from the downloaded tree
+  # (fullsend internal/sandbox/snapshot.go), so the keys present in a
+  # supported pairing are host-restored, not agent-planted. On a pairing
+  # that skips that rebuild this trust does not hold; the probes forward
+  # whatever CA config the checkout resolves. The keys are stashed in
+  # _PIN_CA_* and appended inside the probe subshells only, so this
+  # shell's GIT_CONFIG_* — whatever git_graph_policy_init exported — is
+  # never modified.
   local _ci_count=0 _ci_line
   while IFS= read -r -d '' _ci_line; do
     printf -v "_PIN_CA_KEY_${_ci_count}" '%s' "${_ci_line%%$'\n'*}"
@@ -167,7 +180,7 @@ trusted_target_fetch_pin() {
   if [ "${ls_rc}" -ne 0 ]; then
     print_sanitized_gha_log "${ls_err}" stderr
     "${fail_fn}" setup-error \
-      "Could not fetch target branch '${_safe_branch}': $(sanitize_gha_log_output "${ls_err}")"
+      "Could not fetch target branch '${_safe_branch}': $(sanitize_failure_detail "${ls_err}")"
     exit 1
   fi
   # ls-remote patterns match ref-name tails; keep only the exact ref.
@@ -206,9 +219,13 @@ trusted_target_fetch_pin() {
     # branch is fetched into a bare repository created under a fresh empty
     # directory (its only config is what git init wrote, from an empty
     # template). A second, token-free fetch from that path then moves the
-    # objects into this repository, locked to the file transport — the
-    # checkout's url.insteadOf cannot turn it into ssh/http, and the fetch
-    # shares the redirected group so its output is redacted and sanitized.
+    # objects into this repository through FETCH_HEAD, locked to the file
+    # transport via GIT_ALLOW_PROTOCOL=file — no protocol.*.allow config,
+    # including one planted by the checkout, can turn it into ssh/http —
+    # and the fetch shares the redirected group so its output is redacted
+    # and sanitized. refs/remotes/origin/${TARGET_BRANCH} is written only
+    # after the pinned commit is verified present, with update-ref
+    # --no-deref, so a planted symref there is replaced, never followed.
     fetch_dir="$(mktemp -d)"
     bare="${fetch_dir}/target.git"
     if fetch_output="$(
@@ -228,10 +245,17 @@ trusted_target_fetch_pin() {
               --git-dir "${bare}" fetch --no-tags --no-recurse-submodules -- \
               "${remote_url}" \
               "+refs/heads/${TARGET_BRANCH}:refs/heads/${TARGET_BRANCH}" &&
-            git -c protocol.allow=never -c protocol.file.allow=always \
-              "${pin_cfg[@]}" fetch --no-tags --no-recurse-submodules -- \
+            # Lock the in-repo object fetch to the file transport from here
+            # on: GIT_ALLOW_PROTOCOL overrides every protocol.*.allow key,
+            # including one planted by the checkout. Scoped to this subshell,
+            # so the credentialed fetch above (https) stays allowed.
+            export GIT_ALLOW_PROTOCOL=file &&
+            # One-sided refspec: objects land and only the .git/FETCH_HEAD
+            # file is written — no ref is created or updated, so no planted
+            # symref is followed and no branch named FETCH_HEAD appears.
+            git "${pin_cfg[@]}" fetch --no-tags --no-recurse-submodules -- \
               "${bare}" \
-              "+refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"
+              "refs/heads/${TARGET_BRANCH}"
           } 2>&1
         )"; then
       fetch_rc=0
@@ -248,16 +272,35 @@ trusted_target_fetch_pin() {
   if [ "${fetch_rc}" -ne 0 ]; then
     print_sanitized_gha_log "${fetch_output}" stderr
     "${fail_fn}" setup-error \
-      "Could not fetch target branch '${_safe_branch}': $(sanitize_gha_log_output "${fetch_output}")"
+      "Could not fetch target branch '${_safe_branch}': $(sanitize_failure_detail "${fetch_output}")"
     exit 1
   fi
   if [ -n "${fetch_output}" ]; then
     print_sanitized_gha_log "${fetch_output}"
   fi
   # Non-zero means the pinned commit is considered absent: the run stops.
+  # The remote may have moved between the ls-remote and the fetch
+  # (force-push): the old pinned commit is then not in this fetch.
+  # Re-observe and fetch once more; the nested call sets TRUSTED_TARGET_SHA
+  # itself and exits on a hard failure, so returning from it means success.
   if ! git "${pin_cfg[@]}" cat-file -e "${pinned}^{commit}" 2>/dev/null; then
+    if [ "${_PIN_RESOLVED_RETRY:-0}" != "1" ]; then
+      _PIN_RESOLVED_RETRY=1
+      TRUSTED_TARGET_SHA=""
+      trusted_target_fetch_pin "$1"
+      return 0
+    fi
     "${fail_fn}" setup-error \
       "Target branch '${_safe_branch}' commit ${pinned} is not present after the fetch."
+    exit 1
+  fi
+  # The pinned commit is verified present, so the tracking ref can be
+  # written to it now — never through a planted symref, and never before
+  # the objects it names are actually in this repository.
+  if ! git "${pin_cfg[@]}" update-ref --no-deref \
+      "refs/remotes/origin/${TARGET_BRANCH}" "${pinned}"; then
+    "${fail_fn}" setup-error \
+      "Could not update refs/remotes/origin/${_safe_branch} to the pinned target."
     exit 1
   fi
   trap - EXIT
