@@ -195,12 +195,13 @@ Record `ci_inspections` either way.
 
 ## Current Jira requirements
 
-On every run, read the runner-provided `/sandbox/workspace/jira-context.json`
-when present, following `fix-review` step 2e. Applicable requirements from
-that issue are in scope alongside review feedback. Human instructions and
-review feedback take precedence; report conflicts and request clarification
-instead of silently choosing. Narrow human instructions still constrain
-scope. Jira access is runner-only and read-only; never write back to Jira.
+On every run, follow `fix-review` step 2e: read the runner-owned
+`FULLSEND_JIRA_ORIGIN` result and, only when available, use the shared Jira
+skill through the read-only provider to read the current source issue.
+`FIX_JIRA_ACCEPTANCE_CRITERIA_FIELD` optionally selects its custom criteria
+field. Applicable requirements join review feedback within the human
+instruction's scope. Report conflicts for clarification; continue independent
+fixes. Unavailable Jira context leaves ordinary review/CI fixes available.
 
 ## Reconcile forge-reported merge conflicts
 

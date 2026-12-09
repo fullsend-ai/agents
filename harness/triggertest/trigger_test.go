@@ -1163,80 +1163,104 @@ func hasTrigger(t *testing.T, harnessFile string) bool {
 	return strings.TrimSpace(h.Trigger) != ""
 }
 
-func TestFixJiraCredentialOverlay(t *testing.T) {
+// The fix event is forge-sourced. Provider selection must not depend on a
+// Jira-source overlay, and no optional metadata may become a required env ref.
+func TestFixJiraProviderContract(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("..", "fix.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	type env struct{ Runner, Sandbox map[string]string }
+	type hostFile struct {
+		Src, Dest string
+		Expand    bool
+	}
 	var h struct {
-		Env struct {
-			Runner  map[string]string `yaml:"runner"`
-			Sandbox map[string]string `yaml:"sandbox"`
-		} `yaml:"env"`
-		Overlays []struct {
-			When string `yaml:"when"`
-			Env  struct {
-				Runner  map[string]string `yaml:"runner"`
-				Sandbox map[string]string `yaml:"sandbox"`
-			} `yaml:"env"`
-		} `yaml:"overlays"`
+		Providers, Skills []string
+		Env               env
+		HostFiles         []hostFile `yaml:"host_files"`
+		Overlays          []struct{ Env env }
 	}
 	if err := yaml.Unmarshal(data, &h); err != nil {
 		t.Fatal(err)
 	}
-	for key := range h.Env.Runner {
-		if strings.HasPrefix(key, "FULLSEND_JIRA_") {
-			t.Fatalf("Jira credential %s required on non-Jira repositories", key)
+	contains := func(items []string, want string) bool {
+		for _, item := range items {
+			if item == want {
+				return true
+			}
+		}
+		return false
+	}
+	if !contains(h.Providers, "jira") || !contains(h.Skills, "skills/jira-forge") {
+		t.Fatal("forge-sourced fixes must declare the runtime-gated Jira provider and shared skill")
+	}
+	if field, ok := h.Env.Sandbox["FIX_JIRA_ACCEPTANCE_CRITERIA_FIELD"]; !ok || field != "" {
+		t.Fatal("custom acceptance criteria must be optional sandbox input")
+	}
+	if _, ok := h.Env.Runner["FIX_JIRA_ACCEPTANCE_CRITERIA_FIELD"]; ok {
+		t.Fatal("runner must not fetch Jira acceptance criteria")
+	}
+	checkEnv := func(e env) {
+		for _, vars := range []map[string]string{e.Runner, e.Sandbox} {
+			for key, value := range vars {
+				if strings.HasPrefix(key, "FULLSEND_JIRA_") || strings.HasPrefix(key, "JIRA_") || strings.Contains(value, "${JIRA_") || strings.Contains(value, "${FULLSEND_JIRA_") {
+					t.Errorf("%s must come from the runtime/provider or optional host file, not required harness expansion", key)
+				}
+			}
 		}
 	}
-	when := ""
+	checkEnv(h.Env)
 	for _, overlay := range h.Overlays {
-		if overlay.Env.Runner["FULLSEND_DIR"] != "" {
-			when = overlay.When
+		checkEnv(overlay.Env)
+	}
+	found := false
+	for _, file := range h.HostFiles {
+		if strings.Contains(file.Dest, "jira-context") {
+			t.Fatal("fix must not consume a host-side Jira snapshot")
 		}
-		for key := range overlay.Env.Runner {
-			if strings.HasPrefix(key, "FULLSEND_JIRA_") || strings.HasPrefix(key, "JIRA_API_") {
-				t.Fatalf("built-in harness requires Jira credential %s", key)
-			}
+		if file.Src != "env/jira/fix.env" {
+			continue
 		}
-		for key := range overlay.Env.Sandbox {
-			if strings.HasPrefix(key, "FULLSEND_JIRA_") || strings.HasPrefix(key, "JIRA_API_") || key == "JIRA_TOKEN" {
-				t.Fatalf("Jira credential %s enters sandbox", key)
-			}
+		found = true
+		if !file.Expand || file.Dest != "/sandbox/workspace/.env.d/jira-fix.env" {
+			t.Fatal("optional Jira metadata must be expanded into sandbox .env.d")
+		}
+		template, err := os.ReadFile(filepath.Join("..", "..", file.Src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name string
+			vars map[string]string
+		}{
+			{"unavailable", nil},
+			{"bearer", map[string]string{"JIRA_BASE_URL": "https://test.atlassian.net", "JIRA_API_URL": "https://api.atlassian.com/ex/jira/test-site"}},
+			{"basic", map[string]string{"JIRA_BASE_URL": "https://test.atlassian.net", "JIRA_USER_EMAIL": "fixture@example.com"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				expanded := os.Expand(string(template), func(key string) string { return tc.vars[key] })
+				for _, line := range strings.Split(expanded, "\n") {
+					if !strings.HasPrefix(line, "export ") {
+						continue
+					}
+					key, value, ok := strings.Cut(strings.TrimPrefix(line, "export "), "=")
+					if !ok {
+						t.Fatalf("bad env line %q", line)
+					}
+					switch key {
+					case "JIRA_BASE_URL", "JIRA_API_URL", "JIRA_USER_EMAIL":
+						if value != `"`+tc.vars[key]+`"` {
+							t.Errorf("%s = %s", key, value)
+						}
+					default:
+						t.Errorf("unexpected metadata export %s", key)
+					}
+				}
+			})
 		}
 	}
-	if when == "" {
-		t.Fatal("no Jira credential overlay")
-	}
-	env, err := cel.NewEnv(cel.Variable("config", cel.DynType))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ast, issues := env.Compile(when)
-	if issues != nil && issues.Err() != nil {
-		t.Fatal(issues.Err())
-	}
-	prg, err := env.Program(ast)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		name   string
-		config map[string]any
-		want   bool
-	}{
-		{"no tracker", map[string]any{}, false},
-		{"GitHub tracker", map[string]any{"tracker": map[string]any{"github": map[string]any{}}}, false},
-		{"Jira tracker on a forge fix run", map[string]any{"tracker": map[string]any{"jira": map[string]any{}}}, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			out, _, err := prg.Eval(map[string]any{"config": tc.config})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got, _ := out.Value().(bool); got != tc.want {
-				t.Errorf("Jira overlay = %v, want %v", got, tc.want)
-			}
-		})
+	if !found {
+		t.Fatal("missing optional Jira metadata host file")
 	}
 }

@@ -354,6 +354,12 @@ for harness in "${HARNESS_FILES[@]}"; do
   env_sandbox_keys="$(printf '%s\n%s\n' "$env_sandbox_keys" \
     "$(extract_host_file_env_keys "$harness")" | sort -u)"
 
+  # Fullsend #10162 appends the reserved fix-origin result after harness
+  # environment expansion. Harnesses must not redeclare or spoof it.
+  if [[ "${harness_name}" == fix ]]; then
+    env_sandbox_keys="$(printf '%s\n%s\n' "$env_sandbox_keys" FULLSEND_JIRA_ORIGIN)"
+  fi
+
   # 2. Extract skill paths
   skill_paths="$(extract_skill_paths "$harness")"
 

@@ -95,6 +95,27 @@ so use `orderBy=-created` when you only need the latest replies.
 Gone) cause curl to exit non-zero instead of silently returning an error body
 that could be mistaken for an empty result set.
 
+## Custom issue fields
+
+To read an installation-specific field, first validate its configured ID
+against `^customfield_[0-9]+$`. Replace `<customfield_N>` below with that
+validated ID; field names are not portable across installations. Use the
+same placeholder authentication setup as the Issues recipe.
+
+```bash
+JIRA_EMAIL="${JIRA_USER_EMAIL:-}"; JIRA_EMAIL="${JIRA_EMAIL//[[:space:]]/}"
+JIRA_AUTH_FLAG=--oauth2-bearer; test -n "${JIRA_EMAIL}" && JIRA_AUTH_FLAG=--user
+JIRA_TOKEN_NOW="$(cat /sandbox/fullsend-jira/token 2>/dev/null)"; JIRA_TOKEN_NOW="${JIRA_TOKEN_NOW:-${JIRA_TOKEN}}"
+JIRA_AUTH="${JIRA_EMAIL:+${JIRA_EMAIL}:}${JIRA_TOKEN_NOW}"
+ISSUE_KEY="${ISSUE_URL##*/browse/}"
+curl --fail-with-body --silent "${JIRA_AUTH_FLAG}" "${JIRA_AUTH}" \
+  "${JIRA_API_URL:-${JIRA_BASE_URL}}/rest/api/3/issue/${ISSUE_KEY}?fields=summary,description,<customfield_N>"
+```
+
+Read the value from `fields.<customfield_N>` and retain text or nested ADF
+JSON. An absent or null field can mean inaccessible or empty; report that
+gap without discarding other issue content.
+
 ## Parent Issue
 
 Jira records an issue's parent in its `parent` field: a sub-task's parent
