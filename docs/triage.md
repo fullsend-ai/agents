@@ -162,11 +162,18 @@ The skill does not call Jira. Before the sandbox starts, the pre-script reads
 the project's components with `fullsend issues list-components` and the
 issue's current components with `fullsend issues get`. These reads use the
 same connection, credentials and `allowed_targets` as the post-script. The
-pre-script writes the result to
-`${RUNNER_TEMP}/fullsend-triage-components/components.json`, and the harness
-copies it into the sandbox at `/tmp/jira-components/components.json`. The
-file holds tracker data only, never credentials or configuration. Its
-`status` field tells the skill what happened:
+pre-script writes the result to `components.json` in a directory named for
+the CI job, `${RUNNER_TEMP}/fullsend-triage-components/run-<GITHUB_RUN_ID>-<GITHUB_RUN_ATTEMPT>-<GITHUB_JOB>-<CI_JOB_ID>/`
+(the GitHub variables on GitHub, `CI_JOB_ID` on GitLab; the others expand to
+nothing). GitLab jobs default `RUNNER_TEMP` to `/tmp`, which concurrent jobs
+can share, so the job identifiers keep one run from replacing or deleting
+another run's file before its sandbox has copied it. The pre-script removes
+only its own job's directory, and stages nothing when `RUNNER_TEMP` or both
+`GITHUB_RUN_ID` and `CI_JOB_ID` are unset. The harness expands the same path
+and copies the file into the sandbox at `/tmp/jira-components/components.json`;
+`scripts/lib/triage-components.lib.sh` and `harness/triage.yaml` must name the
+directory the same way. The file holds tracker data only, never credentials or
+configuration. Its `status` field tells the skill what happened:
 
 | `status` | Meaning |
 |----------|---------|
@@ -196,6 +203,28 @@ after v0.58.0). With an older CLI the components cannot be read: the
 pre-script stages the `failed` status, so the skill recommends no components,
 and the post-script makes no component change and, on Jira, lists any
 changes as not applied.
+
+**Remaining upstream dependency: read denials.** The pre-script treats exit
+status 12 from `issues list-components` and `issues get` as `denied`, the
+same status the write commands use for `allowed_targets` and Jira HTTP 403
+refusals. The fullsend CLI that was checked (`fullsend version 16a676b`) does
+not do this for reads. Its help documents status 12 only for the write
+commands (`add-label`, `create`), and a read of a project outside
+`allowed_targets` makes no `allowed_targets` check and exits with status 1,
+while `add-label` for the same project exits with 12. The Jira HTTP 403 case
+for the two reads could not be run in the sandbox (no Jira reachable, and a
+local stub server was blocked), so it rests on the help text. Until fullsend
+maps read refusals (`allowed_targets`, and Jira HTTP 403) to exit status 12
+for both read commands, a denied read is staged as `failed`. The skill treats
+`denied` and `failed` the same way, recommending no components, so the
+outcome is the same, and only the status and the warning differ. The
+pre-script does not read the CLI's stderr and makes no Jira REST call to tell
+the two apart: the classification belongs to the CLI. No upstream issue for
+this mapping is linked yet. It must be opened in
+[fullsend-ai/fullsend](https://github.com/fullsend-ai/fullsend/issues), and
+#2350 is not complete until that fullsend change is released. The tests mock
+the CLI with status 12 as the contract that change provides, and also cover
+status 1.
 
 ### Variables
 

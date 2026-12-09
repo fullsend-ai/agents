@@ -77,6 +77,11 @@ chmod +x "${MOCK_BIN}/curl"
 # exit 14 (no components), as the CLI does. On Jira, list-components prints
 # MOCK_FS_LIST and exits with MOCK_FS_LIST_RC; get prints MOCK_FS_GET and
 # exits with MOCK_FS_GET_RC.
+# Exit 12 (denied) from the two reads is the contract of an upstream fullsend
+# change that is not released yet: the CLI checked (version 16a676b) exits 1
+# for a refused read. These tests prove how pre-triage classifies each
+# status, not what the real CLI returns; see docs/triage.md ("Remaining
+# upstream dependency").
 FS_LOG="${TMPDIR}/fullsend-calls.log"
 MOCK_FS_LIST="${TMPDIR}/mock-fs-list.json"
 MOCK_FS_LIST_RC="${TMPDIR}/mock-fs-list-rc"
@@ -515,7 +520,15 @@ unset FULLSEND_JIRA_CLIENT_ID JIRA_API_URL
 # components with the fullsend CLI and writes them, with a status, to
 # RUNNER_TEMP for harness/triage.yaml to copy into the sandbox. No component
 # read goes over REST, and no failure fails the run.
-COMP_FILE="${RUNNER_TEMP}/fullsend-triage-components/components.json"
+#
+# Each CI job stages into its own directory under RUNNER_TEMP, named for the
+# job identifiers (scripts/lib/triage-components.lib.sh), because GitLab jobs
+# can share the default RUNNER_TEMP=/tmp.
+export GITHUB_RUN_ID="1001" GITHUB_RUN_ATTEMPT="1" GITHUB_JOB="triage"
+unset CI_JOB_ID
+COMP_ROOT="${RUNNER_TEMP}/fullsend-triage-components"
+COMP_DIR="${COMP_ROOT}/run-1001-1-triage-"
+COMP_FILE="${COMP_DIR}/components.json"
 
 # run_component_test NAME ISSUE_URL — run pre-triage; it must succeed.
 run_component_test() {
@@ -625,38 +638,118 @@ for bad_get in 'not json' '{"number":42}' '{"components":[7]}' '{"components":"b
 done
 mock_fs_defaults
 
-# A file left by an earlier run on the same host is replaced.
-mkdir -p "${RUNNER_TEMP}/fullsend-triage-components"
-echo stale > "${RUNNER_TEMP}/fullsend-triage-components/stale"
+# A directory left by an earlier attempt of this same job on a reused host is
+# replaced.
+mkdir -p "${COMP_DIR}"
+echo stale > "${COMP_DIR}/stale"
 if run_component_test "jira-components-stale-removed" "${JIRA_TEST_URL}"; then
-  check_component "jira-components-stale-file-removed" \
-    test ! -e "${RUNNER_TEMP}/fullsend-triage-components/stale"
+  check_component "jira-components-stale-file-removed" test ! -e "${COMP_DIR}/stale"
 fi
 
-# Without RUNNER_TEMP nothing is staged, no read is made, and triage runs.
+# Two runs that share a RUNNER_TEMP root (GitLab jobs default to /tmp) neither
+# overwrite, delete nor consume each other's data. Run A stages first; run B
+# then stages different data. A's file and anything else in A's directory must
+# survive B, and B's cleanup must touch only B's directory.
+unset GITHUB_RUN_ID GITHUB_RUN_ATTEMPT GITHUB_JOB
+export CI_JOB_ID="7001"
+COMP_DIR_A="${COMP_ROOT}/run----7001"
+echo '[{"id":"20","name":"alpha"}]' > "${MOCK_FS_LIST}"
+if run_component_test "jira-components-concurrent-run-a" "${JIRA_TEST_URL}"; then
+  echo "a-pending" > "${COMP_DIR_A}/pending"
+  cp "${COMP_DIR_A}/components.json" "${TMPDIR}/run-a.expected"
+  check_component "jira-components-concurrent-run-a-dir" test -f "${COMP_DIR_A}/components.json"
+  export CI_JOB_ID="7002"
+  COMP_DIR_B="${COMP_ROOT}/run----7002"
+  echo '[{"id":"21","name":"beta"}]' > "${MOCK_FS_LIST}"
+  if run_component_test "jira-components-concurrent-run-b" "${JIRA_TEST_URL}"; then
+    check_component "jira-components-concurrent-run-b-own-data" \
+      jq -e '.available == [{"name":"beta"}]' "${COMP_DIR_B}/components.json"
+    check_component "jira-components-concurrent-run-a-not-overwritten" \
+      cmp -s "${COMP_DIR_A}/components.json" "${TMPDIR}/run-a.expected"
+    check_component "jira-components-concurrent-run-a-not-deleted" \
+      test -f "${COMP_DIR_A}/pending"
+  fi
+  # A re-run of A cleans only A's directory: B's data stays.
+  cp "${COMP_DIR_B}/components.json" "${TMPDIR}/run-b.expected"
+  export CI_JOB_ID="7001"
+  if run_component_test "jira-components-concurrent-run-a-again" "${JIRA_TEST_URL}"; then
+    check_component "jira-components-concurrent-rerun-cleans-own-dir" test ! -e "${COMP_DIR_A}/pending"
+    check_component "jira-components-concurrent-rerun-keeps-other-run" \
+      cmp -s "${COMP_DIR_B}/components.json" "${TMPDIR}/run-b.expected"
+  fi
+fi
+mock_fs_defaults
+
+# A second attempt of a GitHub run, and another job of the same run, get
+# their own directories too.
+unset CI_JOB_ID
+export GITHUB_RUN_ID="1001" GITHUB_RUN_ATTEMPT="1" GITHUB_JOB="triage"
+run_component_test "jira-components-github-attempt-1" "${JIRA_TEST_URL}" || true
+export GITHUB_RUN_ATTEMPT="2"
+if run_component_test "jira-components-github-attempt-2" "${JIRA_TEST_URL}"; then
+  check_component "jira-components-github-attempt-dirs-differ" \
+    test -f "${COMP_ROOT}/run-1001-1-triage-/components.json" -a -f "${COMP_ROOT}/run-1001-2-triage-/components.json"
+fi
+export GITHUB_RUN_ATTEMPT="1" GITHUB_JOB="other"
+if run_component_test "jira-components-github-job-other" "${JIRA_TEST_URL}"; then
+  check_component "jira-components-github-job-dirs-differ" \
+    test -f "${COMP_ROOT}/run-1001-1-triage-/components.json" -a -f "${COMP_ROOT}/run-1001-1-other-/components.json"
+fi
+export GITHUB_JOB="triage"
+
+# Without RUNNER_TEMP, or without any job identifier (jobs that cannot be told
+# apart must not share a directory), nothing is staged, no read is made, and
+# triage runs.
 saved_runner_temp="${RUNNER_TEMP}"
 unset RUNNER_TEMP
-rm -rf "${saved_runner_temp}/fullsend-triage-components"
 if run_component_test "jira-components-no-runner-temp" "${JIRA_TEST_URL}"; then
   check_component "jira-components-no-runner-temp-no-read" test ! -s "${FS_LOG}"
-  check_component "jira-components-no-runner-temp-no-file" test ! -e "${COMP_FILE}"
 fi
 export RUNNER_TEMP="${saved_runner_temp}"
+rm -rf "${COMP_ROOT}"
+unset GITHUB_RUN_ID
+if run_component_test "jira-components-no-job-identifier" "${JIRA_TEST_URL}"; then
+  check_component "jira-components-no-job-identifier-no-read" test ! -s "${FS_LOG}"
+  check_component "jira-components-no-job-identifier-no-dir" test ! -e "${COMP_ROOT}"
+fi
+export GITHUB_RUN_ID="1001"
 
 # A skipped issue stages nothing.
 echo '["skip-triage"]' > "${MOCK_LABELS_FILE}"
-rm -rf "${RUNNER_TEMP}/fullsend-triage-components"
+rm -rf "${COMP_ROOT}"
 if run_component_test "jira-components-skipped-issue" "${JIRA_TEST_URL}"; then
   check_component "jira-components-skipped-issue-no-read" test ! -s "${FS_LOG}"
 fi
 echo '[]' > "${MOCK_LABELS_FILE}"
 
 # The harness copies the file into the sandbox on Jira, and the skill reads
-# it instead of calling Jira.
+# it instead of calling Jira. The harness src, expanded with the job's
+# variables, must be the file the pre-script wrote.
 TRIAGE_HARNESS="${SCRIPT_DIR}/../harness/triage.yaml"
 COMPONENTS_SKILL="${SCRIPT_DIR}/../skills/jira-components/SKILL.md"
 check_component "jira-components-harness-mounts-file" \
-  grep -qxF '      - src: ${RUNNER_TEMP}/fullsend-triage-components/components.json' "${TRIAGE_HARNESS}"
+  grep -qxF '      - src: ${RUNNER_TEMP}/fullsend-triage-components/run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}-${CI_JOB_ID}/components.json' "${TRIAGE_HARNESS}"
+harness_components_src() {
+  local line
+  line=$(sed -n 's/^      - src: \(\${RUNNER_TEMP}\/fullsend-triage-components\/.*\)$/\1/p' "${TRIAGE_HARNESS}")
+  # fullsend expands an unset variable to empty; do the same under set -u.
+  ( set +u; eval "printf '%s' \"${line}\"" )
+}
+# GitHub identity.
+mock_fs_defaults
+if run_component_test "jira-components-harness-path-github" "${JIRA_TEST_URL}"; then
+  check_component "jira-components-harness-path-matches-github" \
+    test "$(harness_components_src)" = "${COMP_FILE}" -a -f "$(harness_components_src)"
+fi
+# GitLab identity.
+unset GITHUB_RUN_ID GITHUB_RUN_ATTEMPT GITHUB_JOB
+export CI_JOB_ID="7003"
+if run_component_test "jira-components-harness-path-gitlab" "${JIRA_TEST_URL}"; then
+  check_component "jira-components-harness-path-matches-gitlab" \
+    test "$(harness_components_src)" = "${COMP_ROOT}/run----7003/components.json" -a -f "$(harness_components_src)"
+fi
+unset CI_JOB_ID
+export GITHUB_RUN_ID="1001" GITHUB_RUN_ATTEMPT="1" GITHUB_JOB="triage"
 check_component "jira-components-harness-dest" \
   grep -qxF '        dest: /tmp/jira-components/components.json' "${TRIAGE_HARNESS}"
 check_component "jira-components-skill-reads-file" \

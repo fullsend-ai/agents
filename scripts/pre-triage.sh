@@ -1782,10 +1782,10 @@ code_stage_issue_images() {
 # list-components`) and the issue's current components (`fullsend issues
 # get`) through issues_cli (lib/issues-cli.lib.sh), which brings the
 # connection, credentials and allowed_targets checks. It writes the result,
-# with a status, to ${RUNNER_TEMP}/fullsend-triage-components/components.json.
-# harness/triage.yaml copies that file into the sandbox, where
-# skills/jira-components reads it. The file holds only tracker data, never
-# credentials or configuration.
+# with a status, to components.json in a directory specific to this CI job
+# (see _triage_components_dir). harness/triage.yaml copies that file into the
+# sandbox, where skills/jira-components reads it. The file holds only tracker
+# data, never credentials or configuration.
 #
 # components.json is one of:
 #   {"status":"ok","available":[{"name":"...","description":"..."}],"current":["..."]}
@@ -1796,7 +1796,9 @@ code_stage_issue_images() {
 #       GitHub and GitLab, where no request is sent.
 #   {"status":"denied","read":"available"|"current"}
 #       The read was refused by allowed_targets or the tracker (CLI exit
-#       ISSUES_CLI_DENIED_RC).
+#       ISSUES_CLI_DENIED_RC). Needs a fullsend CLI whose `issues get` and
+#       `issues list-components` exit 12 for a read refusal; a CLI that
+#       exits 1 for it is staged as "failed" instead (see docs/triage.md).
 #   {"status":"failed","read":"available"|"current"}
 #       Any other failure, including output that is not the expected shape.
 #
@@ -1806,9 +1808,26 @@ code_stage_issue_images() {
 #
 # Expected env vars:
 #   RUNNER_TEMP — runner temp directory (set by GitHub Actions)
+#   GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, GITHUB_JOB (GitHub Actions) or
+#   CI_JOB_ID (GitLab CI) — identify this job; at least GITHUB_RUN_ID or
+#   CI_JOB_ID must be set
 
 [[ -n "${TRIAGE_COMPONENTS_SH_LOADED:-}" ]] && return 0
 TRIAGE_COMPONENTS_SH_LOADED=1
+
+# _triage_components_dir — print this job's staging directory:
+#   ${RUNNER_TEMP}/fullsend-triage-components/run-<GITHUB_RUN_ID>-<GITHUB_RUN_ATTEMPT>-<GITHUB_JOB>-<CI_JOB_ID>
+# GitLab jobs default RUNNER_TEMP to /tmp, which concurrent jobs can share, so
+# the directory is named for the job. harness/triage.yaml expands the same
+# template from the same variables; keep the two in step. Fails, printing
+# nothing, without RUNNER_TEMP or a job identifier, so that jobs without an
+# identity never share a directory.
+_triage_components_dir() {
+  [[ -n "${RUNNER_TEMP:-}" ]] || return 1
+  [[ -n "${GITHUB_RUN_ID:-}${CI_JOB_ID:-}" ]] || return 1
+  printf '%s/fullsend-triage-components/run-%s-%s-%s-%s\n' "${RUNNER_TEMP}" \
+    "${GITHUB_RUN_ID:-}" "${GITHUB_RUN_ATTEMPT:-}" "${GITHUB_JOB:-}" "${CI_JOB_ID:-}"
+}
 
 # _triage_components_write FILE JQ_FILTER [JQ_ARGS...] — write the status
 # document built by JQ_FILTER (jq -n) to FILE. Fails when jq fails.
@@ -1830,18 +1849,18 @@ _triage_components_read_failed() {
   _triage_components_write "${file}" '{status: $s, read: $r}' --arg s "${status}" --arg r "${read}"
 }
 
-# triage_stage_components — write components.json to
-# ${RUNNER_TEMP}/fullsend-triage-components. Never fails the run: when the
-# file cannot be written, none is left and the skill treats the data as
-# unavailable.
+# triage_stage_components — write components.json to this job's directory
+# (_triage_components_dir). Never fails the run: when the file cannot be
+# written, none is left and the skill treats the data as unavailable.
 triage_stage_components() {
-  if [[ -z "${RUNNER_TEMP:-}" ]]; then
-    echo "RUNNER_TEMP is not set — no component data staged for triage"
+  local dir
+  if ! dir=$(_triage_components_dir); then
+    echo "RUNNER_TEMP or the CI job identifier is not set — no component data staged for triage"
     return 0
   fi
-  local dir="${RUNNER_TEMP}/fullsend-triage-components"
   local file="${dir}/components.json"
-  # A runner that reuses its host could keep an earlier run's file.
+  # A re-run of this job on a reused host could keep its earlier file. Only
+  # this job's directory is removed, never another job's.
   rm -rf "${dir}"
   if ! mkdir -p "${dir}"; then
     echo "::warning::Cannot create the component data directory — no component data staged for triage"
