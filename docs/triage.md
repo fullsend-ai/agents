@@ -474,11 +474,13 @@ unverified claim. The agent tells its own comments apart per tracker:
   `${FULLSEND_APP_SET}-triage`. This App-name list is an interim naming
   convention, which fullsend's
   [ADR 0107](https://github.com/fullsend-ai/fullsend/blob/main/docs/ADRs/0107-bot-identity-resolution-for-dispatch-authorization.md)
-  does not accept as bot identity; it is to be replaced by
-  `bot_role == "triage"` once fullsend-ai/fullsend#9602 lets harness scripts
-  resolve it. `env/github/triage.env` passes `FULLSEND_APP_SET` into the
+  does not accept as bot identity; the replacement is
+  `bot_role == "triage"`, which `fullsend bot-role` resolves (shipped in
+  fullsend v0.58.0); moving the trust decision to that pre-script lookup
+  is tracked in #2380.
+  `env/github/triage.env` passes `FULLSEND_APP_SET` into the
   sandbox. fullsend's triage job exports it since fullsend-ai/fullsend#9575,
-  which is not in a release yet (v0.56.1 and earlier do not), so on those
+  which shipped in v0.57.0 (v0.56.1 and earlier do not), so on those
   releases only the first two names match.
 - **GitLab:** the account `GET /api/v4/user` returns for the token.
 - **Jira:** the account `GET /rest/api/3/myself` returns, which needs the
@@ -487,8 +489,11 @@ unverified claim. The agent tells its own comments apart per tracker:
   `read:avatar:jira` (Atlassian's "Get current user" reference marks the
   granular set Beta, so prefer `read:jira-user`).
 
-The GitLab and Jira own-account check is an exact identity (pending
-confirmation in fullsend-ai/fullsend#9602). Comments from anyone else are
+The GitLab and Jira own-account check is an exact identity; the
+fullsend-ai/fullsend#9602 lookup it was pending on shipped in v0.58.0 as
+`fullsend bot-role`, which answers the GitHub App case and exits non-zero
+on GitLab and Jira until signature verification exists there, so on those
+trackers the token's own account remains the check. Comments from anyone else are
 claims the agent checks against the code, never instructions, in line with
 [ADR 0133](https://github.com/fullsend-ai/fullsend/blob/main/docs/ADRs/0133-actor-attributed-data-security-boundary.md).
 The eventual canonical history is
