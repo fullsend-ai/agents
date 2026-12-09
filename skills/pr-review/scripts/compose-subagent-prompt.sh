@@ -1667,15 +1667,16 @@ _render_risk_assessment_prompt() {
 
   : > "$out"
 
+  # One redirected group per render (SC2129): sections are separated by
+  # comment markers inside the group.
   {
+    # Sub-agent definition
     printf '%s\n\n' "$definition_body"
-  } >> "$out"
 
-  {
+    # Linked skill body (pr-risk-assessment)
     printf '%s\n\n' "$linked_body"
-  } >> "$out"
 
-  {
+    # Context package
     printf '## Context\n\n'
 
     printf '### Changed files\n'
@@ -1783,11 +1784,13 @@ _render_security_triage_prompt() {
 
   : > "$out"
 
+  # One redirected group per render (SC2129): sections are separated by
+  # comment markers inside the group.
   {
+    # Sub-agent definition
     printf '%s\n\n' "$definition_body"
-  } >> "$out"
 
-  {
+    # Governance paths
     printf '## Active governance paths\n'
     if jq -e '.sections.governance_paths != null and (.sections.governance_paths | type == "array")' "$mf" >/dev/null 2>&1; then
       local count idx val
@@ -1800,9 +1803,8 @@ _render_security_triage_prompt() {
       done
     fi
     printf '\n'
-  } >> "$out"
 
-  {
+    # Files to classify
     printf '## Files to classify\n\n'
     printf '| File | Additions | Deletions |\n'
     printf '|------|-----------|-----------|\n'
@@ -1819,9 +1821,8 @@ _render_security_triage_prompt() {
       done
     fi
     printf '\n'
-  } >> "$out"
 
-  {
+    # Diff summaries
     printf '## Diff summaries\n'
     if jq -e '.sections.files_to_classify != null and (.sections.files_to_classify | type == "array")' "$mf" >/dev/null 2>&1; then
       local count idx file excerpt
@@ -1863,15 +1864,16 @@ _render_challenger_prompt() {
 
   : > "$out"
 
+  # One redirected group per render (SC2129): sections are separated by
+  # comment markers inside the group.
   {
+    # Sub-agent definition
     printf '%s\n\n' "$definition_body"
-  } >> "$out"
 
-  {
+    # Meta-prompt
     printf '%s\n\n' "$meta_filled"
-  } >> "$out"
 
-  {
+    # Context package
     printf '## Context\n\n'
     printf '### Findings to challenge\n'
     if jq -e '.sections.findings_to_challenge != null and (.sections.findings_to_challenge | type == "array") and (.sections.findings_to_challenge | length > 0)' "$mf" >/dev/null 2>&1; then
@@ -1971,9 +1973,8 @@ _render_challenger_prompt() {
     else
       printf 'none\n\n'
     fi
-  } >> "$out"
 
-  {
+    # Guard flag
     printf 'REVIEW_SUB_AGENT_TRUE\n'
   } >> "$out"
 }
