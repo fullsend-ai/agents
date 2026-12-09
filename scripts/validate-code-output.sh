@@ -859,8 +859,9 @@ install_gitleaks() {
 #   source "${SCRIPT_DIR}/lib/precommit-gate.lib.sh"
 #
 # Provides:
-#   precommit_install_deps  — Auto-install pre-commit tool dependencies
-#   precommit_run_gate      — Run pre-commit with optional auto-fix retry
+#   precommit_install_deps     — Auto-install pre-commit tool dependencies
+#   precommit_run_gate         — Run pre-commit with optional auto-fix retry
+#   ensure_repo_python_on_path — Put the repo's declared Python on PATH
 #
 # Output contract (set by precommit_run_gate, read by callers):
 #   PRECOMMIT_GATE_RESULT       — "pass" | "fail" | "skip"
@@ -1120,6 +1121,106 @@ precommit_install_deps() {
 }
 
 # ---------------------------------------------------------------------------
+# _precommit_python_minor <raw>
+#
+# Normalize a declared interpreter to major.minor: "python3.14" and
+# "cpython-3.14.10" both print "3.14". Prints nothing when the value does not
+# pin a minor — the bare "python3" that means "whatever the runner has" is not
+# something to resolve.
+# ---------------------------------------------------------------------------
+_precommit_python_minor() {
+  local spec
+  spec="$(printf '%s' "${1:-}" | tr -d '[:space:]')"
+  spec="${spec//\"/}"
+  spec="${spec//\'/}"
+  spec="${spec#cpython-}"
+  spec="${spec#python}"
+  case "${spec}" in
+    [0-9]*.[0-9]*) printf '%s' "${spec}" | cut -d. -f1,2 ;;
+    *) printf '' ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# ensure_repo_python_on_path
+#
+# pre-commit resolves a hook's language_version through PATH: when
+# default_language_version is set, it asks virtualenv for that interpreter
+# before it can build any language:python hook environment. The GitHub runner
+# images put only the OS python on PATH (3.12 on ubuntu-24.04) and keep newer
+# interpreters in the tool cache, which reaches PATH only after
+# actions/setup-python or astral-sh/setup-uv has run. Neither runs in a
+# harness post-script, so a repo that pins a newer interpreter fails to build
+# its hook environments and the gate fails — even for a docs-only change,
+# because the text-file hooks (trailing-whitespace, end-of-file-fixer) live in
+# a language:python repository.
+#
+# Puts the repo's declared interpreter first on PATH. Declaration precedence:
+#   1. default_language_version.python in .pre-commit-config.yaml: the value
+#      pre-commit itself enforces, so it is the one that must be satisfied.
+#   2. .python-version (uv/pyenv convention).
+#   3. requires-python in pyproject.toml, only when pinned to a single minor
+#      (==3.14 or ==3.14.*). Ranges are ambiguous and deliberately ignored.
+#
+# Only a GitHub-hosted runner can be satisfied from disk. A self-hosted runner
+# has no tool cache and must put the declared interpreter on PATH itself; the
+# function warns rather than downloading one inside a post-script.
+#
+# Never fails the run: no declaration, or an interpreter already on PATH, is a
+# silent no-op. An unsatisfiable one warns and leaves the gate to report the
+# failure as it does today.
+#
+# PRECOMMIT_PYTHON_TOOLCACHE_DIR overrides the tool-cache root (tests).
+# ---------------------------------------------------------------------------
+ensure_repo_python_on_path() {
+  local raw="" spec=""
+  local cache_dir="${PRECOMMIT_PYTHON_TOOLCACHE_DIR:-/opt/hostedtoolcache/Python}"
+  local candidate="" bin_dir=""
+
+  if [ -f .pre-commit-config.yaml ]; then
+    raw="$(awk '
+      /^[[:space:]]*default_language_version:[[:space:]]*$/ { inblock = 1; next }
+      inblock && /^[[:space:]]+python:/ {
+        sub(/^[[:space:]]*python:[[:space:]]*/, ""); print; exit
+      }
+      inblock && /^[^[:space:]]/ { inblock = 0 }
+    ' .pre-commit-config.yaml)"
+  fi
+  spec="$(_precommit_python_minor "${raw}")"
+
+  if [ -z "${spec}" ] && [ -f .python-version ]; then
+    spec="$(_precommit_python_minor "$(head -n1 .python-version)")"
+  fi
+
+  if [ -z "${spec}" ] && [ -f pyproject.toml ]; then
+    raw="$(sed -nE \
+      's/^[[:space:]]*requires-python[[:space:]]*=[[:space:]]*"==([0-9]+\.[0-9]+).*/\1/p' \
+      pyproject.toml | head -n1)"
+    spec="$(_precommit_python_minor "${raw}")"
+  fi
+
+  [ -z "${spec}" ] && return 0
+  if command -v "python${spec}" >/dev/null 2>&1; then
+    return 0
+  fi
+
+  # GitHub-hosted runners: the interpreter is already on disk, just off PATH.
+  for candidate in "${cache_dir}/${spec}".*/x64/bin/python3 \
+                   "${cache_dir}/${spec}".*/arm64/bin/python3; do
+    [ -x "${candidate}" ] || continue
+    bin_dir="$(dirname "${candidate}")"
+    echo "Pre-commit interpreter: using Python ${spec} from ${bin_dir}"
+    export PATH="${bin_dir}:${PATH}"
+    return 0
+  done
+
+  # A self-hosted runner has no tool cache, so it cannot be satisfied from
+  # disk: warn rather than download an interpreter inside a post-script.
+  gha_echo warning "Pre-commit pins Python ${spec}, which is not on PATH — language:python hook environments will fail to build"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
 # precommit_run_gate <changed_files_var> <scan_range> <target_branch> <merge_base>
 #
 # Run pre-commit on changed files with optional auto-fix retry.
@@ -1168,6 +1269,8 @@ precommit_run_gate() {
     echo "No .pre-commit-config.yaml — skipping pre-commit check"
     return 0
   fi
+
+  ensure_repo_python_on_path
 
   if ! command -v pre-commit >/dev/null 2>&1; then
     echo "Installing pre-commit..."
