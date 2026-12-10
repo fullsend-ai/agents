@@ -15,6 +15,8 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # gha_echo is defined by the sourcing script in production.
 gha_echo() { printf '::%s::%s\n' "${1:-}" "${2:-}"; }
+# shellcheck source=lib/post-failure-report.lib.sh
+source "${SCRIPT_DIR}/lib/post-failure-report.lib.sh"
 # shellcheck source=lib/precommit-gate.lib.sh
 source "${SCRIPT_DIR}/lib/precommit-gate.lib.sh"
 
@@ -126,15 +128,14 @@ if (
   export PRECOMMIT_PYTHON_TOOLCACHE_DIR="${CACHE}"
   export EXPECTED_GATE_PYTHON="${CACHE}/9.14.7/x64/bin/python3"
   original_path="${PATH}"
-  print_sanitized_gha_log() { printf '%s\n' "$1"; }
   files=(README.md)
   PRECOMMIT_GATE_AUTOFIX=false precommit_run_gate files base..HEAD main base
   [[ "${PRECOMMIT_GATE_RESULT}" == pass && "${PATH}" == "${original_path}" &&
-     "$(command -v python3)" == "${runner_bin}/python3" ]]
+     "$(command -v python3)" == "${runner_bin}/python3" && "${files[*]}" == README.md ]]
 ) > "${LOG}" 2>&1; then
   pass "gate-keeps-selected-python-local"
 else
-  fail "gate-keeps-selected-python-local" "expected a pass and the original PATH and Python; got: $(cat "${LOG}")"
+  fail "gate-keeps-selected-python-local" "expected a pass and unchanged PATH, Python, and file list; got: $(cat "${LOG}")"
 fi
 
 # ---------------------------------------------------------------------------
