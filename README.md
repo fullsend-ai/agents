@@ -118,7 +118,7 @@ This repository is versioned in lockstep with [fullsend](https://github.com/full
 | File | Managed by | Purpose |
 |------|-----------|---------|
 | `fullsend.yaml` | fullsend (centrally managed) | Routes GitHub events to agent dispatch workflows |
-| `release.yml` | This repo | Creates GitHub Releases and moves the `v0` tag on version tag push |
+| `release.yml` | This repo | On version tag push, lints every published harness with `fullsend lint` (error-level findings block the release), then creates the GitHub Release and moves the `v0` tag |
 | `notify-agent-sync.yml` | This repo | Dispatches `agents-updated` event to `.fullsend` for cross-repo digest sync |
-| `lint.yml` | This repo | Runs pre-commit checks, commit-message linting, and skillsaw on PRs and main branch pushes |
+| `lint.yml` | This repo | Runs pre-commit checks, commit-message linting, skillsaw, and harness linting (`scripts/lint-harnesses.sh`: `fullsend lint` over the repo-root config and every published `harness/*.yaml`) on PRs and main branch pushes |
 | `script-test.yml` | This repo | Runs agent shell script tests on PRs and main branch pushes |

@@ -55,6 +55,9 @@ jobs:
       # diagnostics only (no --strict), so deprecation warnings stay advisory.
       # The steps run inside the org-required `test` job so a SeverityError
       # blocks the PR and merge-queue admission (#1752).
+      # scripts/lint-harnesses.sh lints the repo-root config and also every
+      # published harness/*.yaml, including ones config.yaml does not
+      # register (such as scribe).
       # The fullsend version comes from go.mod, so the lint tracks the same
       # pin Renovate bumps for the Go tests.
       - name: Install pinned fullsend
@@ -74,7 +77,7 @@ jobs:
           "${dir}/fullsend" --version
 
       - name: Lint harnesses
-        run: fullsend lint --fullsend-dir . --offline
+        run: bash scripts/lint-harnesses.sh --offline
 
   commit-lint:
     runs-on: ubuntu-24.04

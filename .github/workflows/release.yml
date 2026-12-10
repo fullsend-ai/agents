@@ -26,6 +26,9 @@ jobs:
       # deprecation warnings stay advisory. The fullsend version comes from
       # go.mod, so the lint tracks the same pin Renovate bumps for the Go
       # tests.
+      # scripts/lint-harnesses.sh lints the repo-root config and also every
+      # published harness/*.yaml, including ones config.yaml does not
+      # register (such as scribe).
       - name: Install pinned fullsend
         env:
           GH_TOKEN: ${{ github.token }}
@@ -43,7 +46,7 @@ jobs:
           "${dir}/fullsend" --version
 
       - name: Lint harnesses
-        run: fullsend lint --fullsend-dir . --offline
+        run: bash scripts/lint-harnesses.sh --offline
 
       - name: Create GitHub Release
         env:
