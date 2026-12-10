@@ -898,9 +898,9 @@ fi
 
 echo "Posting comment..."
 if [[ "${ACTION}" == "sufficient" ]]; then
-  tracker_post_sticky_comment "${COMMENT}" "<!-- fullsend:triage-agent -->"
+  tracker_post_marked_comment "${COMMENT}" "<!-- fullsend:triage-agent -->"
 elif [[ "${ACTION}" == "in-progress" ]]; then
-  tracker_post_sticky_comment "${COMMENT}" "<!-- fullsend:triage-in-progress -->"
+  tracker_post_marked_comment "${COMMENT}" "<!-- fullsend:triage-in-progress -->"
 else
   tracker_post_comment "${COMMENT}"
 fi

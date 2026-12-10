@@ -91,8 +91,9 @@ case "${FULLSEND_TRACKER:-}" in
 # github-triage-ops.lib.sh — GitHub forge operations for triage scripts.
 #
 # Bundled into pre-triage.sh and post-triage.sh via triage-ops.lib.sh.
-# All functions use the gh CLI and the GitHub REST API. Issue creation and
-# label changes on issues go through the fullsend CLI (triage-ops.lib.sh).
+# All functions use the gh CLI and the GitHub REST API. Issue creation,
+# comments and label changes on issues go through the fullsend CLI
+# (triage-ops.lib.sh).
 #
 # Expected globals (set by tracker_parse_issue_url):
 #   REPO         — owner/repo (e.g., "org/repo")
@@ -176,21 +177,11 @@ tracker_list_issue_labels() {
   gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/labels" --paginate --jq '.[].name'
 }
 
-# --- Comments ---
-
-tracker_post_comment() {
-  local body="$1"
-  printf '%s' "${body}" | gh issue comment "${ISSUE_NUMBER}" --repo "${REPO}" --body-file -
-}
-
-tracker_post_sticky_comment() {
-  local body="$1"
-  local marker="$2"
-  printf '%s' "${body}" | fullsend post-comment --repo "${REPO}" --number "${ISSUE_NUMBER}" --marker "${marker}" --token "${GH_TOKEN}" --result -
-}
-
 # --- Issues ---
 
+# `fullsend issues transition` closes GitHub issues without a close reason
+# (its --resolution is Jira only), so the duplicate / not planned /
+# completed reason still needs gh.
 tracker_close_issue() {
   local reason="$1"
   gh issue close "${ISSUE_NUMBER}" --repo "${REPO}" --reason "${reason}"
@@ -203,8 +194,9 @@ tracker_close_issue() {
 # gitlab-triage-ops.lib.sh — GitLab forge operations for triage scripts.
 #
 # Bundled into pre-triage.sh and post-triage.sh via triage-ops.lib.sh.
-# All functions use curl against the GitLab REST API. Issue creation and
-# label changes on issues go through the fullsend CLI (triage-ops.lib.sh).
+# Label reads and resets use curl against the GitLab REST API. Issue
+# creation, comments, closing and label changes on issues go through the
+# fullsend CLI (triage-ops.lib.sh).
 #
 # Expected globals (set by tracker_parse_issue_url):
 #   REPO           — plain project path (e.g., "group/project")
@@ -393,92 +385,12 @@ tracker_list_issue_labels() {
   printf '%s' "${issue}" | jq -r '.labels[]'
 }
 
-# --- Bot identity (for sticky-comment author filtering) ---
-
-_GITLAB_BOT_USERNAME=""
-
-_gitlab_bot_username() {
-  if [[ -z "${_GITLAB_BOT_USERNAME}" ]]; then
-    _GITLAB_BOT_USERNAME=$(_gitlab_api GET "/user" 2>/dev/null | jq -r '.username // empty')
-    if [[ -z "${_GITLAB_BOT_USERNAME}" ]]; then
-      echo "ERROR: failed to determine GitLab token owner via GET /user" >&2
-      return 1
-    fi
-  fi
-  echo "${_GITLAB_BOT_USERNAME}"
-}
-
-# --- Comments (notes in GitLab) ---
-
-tracker_post_comment() {
-  local body="$1"
-  _gitlab_api POST "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}/notes" \
-    --data-urlencode "body=${body}" > /dev/null
-}
-
-tracker_post_sticky_comment() {
-  local body="$1"
-  local marker="$2"
-  local marked_body="${marker}
-${body}"
-
-  local bot_user
-  bot_user=$(_gitlab_bot_username) || {
-    _gitlab_api POST "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}/notes" \
-      --data-urlencode "body=${marked_body}" > /dev/null
-    return
-  }
-
-  local notes="[]"
-  local page=1 max_pages=50
-  while [[ "${page}" -le "${max_pages}" ]]; do
-    local batch
-    batch=$(_gitlab_api GET "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}/notes?per_page=100&sort=asc&page=${page}" 2>/dev/null) || break
-    local count
-    count=$(echo "${batch}" | jq 'length') || break
-    [[ "${count}" -eq 0 ]] && break
-    notes=$(echo "${notes}" "${batch}" | jq -s 'add')
-    page=$((page + 1))
-  done
-
-  local match
-  match=$(echo "${notes}" | jq --arg marker "${marker}" --arg user "${bot_user}" \
-    '[.[] | select(.author.username == $user and (.body | startswith($marker)))][0] // empty')
-
-  local note_id
-  note_id=$(echo "${match}" | jq -r '.id // empty')
-
-  if [[ -n "${note_id}" ]]; then
-    local old_body
-    old_body=$(echo "${match}" | jq -r '.body // empty')
-    local stripped_old
-    local escaped_marker
-    escaped_marker=$(printf '%s' "${marker}" | sed 's/[].[*^$()+?{|\\]/\\&/g; s|/|\\/|g')
-    stripped_old=$(echo "${old_body}" | sed "1{/^${escaped_marker}$/d;}")
-    if [[ -n "${stripped_old}" ]]; then
-      local history
-      history=$(printf '\n\n<details>\n<summary>Previous run</summary>\n\n%s\n\n</details>' "${stripped_old}")
-      local max_len=60000
-      if [[ ${#history} -gt ${max_len} ]]; then
-        history="${history:0:${max_len}}
-...(truncated)"
-      fi
-      marked_body="${marked_body}${history}"
-    fi
-    _gitlab_api PUT "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}/notes/${note_id}" \
-      --data-urlencode "body=${marked_body}" > /dev/null
-  else
-    _gitlab_api POST "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}/notes" \
-      --data-urlencode "body=${marked_body}" > /dev/null
-  fi
-}
-
 # --- Issues ---
 
 tracker_close_issue() {
-  local _reason="$1"  # GitLab has no close-reason API; accepted for interface parity
-  if ! _gitlab_api PUT "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}" \
-    --data-urlencode "state_event=close" > /dev/null; then
+  local _reason="$1"  # GitLab has no close reason; accepted for interface parity
+  if ! issues_cli transition --project "${REPO}" --number "${ISSUE_NUMBER}" \
+    --state closed > /dev/null; then
     echo "ERROR: failed to close issue #${ISSUE_NUMBER} in ${REPO}" >&2
     return 1
   fi
@@ -492,11 +404,8 @@ tracker_close_issue() {
 #
 # Bundled into pre-triage.sh and post-triage.sh via triage-ops.lib.sh.
 # Label reads and transitions use curl against the Jira Cloud REST API v3.
-# Comment posting shells out to
-# `fullsend issues post-comment --tracker jira`, which handles Jira's
-# markdown-to-ADF conversion and marker-based find-and-update semantics
-# that raw REST calls would otherwise have to reimplement. Issue creation,
-# label and component changes go through the fullsend CLI (triage-ops.lib.sh).
+# Issue creation, comments, label and component changes go through the
+# fullsend CLI (triage-ops.lib.sh).
 #
 # Jira Cloud only (v1): the issue host must match *.atlassian.net. Jira
 # Server/Data Center is not supported.
@@ -535,7 +444,7 @@ tracker_close_issue() {
 # gateway from tracker.jira in --fullsend-dir. jira_auth_fullsend passes
 # the same token and email to it, or the client credentials, so one set of
 # credentials covers both the raw REST calls in this file and the
-# `fullsend` shell-outs below.
+# `fullsend` shell-outs in triage-ops.lib.sh.
 #
 # Optional env vars:
 #   JIRA_DUPLICATE_TRANSITION   — transition name for the "duplicate" action
@@ -982,7 +891,9 @@ tracker_parse_issue_url() {
   fi
   JIRA_BASE_URL="${parsed_base_url}"
   ISSUE_NUMBER=$(echo "${ISSUE_URL}" | sed -E 's|.*/browse/||')
+  # shellcheck disable=SC2034 # REPO consumed by triage-ops.lib.sh
   REPO="${ISSUE_NUMBER%-*}"
+  # shellcheck disable=SC2034 # JIRA_ISSUE_NUM consumed by triage-ops.lib.sh
   JIRA_ISSUE_NUM="${ISSUE_NUMBER##*-}"
 }
 
@@ -1040,59 +951,6 @@ tracker_list_issue_labels() {
   local issue
   issue=$(_jira_api GET "/issue/${ISSUE_NUMBER}?fields=labels") || return 1
   printf '%s' "${issue}" | jq -r '.fields.labels[]'
-}
-
-# --- Comments ---
-
-tracker_post_comment() {
-  local body="$1"
-  _jira_require_vars || return 1
-  # `fullsend issues post-comment` always does marker-based find-and-update;
-  # there is no "always create new" mode. Each triage run gets a new comment,
-  # matching tracker_post_comment's always-new contract on GitHub/GitLab.
-  # The marker is scoped to the CI run (GITHUB_RUN_ID survives a workflow
-  # re-run, CI_PIPELINE_ID a GitLab job retry), so a retried run edits its
-  # own earlier comment instead of posting a duplicate.
-  local marker stamp
-  local run_id="${GITHUB_RUN_ID:-${CI_PIPELINE_ID:-}}"
-  if [[ "${run_id}" =~ ^[0-9]+$ ]]; then
-    marker="<!-- fullsend:triage-run-${run_id} -->"
-  else
-    # No CI run ID: a marker unique to this invocation guarantees no prior
-    # comment matches it.
-    stamp=$(date +%s%N)
-    # BSD date without %N support leaves the literal "N" in place, which would
-    # make the marker identical for every invocation within the same second and
-    # break the always-create-new contract. Fall back to a random suffix.
-    if [[ "${stamp}" == *N* ]]; then
-      stamp="$(date +%s)${RANDOM}${RANDOM}"
-    fi
-    marker="<!-- fullsend:triage-${stamp} -->"
-  fi
-  _jira_post_comment "${body}" "${marker}"
-}
-
-tracker_post_sticky_comment() {
-  local body="$1"
-  local marker="$2"
-  _jira_require_vars || return 1
-  _jira_post_comment "${body}" "${marker}"
-}
-
-# Post or update the comment carrying <marker> through the fullsend CLI,
-# which takes the Jira site and API gateway from tracker.jira in
-# FULLSEND_DIR's config.yaml and the credentials from its environment.
-_jira_post_comment() {
-  local body="$1"
-  local marker="$2"
-  if [[ -z "${FULLSEND_DIR:-}" ]]; then
-    echo "ERROR: FULLSEND_DIR is not set; the fullsend CLI needs it for the tracker.jira settings" >&2
-    return 1
-  fi
-  printf '%s' "${body}" | jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
-    issues post-comment --tracker jira --fullsend-dir "${FULLSEND_DIR}" \
-    --project "${REPO}" --number "${JIRA_ISSUE_NUM}" \
-    --marker "${marker}" --result -
 }
 
 # --- Issues ---
@@ -1422,6 +1280,46 @@ tracker_dispatch_triage() {
     echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
     return 1
   fi
+}
+
+# --- Comments (fullsend CLI) ---
+#
+# `fullsend issues post-comment` posts on every tracker, converting Markdown
+# to ADF for Jira. Every call adds a new comment at the end of the thread;
+# nothing is edited in place. Call after tracker_parse_issue_url, with
+# ISSUES_CLI_SOURCE_REPO set to REPO.
+
+# tracker_post_marked_comment BODY MARKER — post BODY on the triaged issue,
+# identified by the hidden MARKER (e.g. "<!-- fullsend:triage-agent -->").
+tracker_post_marked_comment() {
+  local body="$1" marker="$2"
+  printf '%s' "${body}" | issues_cli post-comment --project "${REPO}" \
+    --number "$(_triage_cli_number)" --marker "${marker}" --result -
+}
+
+# tracker_post_comment BODY — post BODY on the triaged issue. The CLI
+# requires a marker; it is scoped to the CI run (GITHUB_RUN_ID survives a
+# workflow re-run, CI_PIPELINE_ID a GitLab job retry), so it matches no
+# other run's comment even on a CLI release that still edits a marked
+# comment in place.
+tracker_post_comment() {
+  local body="$1" marker stamp
+  local run_id="${GITHUB_RUN_ID:-${CI_PIPELINE_ID:-}}"
+  if [[ "${run_id}" =~ ^[0-9]+$ ]]; then
+    marker="<!-- fullsend:triage-run-${run_id} -->"
+  else
+    # No CI run ID: a marker unique to this invocation guarantees no prior
+    # comment matches it.
+    stamp=$(date +%s%N)
+    # BSD date without %N support leaves the literal "N" in place, which would
+    # make the marker identical for every invocation within the same second.
+    # Fall back to a random suffix.
+    if [[ "${stamp}" == *N* ]]; then
+      stamp="$(date +%s)${RANDOM}${RANDOM}"
+    fi
+    marker="<!-- fullsend:triage-${stamp} -->"
+  fi
+  tracker_post_marked_comment "${body}" "${marker}"
 }
 
 # triage_find_skip_label — print the first skip label on the issue (#2076).

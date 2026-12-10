@@ -218,6 +218,46 @@ tracker_dispatch_triage() {
   fi
 }
 
+# --- Comments (fullsend CLI) ---
+#
+# `fullsend issues post-comment` posts on every tracker, converting Markdown
+# to ADF for Jira. Every call adds a new comment at the end of the thread;
+# nothing is edited in place. Call after tracker_parse_issue_url, with
+# ISSUES_CLI_SOURCE_REPO set to REPO.
+
+# tracker_post_marked_comment BODY MARKER — post BODY on the triaged issue,
+# identified by the hidden MARKER (e.g. "<!-- fullsend:triage-agent -->").
+tracker_post_marked_comment() {
+  local body="$1" marker="$2"
+  printf '%s' "${body}" | issues_cli post-comment --project "${REPO}" \
+    --number "$(_triage_cli_number)" --marker "${marker}" --result -
+}
+
+# tracker_post_comment BODY — post BODY on the triaged issue. The CLI
+# requires a marker; it is scoped to the CI run (GITHUB_RUN_ID survives a
+# workflow re-run, CI_PIPELINE_ID a GitLab job retry), so it matches no
+# other run's comment even on a CLI release that still edits a marked
+# comment in place.
+tracker_post_comment() {
+  local body="$1" marker stamp
+  local run_id="${GITHUB_RUN_ID:-${CI_PIPELINE_ID:-}}"
+  if [[ "${run_id}" =~ ^[0-9]+$ ]]; then
+    marker="<!-- fullsend:triage-run-${run_id} -->"
+  else
+    # No CI run ID: a marker unique to this invocation guarantees no prior
+    # comment matches it.
+    stamp=$(date +%s%N)
+    # BSD date without %N support leaves the literal "N" in place, which would
+    # make the marker identical for every invocation within the same second.
+    # Fall back to a random suffix.
+    if [[ "${stamp}" == *N* ]]; then
+      stamp="$(date +%s)${RANDOM}${RANDOM}"
+    fi
+    marker="<!-- fullsend:triage-${stamp} -->"
+  fi
+  tracker_post_marked_comment "${body}" "${marker}"
+}
+
 # triage_find_skip_label — print the first skip label on the issue (#2076).
 # A skip label keeps an issue with a planning process: the built-in
 # skip-triage, plus each label in the comma-separated TRIAGE_SKIP_LABELS.
