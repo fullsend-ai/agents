@@ -1846,16 +1846,16 @@ else
       # fullsend turns this reason from Markdown into Jira's ADF, so \ ` * _ &
       # get a backslash; [ and < none, since its sanitizeDetail escapes them.
       SKIP_LABELS="$(sed 's/[\\`*_&]/\\&/g' <<< "${SKIP_LABELS}")"
-      SKIP_WHAT="skip label '${SKIP_LABELS%%$'\n'*}'"
-      SKIP_HINT="to triage it, remove that label (and ready-for-triage if present), then add ready-for-triage"
       # Name every skip label: while one stays on the issue, adding
       # ready-for-triage again does not triage it. The names go last,
       # because fullsend's status comment shortens a long reason.
+      SKIP_NAMES=""
+      while IFS= read -r label; do
+        SKIP_NAMES+="${SKIP_NAMES:+, }'${label}'"
+      done <<< "${SKIP_LABELS}"
+      SKIP_WHAT="a skip label"
+      SKIP_HINT="to triage it, remove it (and ready-for-triage if present), then add ready-for-triage. Skip label: ${SKIP_NAMES}"
       if [[ "${SKIP_LABELS}" == *$'\n'* ]]; then
-        SKIP_NAMES=""
-        while IFS= read -r label; do
-          SKIP_NAMES+="${SKIP_NAMES:+, }'${label}'"
-        done <<< "${SKIP_LABELS}"
         SKIP_WHAT="skip labels"
         SKIP_HINT="to triage it, remove all of them (and ready-for-triage if present), then add ready-for-triage. Skip labels: ${SKIP_NAMES}"
       fi
