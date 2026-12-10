@@ -19,9 +19,14 @@ categorical level.
 
 The composite risk score combines three tiers:
 
-- **Tier 1 (Metadata):** deterministic signals collected by the review pre-script
-- **Tier 2 (Git History):** churn analysis, author diversity, fix/revert patterns
-- **Tier 3 (Linked Issue):** issue scope, labels, acceptance criteria
+- **Tier 1 (Metadata):** deterministic signals from the PR's file list and
+  author, collected on the runner host by the review pre-script and copied
+  into the sandbox as `/sandbox/workspace/risk-tier1-signals.env` by an
+  optional `host_files` entry (absent elsewhere: see Procedure step 1)
+- **Tier 2 (Git History):** churn analysis, author diversity, fix/revert
+  patterns, collected in the sandbox
+- **Tier 3 (Linked Issue):** issue scope, labels, acceptance criteria,
+  collected in the sandbox
 
 All scoring arithmetic — signal banding, tier composites, reweighting
 when a tier is unavailable, rounding, and the score-to-level mapping —
@@ -167,15 +172,22 @@ response directly.
 
 ## Procedure
 
-1. **Read the Tier 1 signals file:** Read `risk-tier1-signals.env`
-   from the workspace (delivered by the review pre-script). Parse each
-   KEY=VALUE line and store signals. If the file is missing, empty, or
-   unreadable, treat all Tier 1 signals as UNKNOWN and set `degraded`
-   (e.g. "tier1-input-missing"). Bind the tier1 input file to the
-   delivered signals file, and create the other tier input files with
-   per-run-unique `mktemp` paths, never fixed predictable paths:
+The `risk-score.sh` invocations use Claude's config directory. On Pi,
+replace `CLAUDE_CONFIG_DIR` with `PI_CODING_AGENT_DIR`; on Codex, with
+`CODEX_HOME` — in every invocation below.
+
+1. **Find the Tier 1 signals file:** use
+   `/sandbox/workspace/risk-tier1-signals.env` as `TIER1_FILE` if it is
+   non-empty. Otherwise (`risk-score.sh` rejects a missing or empty
+   file) write an all-`UNKNOWN` one and set `degraded` to
+   `"tier1-input-missing"`:
    ```bash
-   TIER1_FILE="/sandbox/workspace/risk-tier1-signals.env"
+   TIER1_FILE="$(mktemp /tmp/risk-tier1.XXXXXX.input)"
+   printf '%s=UNKNOWN\n' FILES_CHANGED LINES_CHANGED BLAST_RADIUS PROTECTED_PATH_COUNT SECURITY_SENSITIVE_COUNT CI_WORKFLOW_CHANGED DEPENDENCY_FILES_CHANGED TEST_FILE_RATIO AUTHOR_IS_BOT AUTHOR_IS_FIRST_TIME > "${TIER1_FILE}"
+   ```
+   Create the other tier input files with per-run-unique `mktemp`
+   paths, never fixed predictable paths:
+   ```bash
    TIER2_FILE="$(mktemp /tmp/risk-tier2.XXXXXX.input)"
    TIER3_FILE="$(mktemp /tmp/risk-tier3.XXXXXX.input)"
    SAMPLE_FILE="$(mktemp /tmp/risk-score-sample.XXXXXX.input)"
@@ -191,7 +203,7 @@ response directly.
    `path=lines_changed` line per changed file to a per-run-unique sample
    file and run
    ```bash
-   bash "${FULLSEND_SKILLS_DIR}/pr-risk-assessment/scripts/risk-score.sh" --sample "${SAMPLE_FILE}"
+   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-score.sh" --sample "${SAMPLE_FILE}"
    ```
    It prints at most 20 paths, sorted by lines changed descending with
    ties broken by path ascending; run the Tier 2 commands on those
@@ -216,7 +228,7 @@ response directly.
 
 5. **Invoke score mode:**
    ```bash
-   bash "${FULLSEND_SKILLS_DIR}/pr-risk-assessment/scripts/risk-score.sh" \
+   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-score.sh" \
      --tier1 "${TIER1_FILE}" --tier2 "${TIER2_FILE}" --tier3 "${TIER3_FILE}"
    ```
    Omit the flag for any tier whose file you did not produce. Pass
@@ -232,11 +244,12 @@ response directly.
    never recompute, adjust, or round them differently — and add your
    one-sentence `rationale` plus, when applicable, `degraded`. Set
    `degraded` only when a tier was attempted but could not produce
-   valid results (e.g. the Tier 1 API call failed after producing
-   all-UNKNOWN signals, or Tier 2 deepening failed); never when a tier
+   valid results (e.g. the Tier 1 signals file was missing or all
+   `UNKNOWN`, or Tier 2 deepening failed); never when a tier
    is intentionally skipped (e.g. Tier 3 with no linked issue). If the
    invocation itself fails for environmental reasons — the script file
-   is missing or unreadable, `${FULLSEND_SKILLS_DIR}` is
+   is missing or unreadable, the runtime config variable
+   (`CLAUDE_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, or `CODEX_HOME`) is
    unset, or `jq` is unavailable — set `degraded` (or omit
    `risk_assessment` entirely); never fabricate or hand-compute a
    score. #1672 tracks the runtime-neutral fix.

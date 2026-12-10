@@ -2,9 +2,10 @@
 # risk-score.sh — Deterministic composite PR risk score (1-5) from tier signals.
 #
 # Run by the risk-assessment sub-agent inside the review sandbox:
-#   bash "${FULLSEND_SKILLS_DIR}/pr-risk-assessment/scripts/risk-score.sh"
-# The invocation shape mirrors risk-tier1.sh; the script is
-# skill-delivered, so it exists at runtime in consumer repos.
+#   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-score.sh"
+# (on Pi use PI_CODING_AGENT_DIR, on Codex use CODEX_HOME). The script is
+# skill-delivered, so it exists at runtime in consumer repos. #1672 tracks
+# a runtime-neutral skill path.
 #
 # Interface:
 #   Score mode (at least one tier file required):

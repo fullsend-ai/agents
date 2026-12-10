@@ -27,13 +27,25 @@ review verdicts.
 
 ## Procedure
 
-1. Read the Tier 1 signals file (`risk-tier1-signals.env` in the
-   workspace, delivered by the review pre-script). Each line is one
-   KEY=VALUE signal. If the file is missing, empty, or unreadable,
-   treat the Tier 1 collection as failed: treat all Tier 1 signals as
-   UNKNOWN and set `degraded` (e.g. "tier1-input-missing") per the
-   linked skill. Set `TIER1_FILE` to the signals file's path and pass
-   it to `risk-score.sh` unmodified, including any UNKNOWN values.
+The `risk-score.sh` invocations use Claude's config directory. On Pi,
+replace `CLAUDE_CONFIG_DIR` with `PI_CODING_AGENT_DIR`; on Codex, with
+`CODEX_HOME`. The same substitution applies to every invocation below.
+
+1. Read the Tier 1 signals file, `/sandbox/workspace/risk-tier1-signals.env`,
+   which the review pre-script collects on the host and delivers into
+   the sandbox. Each line is one KEY=VALUE signal. If the file exists
+   and is non-empty, set `TIER1_FILE` to its path and pass it to
+   `risk-score.sh` unmodified, including any UNKNOWN values.
+
+   If the file is missing, empty, or unreadable, Tier 1 collection
+   failed. `risk-score.sh` rejects a missing or empty tier1 file, so
+   write a per-run tier1 file with every Tier 1 signal set to UNKNOWN,
+   use it as `TIER1_FILE`, and set `degraded` to
+   `"tier1-input-missing"`:
+   ```bash
+   TIER1_FILE="$(mktemp /tmp/risk-tier1.XXXXXX.input)"
+   printf '%s=UNKNOWN\n' FILES_CHANGED LINES_CHANGED BLAST_RADIUS PROTECTED_PATH_COUNT SECURITY_SENSITIVE_COUNT CI_WORKFLOW_CHANGED DEPENDENCY_FILES_CHANGED TEST_FILE_RATIO AUTHOR_IS_BOT AUTHOR_IS_FIRST_TIME > "${TIER1_FILE}"
+   ```
 
 2. Evaluate Tier 2 (git history) signals per the linked skill's Tier 2
    procedure: run its git log commands on the changed files listed in
@@ -58,7 +70,7 @@ review verdicts.
    files — omit the flags for tiers you did not produce, and pass
    `--docs-only` for a docs/config-only PR:
    ```bash
-   bash "${FULLSEND_SKILLS_DIR}/pr-risk-assessment/scripts/risk-score.sh" \
+   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-score.sh" \
      --tier1 "${TIER1_FILE}" --tier2 "${TIER2_FILE}" --tier3 "${TIER3_FILE}"
    ```
 
@@ -73,10 +85,11 @@ review verdicts.
    when applicable, `degraded`. Never recompute, adjust, or round the
    script's score; on a rationale/score conflict, revise the rationale
    or re-check the inputs you passed — never the score. If the
-   invocation fails for environmental reasons (script missing,
-   `${FULLSEND_SKILLS_DIR}` unset, `jq` unavailable), set `degraded` or
-   omit `risk_assessment` — never fabricate or hand-compute a score.
-   #1672 tracks the durable runtime-neutral fix.
+   invocation fails for environmental reasons (script missing, the
+   runtime config directory variable — `CLAUDE_CONFIG_DIR`,
+   `PI_CODING_AGENT_DIR`, or `CODEX_HOME` for the active runtime —
+   unset, `jq` unavailable), set `degraded` or omit `risk_assessment` —
+   never fabricate or hand-compute a score.
    Return the result as a raw JSON object (no markdown code fences).
 
 ## Output format
