@@ -996,10 +996,10 @@ run_skip_test "github-skip-triage-label-skips" \
 check_skip_reason "github-skip-reason-keeps-fs-triage" \
   "issue carries skip label 'skip-triage'; comment /fs-triage to triage it anyway"
 
-# With two skip labels the GitHub reason still names the first only.
-printf '%s\n' "needs-design" "skip-triage" > "${MOCK_GH_ISSUE_LABELS}"
-export TRIAGE_SKIP_LABELS="needs-design"
-run_skip_test "github-two-skip-labels-skip" \
+# With three skip labels the GitHub reason still names the first only.
+printf '%s\n' "needs-design" "on-hold" "skip-triage" > "${MOCK_GH_ISSUE_LABELS}"
+export TRIAGE_SKIP_LABELS="needs-design,on-hold"
+run_skip_test "github-three-skip-labels-skip" \
   "https://github.com/test-org/test-repo/issues/42" skip "-X DELETE"
 check_skip_reason "github-skip-reason-names-first-label" \
   "issue carries skip label 'needs-design'; comment /fs-triage to triage it anyway"

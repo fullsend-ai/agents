@@ -1481,12 +1481,12 @@ run_test "unconfigured-label-bug-gets-ready-to-code" \
   "${AUTO_CODE_BUG_FIXTURE}" \
   "fullsend-label-add test-org/test-repo#42 [ready-to-code]"
 
-# With two skip labels the notice still names the first only.
-printf '%s\n' "needs-design" "skip-triage" > "${MOCK_ISSUE_LABELS_FILE}"
-run_test_stdout_with_env "two-skip-labels-bug-logs-first" \
+# With three skip labels the notice still names the first only.
+printf '%s\n' "needs-design" "on-hold" "skip-triage" > "${MOCK_ISSUE_LABELS_FILE}"
+run_test_stdout_with_env "three-skip-labels-bug-logs-first" \
   "${AUTO_CODE_BUG_FIXTURE}" \
   "Issue carries skip label 'needs-design' — not promoting to ready-to-code" \
-  "TRIAGE_SKIP_LABELS=needs-design"
+  "TRIAGE_SKIP_LABELS=needs-design,on-hold"
 
 # Labels that cannot be read withhold promotion.
 touch "${MOCK_ISSUE_LABELS_FAIL}"
@@ -2204,6 +2204,14 @@ run_gitlab_test "gitlab-sufficient-applies-labels" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
   "fullsend-label-add test-group/test-project#42 [ready-to-code]"
 
+# GitLab keeps both "Next steps" footers; only Jira asks for the label.
+run_gitlab_test "gitlab-promoted-footer-keeps-dispatch-note" \
+  '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
+  'The `ready-to-code` label was applied and a code agent was dispatched'
+run_gitlab_test "gitlab-triaged-footer-keeps-fs-code" \
+  '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Add dark mode","severity":"medium","category":"feature","problem":"No dark mode","root_cause_hypothesis":"Not implemented","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Add theme toggle","proposed_test_case":"test_dark_mode"},"comment":"## Triage Summary\n\nThis is a feature."}' \
+  '`/fs-code` — agent creates a PR'
+
 # The CLI sees the triaged project as its source repository, not the
 # config repository the job runs in.
 : > "${FULLSEND_ENV_LOG}"
@@ -2311,6 +2319,14 @@ run_gitlab_test "gitlab-split-dispatches-triage" \
 run_gitlab_test_stdout "gitlab-split-dispatch-logged" \
   '{"action":"split","reasoning":"bundles two concerns","sub_issues":[{"title":"Fix A","body":"a"},{"title":"Fix B","body":"b"}],"comment":"Splitting."}' \
   "Dispatching triage for sub-issue:"
+
+# GitLab split: a failed triage dispatch keeps the /fs-triage hint; only
+# Jira asks for the label.
+echo "1" > "${TMPDIR}/mock-dispatch-fail-remaining"
+run_gitlab_test "gitlab-split-dispatch-failure-keeps-fs-triage" \
+  '{"action":"split","reasoning":"bundles two concerns","sub_issues":[{"title":"Fix A","body":"a"},{"title":"Fix B","body":"b"}],"comment":"Splitting."}' \
+  '**Triage dispatch failed** (run `/fs-triage` manually on these issues):'
+rm -f "${TMPDIR}/mock-dispatch-fail-remaining"
 
 MOCK_CLI_TRANSITION_FAIL=1 run_gitlab_test "gitlab-close-issue-api-error-fails" \
   '{"action":"duplicate","reasoning":"same as #10","duplicate_of":10,"comment":"This appears to be a duplicate of #10."}' \

@@ -396,7 +396,7 @@ run_skip_test "human-pr-with-jira-url-skips" \
 if grep -qF -- "--marker <!-- fullsend:pre-code-jira-skip -->" "${FULLSEND_CALLS}" 2>/dev/null \
    && grep -qF -- "--number 42" "${FULLSEND_CALLS}" \
    && grep -qF "https://github.com/test-org/test-repo/pull/7" "${FULLSEND_CALLS}" \
-   && grep -qF "close every pull request listed above, then add the \`ready-to-code\` label again" "${FULLSEND_CALLS}" \
+   && grep -qF "close every pull request listed above, then add the \`ready-to-code\` label again. If the label is still on the issue, remove it first." "${FULLSEND_CALLS}" \
    && ! grep -qF "/fs-code" "${FULLSEND_CALLS}"; then
   echo "PASS: human-pr-skip-posts-sticky-jira-comment"
 else
