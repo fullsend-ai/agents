@@ -15,8 +15,8 @@
 #   FULLSEND_DIR    — .fullsend directory (required when FULLSEND_TRACKER=jira)
 #
 # When FULLSEND_TRACKER=jira, scripts/lib/jira-retro-ops.lib.sh (sourced
-# through retro-ops.lib.sh) also enforces JIRA_BASE_URL, RETRO_JIRA_PROJECT
-# and a Jira credential. RETRO_MODE=summary_only relaxes those requirements:
+# through retro-ops.lib.sh) also enforces RETRO_JIRA_PROJECT and a
+# Jira credential (the Jira site comes from FULLSEND_DIR's config). RETRO_MODE=summary_only relaxes those requirements:
 # no issue is filed. A Jira-originated run additionally requires
 # RETRO_JIRA_CONTEXT_FILE: the path this script writes the issue context to
 # (read with `fullsend issues get`, which takes the Jira connection from

@@ -273,13 +273,13 @@ run_test "gitlab-invalid-ci-server-host-fails" 1 "CI_SERVER_HOST contains invali
 # --- Jira tracker ---
 
 run_test "jira-missing-fullsend-dir-fails" 1 "FULLSEND_DIR must be set when FULLSEND_TRACKER=jira" \
-  FULLSEND_TRACKER=jira JIRA_TOKEN="test-token" JIRA_BASE_URL="https://test.atlassian.net" \
+  FULLSEND_TRACKER=jira JIRA_TOKEN="test-token" \
   RETRO_JIRA_PROJECT="PROJ" \
   ORIGINATING_URL="https://github.com/test-org/test-repo/pull/42"
 
 run_test "jira-pr-url-with-fullsend-dir" 0 "Pre-retro validation complete." \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_PROJECT="PROJ" \
   ORIGINATING_URL="https://github.com/test-org/test-repo/pull/42"
 
 # Client-credentials runs never mint on the host: the CLI mints for itself,
@@ -288,39 +288,39 @@ run_test "jira-pr-url-with-fullsend-dir" 0 "Pre-retro validation complete." \
 run_test "jira-client-credentials-pre-retro-no-mint" 0 "Pre-retro validation complete." \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" \
   FULLSEND_JIRA_CLIENT_ID="client-id" FULLSEND_JIRA_CLIENT_SECRET="client-secret" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_PROJECT="PROJ" \
   ORIGINATING_URL="https://github.com/test-org/test-repo/pull/42"
 
 run_test "jira-issue-url" 0 "Retro target: https://test.atlassian.net/browse/PROJ-123" \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_PROJECT="PROJ" \
   RETRO_JIRA_CONTEXT_FILE="${JIRA_CONTEXT_FILE}" \
   ORIGINATING_URL="https://test.atlassian.net/browse/PROJ-123"
 
 run_test "jira-token-masked" 0 "::add-mask::secret-jira-token" \
   GITHUB_ACTIONS=true \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="secret-jira-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_PROJECT="PROJ" \
   RETRO_JIRA_CONTEXT_FILE="${JIRA_CONTEXT_FILE}" \
   ORIGINATING_URL="https://test.atlassian.net/browse/PROJ-123"
 
 run_test_unbound_forge_tokens "jira-origin-gha-no-forge-token" 0 "::add-mask::secret-jira-token" \
   GITHUB_ACTIONS=true \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="secret-jira-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_PROJECT="PROJ" \
   RETRO_JIRA_CONTEXT_FILE="${JIRA_CONTEXT_FILE}" \
   ORIGINATING_URL="https://test.atlassian.net/browse/PROJ-123"
 
 run_test_unbound_forge_tokens "jira-origin-gha-gitlab-forge-no-token" 0 "::add-mask::secret-jira-token" \
   GITHUB_ACTIONS=true FULLSEND_FORGE=gitlab \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="secret-jira-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_PROJECT="PROJ" \
   RETRO_JIRA_CONTEXT_FILE="${JIRA_CONTEXT_FILE}" \
   ORIGINATING_URL="https://test.atlassian.net/browse/PROJ-123"
 
 run_test "jira-token-not-masked-without-gha" 0 "Retro target: https://test.atlassian.net/browse/PROJ-123" \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="secret-jira-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_PROJECT="PROJ" \
   RETRO_JIRA_CONTEXT_FILE="${JIRA_CONTEXT_FILE}" \
   ORIGINATING_URL="https://test.atlassian.net/browse/PROJ-123"
 if grep -qF "::add-mask::secret-jira-token" "${OUT}" 2>/dev/null; then
@@ -330,45 +330,55 @@ fi
 
 run_test "jira-untrusted-host-fails" 1 "ORIGINATING_URL Jira host 'evil.example' is not in the allowed host list" \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_PROJECT="PROJ" \
   ORIGINATING_URL="https://evil.example/browse/PROJ-123"
 
-run_test "jira-tenant-mismatch-fails" 1 "does not match JIRA_BASE_URL" \
+# The Jira connection in FULLSEND_DIR's resolved configuration selects the
+# site, so JIRA_BASE_URL is neither required nor compared with anything: an
+# unset one passes, and a stale one is ignored.
+run_test "jira-no-base-url-needed" 0 "Retro target: https://test.atlassian.net/browse/PROJ-123" \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
-  ORIGINATING_URL="https://other.atlassian.net/browse/PROJ-123"
+  RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_CONTEXT_FILE="${JIRA_CONTEXT_FILE}" \
+  ORIGINATING_URL="https://test.atlassian.net/browse/PROJ-123"
+
+run_test "jira-stale-base-url-ignored" 0 "Retro target: https://test.atlassian.net/browse/PROJ-123" \
+  FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
+  JIRA_BASE_URL="https://other.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_CONTEXT_FILE="${JIRA_CONTEXT_FILE}" \
+  ORIGINATING_URL="https://test.atlassian.net/browse/PROJ-123"
 
 # RETRO_JIRA_MAX_PAGES is used in bash arithmetic, so anything outside a
 # plain positive integer is refused: 0 would make every duplicate search
 # incomplete, and a non-numeric value would be evaluated as arithmetic.
 run_test "jira-zero-max-pages-fails" 1 "RETRO_JIRA_MAX_PAGES must be a positive integer" \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" RETRO_JIRA_MAX_PAGES=0 \
+  RETRO_JIRA_PROJECT="PROJ" RETRO_JIRA_MAX_PAGES=0 \
   ORIGINATING_URL="https://github.com/test-org/test-repo/pull/42"
 
 run_test "jira-nonnumeric-max-pages-fails" 1 "RETRO_JIRA_MAX_PAGES must be a positive integer" \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" "RETRO_JIRA_MAX_PAGES=x[1]" \
+  RETRO_JIRA_PROJECT="PROJ" "RETRO_JIRA_MAX_PAGES=x[1]" \
   ORIGINATING_URL="https://github.com/test-org/test-repo/pull/42"
 
 run_test "jira-invalid-context-max-bytes-fails" 1 "RETRO_JIRA_CONTEXT_MAX_BYTES must be a positive integer" \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" "RETRO_JIRA_CONTEXT_MAX_BYTES=abc" \
+  RETRO_JIRA_PROJECT="PROJ" "RETRO_JIRA_CONTEXT_MAX_BYTES=abc" \
   ORIGINATING_URL="https://github.com/test-org/test-repo/pull/42"
 
 run_test "jira-invalid-context-max-pages-fails" 1 "RETRO_JIRA_CONTEXT_MAX_PAGES must be a positive integer" \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" "RETRO_JIRA_CONTEXT_MAX_PAGES=0" \
+  RETRO_JIRA_PROJECT="PROJ" "RETRO_JIRA_CONTEXT_MAX_PAGES=0" \
   ORIGINATING_URL="https://github.com/test-org/test-repo/pull/42"
 
 run_test "jira-invalid-context-comment-chars-fails" 1 "RETRO_JIRA_CONTEXT_COMMENT_CHARS must be a positive integer" \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" "RETRO_JIRA_CONTEXT_COMMENT_CHARS=-5" \
+  RETRO_JIRA_PROJECT="PROJ" "RETRO_JIRA_CONTEXT_COMMENT_CHARS=-5" \
   ORIGINATING_URL="https://github.com/test-org/test-repo/pull/42"
 
 run_test "jira-invalid-context-description-chars-fails" 1 "RETRO_JIRA_CONTEXT_DESCRIPTION_CHARS must be a positive integer" \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" "RETRO_JIRA_CONTEXT_DESCRIPTION_CHARS=invalid" \
+  RETRO_JIRA_PROJECT="PROJ" "RETRO_JIRA_CONTEXT_DESCRIPTION_CHARS=invalid" \
   ORIGINATING_URL="https://github.com/test-org/test-repo/pull/42"
 
 run_test "jira-summary-only-forge-no-credentials" 0 "Pre-retro validation complete." \
@@ -409,14 +419,14 @@ check_context_contains() {
 # without it would mount nothing and analyze blind. Fail closed instead.
 run_test "jira-context-file-unset-fails" 1 "RETRO_JIRA_CONTEXT_FILE must be set for a Jira-originated retro" \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_PROJECT="PROJ" \
   ORIGINATING_URL="https://test.atlassian.net/browse/PROJ-123"
 
 # The mount takes a host path, so a relative value must be refused rather than
 # written under the working directory and mounted from somewhere else.
 run_test "jira-context-relative-path-fails" 1 "RETRO_JIRA_CONTEXT_FILE must be an absolute path" \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_PROJECT="PROJ" \
   RETRO_JIRA_CONTEXT_FILE="jira-origin.json" \
   ORIGINATING_URL="https://test.atlassian.net/browse/PROJ-123"
 
@@ -424,20 +434,20 @@ run_test "jira-context-relative-path-fails" 1 "RETRO_JIRA_CONTEXT_FILE must be a
 # item it cannot see.
 run_test "jira-context-issue-read-fails-closed" 1 "failed to fetch Jira issue PROJ-123" \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_PROJECT="PROJ" \
   RETRO_JIRA_CONTEXT_FILE="${JIRA_CONTEXT_FILE}" FULLSEND_MOCK_GET=fail \
   ORIGINATING_URL="https://test.atlassian.net/browse/PROJ-123"
 
 # A Jira HTTP 403 (CLI exit 12) names the permission to grant.
 run_test "jira-context-read-denied-fails-closed" 1 "Jira refused the read of PROJ-123 (HTTP 403)" \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_PROJECT="PROJ" \
   RETRO_JIRA_CONTEXT_FILE="${JIRA_CONTEXT_FILE}" FULLSEND_MOCK_GET=denied \
   ORIGINATING_URL="https://test.atlassian.net/browse/PROJ-123"
 
 run_test "jira-context-malformed-read-fails-closed" 1 "fullsend issues get returned a malformed response" \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_PROJECT="PROJ" \
   RETRO_JIRA_CONTEXT_FILE="${JIRA_CONTEXT_FILE}" FULLSEND_MOCK_GET=malformed \
   ORIGINATING_URL="https://test.atlassian.net/browse/PROJ-123"
 
@@ -445,7 +455,7 @@ run_test "jira-context-malformed-read-fails-closed" 1 "fullsend issues get retur
 # read, instead of failing on an unknown flag.
 run_test "jira-context-old-cli-fails-closed" 1 "installed fullsend does not support bounded 'issues get'" \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_PROJECT="PROJ" \
   RETRO_JIRA_CONTEXT_FILE="${JIRA_CONTEXT_FILE}" FULLSEND_MOCK_GET_HELP=old \
   ORIGINATING_URL="https://test.atlassian.net/browse/PROJ-123"
 if grep -F 'fullsend issues get' "${FULLSEND_LOG}" | grep -qvF -- '--help'; then
@@ -455,26 +465,35 @@ else
   echo "PASS: jira-context-old-cli-no-read"
 fi
 
-# The CLI reads the site configured under FULLSEND_DIR. When that is not the
-# JIRA_BASE_URL site the originating URL was validated against, the run stops:
-# the issue read would belong to another tenant.
-run_test "jira-context-tenant-mismatch-fails-closed" 1 "not at JIRA_BASE_URL ('https://test.atlassian.net')" \
+# The CLI reads the site configured under FULLSEND_DIR, so the context carries
+# the issue URL the CLI returned, whatever site that names.
+run_test "jira-context-uses-cli-url" 0 "Pre-retro validation complete." \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_PROJECT="PROJ" \
   RETRO_JIRA_CONTEXT_FILE="${JIRA_CONTEXT_FILE}" \
   FULLSEND_MOCK_GET_URL="https://other.atlassian.net/browse/PROJ-123" \
   ORIGINATING_URL="https://test.atlassian.net/browse/PROJ-123"
+check_context "jira-context-cli-url" ".issue.url" "https://other.atlassian.net/browse/PROJ-123"
+
+# A response that does not name the requested issue is refused, and no
+# context file is written.
+run_test "jira-context-wrong-issue-url-fails-closed" 1 "for Jira issue PROJ-123, not its browse URL" \
+  FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
+  RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_CONTEXT_FILE="${JIRA_CONTEXT_FILE}" \
+  FULLSEND_MOCK_GET_URL="https://test.atlassian.net/browse/PROJ-999" \
+  ORIGINATING_URL="https://test.atlassian.net/browse/PROJ-123"
 if [[ -e "${JIRA_CONTEXT_FILE}" ]]; then
-  echo "FAIL: jira-context-tenant-mismatch-no-file — context file written from another tenant"
+  echo "FAIL: jira-context-wrong-issue-no-file — context file written for the wrong issue"
   FAILURES=$((FAILURES + 1))
 else
-  echo "PASS: jira-context-tenant-mismatch-no-file"
+  echo "PASS: jira-context-wrong-issue-no-file"
 fi
 
 # Complete list, no truncation; every context field comes from the CLI.
 run_test "jira-context-written" 0 "Pre-retro validation complete." \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_PROJECT="PROJ" \
   RETRO_JIRA_CONTEXT_FILE="${JIRA_CONTEXT_FILE}" \
   ORIGINATING_URL="https://test.atlassian.net/browse/PROJ-123"
 check_context "jira-context-key" ".issue.key" "PROJ-123"
@@ -509,7 +528,7 @@ fi
 # keeps its Markdown, and is marked.
 run_test "jira-context-long-description" 0 "Pre-retro validation complete." \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_PROJECT="PROJ" \
   RETRO_JIRA_CONTEXT_FILE="${JIRA_CONTEXT_FILE}" FULLSEND_MOCK_GET_LONG=1 \
   RETRO_JIRA_CONTEXT_DESCRIPTION_CHARS=100 \
   ORIGINATING_URL="https://test.atlassian.net/browse/PROJ-123"
@@ -521,7 +540,7 @@ check_context_contains "jira-context-description-clip-marker" "(truncated)"
 # and marked, without claiming the comment list itself is incomplete.
 run_test "jira-context-comment-clipped" 0 "Pre-retro validation complete." \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_PROJECT="PROJ" \
   RETRO_JIRA_CONTEXT_FILE="${JIRA_CONTEXT_FILE}" RETRO_JIRA_CONTEXT_COMMENT_CHARS=5 \
   ORIGINATING_URL="https://test.atlassian.net/browse/PROJ-123"
 check_context_contains "jira-context-comment-clip-marker" "(truncated)"
@@ -531,7 +550,7 @@ check_context "jira-context-comment-clip-not-list-truncation" ".comments_truncat
 # says so, so the agent reports the gap instead of trusting a partial list.
 run_test "jira-context-byte-cap-truncated" 0 "Pre-retro validation complete." \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_PROJECT="PROJ" \
   RETRO_JIRA_CONTEXT_FILE="${JIRA_CONTEXT_FILE}" RETRO_JIRA_CONTEXT_MAX_BYTES=64 \
   ORIGINATING_URL="https://test.atlassian.net/browse/PROJ-123"
 check_context "jira-context-byte-cap-drops-comments" ".comments | length" "0"
@@ -542,7 +561,7 @@ check_context "jira-context-byte-cap-flag" ".comments_truncated" "true"
 # incomplete.
 run_test "jira-context-comment-cap-truncated" 0 "Pre-retro validation complete." \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_PROJECT="PROJ" \
   RETRO_JIRA_CONTEXT_FILE="${JIRA_CONTEXT_FILE}" RETRO_JIRA_CONTEXT_MAX_PAGES=1 \
   FULLSEND_MOCK_GET_COMMENTS=150 \
   ORIGINATING_URL="https://test.atlassian.net/browse/PROJ-123"
@@ -553,7 +572,7 @@ check_context "jira-context-comment-cap-keeps-newest" '"\(.comments | length) \(
 # comment it returned kept.
 run_test "jira-context-incomplete-listing-truncated" 0 "Pre-retro validation complete." \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_PROJECT="PROJ" \
   RETRO_JIRA_CONTEXT_FILE="${JIRA_CONTEXT_FILE}" FULLSEND_MOCK_GET_INCOMPLETE=1 \
   ORIGINATING_URL="https://test.atlassian.net/browse/PROJ-123"
 check_context "jira-context-incomplete-listing-flag" ".comments_truncated" "true"
@@ -564,7 +583,7 @@ check_context "jira-context-incomplete-listing-flag" ".comments_truncated" "true
 printf '{"source":"jira","issue":{"key":"OLD-1"}}' > "${JIRA_CONTEXT_FILE}"
 run_test "jira-context-stale-removed-on-forge-run" 0 "Pre-retro validation complete." \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_PROJECT="PROJ" \
   RETRO_JIRA_CONTEXT_FILE="${JIRA_CONTEXT_FILE}" \
   ORIGINATING_URL="https://github.com/test-org/test-repo/pull/42"
 if [[ -e "${JIRA_CONTEXT_FILE}" ]]; then
@@ -581,7 +600,7 @@ fi
 : > "${TMPDIR}/context-parent-is-a-file"
 run_test "jira-context-unwritable-path-fails" 1 "cannot create the directory for RETRO_JIRA_CONTEXT_FILE" \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
-  JIRA_BASE_URL="https://test.atlassian.net" RETRO_JIRA_PROJECT="PROJ" \
+  RETRO_JIRA_PROJECT="PROJ" \
   RETRO_JIRA_CONTEXT_FILE="${TMPDIR}/context-parent-is-a-file/context.json" \
   ORIGINATING_URL="https://test.atlassian.net/browse/PROJ-123"
 

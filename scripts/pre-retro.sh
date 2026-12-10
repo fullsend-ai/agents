@@ -16,8 +16,8 @@
 #   FULLSEND_DIR    — .fullsend directory (required when FULLSEND_TRACKER=jira)
 #
 # When FULLSEND_TRACKER=jira, scripts/lib/jira-retro-ops.lib.sh (sourced
-# through retro-ops.lib.sh) also enforces JIRA_BASE_URL, RETRO_JIRA_PROJECT
-# and a Jira credential. RETRO_MODE=summary_only relaxes those requirements:
+# through retro-ops.lib.sh) also enforces RETRO_JIRA_PROJECT and a
+# Jira credential (the Jira site comes from FULLSEND_DIR's config). RETRO_MODE=summary_only relaxes those requirements:
 # no issue is filed. A Jira-originated run additionally requires
 # RETRO_JIRA_CONTEXT_FILE: the path this script writes the issue context to
 # (read with `fullsend issues get`, which takes the Jira connection from
@@ -549,10 +549,11 @@ case "${FULLSEND_TRACKER}" in
 # All writes happen host-side in post-retro.sh with operator-provided
 # credentials; the sandbox never receives the Jira token.
 #
-# Jira Cloud only: JIRA_BASE_URL must be https://<site>.atlassian.net.
+# Jira Cloud only. The Jira site is not an environment setting: fullsend's
+# resolved configuration (the connection under FULLSEND_DIR) selects it, and
+# every issue URL this file prints is the one the CLI returned.
 #
 # Expected env vars:
-#   JIRA_BASE_URL          — Jira Cloud base URL (https://<site>.atlassian.net)
 #   JIRA_TOKEN             — Jira API token. Or, instead of it:
 #   FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET — OAuth client
 #                            credentials, mutually exclusive with JIRA_TOKEN
@@ -608,7 +609,6 @@ JIRA_RETRO_OPS_SH_LOADED=1
 RETRO_JIRA_PROJECT="${RETRO_JIRA_PROJECT:-}"
 RETRO_MODE="${RETRO_MODE:-all}"
 if [[ "${RETRO_MODE}" != "summary_only" ]]; then
-  : "${JIRA_BASE_URL:?JIRA_BASE_URL must be set}"
   : "${RETRO_JIRA_PROJECT:?RETRO_JIRA_PROJECT must be set}"
 fi
 
@@ -952,16 +952,6 @@ fi
 # Client credentials go to the CLI, which mints its own access token and
 # sends it through the configured Atlassian API gateway.
 
-if [[ -n "${JIRA_BASE_URL:-}" ]]; then
-  while [[ "${JIRA_BASE_URL}" == */ ]]; do
-    JIRA_BASE_URL="${JIRA_BASE_URL%/}"
-  done
-  if [[ ! "${JIRA_BASE_URL}" =~ ^https://[a-zA-Z0-9-]+\.atlassian\.net$ ]]; then
-    echo "ERROR: JIRA_BASE_URL must be a Jira Cloud URL (https://<site>.atlassian.net)" >&2
-    exit 1
-  fi
-fi
-
 if [[ "${RETRO_MODE}" != "summary_only" ]]; then
   [[ -n "${FULLSEND_DIR:-}" ]] || {
     echo "ERROR: FULLSEND_DIR must be set when FULLSEND_TRACKER=jira" >&2
@@ -1088,10 +1078,6 @@ _retro_jira_write_context() {
     echo "ERROR: RETRO_JIRA_CONTEXT_FILE must be an absolute path (got: $(_gha_sanitize "${file}")) — harness/retro.yaml mounts it as a host path" >&2
     return 1
   fi
-  if [[ -z "${JIRA_BASE_URL:-}" ]]; then
-    echo "ERROR: JIRA_BASE_URL is not set" >&2
-    return 1
-  fi
   if ! _retro_jira_cli_supports get --max-comments --max-body-chars --max-comment-chars; then
     echo "ERROR: installed fullsend does not support bounded 'issues get' (--max-comments, --max-body-chars, --max-comment-chars); upgrade to a fullsend release that includes fullsend#10187" >&2
     return 1
@@ -1122,20 +1108,18 @@ _retro_jira_write_context() {
     echo "ERROR: fullsend issues get returned a malformed response for Jira issue ${key}" >&2
     return 1
   fi
-  # The CLI reads the site configured under FULLSEND_DIR, and JIRA_BASE_URL is
-  # what the originating URL was validated against. Refuse a context read
-  # from another tenant: the agent would analyze an unrelated issue that
-  # happens to share the key.
+  # The Jira connection under FULLSEND_DIR selects the site, so the issue URL
+  # is the one the CLI returned. Require that it names the issue asked for.
   url=$(jq -r '.url' "${raw_file}")
-  if [[ "${url}" != "${JIRA_BASE_URL}/browse/"* ]]; then
+  if [[ ! "${url}" =~ ^https://[^/]+/browse/${key}$ ]]; then
     rm -f "${raw_file}"
-    echo "ERROR: fullsend read Jira issue ${key} at '$(_gha_sanitize "${url}")', not at JIRA_BASE_URL ('${JIRA_BASE_URL}') — the Jira connection under FULLSEND_DIR must name the same site" >&2
+    echo "ERROR: fullsend issues get returned URL '$(_gha_sanitize "${url}")' for Jira issue ${key}, not its browse URL" >&2
     return 1
   fi
   tmp=$(mktemp)
   if ! jq \
     --arg key "${key}" \
-    --arg url "${JIRA_BASE_URL}/browse/${key}" \
+    --arg url "${url}" \
     --arg generated_by "retro pre-script (host-side fetch; the sandbox has no Jira access)" '
     def clip_marker(t): if t then "\n…(truncated)" else "" end;
     def text: if type == "string" then . else "" end;
@@ -1332,7 +1316,11 @@ tracker_find_existing_issue() {
       echo "ERROR: Jira duplicate check returned an issue key outside ${RETRO_JIRA_PROJECT}: $(_gha_sanitize "${key}")" >&2
       return 1
     fi
-    echo "${url:-${JIRA_BASE_URL}/browse/${key}}"
+    if [[ -z "${url}" ]]; then
+      echo "ERROR: Jira duplicate check returned no URL for ${key}" >&2
+      return 1
+    fi
+    echo "${url}"
   elif [[ "$(printf '%s' "${response}" | jq -r '.complete')" != "true" ]]; then
     echo "ERROR: Jira duplicate check was incomplete; cannot rule out an existing issue" >&2
     return 1
@@ -1396,11 +1384,11 @@ forge_create_issue() {
     echo "ERROR: forge_create_issue: fullsend issues create returned no valid issue key" >&2
     return 1
   fi
-  if [[ -n "${url}" ]]; then
-    echo "${url}"
-  else
-    echo "${JIRA_BASE_URL}/browse/${key}"
+  if [[ -z "${url}" ]]; then
+    echo "ERROR: forge_create_issue: fullsend issues create returned no issue URL for ${key}" >&2
+    return 1
   fi
+  echo "${url}"
 }
 
 # Apply RETRO_JIRA_LABELS to a created issue. post-retro calls this after a
@@ -1427,14 +1415,6 @@ forge_validate_originating_url() {
     host=$(echo "${ORIGINATING_URL}" | sed -E 's|^https://([^/]+)/.*|\1|')
     case "${host}" in
       *.atlassian.net)
-        if [[ -z "${JIRA_BASE_URL:-}" ]]; then
-          echo "ERROR: JIRA_BASE_URL must be set for a Jira-originated run" >&2
-          return 1
-        fi
-        if [[ "https://${host}" != "${JIRA_BASE_URL}" ]]; then
-          echo "ERROR: ORIGINATING_URL Jira host ('${host}') does not match JIRA_BASE_URL ('${JIRA_BASE_URL}')" >&2
-          return 1
-        fi
         return 0
         ;;
       *)

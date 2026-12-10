@@ -279,7 +279,11 @@ if [[ "\$1" == "issues" ]] && [[ "\$2" == "create" ]]; then
     MOCK_PREV="\${mock_arg}"
   done
   cat >> "${FULLSEND_STDIN_LOG}"
-  echo "{\"number\":100,\"key\":\"\${MOCK_PROJECT:-PROJ}-100\",\"title\":\"mock title\",\"url\":\"https://mock.atlassian.net/browse/\${MOCK_PROJECT:-PROJ}-100\"}"
+  if [[ "\${FULLSEND_MOCK_CREATE_NO_URL:-}" == "1" ]]; then
+    echo "{\"number\":100,\"key\":\"\${MOCK_PROJECT:-PROJ}-100\",\"title\":\"mock title\"}"
+    exit 0
+  fi
+  echo "{\"number\":100,\"key\":\"\${MOCK_PROJECT:-PROJ}-100\",\"title\":\"mock title\",\"url\":\"\${FULLSEND_MOCK_CREATE_SITE:-https://mock.atlassian.net}/browse/\${MOCK_PROJECT:-PROJ}-100\"}"
   exit 0
 fi
 if [[ "\$1" == "issues" ]] && [[ "\$2" == "post-comment" ]]; then
@@ -2431,7 +2435,6 @@ export FULLSEND_FORGE="github"
 export GH_TOKEN="fake-token"
 export ORIGINATING_URL="https://github.com/test-org/test-repo/pull/10"
 export FULLSEND_TRACKER="jira"
-export JIRA_BASE_URL="https://mock.atlassian.net"
 mkdir -p "${TMPDIR}/dot-fullsend"
 # For a Jira tracker the fullsend CLI reads its settings from FULLSEND_DIR.
 cat > "${TMPDIR}/dot-fullsend/config.yaml" <<CFGEOF
@@ -2528,6 +2531,30 @@ else
   FAILURES=$((FAILURES + 1))
 fi
 export JIRA_USER_EMAIL="bot@mock.example"
+
+# 2b. The Jira connection in FULLSEND_DIR's resolved configuration selects the
+# site, and retro has no separate site setting to compare it with: the issue
+# URL in the output is the one the CLI returned, whatever site that names.
+export FULLSEND_MOCK_CREATE_SITE="https://configured.atlassian.net"
+run_test_stdout "jira/created-url-is-cli-url" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "Created: https://configured.atlassian.net/browse/PROJ-100"
+unset FULLSEND_MOCK_CREATE_SITE
+
+# 2c. A create response without an issue URL is refused rather than rebuilt
+# from a configured site, and the proposal is reported as not filed.
+export FULLSEND_MOCK_CREATE_NO_URL="1"
+run_test_stdout "jira/create-without-url-not-filed" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "All 1 proposal(s) validated"
+if grep -qF "### Proposals not filed (issue creation failed)" "${GH_STDIN_LOG}" 2>/dev/null; then
+  echo "PASS: jira/create-without-url-listed-not-filed"
+else
+  echo "FAIL: jira/create-without-url-listed-not-filed — proposal missing from the not-filed list"
+  cat "${GH_STDIN_LOG}" 2>/dev/null || true
+  FAILURES=$((FAILURES + 1))
+fi
+unset FULLSEND_MOCK_CREATE_NO_URL
 
 # 3. Duplicate issue check (idempotency): skips creation and links existing issue
 export FULLSEND_MOCK_DUP="match"
@@ -3030,7 +3057,6 @@ export FULLSEND_FORGE="github"
 export GH_TOKEN="fake-token"
 export ORIGINATING_URL="https://github.com/test-org/test-repo/pull/10"
 export FULLSEND_TRACKER="jira"
-export JIRA_BASE_URL="https://mock.atlassian.net"
 export JIRA_USER_EMAIL="bot@mock.example"
 export JIRA_TOKEN="fake-jira-token"
 export FULLSEND_DIR="${TMPDIR}/dot-fullsend"
@@ -3229,7 +3255,6 @@ CFGEOF
 export RETRO_JIRA_PROJECT="PROJ"
 export FULLSEND_TRACKER="jira"
 export FULLSEND_FORGE="github"
-export JIRA_BASE_URL="https://mock.atlassian.net"
 export JIRA_TOKEN="fake-jira-token"
 export FULLSEND_DIR="${TMPDIR}/dot-fullsend"
 run_test_stdout "jira/body-target-repo-and-forge-url" \
@@ -3341,7 +3366,6 @@ fi
 # directory to every Jira command and makes no REST call of its own.
 export FULLSEND_FORGE="github"
 export ORIGINATING_URL="https://github.com/test-org/test-repo/pull/10"
-export JIRA_BASE_URL="https://mock.atlassian.net"
 export RETRO_JIRA_PROJECT="PROJ"
 export RETRO_MODE="all"
 cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
@@ -3543,7 +3567,7 @@ else
 fi
 export RETRO_MODE="all"
 
-unset FULLSEND_TRACKER JIRA_BASE_URL JIRA_USER_EMAIL JIRA_TOKEN FULLSEND_DIR RETRO_JIRA_PROJECT RETRO_MODE
+unset FULLSEND_TRACKER JIRA_USER_EMAIL JIRA_TOKEN FULLSEND_DIR RETRO_JIRA_PROJECT RETRO_MODE
 
 # In-flight reporting integrates with filing, modes and comment limits. The
 # helper suite separately covers API freshness, identity and budget guards.
