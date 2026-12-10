@@ -8,7 +8,7 @@
 # deliberately impossible (9.x) so no host interpreter can shadow them.
 #
 # Run from the repo root:
-#   bash scripts/precommit-interpreter-test.sh
+#   bash scripts/repo-python-test.sh
 
 set -uo pipefail
 
@@ -48,9 +48,8 @@ mk_toolcache() {
            "${root}/${version}/${arch}/bin/python${minor}"
 }
 
-# The helper runs in its own process with a controlled PATH: the host PATH
-# would otherwise satisfy the lookup for real interpreters and hide the code
-# path under test.
+# The helper runs in its own process so its PATH changes stay inside the test.
+# Keep the runner's YAML parser on PATH; the fake versions cannot match it.
 SHIM="${TMPROOT}/run-helper.sh"
 cat > "${SHIM}" <<SHIMEOF
 #!/usr/bin/env bash
@@ -62,19 +61,20 @@ printf '\n__PATH__=%s\n' "\${PATH}"
 SHIMEOF
 chmod +x "${SHIM}"
 
-# run_helper <case> <repo> <cache> [path_prefix]
-#   Runs the helper with cwd=<repo>, PATH=/usr/bin:/bin (plus prefix) and the
-#   tool cache redirected; the combined output lands in ${LOG}.
+# run_helper <case> <repo> <cache_override> [path_prefix] [runner_cache]
+#   Runs the helper with cwd=<repo>, an optional PATH prefix and the tool
+#   cache redirected; the combined output lands in ${LOG}.
 run_helper() {
-  local case_name="$1" repo="$2" cache="$3" prefix="${4:-}"
-  local run_path="/usr/bin:/bin"
+  local case_name="$1" repo="$2" cache="$3" prefix="${4:-}" runner_cache="${5:-}"
+  local run_path="${PATH}"
   if [ -n "${prefix}" ]; then
     run_path="${prefix}:${run_path}"
   fi
   LOG="${TMPROOT}/${case_name}.log"
   (
     cd "${repo}" || exit 1
-    PATH="${run_path}" PRECOMMIT_PYTHON_TOOLCACHE_DIR="${cache}" bash "${SHIM}"
+    PATH="${run_path}" PRECOMMIT_PYTHON_TOOLCACHE_DIR="${cache}" \
+      RUNNER_TOOL_CACHE="${runner_cache}" bash "${SHIM}"
   ) > "${LOG}" 2>&1
 }
 
@@ -101,6 +101,42 @@ mk_toolcache "${CACHE}" 9.13.9 arm64
 mk_toolcache "${CACHE}" 9.12.4 x64
 mk_toolcache "${CACHE}" 9.11.1 x64
 
+# The selected interpreter is visible to pre-commit without replacing the
+# caller's Python for the rest of the post-script.
+repo="$(mk_repo gate-path)"
+printf 'default_language_version:\n  python: python9.14\nrepos: []\n' \
+  > "${repo}/.pre-commit-config.yaml"
+runner_bin="${TMPROOT}/runner-bin"
+mkdir -p "${runner_bin}"
+cat > "${runner_bin}/pre-commit" <<'EOF'
+#!/bin/sh
+test "$(command -v python3)" = "${EXPECTED_GATE_PYTHON}"
+EOF
+cat > "${runner_bin}/python3" <<'EOF'
+#!/bin/sh
+exec "${RUNNER_PYTHON}" "$@"
+EOF
+chmod +x "${runner_bin}/pre-commit" "${runner_bin}/python3"
+LOG="${TMPROOT}/gate-path.log"
+if (
+  cd "${repo}" || exit 1
+  RUNNER_PYTHON="$(command -v python3)"
+  export RUNNER_PYTHON
+  export PATH="${runner_bin}:${PATH}"
+  export PRECOMMIT_PYTHON_TOOLCACHE_DIR="${CACHE}"
+  export EXPECTED_GATE_PYTHON="${CACHE}/9.14.7/x64/bin/python3"
+  original_path="${PATH}"
+  print_sanitized_gha_log() { printf '%s\n' "$1"; }
+  files=(README.md)
+  PRECOMMIT_GATE_AUTOFIX=false precommit_run_gate files base..HEAD main base
+  [[ "${PRECOMMIT_GATE_RESULT}" == pass && "${PATH}" == "${original_path}" &&
+     "$(command -v python3)" == "${runner_bin}/python3" ]]
+) > "${LOG}" 2>&1; then
+  pass "gate-keeps-selected-python-local"
+else
+  fail "gate-keeps-selected-python-local" "expected a pass and the original PATH and Python; got: $(cat "${LOG}")"
+fi
+
 # ---------------------------------------------------------------------------
 # Declaration precedence
 # ---------------------------------------------------------------------------
@@ -121,6 +157,52 @@ printf 'default_language_version:\n  python: "9.14"\nrepos: []\n' \
   > "${repo}/.pre-commit-config.yaml"
 run_helper pin-quoted "${repo}" "${CACHE}"
 assert_contains "quoted-pin-normalized" "using Python 9.14 from"
+
+# Exercise the awk fallback without yq or python3.
+no_parser_bin="${TMPROOT}/no-parser"
+mkdir -p "${no_parser_bin}"
+printf '#!/bin/sh\nexit 127\n' > "${no_parser_bin}/yq"
+cp "${no_parser_bin}/yq" "${no_parser_bin}/python3"
+chmod +x "${no_parser_bin}/yq" "${no_parser_bin}/python3"
+
+# These are equivalent YAML forms of the same pre-commit declaration.
+for yaml_case in flow-mapping key-comment value-comment intervening-comment; do
+  case "${yaml_case}" in
+    flow-mapping) pin='default_language_version: {python: python9.14}' ;;
+    key-comment) pin=$'default_language_version: # CI pin\n  python: python9.14' ;;
+    value-comment) pin=$'default_language_version:\n  python: "python9.14" # CI pin' ;;
+    intervening-comment) pin=$'default_language_version:\n# CI pin\n  python: python9.14' ;;
+  esac
+  repo="$(mk_repo "${yaml_case}")"
+  printf '%s\nrepos: []\n' "${pin}" > "${repo}/.pre-commit-config.yaml"
+  printf '9.13.9\n' > "${repo}/.python-version"
+  run_helper "${yaml_case}" "${repo}" "${CACHE}"
+  assert_contains "${yaml_case}-resolves-precommit-pin" "__PATH__=${CACHE}/9.14.7/x64/bin:"
+  run_helper "${yaml_case}-no-parser" "${repo}" "${CACHE}" "${no_parser_bin}"
+  assert_contains "${yaml_case}-resolves-without-yq-or-pyyaml" "__PATH__=${CACHE}/9.14.7/x64/bin:"
+done
+
+# Fullsend's container runner ships PyYAML; it need not have yq.
+no_yq_bin="${TMPROOT}/no-yq"
+mkdir -p "${no_yq_bin}"
+printf '#!/bin/sh\nexit 127\n' > "${no_yq_bin}/yq"
+chmod +x "${no_yq_bin}/yq"
+repo="$(mk_repo pyyaml)"
+printf 'default_language_version: {python: &version python9.14} # CI pin\nrepos: []\n' \
+  > "${repo}/.pre-commit-config.yaml"
+run_helper pyyaml "${repo}" "${CACHE}" "${no_yq_bin}"
+assert_contains "pyyaml-resolves-precommit-pin-without-yq" "__PATH__=${CACHE}/9.14.7/x64/bin:"
+
+# Actions exposes its actual cache root on both hosted and self-hosted runners.
+repo="$(mk_repo runner-cache)"
+printf 'default_language_version:\n  python: python9.14\nrepos: []\n' \
+  > "${repo}/.pre-commit-config.yaml"
+runner_cache="${TMPROOT}/self-hosted/_work/_tool"
+mk_toolcache "${runner_cache}/Python" 9.14.5 x64
+run_helper runner-cache "${repo}" "" "" "${runner_cache}"
+assert_contains "runner-tool-cache-root-resolved" "__PATH__=${runner_cache}/Python/9.14.5/x64/bin:"
+run_helper cache-override "${repo}" "${CACHE}" "" "${runner_cache}"
+assert_contains "explicit-cache-override-wins" "__PATH__=${CACHE}/9.14.7/x64/bin:"
 
 # No pin in the config: fall back to .python-version, and to the arm64
 # tool-cache layout when that is the only one present.

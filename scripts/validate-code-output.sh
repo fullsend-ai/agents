@@ -1162,9 +1162,8 @@ _precommit_python_minor() {
 #   3. requires-python in pyproject.toml, only when pinned to a single minor
 #      (==3.14 or ==3.14.*). Ranges are ambiguous and deliberately ignored.
 #
-# Only a GitHub-hosted runner can be satisfied from disk. A self-hosted runner
-# has no tool cache and must put the declared interpreter on PATH itself; the
-# function warns rather than downloading one inside a post-script.
+# Uses an interpreter already in the runner's tool cache, on hosted or
+# self-hosted runners. Warns rather than downloading one in a post-script.
 #
 # Never fails the run: no declaration, or an interpreter already on PATH, is a
 # silent no-op. An unsatisfiable one warns and leaves the gate to report the
@@ -1174,17 +1173,60 @@ _precommit_python_minor() {
 # ---------------------------------------------------------------------------
 ensure_repo_python_on_path() {
   local raw="" spec=""
-  local cache_dir="${PRECOMMIT_PYTHON_TOOLCACHE_DIR:-/opt/hostedtoolcache/Python}"
+  local cache_dir="${PRECOMMIT_PYTHON_TOOLCACHE_DIR:-${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}/Python}"
   local candidate="" bin_dir=""
 
   if [ -f .pre-commit-config.yaml ]; then
-    raw="$(awk '
-      /^[[:space:]]*default_language_version:[[:space:]]*$/ { inblock = 1; next }
-      inblock && /^[[:space:]]+python:/ {
-        sub(/^[[:space:]]*python:[[:space:]]*/, ""); print; exit
-      }
-      inblock && /^[^[:space:]]/ { inblock = 0 }
-    ' .pre-commit-config.yaml)"
+    if ! raw="$(
+      if [[ "$(yq --version 2>/dev/null)" == *mikefarah/yq*" version v4."* ]]; then
+        yq -r '.default_language_version.python | select(tag == "!!str")' .pre-commit-config.yaml 2>/dev/null
+      elif python3 -P -c 'import yaml' >/dev/null 2>&1; then
+        python3 -P - 2>/dev/null <<'PY'
+import yaml
+
+with open(".pre-commit-config.yaml", encoding="utf-8") as config_file:
+    config = yaml.safe_load(config_file)
+if isinstance(config, dict):
+    versions = config.get("default_language_version")
+    if isinstance(versions, dict) and isinstance(versions.get("python"), str):
+        print(versions["python"])
+PY
+      else
+        # Without a YAML parser, recognize only literal block and single-entry
+        # flow mappings. Aliases and other YAML forms need a proper parser.
+        awk '
+          function print_pin(value, quote) {
+            sub(/^[[:space:]]+/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            quote = substr(value, 1, 1)
+            if ((quote == "\"" || quote == "\047") && substr(value, length(value), 1) == quote)
+              value = substr(value, 2, length(value) - 2)
+            if (value ~ /^(python|cpython-)?[0-9]+\.[0-9]+(\.[0-9]+)?$/)
+              print value
+          }
+          { sub(/[[:space:]]+#.*/, ""); sub(/[[:space:]]+$/, "") }
+          /^default_language_version:([[:space:]]|$)/ {
+            sub(/^default_language_version:[[:space:]]*/, "")
+            if ($0 == "") { in_block = 1; next }
+            if (sub(/^\{[[:space:]]*python:[[:space:]]+/, "") && sub(/\}$/, ""))
+              print_pin($0)
+            exit
+          }
+          in_block && /^(#|$)/ { next }
+          in_block && /^[^[:space:]]/ { exit }
+          in_block {
+            match($0, /^ +/)
+            if (!child_indent) child_indent = RLENGTH
+            if (RLENGTH == child_indent && sub(/^ +python:[[:space:]]+/, "")) {
+              print_pin($0)
+              exit
+            }
+          }
+        ' .pre-commit-config.yaml
+      fi
+)"; then
+      gha_echo warning "Could not read the Python declaration in .pre-commit-config.yaml"
+    fi
   fi
   spec="$(_precommit_python_minor "${raw}")"
 
@@ -1204,7 +1246,7 @@ ensure_repo_python_on_path() {
     return 0
   fi
 
-  # GitHub-hosted runners: the interpreter is already on disk, just off PATH.
+  # The runner may already have the interpreter on disk, just off PATH.
   for candidate in "${cache_dir}/${spec}".*/x64/bin/python3 \
                    "${cache_dir}/${spec}".*/arm64/bin/python3; do
     [ -x "${candidate}" ] || continue
@@ -1214,8 +1256,6 @@ ensure_repo_python_on_path() {
     return 0
   done
 
-  # A self-hosted runner has no tool cache, so it cannot be satisfied from
-  # disk: warn rather than download an interpreter inside a post-script.
   gha_echo warning "Pre-commit pins Python ${spec}, which is not on PATH — language:python hook environments will fail to build"
   return 0
 }
@@ -1270,6 +1310,8 @@ precommit_run_gate() {
     return 0
   fi
 
+  # Preserve the caller's runner Python after the gate (including retries).
+  local -x PATH="${PATH}"
   ensure_repo_python_on_path
 
   if ! command -v pre-commit >/dev/null 2>&1; then
