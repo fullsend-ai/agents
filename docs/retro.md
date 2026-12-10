@@ -289,6 +289,10 @@ Retro makes no Jira REST call and reads no Jira configuration itself. Every Jira
 
 No `JIRA_API_URL` environment variable is read. `JIRA_BASE_URL` must name the same site as the connection. A Jira `ORIGINATING_URL` is checked against it, and pre-retro stops when `fullsend issues get` reports the originating issue at a different site.
 
+**Known gap:** for a GitHub- or GitLab-originated retro, post-retro does not compare the connection's site with `JIRA_BASE_URL` before it searches or files. The `fullsend issues find-duplicates` and `issues create` commands accept no expected site, so a connection that names another tenant with the same project key is used as configured. Keep the connection's site and `JIRA_BASE_URL` aligned until the CLI can reject a mismatch.
+
+**Migration note:** `RETRO_JIRA_CONTEXT_MAX_PAGES` and `RETRO_JIRA_MAX_PAGES` keep their names but changed meaning. The first now keeps the newest comments instead of reading the oldest pages. The second now bounds only the duplicate search, not every paginated read. Review any override you set before upgrading.
+
 Jira retro needs a fullsend release that includes `issues find-duplicates` and the bounded `issues get` ([fullsend#10187](https://github.com/fullsend-ai/fullsend/issues/10187), merged in [fullsend#10248](https://github.com/fullsend-ai/fullsend/pull/10248) after v0.59.0). The scripts check the installed CLI before they use it. With an older CLI, post-retro files no Jira proposals and lists them as not filed, and a Jira-originated pre-retro fails with an upgrade message.
 
 For a PR/MR-close run, fullsend must also hand the Jira credentials to the
