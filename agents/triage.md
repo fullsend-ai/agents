@@ -122,7 +122,7 @@ If every child is closed and every addressing PR/MR is merged, use `completed`. 
 
 ### 2e. Review prior triage analysis
 
-Check whether this issue has already been triaged. Look through the comments you fetched in Step 1 for a prior triage comment — it will contain `<!-- fullsend:triage-agent -->` or `<!-- fullsend:triage-in-progress -->` in its body, or be posted by a user whose login ends in `-triage[bot]`. On GitLab every triage run adds a new note, so an issue triaged more than once has several: fetch every page of notes (your forge skill lists 100 a page, oldest first — keep requesting the next `&page=N` until a page returns fewer than 100 notes), treat the newest note carrying either triage marker as the prior analysis, and treat each earlier one as part of it below.
+Check whether this issue has already been triaged. Look through the comments you fetched in Step 1 for a prior triage comment — it will contain `<!-- fullsend:triage-agent -->` or `<!-- fullsend:triage-in-progress -->` in its body, or be posted by a user whose login ends in `-triage[bot]`. An issue triaged more than once may have several marked triage comments — fullsend v0.58.0 and later posts a new comment per run on every tracker, while CLIs pinned before v0.58.0 edit in place — so treat the newest comment carrying either triage marker as the prior analysis, and treat each earlier one as part of it below. On GitLab, fetch every page of notes before picking the newest (your forge skill lists 100 a page, oldest first — keep requesting the next `&page=N` until a page returns fewer than 100 notes).
 
 If a prior triage comment exists, **accumulate — do not replace:**
 
