@@ -168,15 +168,41 @@ where every agent would pay the context cost.
 ### Skill: `jira-components`
 
 The Jira overlay of the triage harness includes a `jira-components` skill that
-discovers available project components via the Jira Cloud REST API and
 recommends component assignments based on issue content. This skill is
 registered only for the Jira forge — GitHub and GitLab do not have a native
 component concept, so the skill is not loaded and any `component_actions` in
 the triage result are ignored on those trackers.
 
-The skill queries `GET /rest/api/3/project/{key}/components` to discover
-available components, checks the issue's current components, and recommends
-add/remove actions. Recommendations are emitted in the `component_actions`
+The skill does not call Jira. Before the sandbox starts, the pre-script reads
+the project's components with `fullsend issues list-components` and the
+issue's current components with `fullsend issues get`. These reads use the
+same connection, credentials and `allowed_targets` as the post-script. The
+pre-script writes the result to `components.json` in a directory named for
+the CI job, `${RUNNER_TEMP}/fullsend-triage-components/run-<GITHUB_RUN_ID>-<GITHUB_RUN_ATTEMPT>-<GITHUB_JOB>-<CI_JOB_ID>/`
+(the GitHub variables on GitHub, `CI_JOB_ID` on GitLab; the others expand to
+nothing). GitLab jobs default `RUNNER_TEMP` to `/tmp`, which concurrent jobs
+can share, so the job identifiers keep one run from replacing or deleting
+another run's file before its sandbox has copied it. The pre-script removes
+only its own job's directory, and stages nothing when `RUNNER_TEMP` or both
+`GITHUB_RUN_ID` and `CI_JOB_ID` are unset. The harness expands the same path
+and copies the file into the sandbox at `/tmp/jira-components/components.json`;
+`scripts/lib/triage-components.lib.sh` and `harness/triage.yaml` must name the
+directory the same way. The file holds tracker data only, never credentials or
+configuration. Its `status` field tells the skill what happened:
+
+| `status` | Meaning |
+|----------|---------|
+| `ok` | Both reads succeeded. `available` lists the project's components (empty when it has none) and `current` lists the issue's components. |
+| `unsupported` | The tracker has no components (GitHub, GitLab). |
+| `denied` | A read was refused by `allowed_targets` or by Jira. `read` says which one. |
+| `failed` | A read failed or returned data in an unexpected shape. `read` says which one. |
+
+The pre-script never fails the run over component data. The skill emits
+`component_actions` only when `status` is `ok`, the data is valid and the
+project has components. When the file is missing (for example without
+`RUNNER_TEMP`) or holds any other status, no components are recommended.
+
+Recommendations are emitted in the `component_actions`
 field of the triage result, following the same shape as `label_actions`. The
 post-script reads the issue's current components with `fullsend issues get`
 and applies each action that is not already in place with
@@ -186,9 +212,34 @@ changed concurrently, are kept. On trackers without components the CLI
 reports the commands as unsupported, and the post-script skips the actions
 without reporting a change.
 The component commands need a fullsend release that includes them
-([fullsend#10158](https://github.com/fullsend-ai/fullsend/issues/10158)).
-With an older CLI the components cannot be read, so the post-script makes no
-component change and, on Jira, lists the changes as not applied.
+([fullsend#10158](https://github.com/fullsend-ai/fullsend/issues/10158),
+merged in [fullsend#10160](https://github.com/fullsend-ai/fullsend/pull/10160)
+after v0.58.0). With an older CLI the components cannot be read: the
+pre-script stages the `failed` status, so the skill recommends no components,
+and the post-script makes no component change and, on Jira, lists any
+changes as not applied.
+
+**Remaining upstream dependency: read denials.** The pre-script treats exit
+status 12 from `issues list-components` and `issues get` as `denied`, the
+same status the write commands use for `allowed_targets` and Jira HTTP 403
+refusals. The fullsend CLI that was checked (`fullsend version 16a676b`) does
+not do this for reads. Its help documents status 12 only for the write
+commands (`add-label`, `create`), and a read of a project outside
+`allowed_targets` makes no `allowed_targets` check and exits with status 1,
+while `add-label` for the same project exits with 12. The Jira HTTP 403 case
+for the two reads could not be run in the sandbox (no Jira reachable, and a
+local stub server was blocked), so it rests on the help text. Until fullsend
+maps read refusals (`allowed_targets`, and Jira HTTP 403) to exit status 12
+for both read commands, a denied read is staged as `failed`. The skill treats
+`denied` and `failed` the same way, recommending no components, so the
+outcome is the same, and only the status and the warning differ. The
+pre-script does not read the CLI's stderr and makes no Jira REST call to tell
+the two apart: the classification belongs to the CLI. No upstream issue for
+this mapping is linked yet. It must be opened in
+[fullsend-ai/fullsend](https://github.com/fullsend-ai/fullsend/issues), and
+#2350 is not complete until that fullsend change is released. The tests mock
+the CLI with status 12 as the contract that change provides, and also cover
+status 1.
 
 ### Variables
 
@@ -254,6 +305,20 @@ Apply the label when the issue is created: adding it later does not stop a
 triage run that has already started. Planning skills should apply
 `skip-triage` to the top-level issue and to planning-only child issues they
 own, and not to child issues meant for implementation.
+
+### Comments and closing
+
+The post-script posts its comment with `fullsend issues post-comment` on
+every tracker. Every run adds a new comment and nothing is edited in place.
+On GitLab, earlier releases instead updated the `sufficient` and
+`in-progress` notes and kept the previous text in a collapsed "Previous run"
+section. The `sufficient` and `in-progress` comments carry fixed markers;
+other comments carry a marker scoped to the CI run.
+
+GitLab issues are closed with `fullsend issues transition --state closed`.
+GitHub issues are still closed with `gh issue close`, because the CLI cannot
+set the close reason (duplicate, not planned or completed). Jira issues are
+closed with the transitions named by the `JIRA_*_TRANSITION` settings.
 
 ### Issue filing allowlist
 
@@ -397,11 +462,9 @@ The run stops before any write if `FULLSEND_WORK_ITEM_KEY` does not match
 that URL, or if an explicit `FULLSEND_TRACKER` or `ISSUE_URL` points
 somewhere else.
 
-- **Retries:** comments are idempotent. Sticky comments (`sufficient`,
-  `in-progress`) use fixed markers. Other comments use a marker scoped to the
-  CI run (`GITHUB_RUN_ID` or `CI_PIPELINE_ID`). A re-run of the same workflow
-  or pipeline edits its earlier comment, while a new triage run still posts a
-  new one.
+- **Retries:** every run, including a re-run of the same workflow or
+  pipeline, posts a new comment (see
+  [Comments and closing](#comments-and-closing)).
 - **Write failures:** a failed Jira write fails the step. This covers label
   adds and removals, component updates, comments and transitions.
 - **Updates that cannot be applied:** these are listed under **Not applied in

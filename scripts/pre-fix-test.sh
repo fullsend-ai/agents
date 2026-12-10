@@ -698,6 +698,34 @@ run_pre_fix "github-finding-thread-manifest-missing-cursor" 0 RUNNER_TEMP="${RUN
 jq -e '.complete == false and (.threads | length) == 1' "${MANIFEST}" >/dev/null || fail "truncated pagination should mark the manifest incomplete"
 finish
 
+# big_thread_page HAS_NEXT CURSOR FIRST COUNT — a reviewThreads page of COUNT
+# open, stamped review-bot threads with long bodies, built inside jq so the
+# payload never goes through argv. Each page is far above the 128 KiB
+# single-argument limit (issue #2321).
+big_thread_page() {
+  jq -n --argjson next "$1" --arg cursor "$2" --argjson first "$3" --argjson count "$4" '{data: {repository: {pullRequest: {
+    headRefOid: "abc123",
+    reviewThreads: {pageInfo: {hasNextPage: $next, endCursor: (if $cursor == "" then null else $cursor end)},
+      nodes: [range($first; $first + $count) | {
+        isResolved: false, isOutdated: false, path: "big.sh", line: .,
+        comments: {pageInfo: {hasNextPage: false}, nodes: [
+          {databaseId: ., url: ("u" + tostring), createdAt: "2026-01-01T00:00:00Z",
+           body: (("x" * 2000) + "\n<!-- finding:f_big" + tostring + " -->"),
+           author: {__typename: "Bot", login: "test-org-review"}}
+        ]}
+      }]}}}}}'
+}
+
+reset_data
+big_thread_page true 1 1 100 > "${DATA}/graphql-1.json"
+big_thread_page false "" 101 100 > "${DATA}/graphql-2.json"
+run_pre_fix "github-finding-thread-manifest-large-payload" 0 RUNNER_TEMP="${RUNNER_TEMP_DIR}"
+expect_no_out "Argument list too long"
+expect_out "Wrote finding-thread manifest: 200 open thread(s), complete=true"
+jq -e '[.threads[].finding_id] == [range(1; 201) | "f_big\(.)"]' "${MANIFEST}" >/dev/null \
+  || fail "large manifest should list every thread in order"
+finish
+
 reset_data
 echo stale > "${MANIFEST}"
 run_pre_fix "github-no-runner-temp-no-manifest" 0

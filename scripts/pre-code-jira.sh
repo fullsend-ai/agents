@@ -1822,11 +1822,8 @@ if (( _jira_creds_set )); then
 #
 # Bundled into pre-triage.sh and post-triage.sh via triage-ops.lib.sh.
 # Label reads and transitions use curl against the Jira Cloud REST API v3.
-# Comment posting shells out to
-# `fullsend issues post-comment --tracker jira`, which handles Jira's
-# markdown-to-ADF conversion and marker-based find-and-update semantics
-# that raw REST calls would otherwise have to reimplement. Issue creation,
-# label and component changes go through the fullsend CLI (triage-ops.lib.sh).
+# Issue creation, comments, label and component changes go through the
+# fullsend CLI (triage-ops.lib.sh).
 #
 # Jira Cloud only (v1): the issue host must match *.atlassian.net. Jira
 # Server/Data Center is not supported.
@@ -1865,7 +1862,7 @@ if (( _jira_creds_set )); then
 # gateway from tracker.jira in --fullsend-dir. jira_auth_fullsend passes
 # the same token and email to it, or the client credentials, so one set of
 # credentials covers both the raw REST calls in this file and the
-# `fullsend` shell-outs below.
+# `fullsend` shell-outs in triage-ops.lib.sh.
 #
 # Optional env vars:
 #   JIRA_DUPLICATE_TRANSITION   — transition name for the "duplicate" action
@@ -2312,7 +2309,9 @@ tracker_parse_issue_url() {
   fi
   JIRA_BASE_URL="${parsed_base_url}"
   ISSUE_NUMBER=$(echo "${ISSUE_URL}" | sed -E 's|.*/browse/||')
+  # shellcheck disable=SC2034 # REPO consumed by triage-ops.lib.sh
   REPO="${ISSUE_NUMBER%-*}"
+  # shellcheck disable=SC2034 # JIRA_ISSUE_NUM consumed by triage-ops.lib.sh
   JIRA_ISSUE_NUM="${ISSUE_NUMBER##*-}"
 }
 
@@ -2372,59 +2371,6 @@ tracker_list_issue_labels() {
   printf '%s' "${issue}" | jq -r '.fields.labels[]'
 }
 
-# --- Comments ---
-
-tracker_post_comment() {
-  local body="$1"
-  _jira_require_vars || return 1
-  # `fullsend issues post-comment` always does marker-based find-and-update;
-  # there is no "always create new" mode. Each triage run gets a new comment,
-  # matching tracker_post_comment's always-new contract on GitHub/GitLab.
-  # The marker is scoped to the CI run (GITHUB_RUN_ID survives a workflow
-  # re-run, CI_PIPELINE_ID a GitLab job retry), so a retried run edits its
-  # own earlier comment instead of posting a duplicate.
-  local marker stamp
-  local run_id="${GITHUB_RUN_ID:-${CI_PIPELINE_ID:-}}"
-  if [[ "${run_id}" =~ ^[0-9]+$ ]]; then
-    marker="<!-- fullsend:triage-run-${run_id} -->"
-  else
-    # No CI run ID: a marker unique to this invocation guarantees no prior
-    # comment matches it.
-    stamp=$(date +%s%N)
-    # BSD date without %N support leaves the literal "N" in place, which would
-    # make the marker identical for every invocation within the same second and
-    # break the always-create-new contract. Fall back to a random suffix.
-    if [[ "${stamp}" == *N* ]]; then
-      stamp="$(date +%s)${RANDOM}${RANDOM}"
-    fi
-    marker="<!-- fullsend:triage-${stamp} -->"
-  fi
-  _jira_post_comment "${body}" "${marker}"
-}
-
-tracker_post_sticky_comment() {
-  local body="$1"
-  local marker="$2"
-  _jira_require_vars || return 1
-  _jira_post_comment "${body}" "${marker}"
-}
-
-# Post or update the comment carrying <marker> through the fullsend CLI,
-# which takes the Jira site and API gateway from tracker.jira in
-# FULLSEND_DIR's config.yaml and the credentials from its environment.
-_jira_post_comment() {
-  local body="$1"
-  local marker="$2"
-  if [[ -z "${FULLSEND_DIR:-}" ]]; then
-    echo "ERROR: FULLSEND_DIR is not set; the fullsend CLI needs it for the tracker.jira settings" >&2
-    return 1
-  fi
-  printf '%s' "${body}" | jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
-    issues post-comment --tracker jira --fullsend-dir "${FULLSEND_DIR}" \
-    --project "${REPO}" --number "${JIRA_ISSUE_NUM}" \
-    --marker "${marker}" --result -
-}
-
 # --- Issues ---
 
 tracker_close_issue() {
@@ -2469,7 +2415,7 @@ tracker_close_issue() {
   (( _jira_load_xtrace )) && set -x
   unset _jira_load_xtrace
   JIRA_CREDS_OK=1
-  # Globals tracker_post_sticky_comment reads.
+  # Project and issue number for the skip comment.
   # shellcheck disable=SC2034
   REPO="${PROJECT_KEY}"
   # shellcheck disable=SC2034
@@ -2488,8 +2434,10 @@ _jira_first_line_token() {
   printf '%s' "${first_line}" | tr -d '\r' | awk -v n="$2" '{print $n}'
 }
 
-# _jira_post_skip_comment BODY — post or update the sticky skip comment.
-# Never fails: a skip must stay a skip when the Jira write fails.
+# _jira_post_skip_comment BODY — post the skip comment through
+# `fullsend issues post-comment`, which takes the Jira site and API gateway
+# from tracker.jira in FULLSEND_DIR's config.yaml. Never fails: a skip must
+# stay a skip when the Jira write fails.
 _jira_post_skip_comment() {
   if [[ "${JIRA_CREDS_OK}" -ne 1 ]]; then
     echo "No Jira credentials set — not commenting on ${ISSUE_KEY}"
@@ -2498,7 +2446,13 @@ _jira_post_skip_comment() {
   local skip_xtrace=0
   [[ $- == *x* ]] && skip_xtrace=1
   set +x
-  if ! tracker_post_sticky_comment "$1" "${SKIP_COMMENT_MARKER}" > /dev/null; then
+  if [[ -z "${FULLSEND_DIR:-}" ]]; then
+    echo "ERROR: FULLSEND_DIR is not set; the fullsend CLI needs it for the tracker.jira settings" >&2
+    echo "::warning::Failed to post the skip comment on Jira issue ${ISSUE_KEY} — skipping the run anyway"
+  elif ! printf '%s' "$1" | jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
+      issues post-comment --tracker jira --fullsend-dir "${FULLSEND_DIR}" \
+      --project "${REPO}" --number "${JIRA_ISSUE_NUM}" \
+      --marker "${SKIP_COMMENT_MARKER}" --result - > /dev/null; then
     echo "::warning::Failed to post the skip comment on Jira issue ${ISSUE_KEY} — skipping the run anyway"
   fi
   (( skip_xtrace )) && set -x
