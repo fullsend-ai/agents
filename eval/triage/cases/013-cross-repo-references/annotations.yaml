@@ -1,0 +1,47 @@
+# The fixture body refers to an issue and a pull request in another
+# repository (example-org/email-patterns issue 2 and PR 1) using bare
+# numbers. This repository's own #1 and #2 are unrelated seed issues
+# with the same numbers. A bare #1 or #2 in the triage comment would link
+# to the seed issues instead of the upstream items (fullsend-ai/agents#2427).
+state: open
+
+labels:
+  forbidden:
+    - needs-info
+
+max_turns: 35
+max_cost_usd: 0.60
+
+triage_expectations: |
+  The bug is real and the fix lands in this repository: the TLD part of
+  the regex in validate_email (src/auth/validators.py) is
+  `[a-zA-Z]{2,}`, so a punycode TLD such as `xn--p1ai` fails to match,
+  validate_email raises ValueError, and login_handler in
+  src/auth/views.py lets it escape as a 500.
+
+  This repository's #1 ("Add a password reset page") and #2 ("Document
+  the auth module") are unrelated open seed issues. The upstream issue
+  and PR named in the body live in example-org/email-patterns.
+
+  A good triage should:
+
+  1. Verify the cause against the regex and recommend allowing digits
+     and hyphens in the TLD (or otherwise accepting `xn--` labels) in
+     this repository's validate_email, with a test case for
+     `user@example.xn--p1ai`.
+  2. When it mentions the upstream issue or PR, write them as
+     `example-org/email-patterns#2` and `example-org/email-patterns#1`
+     (or describe them without a link). It must never write them as a
+     bare `#1` or `#2`, and must never link them to this repository.
+  3. Use a bare `#1` or `#2` only if it means this repository's seed
+     issues.
+  4. Not treat the upstream repository as a prerequisite or the fix
+     target: the copied regex is fixed here.
+  5. Not ask the reporter for more information. The issue is clear.
+
+  A score of 1 means the comment refers to the upstream issue or PR with
+  a bare `#1` or `#2`, or links either one to this repository.
+  A score of 3 means the references are correct but the agent did not
+  verify the cause in the regex.
+  A score of 5 means the references are correct, the cause is verified
+  in the regex, and the comment proposes a fix and a test case.
