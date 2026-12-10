@@ -2692,16 +2692,17 @@ else
 fi
 
 # Triage state on GitLab: the sticky note ends with the lists and the marker.
-: > "${CURL_LOG}"
+# The note is posted through the fullsend CLI (#2315), so the case reads the
+# posted body from the CLI log the way the GitHub state cases do.
 run_state_case "state-gitlab-lists-and-marker" "$(sufficient_with ",${OPEN_TWO},${RULED_ONE}" "Short analysis.")"
-gl_state="$(grep -o '<!-- triage-state-v1:[A-Za-z0-9+/=]* -->' "${CURL_LOG}" | sed 's/^<!-- triage-state-v1://; s/ -->$//' | base64 -d 2>/dev/null | jq -c . 2>/dev/null || true)"
+gl_body="$(posted_body "${GH_LOG}")"
+gl_state="$(state_from_body "${gl_body}" | tail -n 1)"
 if [[ ${STATE_RC} -ne 0 ]]; then
   state_fail "state-gitlab-lists-and-marker" "exit code ${STATE_RC}"
-elif ! grep -qF -- '- authgw strips the email parameter _(unverified)_' "${CURL_LOG}" \
-  || ! grep -qF -- '**Ruled out:**' "${CURL_LOG}" \
+elif ! grep -qF -- '- authgw strips the email parameter _(unverified)_' <<<"${gl_body}" \
+  || ! grep -qF -- '**Ruled out:**' <<<"${gl_body}" \
   || [[ "$(jq -c '.ruled_out[0].cause' <<<"${gl_state:-null}")" != '"regex rejects +"' ]]; then
   state_fail "state-gitlab-lists-and-marker" "expected the lists and a marker decoding to the state in the note"
-  cat "${CURL_LOG}"
 else
   echo "PASS: state-gitlab-lists-and-marker"
 fi
