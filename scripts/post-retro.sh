@@ -1416,7 +1416,7 @@ _retro_jira_filter_labels() {
       test("^[A-Za-z0-9._:/-]{1,64}$") and (contains("::") | not);
     def parse_list:
       if (type == "array") then .
-      elif (type == "string") then split(",")
+      elif (type == "string") then split(",") | map(gsub("^\\s+|\\s+$"; ""))
       else [] end;
     def parse_raw:
       ($raw | try fromjson catch $raw) | parse_list;

@@ -86,6 +86,15 @@ actual=$(
 expect_labels 'jira/retro one queue spelling and trimmed allowlist' '["ready-for-triage","team:platform","area/api","team-a","team-b"]' "${actual}"
 
 actual=$(
+  export RETRO_MODE=summary_only RETRO_JIRA_LABELS="ready-for-triage, team-a"
+  # shellcheck source=lib/jira-retro-ops.lib.sh
+  source "${SCRIPT_DIR}/lib/jira-retro-ops.lib.sh"
+  # post-retro passes the comma-separated operator config as the requested labels.
+  _retro_jira_filter_labels "${RETRO_JIRA_LABELS}"
+)
+expect_labels 'jira/retro trims trusted comma-separated requested labels' '["ready-for-triage","team-a"]' "${actual}"
+
+actual=$(
   export RETRO_MODE=summary_only RETRO_JIRA_LABELS="ready-for-triage, fs:triage:ready "
   # shellcheck source=lib/jira-retro-ops.lib.sh
   source "${SCRIPT_DIR}/lib/jira-retro-ops.lib.sh"
