@@ -285,18 +285,18 @@ Retro makes no Jira REST call and reads no Jira configuration itself. Every Jira
 - It discovers the site's cloud ID.
 - It mints the access token for client credentials.
 
-No `JIRA_API_URL` or `JIRA_BASE_URL` environment variable is read. Fullsend's resolved configuration is the only authority for which Jira site retro talks to: retro has no separate destination setting and makes no comparison between the environment and the configuration. Every issue URL it reports or records is the one the CLI returned.
+No `JIRA_API_URL` or `JIRA_BASE_URL` environment variable is read. Fullsend's resolved configuration is the only authority for which Jira site retro talks to: retro has no separate destination setting and compares no Jira site setting in the environment with the configuration. The one host comparison it makes is on a Jira-originated run: the issue the CLI returns must be on the same host as `ORIGINATING_URL`. Every issue URL it reports or records is the one the CLI returned.
 
 Retro keeps the checks that do not depend on a second site setting:
 
 - The CLI enforces the `allowed_targets` policy and handles the credentials.
 - A Jira `ORIGINATING_URL` must be a `*.atlassian.net` browse URL with an issue key.
-- A Jira issue read must return the browse URL of the issue that was requested.
+- A Jira issue read must return the browse URL of the issue that was requested, on the same host as `ORIGINATING_URL` (compared case-insensitively). When the configured connection points at a different site, tenant or gateway host, the Jira-originated pre-retro run fails.
 - A created or matched issue must carry a key in `RETRO_JIRA_PROJECT` and a URL from the CLI.
 
 To change the Jira site, change the connection in `FULLSEND_DIR`'s config.
 
-**Migration note:** `JIRA_BASE_URL` is no longer read by retro; remove it from the overlay's `env.runner`. Set the Jira site in the connection under `FULLSEND_DIR`. `RETRO_JIRA_CONTEXT_MAX_PAGES` and `RETRO_JIRA_MAX_PAGES` keep their names but changed meaning. The first now keeps the newest comments instead of reading the oldest pages. The second now bounds only the duplicate search, not every paginated read. Review any override you set before upgrading.
+**Migration note:** `JIRA_BASE_URL` is no longer read by retro; remove it from the overlay's `env.runner`. Set the Jira site in the connection under `FULLSEND_DIR`. A Jira-originated run now fails in pre-retro when the host of the issue the CLI returns differs from the host of `ORIGINATING_URL`, so keep the connection's site in step with the URLs you dispatch. `RETRO_JIRA_CONTEXT_MAX_PAGES` and `RETRO_JIRA_MAX_PAGES` keep their names but changed meaning. The first now keeps the newest comments instead of reading the oldest pages. The second now bounds only the duplicate search, not every paginated read. Review any override you set before upgrading.
 
 Jira retro needs a fullsend release that includes `issues find-duplicates` and the bounded `issues get` ([fullsend#10187](https://github.com/fullsend-ai/fullsend/issues/10187), merged in [fullsend#10248](https://github.com/fullsend-ai/fullsend/pull/10248) after v0.59.0). The scripts check the installed CLI before they use it. With an older CLI, post-retro files no Jira proposals and lists them as not filed, and a Jira-originated pre-retro fails with an upgrade message.
 
