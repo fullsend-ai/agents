@@ -514,8 +514,13 @@ for _mc_script in "${SCRIPT_DIR}/post-code.src.sh" "${SCRIPT_DIR}/post-code.sh";
 done
 
 # Multi-commit pipefail regression test — exercise the exact COMMIT_SUBJECT= pipeline
-# from POST_SCRIPT against >64KB of commit subject output to prove sed drains the stream without SIGPIPE 141.
-_mc_pad="$(printf 'x%.0s' {1..8192})"
+# from POST_SCRIPT against ~390KB of commit subject output to prove sed drains the stream without SIGPIPE 141.
+# The size also makes the head -1 control below deterministic. head reads at
+# most one pipe buffer (64KB by default on Linux and macOS) and exits, and git
+# can refill at most one more buffer before the pipe closes. Past ~128KB, git
+# always writes to the closed pipe and gets SIGPIPE. At the earlier ~98KB, git
+# could finish first, so the control returned 0 intermittently on macOS.
+_mc_pad="$(printf 'x%.0s' {1..32768})"
 for _mc_i in $(seq 1 12); do
   echo "pad ${_mc_i}" >> "${_mc_repo}/fix.txt"
   ${MC_REAL_GIT} -C "${_mc_repo}" commit -q -am "fix(#42): padding commit ${_mc_i} ${_mc_pad}"
