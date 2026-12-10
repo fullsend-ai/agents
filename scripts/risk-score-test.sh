@@ -1204,7 +1204,8 @@ tier1_composite_tests
 
 tier2_banding_tests() {
   # Churn (recent_commit_frequency_30d): half-open [0,2)→1, [2,6)→2, [6,11)→3, [11,21)→4, [21,∞)→5
-  # No pre-rounding: bands apply to the transmitted unrounded value.
+  # The band_* functions take the value as given. band_tier2_dimension
+  # rounds half-up before calling them; the tier2-round-* tests cover that.
   run_test "tier2-band-churn-1.9" "$(band_recent_commit_frequency_30d 1.9)" "1"
   run_test "tier2-band-churn-2" "$(band_recent_commit_frequency_30d 2)" "2"
   run_test "tier2-band-churn-5.9" "$(band_recent_commit_frequency_30d 5.9)" "2"
