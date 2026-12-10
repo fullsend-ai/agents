@@ -291,6 +291,20 @@ triage run that has already started. Planning skills should apply
 `skip-triage` to the top-level issue and to planning-only child issues they
 own, and not to child issues meant for implementation.
 
+### Comments and closing
+
+The post-script posts its comment with `fullsend issues post-comment` on
+every tracker. Every run adds a new comment and nothing is edited in place.
+On GitLab, earlier releases instead updated the `sufficient` and
+`in-progress` notes and kept the previous text in a collapsed "Previous run"
+section. The `sufficient` and `in-progress` comments carry fixed markers;
+other comments carry a marker scoped to the CI run.
+
+GitLab issues are closed with `fullsend issues transition --state closed`.
+GitHub issues are still closed with `gh issue close`, because the CLI cannot
+set the close reason (duplicate, not planned or completed). Jira issues are
+closed with the transitions named by the `JIRA_*_TRANSITION` settings.
+
 ### Issue filing allowlist
 
 The post-script creates prerequisite and split sub-issues, and adds and
@@ -433,11 +447,9 @@ The run stops before any write if `FULLSEND_WORK_ITEM_KEY` does not match
 that URL, or if an explicit `FULLSEND_TRACKER` or `ISSUE_URL` points
 somewhere else.
 
-- **Retries:** comments are idempotent. Sticky comments (`sufficient`,
-  `in-progress`) use fixed markers. Other comments use a marker scoped to the
-  CI run (`GITHUB_RUN_ID` or `CI_PIPELINE_ID`). A re-run of the same workflow
-  or pipeline edits its earlier comment, while a new triage run still posts a
-  new one.
+- **Retries:** every run, including a re-run of the same workflow or
+  pipeline, posts a new comment (see
+  [Comments and closing](#comments-and-closing)).
 - **Write failures:** a failed Jira write fails the step. This covers label
   adds and removals, component updates, comments and transitions.
 - **Updates that cannot be applied:** these are listed under **Not applied in

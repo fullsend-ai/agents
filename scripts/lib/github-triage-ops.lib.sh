@@ -3,8 +3,9 @@
 # github-triage-ops.lib.sh — GitHub forge operations for triage scripts.
 #
 # Bundled into pre-triage.sh and post-triage.sh via triage-ops.lib.sh.
-# All functions use the gh CLI and the GitHub REST API. Issue creation and
-# label changes on issues go through the fullsend CLI (triage-ops.lib.sh).
+# All functions use the gh CLI and the GitHub REST API. Issue creation,
+# comments and label changes on issues go through the fullsend CLI
+# (triage-ops.lib.sh).
 #
 # Expected globals (set by tracker_parse_issue_url):
 #   REPO         — owner/repo (e.g., "org/repo")
@@ -88,21 +89,11 @@ tracker_list_issue_labels() {
   gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/labels" --paginate --jq '.[].name'
 }
 
-# --- Comments ---
-
-tracker_post_comment() {
-  local body="$1"
-  printf '%s' "${body}" | gh issue comment "${ISSUE_NUMBER}" --repo "${REPO}" --body-file -
-}
-
-tracker_post_sticky_comment() {
-  local body="$1"
-  local marker="$2"
-  printf '%s' "${body}" | fullsend post-comment --repo "${REPO}" --number "${ISSUE_NUMBER}" --marker "${marker}" --token "${GH_TOKEN}" --result -
-}
-
 # --- Issues ---
 
+# `fullsend issues transition` closes GitHub issues without a close reason
+# (its --resolution is Jira only), so the duplicate / not planned /
+# completed reason still needs gh.
 tracker_close_issue() {
   local reason="$1"
   gh issue close "${ISSUE_NUMBER}" --repo "${REPO}" --reason "${reason}"
