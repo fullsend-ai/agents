@@ -887,7 +887,12 @@ fi
 # --- Append action-hints footer (sufficient only) ---
 
 if [[ "${ACTION}" == "sufficient" ]]; then
-  if [[ "${DEFERRED_LABEL}" == "ready-to-code" ]]; then
+  if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+    # On Jira a label is how to ask for the code agent (fullsend ADR 0096),
+    # and the poller ignores fullsend's own label changes, so a
+    # ready-to-code that triage added starts nothing.
+    NEXT_STEPS='- Add the `ready-to-code` label to have the code agent open a pull request for this issue. If the issue already has the label, remove it and add it again.'
+  elif [[ "${DEFERRED_LABEL}" == "ready-to-code" ]]; then
     NEXT_STEPS='- The `ready-to-code` label was applied and a code agent was dispatched. No command is needed.
 - Use `/fs-code <your instruction>` only if you want to start over with different instructions. This can cancel the current code run.'
   else

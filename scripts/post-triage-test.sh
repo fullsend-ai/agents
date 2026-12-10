@@ -2769,6 +2769,31 @@ run_jira_test "jira-sufficient-feature-gets-triaged" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Add dark mode","severity":"medium","category":"feature","problem":"No dark mode","root_cause_hypothesis":"Not implemented","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Add theme toggle","proposed_test_case":"test_dark_mode"},"comment":"## Triage Summary\n\nThis is a feature."}' \
   'fullsend-label-add TESTPROJ#42 [triaged]'
 
+# Jira: the sufficient footer asks for the ready-to-code label instead of
+# /fs-code, also when triage promoted the issue, because the poller ignores
+# the label triage adds (fullsend ADR 0096).
+JIRA_NEXT_STEP='- Add the `ready-to-code` label to have the code agent open a pull request for this issue. If the issue already has the label, remove it and add it again.'
+# check_jira_footer NAME LABEL — the last Jira run applied LABEL, and its
+# comment names no /fs-code and claims no dispatch.
+check_jira_footer() {
+  if ! grep -qF -- "fullsend-label-add TESTPROJ#42 [$2]" "${GH_LOG}" \
+     || grep -qF -- "/fs-code" "${GH_LOG}" || grep -qF -- "was dispatched" "${GH_LOG}"; then
+    echo "FAIL: $1 — expected the $2 label, and no /fs-code or dispatch claim"
+    cat "${GH_LOG}"
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "PASS: $1"
+  fi
+}
+run_jira_test "jira-promoted-footer-asks-for-label" \
+  '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
+  "${JIRA_NEXT_STEP}"
+check_jira_footer "jira-promoted-footer-omits-fs-code" "ready-to-code"
+run_jira_test "jira-triaged-footer-asks-for-label" \
+  '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Add dark mode","severity":"medium","category":"feature","problem":"No dark mode","root_cause_hypothesis":"Not implemented","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Add theme toggle","proposed_test_case":"test_dark_mode"},"comment":"## Triage Summary\n\nThis is a feature."}' \
+  "${JIRA_NEXT_STEP}"
+check_jira_footer "jira-triaged-footer-omits-fs-code" "triaged"
+
 # Jira in-progress action posts a sticky comment via fullsend.
 run_jira_test "jira-in-progress-posts-sticky-comment" \
   '{"action":"in-progress","reasoning":"PR linked to issue","pull_requests":[{"url":"https://github.com/test-org/test-repo/pull/50"}],"comment":"An open PR is already addressing this issue."}' \
