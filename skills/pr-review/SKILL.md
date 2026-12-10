@@ -579,8 +579,13 @@ For each selected sub-agent, assemble a context package containing:
   (`pr-data.json` / `mr-data.json`)
 - `pr_body_path`: absolute path to the step-2 body,
   `/sandbox/workspace/pr-body.txt` (GitHub) or `/sandbox/workspace/mr-body.txt` (GitLab)
-- `issue_context`: fetched title/body/comments; `commit_messages`: untrusted
-  path or omitted; `commit_messages_available` and `commit_messages_incomplete`:
+- `issue_context`: stage the fetched title/body/comments at
+  `/sandbox/workspace/issue-context.txt` and pass the object
+  `{path, available, incomplete, evidence}` — `evidence` is the bounded
+  (≤4,000 chars) title/labels/acceptance-criteria excerpt the risk scorer
+  reads inline; a short (≤1,024 chars) inline string remains valid;
+  `commit_messages`: untrusted path or omitted;
+  `commit_messages_available` and `commit_messages_incomplete`:
   forge status; omit all on an unsupported forge
 - `cross_repo_context`: findings from 3a for `cross-repo-contracts`
 - `dependency_scope`: dependency PR, approved head, excluded SHAs; else absent
