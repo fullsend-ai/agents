@@ -1103,7 +1103,7 @@ remove_stale_risk_labels() {
   for stale_risk in "risk/low" "risk/moderate" "risk/elevated" "risk/high" "risk/critical" \
     "fs:review:risk/low" "fs:review:risk/moderate" "fs:review:risk/elevated" \
     "fs:review:risk/high" "fs:review:risk/critical"; do
-    [[ -n "${keep}" && "risk/${keep}" == "${stale_risk}" ]] && continue
+    [[ -n "${keep}" && ( "risk/${keep}" == "${stale_risk}" || "fs:review:risk/${keep}" == "${stale_risk}" ) ]] && continue
     forge_remove_label_edit "${stale_risk}"
   done
 }

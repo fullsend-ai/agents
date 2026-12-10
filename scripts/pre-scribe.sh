@@ -84,14 +84,16 @@ label_is_reserved_or_legacy_control() {
 }
 
 # Accept a JSON array; preserve names verbatim until after validation. In
-# particular, neither commas nor newlines in one label may become two labels.
+# particular, neither commas nor newlines in one label may become two labels,
+# and double quotes are rejected so a quoted "fs:..." cannot slip the ^fs:
+# reserved check.
 label_filter_untrusted_json() {
   jq -c --arg reserved "${LABEL_RESERVED_OR_LEGACY_RE}" '
     [ .[]? | select(type == "string")
       | select(test("^\\s|\\s$") | not)
       | select(contains("::") | not)
       | select(ascii_downcase | test($reserved) | not)
-      | select(length > 0 and (test("[,\\x00-\\x1f\\x7f]") | not))
+      | select(length > 0 and (test("[,\"\\x00-\\x1f\\x7f]") | not))
     ]
   ' <<<"$1"
 }

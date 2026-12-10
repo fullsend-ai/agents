@@ -4651,10 +4651,16 @@ run_label_test "risk-stale-label-removal" \
   "${RISK_HIGH_RESULT}" \
   "--remove-label risk/low"
 
-for stale in low moderate elevated high critical; do
+for stale in low moderate elevated critical; do
   run_label_test "canonical-risk-${stale}-cleaned" \
     "${RISK_HIGH_RESULT}" "--remove-label fs:review:risk/${stale}"
 done
+
+# Keeping a tier must not clear either spelling of that tier's label.
+run_label_test_no_pattern "risk-keep-canonical-elevated-not-removed" \
+  "${RISK_RC_RESULT}" "--remove-label fs:review:risk/elevated"
+run_label_test_no_pattern "risk-keep-legacy-elevated-not-removed" \
+  "${RISK_RC_RESULT}" "--remove-label risk/elevated"
 
 # ---------------------------------------------------------------------------
 # Outdated review-thread resolution (#1413)

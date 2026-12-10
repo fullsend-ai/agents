@@ -39,7 +39,7 @@ expect_status 1 "internal spaces" label_has_edge_whitespace 'customer requested'
 expect_status 0 "double colon" label_has_double_colon 'team::platform'
 expect_status 1 "single colon" label_has_double_colon 'team:platform'
 
-actual=$(label_filter_untrusted_json '["area/api","team:platform","customer requested","FS:unknown:future","risk/low","ready-to-code","BUG"," leading","trailing\n","team::platform","area/api,fs:fix:off","area/api\nfs:fix:off",null,1]')
+actual=$(label_filter_untrusted_json '["area/api","team:platform","customer requested","FS:unknown:future","risk/low","ready-to-code","BUG"," leading","trailing\n","team::platform","area/api,fs:fix:off","area/api\nfs:fix:off","\"fs:triage:ready\"",null,1]')
 if [[ "${actual}" != '["area/api","team:platform","customer requested"]' ]]; then
   echo "FAIL: JSON guard preserves boundaries: ${actual}"
   FAILURES=$((FAILURES + 1))

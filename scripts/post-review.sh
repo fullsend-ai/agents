@@ -1651,14 +1651,16 @@ label_is_reserved_or_legacy_control() {
 }
 
 # Accept a JSON array; preserve names verbatim until after validation. In
-# particular, neither commas nor newlines in one label may become two labels.
+# particular, neither commas nor newlines in one label may become two labels,
+# and double quotes are rejected so a quoted "fs:..." cannot slip the ^fs:
+# reserved check.
 label_filter_untrusted_json() {
   jq -c --arg reserved "${LABEL_RESERVED_OR_LEGACY_RE}" '
     [ .[]? | select(type == "string")
       | select(test("^\\s|\\s$") | not)
       | select(contains("::") | not)
       | select(ascii_downcase | test($reserved) | not)
-      | select(length > 0 and (test("[,\\x00-\\x1f\\x7f]") | not))
+      | select(length > 0 and (test("[,\"\\x00-\\x1f\\x7f]") | not))
     ]
   ' <<<"$1"
 }
@@ -2721,7 +2723,7 @@ remove_stale_risk_labels() {
   for stale_risk in "risk/low" "risk/moderate" "risk/elevated" "risk/high" "risk/critical" \
     "fs:review:risk/low" "fs:review:risk/moderate" "fs:review:risk/elevated" \
     "fs:review:risk/high" "fs:review:risk/critical"; do
-    [[ -n "${keep}" && "risk/${keep}" == "${stale_risk}" ]] && continue
+    [[ -n "${keep}" && ( "risk/${keep}" == "${stale_risk}" || "fs:review:risk/${keep}" == "${stale_risk}" ) ]] && continue
     forge_remove_label_edit "${stale_risk}"
   done
 }
