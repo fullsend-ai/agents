@@ -450,13 +450,25 @@ tracker_validate_create() {
 # space; RETRO_JIRA_MAX_PAGES bounds the candidates it reads.
 #
 # Usage: tracker_find_existing_issue <title>
+#
+# Tracing stays off for the whole search, response validation and field
+# extraction: the response carries issue keys, URLs and titles that must not
+# reach the runner logs. The caller's tracing state is restored on every
+# return path by this wrapper.
 tracker_find_existing_issue() {
-  local title="$1" response key url rc=0
+  local rc=0
   _retro_jira_xtrace_off
+  _retro_jira_find_existing_issue "$1" || rc=$?
+  _retro_jira_xtrace_restore
+  return "${rc}"
+}
+
+# Body of tracker_find_existing_issue; runs with tracing already off.
+_retro_jira_find_existing_issue() {
+  local title="$1" response key url rc=0
   response=$(issues_cli find-duplicates --project "${RETRO_JIRA_PROJECT}" \
     --title "${title}" \
     --max-candidates "$(_retro_jira_pages_to_items "${RETRO_JIRA_MAX_PAGES}")") || rc=$?
-  _retro_jira_xtrace_restore
   if [[ ${rc} -eq ${ISSUES_CLI_INCOMPLETE_RC} ]]; then
     echo "ERROR: Jira duplicate check was incomplete (stopped by the candidate bound or the tracker); cannot rule out an existing issue" >&2
     return 1
