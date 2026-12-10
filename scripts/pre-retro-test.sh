@@ -465,15 +465,21 @@ else
   echo "PASS: jira-context-old-cli-no-read"
 fi
 
-# The CLI reads the site configured under FULLSEND_DIR, so the context carries
-# the issue URL the CLI returned, whatever site that names.
-run_test "jira-context-uses-cli-url" 0 "Pre-retro validation complete." \
+# The CLI reads the site configured under FULLSEND_DIR. A response from a
+# different host than the originating URL is refused and no context file is
+# written, so a same-key issue on another tenant is never analyzed or commented.
+run_test "jira-context-cross-host-url-fails-closed" 1 "the configured Jira connection is for a different site" \
   FULLSEND_TRACKER=jira FULLSEND_DIR="${TMPDIR}/dot-fullsend" JIRA_TOKEN="test-token" \
   RETRO_JIRA_PROJECT="PROJ" \
   RETRO_JIRA_CONTEXT_FILE="${JIRA_CONTEXT_FILE}" \
   FULLSEND_MOCK_GET_URL="https://other.atlassian.net/browse/PROJ-123" \
   ORIGINATING_URL="https://test.atlassian.net/browse/PROJ-123"
-check_context "jira-context-cli-url" ".issue.url" "https://other.atlassian.net/browse/PROJ-123"
+if [[ -e "${JIRA_CONTEXT_FILE}" ]]; then
+  echo "FAIL: jira-context-cross-host-no-file — context file written for a different site"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: jira-context-cross-host-no-file"
+fi
 
 # A response that does not name the requested issue is refused, and no
 # context file is written.

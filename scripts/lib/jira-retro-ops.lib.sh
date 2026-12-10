@@ -268,12 +268,22 @@ _retro_jira_write_context() {
     echo "ERROR: fullsend issues get returned a malformed response for Jira issue ${key}" >&2
     return 1
   fi
-  # The Jira connection under FULLSEND_DIR selects the site, so the issue URL
-  # is the one the CLI returned. Require that it names the issue asked for.
+  # The Jira connection under FULLSEND_DIR selects the site the CLI reads, so
+  # the issue URL is the one the CLI returned. Require that it names the issue
+  # asked for, on the same host the run originated from: the same key on a
+  # different tenant is a different issue, and the later comment post (project
+  # and number only) would otherwise land on it.
   url=$(jq -r '.url' "${raw_file}")
-  if [[ ! "${url}" =~ ^https://[^/]+/browse/${key}$ ]]; then
+  if [[ ! "${url}" =~ ^https://([^/]+)/browse/${key}$ ]]; then
     rm -f "${raw_file}"
     echo "ERROR: fullsend issues get returned URL '$(_gha_sanitize "${url}")' for Jira issue ${key}, not its browse URL" >&2
+    return 1
+  fi
+  local url_host="${BASH_REMATCH[1]}" origin_host="${ORIGINATING_URL#https://}"
+  origin_host="${origin_host%%/*}"
+  if [[ "${url_host,,}" != "${origin_host,,}" ]]; then
+    rm -f "${raw_file}"
+    echo "ERROR: fullsend issues get returned Jira host '$(_gha_sanitize "${url_host}")' for ${key}, but the run originated from '$(_gha_sanitize "${origin_host}")'; the configured Jira connection is for a different site" >&2
     return 1
   fi
   tmp=$(mktemp)

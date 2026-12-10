@@ -226,7 +226,7 @@ The sandbox has no route to Atlassian and no Jira credential, so the split is:
   Markdown) with `fullsend issues get` and the runner's credentials, and
   writes `RETRO_JIRA_CONTEXT_FILE`. The issue URL in the context is the one
   the CLI returned, and the run stops when that response does not name the
-  requested issue. `RETRO_JIRA_CONTEXT_FILE` is
+  requested issue on the same host as `ORIGINATING_URL`. `RETRO_JIRA_CONTEXT_FILE` is
   required for this run: the harness declares it as the `host_files` src it
   mounts, so the path written here and the path mounted are one setting. The
   harness mounts it into the sandbox as `/sandbox/workspace/jira-origin.json`,
