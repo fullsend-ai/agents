@@ -80,9 +80,9 @@
       "fingerprint": "3841c25d67e33e68",
       "rule_id": "context-budget",
       "file_path": "skills/pr-risk-assessment/SKILL.md",
-      "message": "Estimated 3,997 tokens exceeds skill warn limit of 3,000",
+      "message": "Estimated 4,058 tokens exceeds skill warn limit of 3,000",
       "severity": "warning",
-      "value": 3997,
+      "value": 4058,
       "baseline_mode": "ceiling"
     },
     {
