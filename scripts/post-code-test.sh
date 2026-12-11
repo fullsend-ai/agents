@@ -4384,6 +4384,9 @@ cat > "${JIRA_INT_MOCK_BIN}/git" <<MOCKEOF
 if [[ "\$1" == "remote" && "\$2" == "set-url" ]]; then
   exit 0
 fi
+if [[ "\$1" == "push" ]]; then
+  echo "git push" >> "${JIRA_INT_FORGE_LOG}"
+fi
 if [[ "\$1" == "push" && -n "\${MOCK_JIRA_PUSH_FAIL:-}" ]]; then
   echo "\${MOCK_JIRA_PUSH_ERROR:-forced local push failure}" >&2
   exit 1
@@ -4651,6 +4654,7 @@ jira_int_fail() {
 JIRA_CODE_MARKER="--marker <!-- fullsend:code-agent -->"
 JIRA_OUTCOME_MARKER="--marker <!-- fullsend:code-agent-outcome -->"
 JIRA_FAILURE_MARKER="--marker <!-- fullsend:code-agent-failure -->"
+JIRA_ORIGIN_MARKER='<!-- fullsend:work-item {"source":"jira","key":"TESTPROJ-42","url":"https://test.atlassian.net/browse/TESTPROJ-42"} -->'
 
 # GitHub target: PR on GitHub, stage update with the PR URL on the Jira issue.
 run_jira_int "jira-github-target" github
@@ -4658,6 +4662,10 @@ if [ "${JIRA_INT_RC}" -ne 0 ]; then
   jira_int_fail "jira-github-target-pr-url-to-jira" "post-code failed"
 elif ! grep -q "^gh pr create" "${JIRA_INT_FORGE_LOG}"; then
   jira_int_fail "jira-github-target-pr-url-to-jira" "PR not created on GitHub"
+elif ! grep -qxF "git push" "${JIRA_INT_FORGE_LOG}"; then
+  jira_int_fail "jira-github-target-branch-pushed" "push was not recorded"
+elif ! grep -qxF "${JIRA_ORIGIN_MARKER}" "${JIRA_INT_FORGE_LOG}"; then
+  jira_int_fail "jira-github-target-pr-url-to-jira" "PR body missing Jira origin metadata"
 elif ! grep -qF -- "--tracker jira --fullsend-dir ${JIRA_INT_FULLSEND_DIR} --project TESTPROJ --number 42" "${JIRA_INT_FULLSEND_LOG}" \
      || ! grep -qF -- "${JIRA_CODE_MARKER}" "${JIRA_INT_FULLSEND_LOG}" \
      || ! grep -qF "opened pull request https://github.com/test-org/test-repo/pull/1 for TESTPROJ-42" "${JIRA_INT_FULLSEND_LOG}"; then
@@ -4810,6 +4818,10 @@ if [ "${JIRA_INT_RC}" -ne 0 ]; then
   jira_int_fail "jira-gitlab-target-mr-url-to-jira" "post-code failed"
 elif ! grep -qE "^curl .*--request POST .*https://gitlab.com/api/v4/projects/test-group%2Ftest-project/merge_requests" "${JIRA_INT_FORGE_LOG}"; then
   jira_int_fail "jira-gitlab-target-mr-url-to-jira" "MR not created on GitLab"
+elif ! grep -qxF "git push" "${JIRA_INT_FORGE_LOG}"; then
+  jira_int_fail "jira-gitlab-target-branch-pushed" "push was not recorded"
+elif ! grep -qxF "${JIRA_ORIGIN_MARKER}" "${JIRA_INT_FORGE_LOG}"; then
+  jira_int_fail "jira-gitlab-target-mr-url-to-jira" "MR description missing Jira origin metadata"
 elif grep -qF "atlassian.net/api/v4" "${JIRA_INT_FORGE_LOG}"; then
   jira_int_fail "jira-gitlab-target-mr-url-to-jira" "GitLab API call went to the Jira host"
 elif ! grep -qF -- "${JIRA_CODE_MARKER}" "${JIRA_INT_FULLSEND_LOG}" \
@@ -4828,6 +4840,124 @@ elif [ -s "${JIRA_INT_FORGE_LOG}" ] || [ -s "${JIRA_INT_FULLSEND_LOG}" ]; then
 else
   echo "PASS: jira-gitlab-target-requires-ci-server-host (expected failure, got exit ${JIRA_INT_RC})"
 fi
+
+# The origin record is post-script-owned: a work-item comment in the
+# agent-written description is dropped and only the real record is published.
+for _jira_forge in github gitlab; do
+  _jira_forged_name="jira-${_jira_forge}-agent-origin-comment-dropped"
+  JIRA_INT_RESULT_JSON='{"pr_body":"Fix.\n<!-- fullsend:work-item {\"source\":\"jira\",\"key\":\"EVIL-1\",\"url\":\"https://evil.atlassian.net/browse/EVIL-1\"} -->\n<!--fullsend:work-item {\"key\":\"EVIL-2\"}-->\nMore."}' \
+    run_jira_int "${_jira_forged_name}" "${_jira_forge}"
+  if [ "${JIRA_INT_RC}" -ne 0 ]; then
+    jira_int_fail "${_jira_forged_name}" "post-code failed"
+  elif ! grep -qxF "${JIRA_ORIGIN_MARKER}" "${JIRA_INT_FORGE_LOG}" \
+       || [ "$(grep -c 'fullsend:work-item' "${JIRA_INT_FORGE_LOG}")" -ne 1 ] \
+       || grep -qE 'EVIL-[12]' "${JIRA_INT_FORGE_LOG}"; then
+    jira_int_fail "${_jira_forged_name}" "agent-written origin comment reached the PR/MR"
+  else
+    echo "PASS: ${_jira_forged_name}"
+  fi
+  # A multiline comment goes whole: no payload line and no closing delimiter
+  # survives, so only the post-script record (one delimiter) remains.
+  _jira_multiline_name="jira-${_jira_forge}-agent-multiline-origin-comment-dropped"
+  JIRA_INT_RESULT_JSON='{"pr_body":"Fix.\n<!-- fullsend:work-item\n{\"source\":\"jira\",\"key\":\"EVIL-3\"}\nPAYLOAD-TAIL\n-->\nMore."}' \
+    run_jira_int "${_jira_multiline_name}" "${_jira_forge}"
+  if [ "${JIRA_INT_RC}" -ne 0 ]; then
+    jira_int_fail "${_jira_multiline_name}" "post-code failed"
+  elif ! grep -qxF "${JIRA_ORIGIN_MARKER}" "${JIRA_INT_FORGE_LOG}" \
+       || grep -qE 'EVIL-3|PAYLOAD-TAIL' "${JIRA_INT_FORGE_LOG}" \
+       || [ "$(grep -c -e '-->' "${JIRA_INT_FORGE_LOG}")" -ne 1 ] \
+       || ! grep -qxF 'More.' "${JIRA_INT_FORGE_LOG}"; then
+    jira_int_fail "${_jira_multiline_name}" "multiline origin comment was not removed whole"
+  else
+    echo "PASS: ${_jira_multiline_name}"
+  fi
+  # An example of the comment in Markdown code is literal text and stays; a
+  # live comment beside it still goes, and the post-script record is unique.
+  _jira_example_name="jira-${_jira_forge}-origin-comment-example-in-code-kept"
+  JIRA_INT_RESULT_JSON='{"pr_body":"Fix.\nUse `<!-- fullsend:work-item {} -->` in docs, not <!-- fullsend:work-item {\"key\":\"EVIL-4\"} --> here.\n\n```html\n<!-- fullsend:work-item {\"key\":\"EXAMPLE-1\"} -->\n```\n\nMore."}' \
+    run_jira_int "${_jira_example_name}" "${_jira_forge}"
+  if [ "${JIRA_INT_RC}" -ne 0 ]; then
+    jira_int_fail "${_jira_example_name}" "post-code failed"
+  elif [ "$(grep -cxF "${JIRA_ORIGIN_MARKER}" "${JIRA_INT_FORGE_LOG}")" -ne 1 ] \
+       || grep -qF 'EVIL-4' "${JIRA_INT_FORGE_LOG}" \
+       || ! grep -qF 'Use `<!-- fullsend:work-item {} -->` in docs, not  here.' "${JIRA_INT_FORGE_LOG}" \
+       || ! grep -qxF '<!-- fullsend:work-item {"key":"EXAMPLE-1"} -->' "${JIRA_INT_FORGE_LOG}" \
+       || ! grep -qxF 'More.' "${JIRA_INT_FORGE_LOG}"; then
+    jira_int_fail "${_jira_example_name}" "code example removed, or a live origin comment kept"
+  else
+    echo "PASS: ${_jira_example_name}"
+  fi
+  # A backtick inside an HTML comment, tag or autolink opens no code span, so
+  # it cannot shelter the live comment after it; a real span still can.
+  _jira_shelter_name="jira-${_jira_forge}-origin-comment-not-sheltered-by-markup-backtick"
+  JIRA_INT_RESULT_JSON='{"pr_body":"Fix.\n<!-- ` --> <!-- fullsend:work-item {\"key\":\"EVIL-5\"} --> and `x`\nSee <https://e.com/`> <!-- fullsend:work-item {\"key\":\"EVIL-6\"} --> and `y`\nSee <a title=\"`\"> <!-- fullsend:work-item {\"key\":\"EVIL-8\"} --> `z`\n<b>`<!-- fullsend:work-item {} -->`</b>\nMore."}' \
+    run_jira_int "${_jira_shelter_name}" "${_jira_forge}"
+  if [ "${JIRA_INT_RC}" -ne 0 ]; then
+    jira_int_fail "${_jira_shelter_name}" "post-code failed"
+  elif [ "$(grep -cxF "${JIRA_ORIGIN_MARKER}" "${JIRA_INT_FORGE_LOG}")" -ne 1 ] \
+       || grep -qE 'EVIL-[568]' "${JIRA_INT_FORGE_LOG}" \
+       || ! grep -qF '<!-- ` -->' "${JIRA_INT_FORGE_LOG}" \
+       || ! grep -qF 'See <https://e.com/`>  and `y`' "${JIRA_INT_FORGE_LOG}" \
+       || ! grep -qxF '<b>`<!-- fullsend:work-item {} -->`</b>' "${JIRA_INT_FORGE_LOG}" \
+       || ! grep -qxF 'More.' "${JIRA_INT_FORGE_LOG}"; then
+    jira_int_fail "${_jira_shelter_name}" "markup backtick sheltered a live origin comment, or code example lost"
+  else
+    echo "PASS: ${_jira_shelter_name}"
+  fi
+  # Pairing follows CommonMark: a fence closer takes only spaces or tabs after
+  # it, so "```~" / "~~~`" close nothing and the comment after them is live; a
+  # code span crosses a single newline, so the backtick after "b" closes the
+  # span opened on the previous line and the comment after it is live.
+  _jira_pair_name="jira-${_jira_forge}-origin-comment-not-sheltered-by-cmark-pairing-mismatch"
+  JIRA_INT_RESULT_JSON='{"pr_body":"Fix.\nintro\n```\nx\n```~\n```\n\n<!-- fullsend:work-item {\"key\":\"EVIL-1\"} -->\n\n```\ny\n```\n\nintro\n~~~\nx\n~~~`\n~~~\n\n<!-- fullsend:work-item {\"key\":\"EVIL-9\"} -->\n\n~~~\ny\n~~~\n\nx `a\nb` <!-- fullsend:work-item {\"key\":\"EVIL-2\"} --> `c`\nMore."}' \
+    run_jira_int "${_jira_pair_name}" "${_jira_forge}"
+  if [ "${JIRA_INT_RC}" -ne 0 ]; then
+    jira_int_fail "${_jira_pair_name}" "post-code failed"
+  elif [ "$(grep -cxF "${JIRA_ORIGIN_MARKER}" "${JIRA_INT_FORGE_LOG}")" -ne 1 ] \
+       || [ "$(grep -c 'fullsend:work-item' "${JIRA_INT_FORGE_LOG}")" -ne 1 ] \
+       || grep -qE 'EVIL-[129]' "${JIRA_INT_FORGE_LOG}" \
+       || ! grep -qxF '```~' "${JIRA_INT_FORGE_LOG}" \
+       || ! grep -qxF '~~~`' "${JIRA_INT_FORGE_LOG}" \
+       || ! grep -qxF 'b`  `c`' "${JIRA_INT_FORGE_LOG}" \
+       || ! grep -qxF 'More.' "${JIRA_INT_FORGE_LOG}"; then
+    jira_int_fail "${_jira_pair_name}" "fence closer or multiline span sheltered a live origin comment"
+  else
+    echo "PASS: ${_jira_pair_name}"
+  fi
+  # A code span may cross a single newline, so a literal example split over two
+  # lines stays; it may not cross a blank line.
+  _jira_span_name="jira-${_jira_forge}-origin-comment-example-in-multiline-span-kept"
+  JIRA_INT_RESULT_JSON='{"pr_body":"Fix.\nUse `first\nsecond <!-- fullsend:work-item {} -->` here.\nMore."}' \
+    run_jira_int "${_jira_span_name}" "${_jira_forge}"
+  if [ "${JIRA_INT_RC}" -ne 0 ]; then
+    jira_int_fail "${_jira_span_name}" "post-code failed"
+  elif [ "$(grep -cxF "${JIRA_ORIGIN_MARKER}" "${JIRA_INT_FORGE_LOG}")" -ne 1 ] \
+       || ! grep -qxF 'second <!-- fullsend:work-item {} -->` here.' "${JIRA_INT_FORGE_LOG}" \
+       || ! grep -qxF 'More.' "${JIRA_INT_FORGE_LOG}"; then
+    jira_int_fail "${_jira_span_name}" "multiline code example removed"
+  else
+    echo "PASS: ${_jira_span_name}"
+  fi
+done
+
+# An inconsistent Jira identity must stop before any push or PR/MR creation.
+for _jira_forge in github gitlab; do
+  for _jira_bad_dest in \
+    'url|FULLSEND_WORK_ITEM_URL=https://other.example/browse/TESTPROJ-42' \
+    'key|FULLSEND_WORK_ITEM_KEY=TESTPROJ-7' \
+    'host|JIRA_BASE_URL=https://other.atlassian.net'; do
+    _jira_bad_name="jira-${_jira_forge}-create-rejects-${_jira_bad_dest%%|*}"
+    run_jira_int "${_jira_bad_name}" "${_jira_forge}" "${_jira_bad_dest#*|}"
+    if [ "${JIRA_INT_RC}" -eq 0 ] \
+       || grep -qE '^git push|^gh pr create|^curl .*--request POST .*merge_requests' "${JIRA_INT_FORGE_LOG}" \
+       || grep -qF 'fullsend:work-item' "${JIRA_INT_FORGE_LOG}" \
+       || [ -s "${JIRA_INT_FULLSEND_LOG}" ]; then
+      jira_int_fail "${_jira_bad_name}" "expected failure before any push, PR/MR creation or Jira write"
+    else
+      echo "PASS: ${_jira_bad_name}"
+    fi
+  done
+done
 
 # Retry: the PR already exists, so the run updates it and rewrites the same
 # sticky Jira comment (same marker) instead of adding a second one.
@@ -5311,8 +5441,8 @@ for _jira_refusal_write in success failure; do
   fi
 done
 
-# New no-op and failure callers must reject mismatched destinations before
-# issuing any tracker or forge write, while preserving their own exit status.
+# Invalid identity is a setup error even on no-op and failure paths; no
+# push, tracker write or forge write may happen before it is rejected.
 for _jira_bad_dest in \
   'url|FULLSEND_WORK_ITEM_URL=https://other.example/browse/TESTPROJ-42' \
   'key|FULLSEND_WORK_ITEM_KEY=TESTPROJ-7' \
@@ -5321,19 +5451,15 @@ for _jira_bad_dest in \
     _jira_bad_name="jira-${_jira_bad_path}-rejects-${_jira_bad_dest%%|*}"
     if [ "${_jira_bad_path}" = noop ]; then
       JIRA_INT_NO_BRANCH=1 run_jira_int "${_jira_bad_name}" github "${_jira_bad_dest#*|}"
-      _jira_bad_rc=0
-      _jira_bad_warning='Failed to post no-op comment'
     else
       JIRA_INT_RESULT_JSON="${JIRA_BRANCH_FAIL_RESULT}" run_jira_int "${_jira_bad_name}" github \
         CODE_ALLOWED_TARGET_BRANCHES=main "${_jira_bad_dest#*|}"
-      _jira_bad_rc=1
-      _jira_bad_warning='see workflow logs'
     fi
-    if [ "${JIRA_INT_RC}" -ne "${_jira_bad_rc}" ] \
+    if [ "${JIRA_INT_RC}" -ne 1 ] \
        || [ -s "${JIRA_INT_FULLSEND_LOG}" ] \
-       || grep -qE '^gh (issue comment|pr create|pr comment)' "${JIRA_INT_FORGE_LOG}" \
-       || ! grep -qF "${_jira_bad_warning}" "${JIRA_INT_OUT}"; then
-      jira_int_fail "${_jira_bad_name}" "expected zero writes, warning and preserved status"
+       || [ -s "${JIRA_INT_FORGE_LOG}" ] \
+       || ! grep -qE '^::error::(FULLSEND_WORK_ITEM_URL is not a Jira Cloud issue URL|FULLSEND_WORK_ITEM_KEY does not match|JIRA_BASE_URL does not match)' "${JIRA_INT_OUT}"; then
+      jira_int_fail "${_jira_bad_name}" "expected setup failure before any push or write"
     else
       echo "PASS: ${_jira_bad_name}"
     fi
@@ -5428,7 +5554,9 @@ else
 fi
 
 # Forge-originated run (fullsend run still exports FULLSEND_WORK_ITEM_SOURCE):
-# GitHub issue flow, no Jira write.
+# GitHub issue flow, no Jira write or origin metadata, even with a Jira link
+# in the agent-provided description.
+JIRA_INT_RESULT_JSON='{"pr_body":"See https://test.atlassian.net/browse/TESTPROJ-42 for related context."}' \
 run_jira_int "forge-originated" github FULLSEND_TRACKER= FULLSEND_WORK_ITEM_SOURCE=github \
   FULLSEND_WORK_ITEM_KEY= FULLSEND_WORK_ITEM_URL= ISSUE_NUMBER=42 \
   ISSUE_URL=https://github.com/test-org/test-repo/issues/42 JIRA_TOKEN= JIRA_USER_EMAIL= CODE_JIRA_PR_READY_TRANSITION=Review
@@ -5438,6 +5566,10 @@ elif [ -s "${JIRA_INT_FULLSEND_LOG}" ]; then
   jira_int_fail "forge-originated-run-no-jira-write" "wrote to Jira for a GitHub issue"
 elif ! grep -q "^gh pr create" "${JIRA_INT_FORGE_LOG}"; then
   jira_int_fail "forge-originated-run-no-jira-write" "PR not created"
+elif ! grep -qF 'See https://test.atlassian.net/browse/TESTPROJ-42 for related context.' "${JIRA_INT_FORGE_LOG}"; then
+  jira_int_fail "forge-originated-run-no-jira-write" "PR body missing the incidental Jira link"
+elif grep -qF '<!-- fullsend:work-item ' "${JIRA_INT_FORGE_LOG}"; then
+  jira_int_fail "forge-originated-run-no-jira-write" "incidental Jira link was marked as Jira origin"
 else
   echo "PASS: forge-originated-run-no-jira-write"
 fi

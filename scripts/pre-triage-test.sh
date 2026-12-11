@@ -71,6 +71,55 @@ exit 0
 CURLMOCK
 chmod +x "${MOCK_BIN}/curl"
 
+# Mock fullsend (#2350): pre-triage reads the components with `fullsend
+# issues list-components` and `fullsend issues get`. Each call is logged with
+# whether the Jira token came through the environment. GitHub and GitLab
+# exit 14 (no components), as the CLI does. On Jira, list-components prints
+# MOCK_FS_LIST and exits with MOCK_FS_LIST_RC; get prints MOCK_FS_GET and
+# exits with MOCK_FS_GET_RC.
+# Exit 12 (denied) from the two reads is the contract of an upstream fullsend
+# change that is not released yet: the CLI checked (version 16a676b) exits 1
+# for a refused read. These tests prove how pre-triage classifies each
+# status, not what the real CLI returns; see docs/triage.md ("Remaining
+# upstream dependency").
+FS_LOG="${TMPDIR}/fullsend-calls.log"
+MOCK_FS_LIST="${TMPDIR}/mock-fs-list.json"
+MOCK_FS_LIST_RC="${TMPDIR}/mock-fs-list-rc"
+MOCK_FS_GET="${TMPDIR}/mock-fs-get.json"
+MOCK_FS_GET_RC="${TMPDIR}/mock-fs-get-rc"
+cat > "${MOCK_BIN}/fullsend" <<FSMOCK
+#!/usr/bin/env bash
+printf 'fullsend %s token-env=%s\n' "\$*" "\${FULLSEND_JIRA_TOKEN:+set}" >> "${FS_LOG}"
+tracker="" prev=""
+for arg in "\$@"; do
+  [[ "\${prev}" == "--tracker" ]] && tracker="\${arg}"
+  prev="\${arg}"
+done
+if [[ "\${tracker}" != "jira" ]]; then
+  [[ "\$2" == "list-components" ]] && exit 14
+  exit 1
+fi
+case "\$2" in
+  list-components) cat "${MOCK_FS_LIST}"; exit "\$(cat "${MOCK_FS_LIST_RC}")" ;;
+  get) cat "${MOCK_FS_GET}"; exit "\$(cat "${MOCK_FS_GET_RC}")" ;;
+esac
+exit 1
+FSMOCK
+chmod +x "${MOCK_BIN}/fullsend"
+
+# mock_fs_defaults — two project components, one of them on the issue.
+mock_fs_defaults() {
+  echo '[{"id":"10","name":"backend","description":"API server"},{"id":"11","name":"frontend"}]' > "${MOCK_FS_LIST}"
+  echo 0 > "${MOCK_FS_LIST_RC}"
+  echo '{"number":42,"title":"t","labels":[],"components":["frontend"]}' > "${MOCK_FS_GET}"
+  echo 0 > "${MOCK_FS_GET_RC}"
+}
+mock_fs_defaults
+
+# pre-triage stages issue images (GitHub) and component data under
+# RUNNER_TEMP; keep them in the test's own directory, not the CI runner's.
+export RUNNER_TEMP="${TMPDIR}/runner-temp"
+
 export PATH="${MOCK_BIN}:${PATH}"
 export FULLSEND_TRACKER="jira"
 export JIRA_USER_EMAIL="triage@example.com"
@@ -466,6 +515,248 @@ run_test "jira-one-client-variable-fails" \
 export JIRA_TOKEN="fake-jira-token"
 unset FULLSEND_JIRA_CLIENT_ID JIRA_API_URL
 
+# --- Component data (#2350) ---
+# pre-triage reads the project's components and the issue's current
+# components with the fullsend CLI and writes them, with a status, to
+# RUNNER_TEMP for harness/triage.yaml to copy into the sandbox. No component
+# read goes over REST, and no failure fails the run.
+#
+# Each CI job stages into its own directory under RUNNER_TEMP, named for the
+# job identifiers (scripts/lib/triage-components.lib.sh), because GitLab jobs
+# can share the default RUNNER_TEMP=/tmp.
+export GITHUB_RUN_ID="1001" GITHUB_RUN_ATTEMPT="1" GITHUB_JOB="triage"
+unset CI_JOB_ID
+COMP_ROOT="${RUNNER_TEMP}/fullsend-triage-components"
+COMP_DIR="${COMP_ROOT}/run-1001-1-triage-"
+COMP_FILE="${COMP_DIR}/components.json"
+
+# run_component_test NAME ISSUE_URL — run pre-triage; it must succeed.
+run_component_test() {
+  local test_name="$1" issue_url="$2" exit_code=0
+  : > "${CURL_LOG}"
+  : > "${FS_LOG}"
+  (ISSUE_URL="${issue_url}" bash "${PRE_SCRIPT}") > "${TMPDIR}/stdout.log" 2>&1 || exit_code=$?
+  if [[ ${exit_code} -ne 0 ]]; then
+    echo "FAIL: ${test_name} — exit code ${exit_code}"
+    cat "${TMPDIR}/stdout.log"
+    FAILURES=$((FAILURES + 1))
+    return 1
+  fi
+}
+
+# check_component NAME CONDITION... — PASS when the command succeeds.
+check_component() {
+  local test_name="$1"; shift
+  if "$@"; then
+    echo "PASS: ${test_name}"
+  else
+    echo "FAIL: ${test_name}"
+    [[ -f "${COMP_FILE}" ]] && cat "${COMP_FILE}"
+    cat "${FS_LOG}" "${TMPDIR}/stdout.log"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+
+components_are() { [[ "$(jq -c "$1" "${COMP_FILE}" 2>/dev/null)" == "$2" ]]; }
+
+mock_fs_defaults
+if run_component_test "jira-components-staged" "${JIRA_TEST_URL}"; then
+  check_component "jira-components-ok" components_are '.' \
+    '{"status":"ok","available":[{"name":"backend","description":"API server"},{"name":"frontend"}],"current":["frontend"]}'
+  check_component "jira-components-list-via-cli" \
+    grep -qF "fullsend issues list-components --tracker jira --project TESTPROJ" "${FS_LOG}"
+  check_component "jira-components-current-via-cli" \
+    grep -qF "fullsend issues get --tracker jira --project TESTPROJ --number 42" "${FS_LOG}"
+  check_component "jira-components-token-in-env-not-argv" \
+    bash -c "grep -q 'token-env=set\$' '${FS_LOG}' && ! grep -qF 'fake-jira-token' '${FS_LOG}'"
+  check_component "jira-components-file-has-no-credentials" \
+    bash -c "! grep -qE 'fake-jira-token|triage@example.com' '${COMP_FILE}'"
+  check_component "jira-components-no-rest-read" \
+    bash -c "! grep -q 'components' '${CURL_LOG}'"
+fi
+
+# A project with no components: a successful, empty result.
+echo '[]' > "${MOCK_FS_LIST}"
+if run_component_test "jira-components-empty-project" "${JIRA_TEST_URL}"; then
+  check_component "jira-components-empty-project-ok" components_are '.' \
+    '{"status":"ok","available":[],"current":["frontend"]}'
+fi
+mock_fs_defaults
+
+echo '{"number":42,"components":[]}' > "${MOCK_FS_GET}"
+if run_component_test "jira-components-none-on-issue" "${JIRA_TEST_URL}"; then
+  check_component "jira-components-none-on-issue-ok" components_are '.current' '[]'
+fi
+mock_fs_defaults
+
+# Denied (exit 12) and failed reads are told apart, name the read, and stop
+# before the next read.
+echo 12 > "${MOCK_FS_LIST_RC}"
+if run_component_test "jira-components-list-denied" "${JIRA_TEST_URL}"; then
+  check_component "jira-components-list-denied-status" components_are '.' \
+    '{"status":"denied","read":"available"}'
+  check_component "jira-components-list-denied-no-get" \
+    bash -c "! grep -q 'issues get' '${FS_LOG}'"
+  check_component "jira-components-list-denied-warns" \
+    grep -qF "::warning::Cannot read the available components" "${TMPDIR}/stdout.log"
+fi
+echo 1 > "${MOCK_FS_LIST_RC}"
+if run_component_test "jira-components-list-failed" "${JIRA_TEST_URL}"; then
+  check_component "jira-components-list-failed-status" components_are '.' \
+    '{"status":"failed","read":"available"}'
+fi
+mock_fs_defaults
+
+echo 12 > "${MOCK_FS_GET_RC}"
+if run_component_test "jira-components-get-denied" "${JIRA_TEST_URL}"; then
+  check_component "jira-components-get-denied-status" components_are '.' \
+    '{"status":"denied","read":"current"}'
+fi
+echo 1 > "${MOCK_FS_GET_RC}"
+if run_component_test "jira-components-get-failed" "${JIRA_TEST_URL}"; then
+  check_component "jira-components-get-failed-status" components_are '.' \
+    '{"status":"failed","read":"current"}'
+fi
+mock_fs_defaults
+
+# Data in an unexpected shape is a failed read, never a partial result.
+for bad_list in 'not json' '{"name":"backend"}' '[{"description":"no name"}]' \
+    '[{"name":""}]' '[{"name":"backend","description":7}]' '["backend"]'; do
+  printf '%s\n' "${bad_list}" > "${MOCK_FS_LIST}"
+  if run_component_test "jira-components-invalid-list" "${JIRA_TEST_URL}"; then
+    check_component "jira-components-invalid-list-failed (${bad_list})" components_are '.' \
+      '{"status":"failed","read":"available"}'
+  fi
+done
+mock_fs_defaults
+for bad_get in 'not json' '{"number":42}' '{"components":[7]}' '{"components":"backend"}'; do
+  printf '%s\n' "${bad_get}" > "${MOCK_FS_GET}"
+  if run_component_test "jira-components-invalid-current" "${JIRA_TEST_URL}"; then
+    check_component "jira-components-invalid-current-failed (${bad_get})" components_are '.' \
+      '{"status":"failed","read":"current"}'
+  fi
+done
+mock_fs_defaults
+
+# A directory left by an earlier attempt of this same job on a reused host is
+# replaced.
+mkdir -p "${COMP_DIR}"
+echo stale > "${COMP_DIR}/stale"
+if run_component_test "jira-components-stale-removed" "${JIRA_TEST_URL}"; then
+  check_component "jira-components-stale-file-removed" test ! -e "${COMP_DIR}/stale"
+fi
+
+# Two runs that share a RUNNER_TEMP root (GitLab jobs default to /tmp) neither
+# overwrite, delete nor consume each other's data. Run A stages first; run B
+# then stages different data. A's file and anything else in A's directory must
+# survive B, and B's cleanup must touch only B's directory.
+unset GITHUB_RUN_ID GITHUB_RUN_ATTEMPT GITHUB_JOB
+export CI_JOB_ID="7001"
+COMP_DIR_A="${COMP_ROOT}/run----7001"
+echo '[{"id":"20","name":"alpha"}]' > "${MOCK_FS_LIST}"
+if run_component_test "jira-components-concurrent-run-a" "${JIRA_TEST_URL}"; then
+  echo "a-pending" > "${COMP_DIR_A}/pending"
+  cp "${COMP_DIR_A}/components.json" "${TMPDIR}/run-a.expected"
+  check_component "jira-components-concurrent-run-a-dir" test -f "${COMP_DIR_A}/components.json"
+  export CI_JOB_ID="7002"
+  COMP_DIR_B="${COMP_ROOT}/run----7002"
+  echo '[{"id":"21","name":"beta"}]' > "${MOCK_FS_LIST}"
+  if run_component_test "jira-components-concurrent-run-b" "${JIRA_TEST_URL}"; then
+    check_component "jira-components-concurrent-run-b-own-data" \
+      jq -e '.available == [{"name":"beta"}]' "${COMP_DIR_B}/components.json"
+    check_component "jira-components-concurrent-run-a-not-overwritten" \
+      cmp -s "${COMP_DIR_A}/components.json" "${TMPDIR}/run-a.expected"
+    check_component "jira-components-concurrent-run-a-not-deleted" \
+      test -f "${COMP_DIR_A}/pending"
+  fi
+  # A re-run of A cleans only A's directory: B's data stays.
+  cp "${COMP_DIR_B}/components.json" "${TMPDIR}/run-b.expected"
+  export CI_JOB_ID="7001"
+  if run_component_test "jira-components-concurrent-run-a-again" "${JIRA_TEST_URL}"; then
+    check_component "jira-components-concurrent-rerun-cleans-own-dir" test ! -e "${COMP_DIR_A}/pending"
+    check_component "jira-components-concurrent-rerun-keeps-other-run" \
+      cmp -s "${COMP_DIR_B}/components.json" "${TMPDIR}/run-b.expected"
+  fi
+fi
+mock_fs_defaults
+
+# A second attempt of a GitHub run, and another job of the same run, get
+# their own directories too.
+unset CI_JOB_ID
+export GITHUB_RUN_ID="1001" GITHUB_RUN_ATTEMPT="1" GITHUB_JOB="triage"
+run_component_test "jira-components-github-attempt-1" "${JIRA_TEST_URL}" || true
+export GITHUB_RUN_ATTEMPT="2"
+if run_component_test "jira-components-github-attempt-2" "${JIRA_TEST_URL}"; then
+  check_component "jira-components-github-attempt-dirs-differ" \
+    test -f "${COMP_ROOT}/run-1001-1-triage-/components.json" -a -f "${COMP_ROOT}/run-1001-2-triage-/components.json"
+fi
+export GITHUB_RUN_ATTEMPT="1" GITHUB_JOB="other"
+if run_component_test "jira-components-github-job-other" "${JIRA_TEST_URL}"; then
+  check_component "jira-components-github-job-dirs-differ" \
+    test -f "${COMP_ROOT}/run-1001-1-triage-/components.json" -a -f "${COMP_ROOT}/run-1001-1-other-/components.json"
+fi
+export GITHUB_JOB="triage"
+
+# Without RUNNER_TEMP, or without any job identifier (jobs that cannot be told
+# apart must not share a directory), nothing is staged, no read is made, and
+# triage runs.
+saved_runner_temp="${RUNNER_TEMP}"
+unset RUNNER_TEMP
+if run_component_test "jira-components-no-runner-temp" "${JIRA_TEST_URL}"; then
+  check_component "jira-components-no-runner-temp-no-read" test ! -s "${FS_LOG}"
+fi
+export RUNNER_TEMP="${saved_runner_temp}"
+rm -rf "${COMP_ROOT}"
+unset GITHUB_RUN_ID
+if run_component_test "jira-components-no-job-identifier" "${JIRA_TEST_URL}"; then
+  check_component "jira-components-no-job-identifier-no-read" test ! -s "${FS_LOG}"
+  check_component "jira-components-no-job-identifier-no-dir" test ! -e "${COMP_ROOT}"
+fi
+export GITHUB_RUN_ID="1001"
+
+# A skipped issue stages nothing.
+echo '["skip-triage"]' > "${MOCK_LABELS_FILE}"
+rm -rf "${COMP_ROOT}"
+if run_component_test "jira-components-skipped-issue" "${JIRA_TEST_URL}"; then
+  check_component "jira-components-skipped-issue-no-read" test ! -s "${FS_LOG}"
+fi
+echo '[]' > "${MOCK_LABELS_FILE}"
+
+# The harness copies the file into the sandbox on Jira, and the skill reads
+# it instead of calling Jira. The harness src, expanded with the job's
+# variables, must be the file the pre-script wrote.
+TRIAGE_HARNESS="${SCRIPT_DIR}/../harness/triage.yaml"
+COMPONENTS_SKILL="${SCRIPT_DIR}/../skills/jira-components/SKILL.md"
+check_component "jira-components-harness-mounts-file" \
+  grep -qxF '      - src: ${RUNNER_TEMP}/fullsend-triage-components/run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}-${CI_JOB_ID}/components.json' "${TRIAGE_HARNESS}"
+harness_components_src() {
+  local line
+  line=$(sed -n 's/^      - src: \(\${RUNNER_TEMP}\/fullsend-triage-components\/.*\)$/\1/p' "${TRIAGE_HARNESS}")
+  # fullsend expands an unset variable to empty; do the same under set -u.
+  ( set +u; eval "printf '%s' \"${line}\"" )
+}
+# GitHub identity.
+mock_fs_defaults
+if run_component_test "jira-components-harness-path-github" "${JIRA_TEST_URL}"; then
+  check_component "jira-components-harness-path-matches-github" \
+    test "$(harness_components_src)" = "${COMP_FILE}" -a -f "$(harness_components_src)"
+fi
+# GitLab identity.
+unset GITHUB_RUN_ID GITHUB_RUN_ATTEMPT GITHUB_JOB
+export CI_JOB_ID="7003"
+if run_component_test "jira-components-harness-path-gitlab" "${JIRA_TEST_URL}"; then
+  check_component "jira-components-harness-path-matches-gitlab" \
+    test "$(harness_components_src)" = "${COMP_ROOT}/run----7003/components.json" -a -f "$(harness_components_src)"
+fi
+unset CI_JOB_ID
+export GITHUB_RUN_ID="1001" GITHUB_RUN_ATTEMPT="1" GITHUB_JOB="triage"
+check_component "jira-components-harness-dest" \
+  grep -qxF '        dest: /tmp/jira-components/components.json' "${TRIAGE_HARNESS}"
+check_component "jira-components-skill-reads-file" \
+  grep -qF '/tmp/jira-components/components.json' "${COMPONENTS_SKILL}"
+check_component "jira-components-skill-no-rest" \
+  bash -c "! grep -qE 'curl|/rest/api|JIRA_AUTH|JIRA_TOKEN' '${COMPONENTS_SKILL}'"
+
 # --- GitLab origin validation (#1732) ---
 # Self-managed GitLab on a non-default HTTPS port: the issue URL's scheme,
 # host, and port must match the trusted CI server origin before any token is
@@ -537,6 +828,14 @@ unset CI_SERVER_URL
 run_test "gitlab-com-no-ci-server-url-ok" \
   "https://gitlab.com/group/project/-/issues/42" \
   "https://gitlab.com/api/v4/projects/group%2Fproject/issues/42"
+
+# GitLab has no components (#2350): the CLI reports them as unsupported, the
+# file says so, and the issue is not read.
+if run_component_test "gitlab-components-unsupported" "https://gitlab.com/group/project/-/issues/42"; then
+  check_component "gitlab-components-unsupported-status" components_are '.' '{"status":"unsupported"}'
+  check_component "gitlab-components-unsupported-list-only" \
+    bash -c "grep -qF 'fullsend issues list-components --tracker gitlab' '${FS_LOG}' && ! grep -q 'issues get' '${FS_LOG}'"
+fi
 
 # A skip label on a GitLab issue (#2076) skips before any label change.
 printf '#!/usr/bin/env bash\necho "curl $*" >> %s\n' "${CURL_LOG}" > "${MOCK_BIN}/curl"
@@ -645,6 +944,15 @@ unset TRIAGE_SKIP_LABELS TRIAGE_SKIP_LABEL_OVERRIDE
 printf '%s\n' "bug" > "${MOCK_GH_ISSUE_LABELS}"
 run_skip_test "github-no-skip-label-runs" \
   "https://github.com/test-org/test-repo/issues/42" run "labels/needs-info -X DELETE"
+
+# GitHub has no components (#2350): an expected skip, not a failure.
+if run_component_test "github-components-unsupported" "https://github.com/test-org/test-repo/issues/42"; then
+  check_component "github-components-unsupported-status" components_are '.' '{"status":"unsupported"}'
+  check_component "github-components-unsupported-list-only" \
+    bash -c "grep -qF 'fullsend issues list-components --tracker github --project test-org/test-repo' '${FS_LOG}' && ! grep -q 'issues get' '${FS_LOG}'"
+  check_component "github-components-unsupported-no-warning" \
+    bash -c "! grep -q '::warning::Cannot read' '${TMPDIR}/stdout.log'"
+fi
 
 # --- Issue images (#2172) ---
 # pre-triage stages only images posted by the issue author or by a user whose

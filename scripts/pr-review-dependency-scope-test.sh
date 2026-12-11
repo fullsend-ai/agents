@@ -44,13 +44,19 @@ assert_not_contains() {
   fi
 }
 
-extract_snippet() {
-  awk '
-    /^## Dependency-PR scoping$/ { found = 1; next }
+# extract_bash_section <heading> — print the first bash fenced block
+# under a "## <heading>" section of the GitHub forge skill.
+extract_bash_section() {
+  awk -v heading="## $1" '
+    $0 == heading { found = 1; next }
     found && /^```bash$/ { code = 1; next }
     code && /^```$/ { exit }
     code { print }
   ' "${GITHUB_FORGE}"
+}
+
+extract_snippet() {
+  extract_bash_section "Dependency-PR scoping"
 }
 
 # patch <file> <new-line> — a one-line change to <file>.
@@ -827,21 +833,74 @@ done
 # --- Commit-count handling in the base fetch snippets -------------------------
 
 assert_contains "PR data fetching records the total commit count" "${GITHUB_FORGE}" \
-  'PR_COMMIT_COUNT=$(printf '"'"'%s'"'"' "$PR_DATA" | jq -r '"'"'.commits'"'"')'
+  'PR_COMMIT_COUNT=$(jq -r '"'"'.commits'"'"' /sandbox/workspace/pr-data.json)'
 assert_contains "PR data fetching writes the commit count file" "${GITHUB_FORGE}" \
   '"$PR_COMMIT_COUNT" > "$PR_COMMIT_COUNT_FILE"'
+assert_contains "PR data fetching persists the metadata file" "${GITHUB_FORGE}" \
+  'gh api "repos/$REPO_FULL_NAME/pulls/$PR_NUMBER" > /sandbox/workspace/pr-data.json'
+assert_contains "PR data fetching persists the PR body" "${GITHUB_FORGE}" \
+  'jq -r '"'"'.body // ""'"'"' /sandbox/workspace/pr-data.json > /sandbox/workspace/pr-body.txt'
+assert_not_contains "PR data fetching does not rely on a lost shell variable" "${GITHUB_FORGE}" \
+  'PR_DATA='
 assert_contains "issue context keeps the same-repository guard" "${GITHUB_FORGE}" \
   'same-repository issue URLs; never fetch contributor-named repos.'
+assert_contains "dependency scoping names the persisted body" "${REFERENCE}" \
+  'the PR body (`pr-body.txt`'
+
+# Run the real "PR data fetching" snippet against the stub and assert the
+# metadata, body, and commit count land on disk (shell variables do not
+# survive between Bash calls, so later steps read these files).
+new_case pr-data-persisted
+printf '%s\n' '{"head":{"sha":"head"},"base":{"ref":"main","sha":"base"},"draft":false,"commits":1,"body":"fix: keep it\n","labels":[{"name":"bug"}]}' \
+  > "${FIX}/pulls_10"
+printf '%s\n' '[[{"filename":"own.txt","additions":1,"deletions":0}]]' \
+  > "${FIX}/pulls_10_files_per_page_100"
+snippet=$(extract_bash_section "PR data fetching" | sed "s#/sandbox/workspace#${CASE_DIR}/workspace#g")
+env PATH="${CASE_DIR}/bin:${PATH}" FIXTURES="${FIX}" REPO_FULL_NAME=example/repo PR_NUMBER=10 \
+  bash -u -c "${snippet}" > "${CASE_DIR}/out" 2> "${CASE_DIR}/err" || true
+if test -s "${CASE_DIR}/workspace/pr-data.json" \
+  && test "$(jq -r '.head.sha' "${CASE_DIR}/workspace/pr-data.json")" = head \
+  && test "$(cat "${CASE_DIR}/workspace/pr-body.txt")" = "fix: keep it" \
+  && test "$(cat "${CASE_DIR}/workspace/pr-commit-count")" = 1; then
+  pass "PR data fetching persists metadata, body, and commit count"
+else
+  fail "PR data fetching persists metadata, body, and commit count — err: $(cat "${CASE_DIR}/err")"
+fi
+
+# gh api writes its HTTP error body to stdout, so a non-empty response
+# without a head SHA must fail closed instead of producing artifacts.
+new_case pr-data-http-error
+printf '%s\n' '{"message":"Not Found","documentation_url":"https://docs.github.com/rest","status":"404"}' \
+  > "${FIX}/pulls_10"
+: > "${FIX}/pulls_10.fail"
+snippet=$(extract_bash_section "PR data fetching" | sed "s#/sandbox/workspace#${CASE_DIR}/workspace#g")
+rc=0
+env PATH="${CASE_DIR}/bin:${PATH}" FIXTURES="${FIX}" REPO_FULL_NAME=example/repo PR_NUMBER=10 \
+  bash -u -c "${snippet}" > "${CASE_DIR}/out" 2> "${CASE_DIR}/err" || rc=$?
+if test "$rc" -ne 0 && ! test -e "${CASE_DIR}/workspace/pr-body.txt"; then
+  pass "PR data fetching fails closed on an HTTP error body"
+else
+  fail "PR data fetching fails closed on an HTTP error body — rc=${rc}"
+fi
+
+# An empty head SHA is not a usable snapshot even though jq accepts it as a
+# string; the guard must require a non-empty value.
+new_case pr-data-empty-sha
+printf '%s\n' '{"head":{"sha":""}}' > "${FIX}/pulls_10"
+snippet=$(extract_bash_section "PR data fetching" | sed "s#/sandbox/workspace#${CASE_DIR}/workspace#g")
+rc=0
+env PATH="${CASE_DIR}/bin:${PATH}" FIXTURES="${FIX}" REPO_FULL_NAME=example/repo PR_NUMBER=10 \
+  bash -u -c "${snippet}" > "${CASE_DIR}/out" 2> "${CASE_DIR}/err" || rc=$?
+if test "$rc" -ne 0 && ! test -e "${CASE_DIR}/workspace/pr-body.txt"; then
+  pass "PR data fetching fails closed on an empty head SHA"
+else
+  fail "PR data fetching fails closed on an empty head SHA — rc=${rc}"
+fi
 
 # A complete small PR (count recorded by "PR data fetching") must not be
 # marked commit_messages_incomplete.
 extract_commit_messages_snippet() {
-  awk '
-    /^## Commit messages$/ { found = 1; next }
-    found && /^```bash$/ { code = 1; next }
-    code && /^```$/ { exit }
-    code { print }
-  ' "${GITHUB_FORGE}"
+  extract_bash_section "Commit messages"
 }
 
 new_case commit-count-complete

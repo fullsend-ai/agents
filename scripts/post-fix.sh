@@ -841,7 +841,9 @@ forge_write_finding_threads_manifest() {
       break
     fi
     page_nodes="$(jq -c '.data.repository.pullRequest.reviewThreads.nodes' <<< "${response}")"
-    nodes_json="$(jq -c --argjson page "${page_nodes}" '. + $page' <<< "${nodes_json}")"
+    # Merge through stdin, not argv: one page can exceed the 128 KiB
+    # single-argument limit (MAX_ARG_STRLEN) and fail with E2BIG.
+    nodes_json="$(printf '%s\n%s\n' "${nodes_json}" "${page_nodes}" | jq -cs 'add')"
     head_sha="$(jq -r '.data.repository.pullRequest.headRefOid // empty' <<< "${response}")"
     has_next="$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage // false' <<< "${response}")"
     cursor="$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.endCursor // empty' <<< "${response}")"

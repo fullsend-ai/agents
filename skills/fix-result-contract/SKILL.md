@@ -88,6 +88,18 @@ accurate. The post-script leaves an omitted field unchanged.
   in your text. Do not add closing references to other issues. Close
   every code fence and HTML comment you open: a body that could hide the
   appended sections is not applied.
+- `pr_body` and the repo's PR template: if the repo has a pull request
+  template (for example `.github/pull_request_template.md` or a template
+  directory), read it in full, HTML comments included, before writing the
+  replacement. Keep its visible section structure and follow its comment
+  guidance, as the code agent did (code-implementation step 10d): fill
+  each section per the guidance, include a commented-out optional section
+  only when it applies, and never copy the comment markers. When several
+  templates exist, keep the one matching the existing description's
+  structure. Do not drop sections or guidance the current description
+  followed. Pipeline rules win over the template: no closing reference
+  (even for a `Fixes #N` line), no `### Post-script verification`
+  section, and no secrets.
 - Each proposed field needs the SHA-256 of the exact current value you
   based it on: `pr_title_base_sha256` or `pr_body_base_sha256`. Hash
   the value as returned by the forge, with no trailing newline added. If

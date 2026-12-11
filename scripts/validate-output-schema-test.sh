@@ -1024,6 +1024,40 @@ run_test "retro-related-issues-unknown-key-rejected" \
   '{"summary":"s","proposals":[{"target_repo":"org/repo","title":"T","what_happened":"w","what_could_go_better":"b","proposed_change":"p","validation_criteria":"v","related_issues":{"searched":["a","b"],"bogus":1}}]}' \
   "false"
 
+# In-flight fields are host-validated individually. Even a malformed container
+# must reach post-retro so it can report the problem alongside the summary and
+# valid siblings. This must not loosen the existing proposal contract.
+run_test "retro-legacy-summary-only" \
+  '{"summary":"No actionable findings.","proposals":[]}' \
+  "true"
+
+RETRO_INFLIGHT_RESULT='{"summary":"Some work is already covered.","proposals":[{"target_repo":"org/repo","title":"Independent finding","what_happened":"w","what_could_go_better":"b","proposed_change":"p","validation_criteria":"v","orthogonal_rationale":"The active change handles dispatch, not this parser failure.","related_issues":{"searched":["parser failure","dispatch parsing"],"found":[],"related_in_flight":["https://github.com/org/repo/pull/42"]}}],"suppressed_findings":[{"title":"Dispatch failure","target_repo":"org/repo","disposition":"covered","governing_links":[{"url":"https://github.com/org/repo/pull/42","kind":"open_pr"}],"overlap_reason":"The change replaces the failing dispatch path.","evidence_summary":"The patch and regression test cover the observed failure."}],"in_flight_check":{"repos_checked":["org/repo"],"candidates_scanned":4,"candidates_inspected":1,"requests":3,"read_gaps":[],"budget_exhausted":false}}'
+
+run_test "retro-valid-inflight-result" "${RETRO_INFLIGHT_RESULT}" "true"
+
+run_test "retro-malformed-suppression-keeps-valid-sibling" \
+  "$(jq -c '.suppressed_findings += [null, {disposition: "invalid", governing_links: 42}]' <<<"${RETRO_INFLIGHT_RESULT}")" \
+  "true"
+
+for malformed_value in 'null' '42' '"wrong container"' '{"unexpected":true}'; do
+  run_test "retro-malformed-inflight-containers-${malformed_value//[^a-zA-Z0-9]/_}" \
+    "$(jq -c --argjson bad "${malformed_value}" '.suppressed_findings = $bad | .in_flight_check = $bad' <<<"${RETRO_INFLIGHT_RESULT}")" \
+    "true"
+done
+
+run_test "retro-malformed-inflight-proposal-fields-reach-host" \
+  "$(jq -c '.proposals[0].orthogonal_rationale = {} | .proposals[0].related_issues.related_in_flight = 42' <<<"${RETRO_INFLIGHT_RESULT}")" \
+  "true"
+
+run_test "retro-inflight-does-not-relax-required-proposal-fields" \
+  "$(jq -c 'del(.proposals[0].validation_criteria)' <<<"${RETRO_INFLIGHT_RESULT}")" \
+  "false" \
+  "'validation_criteria' is a required property"
+
+run_test "retro-inflight-does-not-allow-unknown-proposal-fields" \
+  "$(jq -c '.proposals[0].unexpected = true' <<<"${RETRO_INFLIGHT_RESULT}")" \
+  "false"
+
 # Code no-op reasons are optional, bounded strings; older outputs stay valid.
 SCHEMA="${SCRIPT_DIR}/../schemas/code-result.schema.json"
 run_test "code-no-pr-reason" '{"target_branch":"main","no_pr_reason":"Already fixed."}' true

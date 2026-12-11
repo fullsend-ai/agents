@@ -235,7 +235,8 @@ forge_fetch_finding_threads() {
   while [[ "${page}" -le 20 ]]; do
     batch=$(_gitlab_api GET "/projects/${REPO_ENCODED}/merge_requests/${PR_NUMBER}/discussions?per_page=100&page=${page}" 2>/dev/null) || return 1
     jq -e 'type == "array"' <<< "${batch}" >/dev/null 2>&1 || return 1
-    all=$(jq -c --argjson acc "${all}" '$acc + .' <<< "${batch}") || return 1
+    # Merge through stdin, not argv (128 KiB single-argument limit).
+    all=$(printf '%s\n%s\n' "${all}" "${batch}" | jq -cs 'add') || return 1
     count=$(jq 'length' <<< "${batch}")
     if [[ "${count}" -lt 100 ]]; then
       complete=true
