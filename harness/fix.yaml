@@ -18,7 +18,7 @@ model: opus
 # effort is unset (internal/runtime/pi_run.go piDefaultThinking). Revisit
 # when the model: above moves to a generation with a different default.
 effort: high
-image: ghcr.io/fullsend-ai/fullsend-code@sha256:0548bcd89b448bfa00ccaba9e63700791b22d2e57b9f86da9bb310ee9e8087ef
+image: ghcr.io/fullsend-ai/fullsend-code@sha256:e07459c35db3fca76eb88a07371623d17d4a9371089bf8da8ffa7f706af2819c
 policy: policies/base.yaml
 providers:
   - vertex-ai
@@ -81,9 +81,6 @@ validation_loop:
 host_files:
   - src: env/gcp-vertex.env
     dest: /sandbox/workspace/.env.d/gcp-vertex.env
-    expand: true
-  - src: env/ssl-cainfo.env
-    dest: /sandbox/workspace/.env.d/ssl-cainfo.env
     expand: true
   - src: ${GOOGLE_APPLICATION_CREDENTIALS}
     dest: /tmp/.gcp-credentials.json
@@ -160,6 +157,14 @@ overlays:
       # `base:`. Without RUNNER_TEMP no file exists and the slot is skipped.
       - src: ${RUNNER_TEMP}/fullsend-fix-finding-threads.json
         dest: /sandbox/workspace/finding-threads.json
+        optional: true
+      # The whole /fs-fix instruction (issue #2264). Written by pre-fix for
+      # a human trigger with an instruction; skills/fix-review reads it
+      # because a line-oriented read of the HUMAN_INSTRUCTION env var (such
+      # as `env | grep`) shows only the first line. Without RUNNER_TEMP or
+      # an instruction no file exists and the slot is skipped.
+      - src: ${RUNNER_TEMP}/fullsend-fix-human-instruction.txt
+        dest: /sandbox/workspace/human-instruction.txt
         optional: true
     env:
       runner:

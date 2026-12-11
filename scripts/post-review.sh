@@ -348,7 +348,8 @@ forge_get_finding_comment_links() {
       echo '{}'
       return 0
     }
-    nodes_json=$(jq -c --argjson page "${page_nodes}" '. + $page' <<< "${nodes_json}" 2>/dev/null) || {
+    # Merge through stdin, not argv (128 KiB single-argument limit).
+    nodes_json=$(printf '%s\n%s\n' "${nodes_json}" "${page_nodes}" | jq -cs 'add' 2>/dev/null) || {
       echo "::warning::Failed to merge review thread pages — blocking finding links unavailable" >&2
       echo '{}'
       return 0
@@ -480,7 +481,8 @@ forge_resolve_outdated_review_threads() {
       echo "::warning::Failed to parse review threads — skipping outdated-thread resolution"
       return 0
     }
-    nodes_json=$(jq -c --argjson page "${page_nodes}" '. + $page' <<< "${nodes_json}" 2>/dev/null) || {
+    # Merge through stdin, not argv (128 KiB single-argument limit).
+    nodes_json=$(printf '%s\n%s\n' "${nodes_json}" "${page_nodes}" | jq -cs 'add' 2>/dev/null) || {
       echo "::warning::Failed to merge review thread pages — skipping outdated-thread resolution"
       return 0
     }
@@ -614,7 +616,9 @@ forge_fetch_finding_threads() {
     response=$(GH_TOKEN="${REVIEW_TOKEN}" gh "${gh_args[@]}" 2>/dev/null) || return 1
     jq -e '(.errors | type == "array" and length > 0) | not' <<< "${response}" >/dev/null 2>&1 || return 1
     jq -e '.data.repository.pullRequest.reviewThreads.nodes | type == "array"' <<< "${response}" >/dev/null 2>&1 || return 1
-    nodes_json=$(jq -c --argjson acc "${nodes_json}" '$acc + .data.repository.pullRequest.reviewThreads.nodes' <<< "${response}") || return 1
+    # Merge through stdin, not argv (128 KiB single-argument limit).
+    nodes_json=$({ printf '%s\n' "${nodes_json}"
+      jq -c '.data.repository.pullRequest.reviewThreads.nodes' <<< "${response}"; } | jq -cs 'add') || return 1
     head=$(jq -r '.data.repository.pullRequest.headRefOid // empty' <<< "${response}")
     has_next=$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage // false' <<< "${response}")
     cursor=$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.endCursor // empty' <<< "${response}")
@@ -682,8 +686,8 @@ _github_graphql_failure_reason() {
       -e 's/glpat-[A-Za-z0-9_-]{20,}/[REDACTED]/g' \
       -e 's/(x-access-token|oauth2):[^@[:space:]]+/\1:[REDACTED]/g' \
       -e 's|(://[^/:@[:space:]]+):[^@[:space:]/]+@|\1:[REDACTED]@|g' \
-      -e 's/\b(Bearer|Basic)[[:space:]]+[^[:space:]]+/\1 [REDACTED]/gI' \
-      -e 's/\b(token)[[:space:]]+[A-Za-z0-9._-]{20,}/\1 [REDACTED]/gI')"
+      -e 's/(^|[^A-Za-z0-9_])(Bearer|Basic)[[:space:]]+[^[:space:]]+/\1\2 [REDACTED]/gI' \
+      -e 's/(^|[^A-Za-z0-9_])(token)[[:space:]]+[A-Za-z0-9._-]{20,}/\1\2 [REDACTED]/gI')"
   if [[ -n "${REVIEW_TOKEN:-}" ]]; then
     reason="${reason//"${REVIEW_TOKEN}"/[REDACTED]}"
   fi
@@ -1078,7 +1082,8 @@ forge_fetch_finding_threads() {
   while [[ "${page}" -le 20 ]]; do
     batch=$(_gitlab_api GET "/projects/${REPO_ENCODED}/merge_requests/${PR_NUMBER}/discussions?per_page=100&page=${page}" 2>/dev/null) || return 1
     jq -e 'type == "array"' <<< "${batch}" >/dev/null 2>&1 || return 1
-    all=$(jq -c --argjson acc "${all}" '$acc + .' <<< "${batch}") || return 1
+    # Merge through stdin, not argv (128 KiB single-argument limit).
+    all=$(printf '%s\n%s\n' "${all}" "${batch}" | jq -cs 'add') || return 1
     count=$(jq 'length' <<< "${batch}")
     if [[ "${count}" -lt 100 ]]; then
       complete=true
@@ -2187,6 +2192,23 @@ case "${REVIEW_FINDING_SEVERITY_THRESHOLD}" in
        forge_post_review -
      exit 1 ;;
 esac
+
+# ---------------------------------------------------------------------------
+# REVIEW_CLOSE_ON_REJECT — whether the reject verdict closes the PR.
+# Default "true" (historic behavior). "false" leaves the PR open: the
+# rejected label and the sticky prior-reject ledger hold still apply,
+# but a human decides the fate of the PR. Fail closed on any other
+# value. Unset-only default: an explicitly empty value fails validation,
+# consistent with the documented fail-closed behavior.
+# ---------------------------------------------------------------------------
+CLOSE_ON_REJECT="${REVIEW_CLOSE_ON_REJECT-true}"
+if [[ ! "${CLOSE_ON_REJECT}" =~ ^(true|false)$ ]]; then
+  SAFE_CLOSE_ON_REJECT=$(printf '%s' "${CLOSE_ON_REJECT}" | tr -dc '[:print:]')
+  SAFE_CLOSE_ON_REJECT="${SAFE_CLOSE_ON_REJECT//::/}"
+  SAFE_CLOSE_ON_REJECT="${SAFE_CLOSE_ON_REJECT//%/%25}"
+  echo "::error::REVIEW_CLOSE_ON_REJECT='${SAFE_CLOSE_ON_REJECT}' is invalid (expected true|false)"
+  exit 1
+fi
 
 severity_rank() {
   case "$1" in
@@ -3562,9 +3584,15 @@ elif [ "${OUTCOME_LABEL}" = "requires-manual-review" ]; then
   forge_create_label "requires-manual-review" "Review requires human judgment" "FBCA04"
   forge_add_label_edit "requires-manual-review"
 elif [ "${OUTCOME_LABEL}" = "rejected" ]; then
-  echo "Reject disposition — closing PR and applying label"
+  if [ "${CLOSE_ON_REJECT}" = "true" ]; then
+    echo "Reject disposition — closing PR and applying label"
+  else
+    echo "Reject disposition — leaving PR open (REVIEW_CLOSE_ON_REJECT=false)"
+  fi
   forge_create_label "rejected" "Approach rejected by review agent" "B60205"
-  forge_close_pr "Closed by review agent: approach rejected."
+  if [ "${CLOSE_ON_REJECT}" = "true" ]; then
+    forge_close_pr "Closed by review agent: approach rejected."
+  fi
   forge_add_label_edit "rejected"
 elif [ "${ACTION}" = "request-changes" ]; then
   echo "Request-changes disposition — no outcome label (fix agent triggers on event)"

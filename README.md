@@ -29,7 +29,7 @@ harness/     Harness configurations (sandbox image, timeout, scripts, plugins)
 profiles/    Network endpoint and binary allowlist definitions (portable, local-path)
 providers/   Provider bindings mapping profile types to credentials
 policies/    Shared sandbox base policy (filesystem, landlock, process — no network rules)
-env/         Shared environment snippets (GCP Vertex AI auth, SSL CA workaround)
+env/         Shared environment snippets (GCP Vertex AI auth)
 schemas/     JSON Schema for validating agent structured output
 scripts/     Pre-scripts (input validation) and post-scripts (forge mutations)
 skills/      Reusable skill definitions loaded by agents at runtime
@@ -118,7 +118,7 @@ This repository is versioned in lockstep with [fullsend](https://github.com/full
 | File | Managed by | Purpose |
 |------|-----------|---------|
 | `fullsend.yaml` | fullsend (centrally managed) | Routes GitHub events to agent dispatch workflows |
-| `release.yml` | This repo | Creates GitHub Releases and moves the `v0` tag on version tag push |
+| `release.yml` | This repo | On version tag push, lints every published harness with `fullsend lint` (error-level findings block the release), then creates the GitHub Release and moves the `v0` tag |
 | `notify-agent-sync.yml` | This repo | Dispatches `agents-updated` event to `.fullsend` for cross-repo digest sync |
-| `lint.yml` | This repo | Runs pre-commit checks, commit-message linting, and skillsaw on PRs and main branch pushes |
+| `lint.yml` | This repo | Runs pre-commit checks, commit-message linting, skillsaw, and harness linting (`scripts/lint-harnesses.sh`: `fullsend lint` over the repo-root config and every published `harness/*.yaml`) on PRs and main branch pushes |
 | `script-test.yml` | This repo | Runs agent shell script tests on PRs and main branch pushes |

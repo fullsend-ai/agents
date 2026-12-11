@@ -15,11 +15,16 @@
 # The agent writes its decision to output/agent-result.json (relative to
 # the iteration directory). This script finds the most recent iteration's output.
 #
-# IMPORTANT: Label mutations use the labels API directly instead of issue edit
-# commands. On GitHub, gh issue edit uses PATCH /issues/{number} which fires
-# issues.edited, re-triggering the triage dispatch in the shim workflow.
-# The labels API (POST/DELETE /issues/{number}/labels) only fires
-# issues.labeled/issues.unlabeled, avoiding the re-triage loop.
+# Issue creation and label changes go through `fullsend issues create`,
+# `add-label` and `remove-label`, which enforce the effective allowed_targets
+# policy (see lib/issues-cli.lib.sh). A refused destination is reported and
+# the run continues; other failures stay visible.
+#
+# IMPORTANT: Label changes must not use issue edit commands. On GitHub,
+# gh issue edit uses PATCH /issues/{number} which fires issues.edited,
+# re-triggering the triage dispatch in the shim workflow. The CLI label
+# commands use the labels API (POST/DELETE /issues/{number}/labels), which
+# only fires issues.labeled/issues.unlabeled, avoiding the re-triage loop.
 
 set -euo pipefail
 
@@ -103,6 +108,11 @@ if [[ "${FULLSEND_TRACKER}" == "jira" && -n "${FULLSEND_WORK_ITEM_KEY:-}" \
   exit 1
 fi
 
+# The triaged issue's repository is the source repository the CLI always
+# allows (lib/issues-cli.lib.sh).
+# shellcheck disable=SC2034 # read by issues_cli
+ISSUES_CLI_SOURCE_REPO="${REPO}"
+
 echo "Action: ${ACTION}"
 echo "Repo: ${REPO}"
 echo "Issue: #${ISSUE_NUMBER}"
@@ -151,105 +161,16 @@ note_jira_unapplied() {
 - $1"
 }
 
-# --- Cross-repo issue creation allowlist ---
-# Used by prerequisites and split actions. Read once before the case
-# statement so both handlers share the same config and helper.
+# --- Issues that could not be created (prerequisites and split) ---
 
-WORKSPACE="${GITHUB_WORKSPACE:-${CI_PROJECT_DIR:-/tmp}}"
-CONFIG_FILE="${WORKSPACE}/config.yaml"
-if [[ ! -f "${CONFIG_FILE}" && ! -f "${WORKSPACE}/config.base.yaml" ]]; then
-  CONFIG_FILE="${WORKSPACE}/.fullsend/config.yaml"
-fi
-# A configuration preset (config.base.yaml) sits beside the overlay. As in
-# fullsend's layered config, an overlay that sets tracker replaces the base
-# tracker as a whole object (an explicit empty target policy included);
-# otherwise tracker is inherited from the base. A null or bare `tracker:` in
-# the overlay counts as unset (it inherits the base), matching that merge.
-BASE_CONFIG_FILE="$(dirname "${CONFIG_FILE}")/config.base.yaml"
-ALLOW_TARGETS_KEY="tracker.${FULLSEND_TRACKER}.allowed_targets"
+# Hints shown above the collapsed entries for issues that were not created.
+DENIED_CREATES_HINT="**Not created: destination not allowed** (file manually, or add the destination to the \`allowed_targets\` of the tracker connection in config.yaml):"
+FAILED_CREATES_HINT="**Could not create automatically** (file manually; see the post-triage logs for the error):"
 
-# ALLOWED_SCOPES holds GitHub orgs or GitLab groups (a scope admits every
-# repository under it, including GitLab subgroups); ALLOWED_TARGETS holds
-# repositories or Jira project keys allowed by exact match.
-ALLOWED_SCOPES=""
-ALLOWED_TARGETS=""
-if [[ -f "${CONFIG_FILE}" || -f "${BASE_CONFIG_FILE}" ]] && ! command -v yq &>/dev/null; then
-  echo "::warning::yq not found — cannot read ${ALLOW_TARGETS_KEY} from config; cross-repo issue creation disabled"
-fi
-if command -v yq &>/dev/null; then
-  TRACKER_JSON="null"
-  OVERLAY_TRACKER_NULL="false"
-  for layer_file in "${CONFIG_FILE}" "${BASE_CONFIG_FILE}"; do
-    [[ -f "${layer_file}" ]] || continue
-    # Fail closed: an unparseable layer disables cross-repo issue creation.
-    if ! layer_tracker=$(yq -o=json '.tracker' "${layer_file}" 2>/dev/null); then
-      echo "::warning::cannot parse $(basename "${layer_file}") — cross-repo issue creation disabled"
-      TRACKER_JSON="null"
-      break
-    fi
-    # The old create_issues.allow_targets key is no longer read.
-    if yq -e '.create_issues.allow_targets' "${layer_file}" &>/dev/null; then
-      echo "::warning::$(basename "${layer_file}") sets create_issues.allow_targets, which is no longer read — move its targets to ${ALLOW_TARGETS_KEY}"
-    fi
-    if [[ "${TRACKER_JSON}" == "null" ]]; then
-      # An overlay that sets tracker to null inherits the base targets; say so
-      # when that keeps cross-repo grants the operator may have meant to clear.
-      if [[ "${OVERLAY_TRACKER_NULL}" == "true" ]] && jq -e '[.. | arrays | select(length > 0)] | length > 0' <<<"${layer_tracker}" &>/dev/null; then
-        echo "::warning::config.yaml sets tracker to null, so cross-repo targets from $(basename "${layer_file}") are inherited — set an empty ${ALLOW_TARGETS_KEY} in config.yaml to revoke them"
-      fi
-      TRACKER_JSON="${layer_tracker}"
-    fi
-    if [[ "${layer_file}" == "${CONFIG_FILE}" && "${layer_tracker}" == "null" && "$(yq 'has("tracker")' "${layer_file}" 2>/dev/null)" == "true" ]]; then
-      OVERLAY_TRACKER_NULL="true"
-    fi
-  done
-  # Warn when a tracker mapping selects other or several providers, since it
-  # then grants no cross-repo targets.
-  TRACKER_PROVIDERS=$(jq -r '
-    (if type == "object" then . else {} end) as $t
-    | [("github", "gitlab", "jira") | select($t[.] != null)] | join(",")
-  ' <<<"${TRACKER_JSON}" 2>/dev/null || true)
-  if [[ -n "${TRACKER_PROVIDERS}" && "${TRACKER_PROVIDERS}" != "${FULLSEND_TRACKER}" ]]; then
-    echo "::warning::tracker mapping selects provider(s) '${TRACKER_PROVIDERS}' but FULLSEND_TRACKER requires only '${FULLSEND_TRACKER}' — no cross-repo targets granted"
-  fi
-  # Honor targets only when the tracker selects exactly one provider and it
-  # is the tracker issues are created in; otherwise nothing is granted.
-  ALLOWED_TARGETS_JSON=$(jq -c --arg provider "${FULLSEND_TRACKER}" '
-    (if type == "object" then . else {} end) as $t
-    | [("github", "gitlab", "jira") | select($t[.] != null)] as $providers
-    | if $providers == [$provider] then ($t[$provider].allowed_targets // {}) else {} end
-    | if type == "object" then . else {} end
-  ' <<<"${TRACKER_JSON}" 2>/dev/null || echo '{}')
-  ALLOWED_SCOPES=$(jq -r --arg provider "${FULLSEND_TRACKER}" '
-    (if $provider == "github" then .orgs elif $provider == "gitlab" then .groups else null end)
-    | if type == "array" then .[] | strings else empty end
-  ' <<<"${ALLOWED_TARGETS_JSON}" 2>/dev/null || true)
-  ALLOWED_TARGETS=$(jq -r --arg provider "${FULLSEND_TRACKER}" '
-    (if $provider == "jira" then .projects else .repos end)
-    | if type == "array" then .[] | strings else empty end
-  ' <<<"${ALLOWED_TARGETS_JSON}" 2>/dev/null || true)
-fi
-
-is_target_allowed() {
-  local target_repo="$1"
-  local scope
-
-  if [[ "${target_repo}" == "${REPO}" ]]; then
-    return 0
-  fi
-
-  # Org/group allowlist (a group also covers its subgroups' projects).
-  while IFS= read -r scope; do
-    if [[ -n "${scope}" && "${target_repo}" == "${scope}/"* ]]; then
-      return 0
-    fi
-  done <<<"${ALLOWED_SCOPES}"
-
-  if [[ -n "${ALLOWED_TARGETS}" ]] && echo "${ALLOWED_TARGETS}" | grep -qFx "${target_repo}"; then
-    return 0
-  fi
-
-  return 1
+# not_created_entry KIND TARGET TITLE BODY — print a collapsed comment entry
+# for an issue that was not created, so a human can file it.
+not_created_entry() {
+  printf '\n<details>\n<summary>%s: %s — %s</summary>\n\n%s\n\n</details>' "$1" "$2" "$3" "$4"
 }
 
 case "${ACTION}" in
@@ -287,6 +208,7 @@ case "${ACTION}" in
     # Process create entries: create issues, collect URLs.
     CREATE_COUNT=$(jq '.prerequisites.create // [] | length' "${RESULT_FILE}")
     CREATED_URLS=""
+    DENIED_CREATES=""
     FAILED_CREATES=""
 
     for i in $(seq 0 $((CREATE_COUNT - 1))); do
@@ -294,30 +216,19 @@ case "${ACTION}" in
       ISSUE_TITLE=$(jq -r ".prerequisites.create[${i}].title" "${RESULT_FILE}")
       ISSUE_BODY=$(jq -r ".prerequisites.create[${i}].body" "${RESULT_FILE}")
 
-      if ! is_target_allowed "${TARGET_REPO}"; then
-        echo "::warning::Skipping issue creation in '$(_gha_sanitize "${TARGET_REPO}")' — not in ${ALLOW_TARGETS_KEY}"
-        FAILED_CREATES="${FAILED_CREATES}
-<details>
-<summary>Prerequisite: ${TARGET_REPO} — ${ISSUE_TITLE}</summary>
-
-${ISSUE_BODY}
-
-</details>"
+      echo "Creating prerequisite issue in $(_gha_sanitize "${TARGET_REPO}")..."
+      CREATE_RC=0
+      CREATED_JSON=$(tracker_create_issue "${TARGET_REPO}" "${ISSUE_TITLE}" "${ISSUE_BODY}") || CREATE_RC=$?
+      if [[ ${CREATE_RC} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
+        echo "::warning::Did not create issue in '$(_gha_sanitize "${TARGET_REPO}")' — destination not allowed (see stderr for details)"
+        DENIED_CREATES="${DENIED_CREATES}$(not_created_entry "Prerequisite" "${TARGET_REPO}" "${ISSUE_TITLE}" "${ISSUE_BODY}")"
+        continue
+      elif [[ ${CREATE_RC} -ne 0 ]]; then
+        echo "::warning::Failed to create issue in '$(_gha_sanitize "${TARGET_REPO}")' (see stderr for details)"
+        FAILED_CREATES="${FAILED_CREATES}$(not_created_entry "Prerequisite" "${TARGET_REPO}" "${ISSUE_TITLE}" "${ISSUE_BODY}")"
         continue
       fi
-
-      echo "Creating prerequisite issue in $(_gha_sanitize "${TARGET_REPO}")..."
-      CREATED_URL=$(tracker_create_issue "${TARGET_REPO}" "${ISSUE_TITLE}" "${ISSUE_BODY}") || {
-        echo "::warning::Failed to create issue in '$(_gha_sanitize "${TARGET_REPO}")' (see stderr for details)"
-        FAILED_CREATES="${FAILED_CREATES}
-<details>
-<summary>Prerequisite: ${TARGET_REPO} — ${ISSUE_TITLE}</summary>
-
-${ISSUE_BODY}
-
-</details>"
-        continue
-      }
+      CREATED_URL=$(jq -r '.url' <<<"${CREATED_JSON}")
       echo "Created: ${CREATED_URL}"
       CREATED_URLS="${CREATED_URLS} ${CREATED_URL}"
     done
@@ -345,10 +256,17 @@ ${ISSUE_BODY}
 **Blocked by:**${BLOCKER_LIST}"
     fi
 
+    if [[ -n "${DENIED_CREATES}" ]]; then
+      COMMENT="${COMMENT}
+
+${DENIED_CREATES_HINT}
+${DENIED_CREATES}"
+    fi
+
     if [[ -n "${FAILED_CREATES}" ]]; then
       COMMENT="${COMMENT}
 
-**Could not create automatically** (file manually or update \`${ALLOW_TARGETS_KEY}\` in config.yaml):
+${FAILED_CREATES_HINT}
 ${FAILED_CREATES}"
     fi
 
@@ -402,8 +320,7 @@ ${FAILED_CREATES}"
     tracker_remove_label "blocked"
     tracker_remove_label "ready-to-code"
     tracker_remove_label "needs-info"
-    tracker_create_label "pr-open" "An open PR already addresses this issue" "D4C5F9"
-    tracker_add_label "pr-open"
+    tracker_add_label "pr-open" "An open PR already addresses this issue" "D4C5F9"
     ;;
 
   sufficient)
@@ -639,6 +556,7 @@ ${FAILED_CREATES}"
     fi
 
     CREATED_URLS=""
+    DENIED_CREATES=""
     FAILED_CREATES=""
     FAILED_DISPATCHES=""
     for i in $(seq 0 $((SUB_ISSUE_COUNT - 1))); do
@@ -650,58 +568,59 @@ ${FAILED_CREATES}"
       SAFE_TITLE="${SUB_TITLE//$'\n'/ }"
       SAFE_TITLE="${SAFE_TITLE//::/-}"
 
-      if ! is_target_allowed "${TARGET_REPO}"; then
-        echo "::warning::Skipping sub-issue creation in '$(_gha_sanitize "${TARGET_REPO}")' — not in ${ALLOW_TARGETS_KEY}"
-        FAILED_CREATES="${FAILED_CREATES}
-<details>
-<summary>Sub-issue: ${TARGET_REPO} — ${SUB_TITLE}</summary>
-
-${SUB_BODY}
-
-</details>"
+      echo "Creating sub-issue ${i}: $(_gha_sanitize "${SAFE_TITLE}") (repo: $(_gha_sanitize "${TARGET_REPO}"))..."
+      CREATE_RC=0
+      CREATED_JSON=$(tracker_create_issue "${TARGET_REPO}" "${SUB_TITLE}" "${SUB_BODY}") || CREATE_RC=$?
+      if [[ ${CREATE_RC} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
+        echo "::warning::Did not create sub-issue '$(_gha_sanitize "${SAFE_TITLE}")' in '$(_gha_sanitize "${TARGET_REPO}")' — destination not allowed (see stderr for details)"
+        DENIED_CREATES="${DENIED_CREATES}$(not_created_entry "Sub-issue" "${TARGET_REPO}" "${SUB_TITLE}" "${SUB_BODY}")"
+        continue
+      elif [[ ${CREATE_RC} -ne 0 ]]; then
+        echo "::warning::Failed to create sub-issue '$(_gha_sanitize "${SAFE_TITLE}")' (see stderr for details)"
+        FAILED_CREATES="${FAILED_CREATES}$(not_created_entry "Sub-issue" "${TARGET_REPO}" "${SUB_TITLE}" "${SUB_BODY}")"
         continue
       fi
-
-      echo "Creating sub-issue ${i}: $(_gha_sanitize "${SAFE_TITLE}") (repo: $(_gha_sanitize "${TARGET_REPO}"))..."
-      CREATED_URL=$(tracker_create_issue "${TARGET_REPO}" "${SUB_TITLE}" "${SUB_BODY}") || {
-        echo "::warning::Failed to create sub-issue '$(_gha_sanitize "${SAFE_TITLE}")' (see stderr for details)"
-        FAILED_CREATES="${FAILED_CREATES}
-<details>
-<summary>Sub-issue: ${TARGET_REPO} — ${SUB_TITLE}</summary>
-
-${SUB_BODY}
-
-</details>"
-        continue
-      }
+      CREATED_URL=$(jq -r '.url' <<<"${CREATED_JSON}")
+      CREATED_NUMBER=$(jq -r '.number' <<<"${CREATED_JSON}")
       echo "Created: ${CREATED_URL}"
       CREATED_URLS="${CREATED_URLS}
 - ${CREATED_URL}"
 
-      # Queue the sub-issue for triage. A dispatch failure must not
-      # prevent other sub-issues from being created or dispatched (#1123).
+      # Queue the sub-issue for triage, after the create so the label event
+      # starts the run. A dispatch failure must not prevent other sub-issues
+      # from being created or dispatched (#1123).
       echo "Dispatching triage for sub-issue: $(_gha_sanitize "${CREATED_URL}")"
-      if ! tracker_dispatch_triage "${CREATED_URL}" "${TARGET_REPO}"; then
+      if ! tracker_dispatch_triage "${TARGET_REPO}" "${CREATED_NUMBER}" "${CREATED_URL}"; then
         FAILED_DISPATCHES="${FAILED_DISPATCHES}
 - ${CREATED_URL}"
       fi
     done
 
-    if [[ -z "${CREATED_URLS}" ]] && [[ -n "${FAILED_CREATES}" ]]; then
-      echo "ERROR: all sub-issue creations failed — not closing the original issue" >&2
-      exit 1
-    fi
+    # When no sub-issue was created the issue was not actually split: report
+    # the refused/failed entries and finish the remaining post-processing, but
+    # keep the original issue open (see the close step below).
+    if [[ -z "${CREATED_URLS}" ]]; then
+      echo "::warning::No sub-issue was created — not closing the original issue"
+      COMMENT="${COMMENT}
 
-    if [[ -n "${CREATED_URLS}" ]]; then
+**Not split: no sub-issue could be created.** The original issue stays open."
+    else
       COMMENT="${COMMENT}
 
 **Split into:**${CREATED_URLS}"
     fi
 
+    if [[ -n "${DENIED_CREATES}" ]]; then
+      COMMENT="${COMMENT}
+
+${DENIED_CREATES_HINT}
+${DENIED_CREATES}"
+    fi
+
     if [[ -n "${FAILED_CREATES}" ]]; then
       COMMENT="${COMMENT}
 
-**Could not create automatically** (file manually or update \`${ALLOW_TARGETS_KEY}\` in config.yaml):
+${FAILED_CREATES_HINT}
 ${FAILED_CREATES}"
     fi
 
@@ -712,10 +631,14 @@ ${FAILED_CREATES}"
 ${FAILED_DISPATCHES}"
     fi
 
-    tracker_remove_label "blocked"
-    tracker_remove_label "needs-info"
-    tracker_remove_label "ready-to-code"
-    tracker_remove_label "pr-open"
+    # Only clear workflow labels when the split really happened; otherwise the
+    # issue keeps its current state.
+    if [[ -n "${CREATED_URLS}" ]]; then
+      tracker_remove_label "blocked"
+      tracker_remove_label "needs-info"
+      tracker_remove_label "ready-to-code"
+      tracker_remove_label "pr-open"
+    fi
     ;;
 
   question)
@@ -766,13 +689,6 @@ if [[ "${HAS_LABEL_ACTIONS}" == "true" ]]; then
 
   echo "Processing ${LABEL_COUNT} label action(s)..."
 
-  EXISTING_LABELS=$(tracker_list_repo_labels)
-
-  label_exists() {
-    local label="$1"
-    echo "${EXISTING_LABELS}" | grep -qFx "${label}"
-  }
-
   LABELS_APPLIED=0
   for i in $(seq 0 $((LABEL_COUNT - 1))); do
     LA_ACTION=$(jq -r ".label_actions.actions[${i}].action" "${RESULT_FILE}")
@@ -791,19 +707,19 @@ if [[ "${HAS_LABEL_ACTIONS}" == "true" ]]; then
 
     case "${LA_ACTION}" in
       add)
-        if ! label_exists "${LA_LABEL}"; then
+        echo "Adding label '$(_gha_sanitize "${LA_LABEL}")'..."
+        tracker_add_existing_label "${LA_LABEL}"
+        if [[ "${TRIAGE_LABEL_SKIPPED}" == "true" ]]; then
           echo "::warning::Skipping label '$(_gha_sanitize "${LA_LABEL}")' -- does not exist in repo (will not auto-create)"
           note_jira_unapplied "Label \`${LA_LABEL}\` was not added: it is not in use on this Jira site, and labels are not auto-created."
           continue
         fi
-        echo "Adding label '$(_gha_sanitize "${LA_LABEL}")'..."
-        tracker_add_label "${LA_LABEL}"
-        LABELS_APPLIED=$((LABELS_APPLIED + 1))
+        [[ "${TRIAGE_LABEL_DENIED}" == "true" ]] || LABELS_APPLIED=$((LABELS_APPLIED + 1))
         ;;
       remove)
         echo "Removing label '$(_gha_sanitize "${LA_LABEL}")'..."
         tracker_remove_label "${LA_LABEL}"
-        LABELS_APPLIED=$((LABELS_APPLIED + 1))
+        [[ "${TRIAGE_LABEL_DENIED}" == "true" ]] || LABELS_APPLIED=$((LABELS_APPLIED + 1))
         ;;
       *)
         echo "::warning::Unknown label action '$(_gha_sanitize "${LA_ACTION}")' for label '$(_gha_sanitize "${LA_LABEL}")'"
@@ -820,70 +736,97 @@ if [[ "${HAS_LABEL_ACTIONS}" == "true" ]]; then
   fi
 fi
 
-# --- Process component_actions (Jira only) ---
+# --- Process component_actions ---
 
+# Only Jira has project components. The fullsend CLI reports any other
+# tracker as unsupported (ISSUES_CLI_UNSUPPORTED_RC), so the actions are
+# skipped there. Each change adds or removes one component, keeping the
+# issue's other components, including ones changed concurrently.
 HAS_COMPONENT_ACTIONS=$(jq 'has("component_actions")' "${RESULT_FILE}")
 if [[ "${HAS_COMPONENT_ACTIONS}" == "true" ]]; then
-  if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
-    COMPONENT_REASON=$(jq -r '.component_actions.reason' "${RESULT_FILE}")
-    COMPONENT_COUNT=$(jq '.component_actions.actions | length' "${RESULT_FILE}")
+  COMPONENT_REASON=$(jq -r '.component_actions.reason' "${RESULT_FILE}")
+  COMPONENT_COUNT=$(jq '.component_actions.actions | length' "${RESULT_FILE}")
 
-    echo "Processing ${COMPONENT_COUNT} component action(s)..."
+  echo "Processing ${COMPONENT_COUNT} component action(s)..."
 
-    # Get current components on the issue. Abort component processing on
-    # failure — falling back to "[]" would cause tracker_set_components (a
-    # full replacement via PUT) to silently delete pre-existing components.
-    if ! CURRENT_COMPONENTS=$(tracker_get_components); then
-      echo "::warning::Failed to fetch current components — skipping component mutations to avoid data loss"
-      note_jira_unapplied "Component changes were not applied: the current components could not be read, and replacing them blindly could delete existing ones."
-    else
-      # Build the new component list by applying add/remove actions.
-      NEW_COMPONENTS="${CURRENT_COMPONENTS}"
-      COMPONENTS_APPLIED=0
-      for i in $(seq 0 $((COMPONENT_COUNT - 1))); do
-        CA_ACTION=$(jq -r ".component_actions.actions[${i}].action" "${RESULT_FILE}")
-        CA_COMPONENT=$(jq -r ".component_actions.actions[${i}].component" "${RESULT_FILE}")
+  COMPONENTS_RC=0
+  tracker_check_components || COMPONENTS_RC=$?
+  if [[ "${COMPONENTS_RC}" -eq "${ISSUES_CLI_UNSUPPORTED_RC}" ]]; then
+    echo "Ignoring component_actions — not supported on ${FULLSEND_TRACKER} tracker"
+  elif [[ "${COMPONENTS_RC}" -ne 0 ]] || ! CURRENT_COMPONENTS=$(tracker_get_components); then
+    # Without the current components, a change that is already in place
+    # would be reported as made, so none is attempted.
+    echo "::warning::Failed to read components — skipping component changes"
+    note_jira_unapplied "Component changes were not applied: the issue's current components could not be read."
+  else
+    COMPONENTS_APPLIED=0
+    for i in $(seq 0 $((COMPONENT_COUNT - 1))); do
+      CA_ACTION=$(jq -r ".component_actions.actions[${i}].action" "${RESULT_FILE}")
+      CA_COMPONENT=$(jq -r ".component_actions.actions[${i}].component" "${RESULT_FILE}")
 
-        # Validate component name to prevent injection from untrusted agent output.
-        # More permissive than label regex — Jira component names may contain
-        # parentheses, ampersands, commas, and apostrophes.
-        if [[ ! "${CA_COMPONENT}" =~ ^[a-zA-Z0-9\ _./:+\(\)\&,\'\-]+$ ]]; then
-          echo "::warning::Refused component '$(_gha_sanitize "${CA_COMPONENT}")' -- contains invalid characters"
+      # Validate component name to prevent injection from untrusted agent output.
+      # More permissive than label regex — Jira component names may contain
+      # parentheses, ampersands, commas, and apostrophes.
+      if [[ ! "${CA_COMPONENT}" =~ ^[a-zA-Z0-9\ _./:+\(\)\&,\'\-]+$ ]]; then
+        echo "::warning::Refused component '$(_gha_sanitize "${CA_COMPONENT}")' -- contains invalid characters"
+        continue
+      fi
+
+      case "${CA_ACTION}" in
+        add|remove) ;;
+        *)
+          echo "::warning::Unknown component action '$(_gha_sanitize "${CA_ACTION}")' for component '$(_gha_sanitize "${CA_COMPONENT}")'"
           continue
-        fi
+          ;;
+      esac
 
-        case "${CA_ACTION}" in
-          add)
-            echo "Adding component '$(_gha_sanitize "${CA_COMPONENT}")'..."
-            NEW_COMPONENTS=$(echo "${NEW_COMPONENTS}" | jq --arg c "${CA_COMPONENT}" \
-              'if any(. == $c) then . else . + [$c] end')
-            COMPONENTS_APPLIED=$((COMPONENTS_APPLIED + 1))
-            ;;
-          remove)
-            echo "Removing component '$(_gha_sanitize "${CA_COMPONENT}")'..."
-            NEW_COMPONENTS=$(echo "${NEW_COMPONENTS}" | jq --arg c "${CA_COMPONENT}" \
-              '[.[] | select(. != $c)]')
-            COMPONENTS_APPLIED=$((COMPONENTS_APPLIED + 1))
-            ;;
-          *)
-            echo "::warning::Unknown component action '$(_gha_sanitize "${CA_ACTION}")' for component '$(_gha_sanitize "${CA_COMPONENT}")'"
-            ;;
-        esac
-      done
+      # A change already in place is not made again or reported as applied.
+      CA_PRESENT=$(jq --arg c "${CA_COMPONENT}" 'any(.[]; . == $c)' <<<"${CURRENT_COMPONENTS}")
+      if [[ "${CA_ACTION}" == "add" && "${CA_PRESENT}" == "true" ]]; then
+        echo "Component '$(_gha_sanitize "${CA_COMPONENT}")' is already on the issue"
+        continue
+      fi
+      if [[ "${CA_ACTION}" == "remove" && "${CA_PRESENT}" != "true" ]]; then
+        echo "Component '$(_gha_sanitize "${CA_COMPONENT}")' is not on the issue"
+        continue
+      fi
 
-      # Apply the updated component list to the issue.
-      if [[ "${COMPONENTS_APPLIED}" -gt 0 ]]; then
-        COMPONENTS_PAYLOAD=$(echo "${NEW_COMPONENTS}" | jq '[.[] | {name: .}]')
-        tracker_set_components "${COMPONENTS_PAYLOAD}"
+      if [[ "${CA_ACTION}" == "add" ]]; then
+        echo "Adding component '$(_gha_sanitize "${CA_COMPONENT}")'..."
+      else
+        echo "Removing component '$(_gha_sanitize "${CA_COMPONENT}")'..."
+      fi
+      tracker_change_component "${CA_ACTION}" "${CA_COMPONENT}"
+      case "${TRIAGE_COMPONENT_RESULT}" in
+        changed)
+          if [[ "${CA_ACTION}" == "add" ]]; then
+            CURRENT_COMPONENTS=$(jq -c --arg c "${CA_COMPONENT}" '. + [$c]' <<<"${CURRENT_COMPONENTS}")
+          else
+            CURRENT_COMPONENTS=$(jq -c --arg c "${CA_COMPONENT}" '[.[] | select(. != $c)]' <<<"${CURRENT_COMPONENTS}")
+          fi
+          COMPONENTS_APPLIED=$((COMPONENTS_APPLIED + 1))
+          ;;
+        denied)
+          if [[ "${CA_ACTION}" == "add" ]]; then
+            note_jira_unapplied "Component \`${CA_COMPONENT}\` was not added: refused by the Jira connection's \`allowed_targets\` or by Jira."
+          else
+            note_jira_unapplied "Component \`${CA_COMPONENT}\` was not removed: refused by the Jira connection's \`allowed_targets\` or by Jira."
+          fi
+          ;;
+        unsupported)
+          echo "Ignoring component_actions — not supported on ${FULLSEND_TRACKER} tracker"
+          break
+          ;;
+      esac
+    done
 
-        COMMENT="${COMMENT}
+    # Append the component reason only if at least one change was made.
+    if [[ "${COMPONENTS_APPLIED}" -gt 0 ]]; then
+      COMMENT="${COMMENT}
 
 ---
 **Components:** ${COMPONENT_REASON}"
-      fi
     fi
-  else
-    echo "Ignoring component_actions — not supported on ${FULLSEND_TRACKER} tracker"
   fi
 fi
 
@@ -906,13 +849,25 @@ fi
 
 if [[ -n "${DEFERRED_LABEL}" ]]; then
   echo "Applying deferred label '${DEFERRED_LABEL}'..."
-  # forge_ensure_label creates the label via `gh` against REPO. On Jira, REPO
-  # is a project key, not an OWNER/REPO, and Jira has no label registry to
-  # create into — any string is already a valid label.
-  if [[ "${FULLSEND_TRACKER}" != "jira" ]]; then
-    forge_ensure_label "${DEFERRED_LABEL}"
+  # A missing dispatch label is created with its description and color; any
+  # other deferred label gets the tracker's defaults.
+  DEFERRED_DESCRIPTION="" DEFERRED_COLOR=""
+  DEFERRED_META=$(_labels_mandatory_defaults | awk -F'\t' -v name="${DEFERRED_LABEL}" '$1 == name')
+  if [[ -n "${DEFERRED_META}" ]]; then
+    IFS=$'\t' read -r _ DEFERRED_DESCRIPTION DEFERRED_COLOR <<< "${DEFERRED_META}"
   fi
-  tracker_add_label "${DEFERRED_LABEL}"
+  tracker_add_label "${DEFERRED_LABEL}" "${DEFERRED_DESCRIPTION}" "${DEFERRED_COLOR}"
+  # A refused label was not applied, so the footer must not claim it was.
+  if [[ "${TRIAGE_LABEL_DENIED}" == "true" ]]; then
+    DEFERRED_LABEL=""
+  fi
+fi
+
+if [[ -n "${TRIAGE_DENIED_LABELS}" ]]; then
+  COMMENT="${COMMENT}
+
+---
+**Label changes not made** (refused by the tracker connection's \`allowed_targets\` or by the tracker):${TRIAGE_DENIED_LABELS}"
 fi
 
 if [[ -n "${JIRA_UNAPPLIED}" ]]; then
@@ -925,21 +880,27 @@ fi
 # --- Append action-hints footer (sufficient only) ---
 
 if [[ "${ACTION}" == "sufficient" ]]; then
+  if [[ "${DEFERRED_LABEL}" == "ready-to-code" ]]; then
+    NEXT_STEPS='- The `ready-to-code` label was applied and a code agent was dispatched. No command is needed.
+- Use `/fs-code <your instruction>` only if you want to start over with different instructions. This can cancel the current code run.'
+  else
+    NEXT_STEPS='- `/fs-code` — agent creates a PR to implement this issue
+- `/fs-code <your instruction>` — agent implements with your specific guidance'
+  fi
   COMMENT="${COMMENT}
 
 ---
 **Next steps:**
-- \`/fs-code\` — agent creates a PR to implement this issue
-- \`/fs-code <your instruction>\` — agent implements with your specific guidance"
+${NEXT_STEPS}"
 fi
 
 # --- Post comment ---
 
 echo "Posting comment..."
 if [[ "${ACTION}" == "sufficient" ]]; then
-  tracker_post_sticky_comment "${COMMENT}" "<!-- fullsend:triage-agent -->"
+  tracker_post_marked_comment "${COMMENT}" "<!-- fullsend:triage-agent -->"
 elif [[ "${ACTION}" == "in-progress" ]]; then
-  tracker_post_sticky_comment "${COMMENT}" "<!-- fullsend:triage-in-progress -->"
+  tracker_post_marked_comment "${COMMENT}" "<!-- fullsend:triage-in-progress -->"
 else
   tracker_post_comment "${COMMENT}"
 fi
@@ -958,7 +919,7 @@ if [[ "${ACTION}" == "completed" ]]; then
   tracker_close_issue "completed"
 fi
 
-if [[ "${ACTION}" == "split" ]]; then
+if [[ "${ACTION}" == "split" && -n "${CREATED_URLS}" ]]; then
   tracker_close_issue "completed"
 fi
 

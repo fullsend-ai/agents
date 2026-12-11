@@ -1,0 +1,7 @@
+---
+validation_loop:
+  script: scripts/validate-output-schema.sh
+forge:
+  github:
+    validation_loop:
+      schema: ''

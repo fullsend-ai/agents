@@ -428,7 +428,6 @@ fi
 SKILL_FILES=(
   "${REPO_ROOT}/skills/jira-forge/SKILL.md"
   "${REPO_ROOT}/skills/issue-labels/jira/SKILL.md"
-  "${REPO_ROOT}/skills/jira-components/SKILL.md"
   "${REPO_ROOT}/skills/code-implementation/SKILL.md"
 )
 

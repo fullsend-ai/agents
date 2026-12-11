@@ -77,6 +77,10 @@ NON_ENV_TOKENS=(
   IFS OLDMASK
   # Field names / parameter names in risk assessment
   AUTHOR_IS_BOT AUTHOR_IS_FIRST_TIME
+  # Tier-file format placeholders in the pr-risk-assessment procedure
+  DIMENSION ALL_FILES_NEW
+  # mktemp template suffix in pr-risk-assessment procedure snippets
+  XXXXXX
   # GitHub Actions env var name referenced in prose
   ACTIONS_ALLOW_UNSECURE_COMMANDS
   # Retry-limit env var referenced in prose only; harnesses whose skills
@@ -108,17 +112,18 @@ SKILL_LOCAL_VARS=(
   FETCH_END FETCH_START FILE_COUNT FILES_CHANGED GITLAB_HOST
   HEAD_PIPELINE_ID HEAD_PIPELINE_SHA HEAD_SHA
   IID INCOMPLETE_COMPARE INCREMENTAL_DIFF
-  IS_DRAFT ISSUE_KEY
+  ISSUE_KEY
   JIRA_AUTH JIRA_AUTH_FLAG JIRA_EMAIL JIRA_TOKEN_NOW
   JOB_ID LAST_DEP LINE_COUNT LINES_CHANGED LOGIN_SELECT
   MERGE_BASE_FILE MR_DATA MR_IID MR_JSON MR_SHA
   NET_COMPLETE NET_N NOW NUMBER OLD_NAME ORG OTHER OTHER_PROJECT_ID OWN_N
   OTHERPROJ OWNER PIPELINE_ID PKG POLL_INTERVAL
-  PID PR_COMMIT_COUNT PR_COMMIT_COUNT_FILE PR_DATA PR_HEAD
+  PID PR_COMMIT_COUNT PR_COMMIT_COUNT_FILE PR_HEAD
   PR_NUMBER_OR_URL PROJECT_KEY PROTECTED_PATH_COUNT
   REMAINING REPO REPO_ENCODED REVIEW_BODY_FILE REVIEW_COMMENT
-  REVIEW_SUB_AGENT_TRUE RUN_FALLBACK RUN_ID
+  REVIEW_SUB_AGENT_TRUE RUN_FALLBACK RUN_ID SAMPLE_FILE
   SECURITY_SENSITIVE_COUNT SHAPE SKIP STATE TARGET_ENCODED TEST_FILE_RATIO
+  TIER1_FILE TIER2_FILE TIER3_FILE
 )
 
 # ---------------------------------------------------------------------------
@@ -141,6 +146,8 @@ declare -A KNOWN_GAPS=(
   # dir (CLAUDE_CONFIG_DIR on claude; CODEX_HOME/PI_CODING_AGENT_DIR on
   # codex/pi). No runtime-neutral skill path exists yet.
   ["pr-risk-assessment:CLAUDE_CONFIG_DIR"]="#1672 — runtime-specific config dir; needs runtime-neutral skill path"
+  ["pr-risk-assessment:CODEX_HOME"]="#1672 — runtime-specific config dir; needs runtime-neutral skill path"
+  ["pr-risk-assessment:PI_CODING_AGENT_DIR"]="#1672 — runtime-specific config dir; needs runtime-neutral skill path"
   ["pr-review/github:PI_CODING_AGENT_DIR"]="#1672 — pi provides its skill config dir at runtime, not through env.sandbox"
   ["pr-review/github:CLAUDE_CONFIG_DIR"]="#1672 — Claude provides its skill config dir at runtime, not through env.sandbox"
   ["pr-review/github:CODEX_HOME"]="#1672 — Codex provides its skill config dir at runtime, not through env.sandbox"

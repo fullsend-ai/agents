@@ -456,8 +456,9 @@ cat > "${MOCK_BIN}/gh" <<MOCKEOF
 # MOCK_REVIEW_THREADS_FAIL / MOCK_RESOLVE_THREAD_FAIL simulate errors.
 # MOCK_RESOLVE_THREAD_FAIL picks how a resolve fails: graphql (a GraphQL error
 # in a successful response), transport (no response, an error on stderr),
-# secret (credentials on stderr), anything else a GraphQL FORBIDDEN error the
-# way gh reports one. MOCK_RESOLVE_THREAD_FAIL_ID limits it to one thread.
+# secret (credentials on stderr), secret-start / secret-punct (a Bearer or
+# token keyword at the start or after punctuation), anything else a GraphQL
+# FORBIDDEN error the way gh reports one. MOCK_RESOLVE_THREAD_FAIL_ID limits it to one thread.
 if [[ "\$1" == "api" && "\$2" == "graphql" ]]; then
   echo "gh \$*" >> "${GH_LOG}"
   if [[ "\$*" == *"resolveReviewThread"* ]]; then
@@ -475,6 +476,14 @@ if [[ "\$1" == "api" && "\$2" == "graphql" ]]; then
           printf '%s\n' "HTTP 401: Bad credentials" "Authorization: Bearer abc.def.ghi" \
             "token ghs_\$(printf '%036d' 0) x-access-token:\${GH_TOKEN}@github.com \${GH_TOKEN}" \
             "see https://alice:opaque-password@example.com/x" >&2
+          exit 1
+          ;;
+        secret-start)
+          echo 'Bearer x.y.z' >&2
+          exit 1
+          ;;
+        secret-punct)
+          echo '(Bearer x.y.z) (token abcdefghij0123456789klm)' >&2
           exit 1
           ;;
         *)
@@ -513,6 +522,16 @@ if [[ "\$1" == "api" && "\$2" == "graphql" ]]; then
     for arg in "\$@"; do
       [[ "\${arg}" == threadId=* ]] && tid="\${arg#threadId=}"
     done
+    # With MOCK_REVIEW_THREADS_PAGES_DIR (and no node override) the node is
+    # looked up across every page file.
+    if [[ -n "\${MOCK_REVIEW_THREADS_PAGES_DIR:-}" && -z "\${MOCK_REVIEW_THREAD_NODE_JSON:-}" ]]; then
+      jq -cs --arg tid "\${tid}" '
+        {data: {node: (first(.[].data.repository.pullRequest as \$pr
+                             | \$pr.reviewThreads.nodes[]? | select(.id == \$tid)
+                             | . + {pullRequest: {headRefOid: \$pr.headRefOid}}) // null)}}
+      ' "\${MOCK_REVIEW_THREADS_PAGES_DIR}"/page-*.json
+      exit 0
+    fi
     node_json="\${MOCK_REVIEW_THREAD_NODE_JSON:-\${MOCK_REVIEW_THREADS_JSON:-{\}}}"
     # MOCK_REVIEW_THREAD_NODE_AFTER_RESOLVE_JSON (when set) replaces the node
     # response once any thread has been resolved in this run, so a test can
@@ -531,6 +550,18 @@ if [[ "\$1" == "api" && "\$2" == "graphql" ]]; then
   if [[ -n "\${MOCK_REVIEW_THREADS_FAIL:-}" ]]; then
     echo "graphql failure" >&2
     exit 1
+  fi
+  # MOCK_REVIEW_THREADS_PAGES_DIR serves one reviewThreads page per request
+  # from a file: page-1.json without a cursor, page-<cursor>.json after it.
+  # Files, not environment variables, so a page can exceed the 128 KiB
+  # single-string limit that applies to both argv and the environment.
+  if [[ -n "\${MOCK_REVIEW_THREADS_PAGES_DIR:-}" ]]; then
+    page_cursor=1
+    for arg in "\$@"; do
+      [[ "\${arg}" == cursor=* ]] && page_cursor="\${arg#cursor=}"
+    done
+    cat "\${MOCK_REVIEW_THREADS_PAGES_DIR}/page-\${page_cursor}.json"
+    exit
   fi
   if [[ -n "\${MOCK_REVIEW_THREADS_JSON:-}" ]]; then
     echo "\${MOCK_REVIEW_THREADS_JSON}"
@@ -660,7 +691,16 @@ if [[ "\$*" == *"fetch-review-threads"* ]]; then
     printf '%s\n' "\${MOCK_REVIEW_THREADS_RESPONSE}"
     exit 0
   fi
-  if [[ -n "\${MOCK_REVIEW_THREADS_JSON:-}" ]]; then
+  if [[ -n "\${MOCK_REVIEW_THREADS_JSON:-}" || -n "\${MOCK_REVIEW_THREADS_PAGES_DIR:-}" ]]; then
+    # Every page file joined into one response, or MOCK_REVIEW_THREADS_JSON.
+    mock_threads_json() {
+      if [[ -n "\${MOCK_REVIEW_THREADS_PAGES_DIR:-}" ]]; then
+        jq -cs '{data: {repository: {pullRequest: {reviewThreads: {nodes: [.[].data.repository.pullRequest.reviewThreads.nodes[]]}}}}}' \
+          "\${MOCK_REVIEW_THREADS_PAGES_DIR}"/page-*.json
+      else
+        printf '%s\n' "\${MOCK_REVIEW_THREADS_JSON}"
+      fi
+    }
     role="\${MOCK_COLLAB_ROLE:-write}"
     role_verified=true
     if [[ -n "\${MOCK_COLLAB_ROLE_FAIL:-}" ]]; then
@@ -693,7 +733,7 @@ if [[ "\$*" == *"fetch-review-threads"* ]]; then
         ],
         truncated: false
       }
-    ' <<< "\${MOCK_REVIEW_THREADS_JSON}"
+    ' < <(mock_threads_json)
   else
     echo '{"threads":[],"truncated":false}'
   fi
@@ -772,6 +812,23 @@ if [[ "\${URL}" == *"/discussions"* ]]; then
     exit 22
   fi
   path="\${URL%%\?*}"
+  # MOCK_GITLAB_DISCUSSIONS_PAGES_DIR serves the list one page per request
+  # from page-<page>.json, and looks a single discussion up across every
+  # page file, so a page can exceed the 128 KiB single-string limit.
+  if [[ -n "\${MOCK_GITLAB_DISCUSSIONS_PAGES_DIR:-}" ]]; then
+    if [[ "\${path}" == *"/discussions" ]]; then
+      list_page="\${URL##*[?&]page=}"
+      list_page="\${list_page%%&*}"
+      cat "\${MOCK_GITLAB_DISCUSSIONS_PAGES_DIR}/page-\${list_page}.json"
+      exit
+    fi
+    did="\${path##*/}"
+    if ! jq -ces --arg did "\${did}" 'first(.[][] | select(.id == \$did))' "\${MOCK_GITLAB_DISCUSSIONS_PAGES_DIR}"/page-*.json; then
+      echo "curl: (22) The requested URL returned error: 404" >&2
+      exit 22
+    fi
+    exit 0
+  fi
   if [[ "\${path}" == *"/discussions" ]]; then
     printf '%s\n' "\${MOCK_GITLAB_DISCUSSIONS_JSON:-[]}"
     exit 0
@@ -5106,6 +5163,146 @@ run_risk_invalid_threshold_test() {
 }
 run_risk_invalid_threshold_test
 
+# --- REVIEW_CLOSE_ON_REJECT: reject disposition close behavior ---
+# Runs the full post-review.sh with a reject result and asserts whether
+# the mock gh received a `pr close` call. Mirrors the reject disposition
+# branch in post-review.sh — keep in sync.
+REJECT_CLOSE_RESULT='{"version":2,"action":"reject","findings":[{"severity":"medium","category":"design-direction","file":"old.go","line":1,"id":"f_close_reject_1","actionable":false}]}'
+
+run_close_on_reject_test() {
+  local test_name="$1"
+  local close_value="$2"    # "UNSET" leaves the variable unset (default)
+  local expect_close="$3"   # "true" | "false"
+
+  local run_dir="${TMPDIR}/run-close-${test_name}"
+  mkdir -p "${run_dir}/iteration-1/output"
+  echo "${REJECT_CLOSE_RESULT}" > "${run_dir}/iteration-1/output/agent-result.json"
+  : > "${GH_LOG}"
+
+  local exit_code=0
+  (
+    # shellcheck disable=SC2030,SC2031
+    cd "${run_dir}"
+    export PATH="${MOCK_BIN}:${PATH}"
+    export REVIEW_TOKEN="fake-token"
+    export PR_NUMBER="99"
+    export REPO_FULL_NAME="test-org/test-repo"
+    export PR_URL="https://github.com/test-org/test-repo/pull/99"
+    export FULLSEND_FORGE="github"
+    export REVIEW_FINDING_SEVERITY_THRESHOLD="low"
+    export REVIEW_RISK_ASSESSMENT_ENABLED="false"
+    export MOCK_PR_FILES="README.md"
+    if [ "${close_value}" != "UNSET" ]; then
+      export REVIEW_CLOSE_ON_REJECT="${close_value}"
+    else
+      # Explicitly unset: an inherited value from the caller's environment
+      # would otherwise silently change what the default case tests.
+      unset REVIEW_CLOSE_ON_REJECT
+    fi
+    bash "${POST_SCRIPT}"
+  ) > "${TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
+
+  if [[ ${exit_code} -ne 0 ]]; then
+    echo "FAIL: ${test_name} — exit code ${exit_code}"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  if ! grep -qF "Reject disposition" "${TMPDIR}/stdout-${test_name}.log"; then
+    echo "FAIL: ${test_name} — expected reject disposition not reached"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  # The rejected label applies in both dispositions — verify it was
+  # actually requested, not just logged about. Anchor to end of line:
+  # the label is the final argument, so "--add-label rejected" must not
+  # match a longer label like "rejected-by-bot".
+  if ! grep -qE -- ' --add-label rejected$' "${GH_LOG}"; then
+    echo "FAIL: ${test_name} — expected rejected label application, none found"
+    cat "${GH_LOG}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  local close_calls
+  close_calls=$(grep -cF "pr close" "${GH_LOG}" || true)
+
+  if [ "${expect_close}" = "true" ] && [ "${close_calls}" -eq 0 ]; then
+    echo "FAIL: ${test_name} — expected gh pr close call, none found"
+    cat "${GH_LOG}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  if [ "${expect_close}" = "false" ] && [ "${close_calls}" -ne 0 ]; then
+    echo "FAIL: ${test_name} — unexpected gh pr close call"
+    cat "${GH_LOG}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  echo "PASS: ${test_name}"
+}
+
+# Default (unset) keeps the historic close-on-reject behavior.
+run_close_on_reject_test "reject-closes-by-default" "UNSET" "true"
+run_close_on_reject_test "reject-closes-when-true" "true" "true"
+# "false" applies the rejected label but leaves the PR open.
+run_close_on_reject_test "reject-label-only-when-false" "false" "false"
+
+run_close_on_reject_invalid_test() {
+  local test_name="$1"
+  local invalid_value="$2"   # "banana" (unrecognized) or "EMPTY" (explicitly empty)
+  local close_value="${invalid_value}"
+  if [ "${invalid_value}" = "EMPTY" ]; then
+    close_value=""
+  fi
+  local run_dir="${TMPDIR}/run-close-${test_name}"
+  mkdir -p "${run_dir}/iteration-1/output"
+  echo "${REJECT_CLOSE_RESULT}" > "${run_dir}/iteration-1/output/agent-result.json"
+  : > "${GH_LOG}"
+
+  local exit_code=0
+  (
+    # shellcheck disable=SC2030,SC2031
+    cd "${run_dir}"
+    export PATH="${MOCK_BIN}:${PATH}"
+    export REVIEW_TOKEN="fake-token"
+    export PR_NUMBER="99"
+    export REPO_FULL_NAME="test-org/test-repo"
+    export PR_URL="https://github.com/test-org/test-repo/pull/99"
+    export FULLSEND_FORGE="github"
+    export REVIEW_FINDING_SEVERITY_THRESHOLD="low"
+    export REVIEW_RISK_ASSESSMENT_ENABLED="false"
+    export MOCK_PR_FILES="README.md"
+    export REVIEW_CLOSE_ON_REJECT="${close_value}"
+    bash "${POST_SCRIPT}"
+  ) > "${TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
+
+  if [[ ${exit_code} -ne 1 ]]; then
+    echo "FAIL: ${test_name} — expected exit code 1, got ${exit_code}"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  if ! grep -qF "REVIEW_CLOSE_ON_REJECT='${close_value}' is invalid" "${TMPDIR}/stdout-${test_name}.log"; then
+    echo "FAIL: ${test_name} — expected invalid value error not found"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  echo "PASS: ${test_name}"
+}
+# Unrecognized value fails closed.
+run_close_on_reject_invalid_test "reject-invalid-close-value-fails-closed" "banana"
+# An explicitly empty value fails closed too (unset-only default; an empty
+# override must not silently enable closing).
+run_close_on_reject_invalid_test "reject-empty-close-value-fails-closed" "EMPTY"
+
 # --- Injection-vuln: sanitization strips workflow delimiters ---
 run_risk_sanitization_test() {
   local test_name="$1"
@@ -6324,6 +6521,22 @@ for ft_secret in "ghs_000000" "abc.def.ghi" "fake-token" "opaque-password"; do
   ft_check "finding-thread-github-resolve-reason-redacted" "no ${ft_secret} in the log" \
     bash -c '! grep -v "^::add-mask::" "$2" | grep -qF -- "$1"' _ "${ft_secret}" "${TMPDIR}/stdout-finding-thread-github-resolve-reason-redacted.log"
 done
+# The keyword boundary must be portable (no GNU-only \b): a keyword that starts
+# the reason or follows punctuation is still redacted.
+export MOCK_RESOLVE_THREAD_FAIL=secret-start
+ft_github_case "finding-thread-github-resolve-reason-redacted-start" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-resolve-reason-redacted-start" "keyword at the start is redacted" \
+  ft_notice_has "**Reason:** \`Bearer [REDACTED]\`."
+ft_check "finding-thread-github-resolve-reason-redacted-start" "no x.y.z in the notice" \
+  bash -c '! grep -qF -- "x.y.z" "$1"' _ "${TMPDIR}/last-thread-notice.txt"
+export MOCK_RESOLVE_THREAD_FAIL=secret-punct
+ft_github_case "finding-thread-github-resolve-reason-redacted-punct" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-resolve-reason-redacted-punct" "keywords after punctuation are redacted" \
+  ft_notice_has "**Reason:** \`(Bearer [REDACTED] (token [REDACTED])\`."
+for ft_secret in "x.y.z" "abcdefghij0123456789klm"; do
+  ft_check "finding-thread-github-resolve-reason-redacted-punct" "no ${ft_secret} in the notice" \
+    bash -c '! grep -qF -- "$1" "$2"' _ "${ft_secret}" "${TMPDIR}/last-thread-notice.txt"
+done
 unset MOCK_RESOLVE_THREAD_FAIL
 
 # One thread's failed resolve leaves it open without stopping the others.
@@ -6532,6 +6745,75 @@ ft_check "finding-thread-github-no-projection-no-action" "no reply" ft_no_reply
 ft_check "finding-thread-github-no-projection-no-action" "no resolve" ft_log_lacks "resolveReviewThread(input"
 unset MOCK_REVIEW_THREADS_JSON
 
+# Review thread pages above the 128 KiB single-argument limit (issue #2321).
+# One run reads both pages three times: outdated-thread resolution, the prior
+# blockers' comment links and finding-thread reconciliation. Each must merge
+# the pages without passing them through argv (E2BIG). Pages are served from
+# files and built inside jq, so the test never puts them in argv either.
+# ft_big_thread_page PAGE HAS_NEXT CURSOR NODE... — the given thread nodes plus
+# 100 filler review-bot threads with long bodies.
+ft_big_thread_page() {
+  local page="$1" next="$2" cursor="$3"
+  shift 3
+  printf '%s\n' "$@" | jq -sc --arg head "${FT_HEAD_SHA}" --argjson page "${page}" --argjson next "${next}" --arg cursor "${cursor}" '
+    {data: {repository: {pullRequest: {headRefOid: $head, reviewThreads: {
+      pageInfo: {hasNextPage: $next, endCursor: (if $cursor == "" then null else $cursor end)},
+      nodes: (. + [range(1; 101) | ($page * 1000 + .) as $n | {
+        id: ("TB" + ($n | tostring)), isResolved: false, isOutdated: false, viewerCanResolve: true,
+        path: "src/big.go", line: 1, originalLine: 1, resolvedBy: null,
+        comments: {pageInfo: {hasNextPage: false}, nodes: [{
+          body: ("x" * 2000), outdated: false, viewerDidAuthor: true, createdAt: "2026-11-26T12:00:00Z",
+          url: ("https://github.com/test-org/test-repo/pull/99#discussion_r" + ($n | tostring)),
+          author: {__typename: "Bot", login: "fullsend-ai-review"}}]}}])}}}}}'
+}
+# An outdated thread holding only the review bot's outdated comment.
+ft_outdated_thread() {
+  ft_thread "$1" 'Old nit.' | jq -c '.isOutdated = true | .line = null | .comments.nodes[].outdated = true'
+}
+ft_page_over_128k() { [[ "$(wc -c < "$1")" -gt 131072 ]]; }
+FT_BIG_DIR="${TMPDIR}/big-review-threads"
+mkdir -p "${FT_BIG_DIR}"
+ft_big_thread_page 1 true 2 \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_outdated_thread T81)" > "${FT_BIG_DIR}/page-1.json"
+ft_big_thread_page 2 false "" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")" \
+  "$(ft_thread T77 '<!-- finding:f_link2 --> The product is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}" | jq -c '.line = 5 | .originalLine = 5')" \
+  "$(ft_outdated_thread T82)" > "${FT_BIG_DIR}/page-2.json"
+export MOCK_REVIEW_THREADS_PAGES_DIR="${FT_BIG_DIR}"
+FT_BIG_PRIOR='{"version":2,"action":"request-changes","findings":[{"severity":"medium","category":"logic-error","file":"src/add.go","line":2,"id":"f_fix1"},{"severity":"medium","category":"logic-error","file":"src/add.go","line":5,"id":"f_link2"}]}'
+FT_BIG_REVIEW="$(jq -c '.dispositions = [
+  {id: "f_fix1", status: "open", rationale: "The sum is still wrong.", evidence: "src/add.go:2 still returns a - b"},
+  {id: "f_link2", status: "open", rationale: "The product is still wrong.", evidence: "src/add.go:5 still returns a + b"}]' <<< "${BASE_REVIEW}")"
+FT_BIG_CASE="finding-thread-github-large-thread-pages"
+ft_github_case "${FT_BIG_CASE}" "${FT_BIG_REVIEW}" "${FT_BIG_PRIOR}" \
+  '([.dispositions[] | select(.status == "open") | .id] | sort) == ["f_fix1", "f_link2"]'
+ft_check "${FT_BIG_CASE}" "page 1 is above 128 KiB" ft_page_over_128k "${FT_BIG_DIR}/page-1.json"
+ft_check "${FT_BIG_CASE}" "page 2 is above 128 KiB" ft_page_over_128k "${FT_BIG_DIR}/page-2.json"
+ft_check "${FT_BIG_CASE}" "both pages requested" ft_log_has "-f cursor=2"
+ft_check "${FT_BIG_CASE}" "no argument-list error" \
+  bash -c '! grep -qF "Argument list too long" "$1"' _ "${TMPDIR}/stdout-${FT_BIG_CASE}.log"
+ft_check "${FT_BIG_CASE}" "no page-merge warning" \
+  bash -c '! grep -qF "Failed to merge review thread pages" "$1"' _ "${TMPDIR}/stdout-${FT_BIG_CASE}.log"
+# forge_resolve_outdated_review_threads: the outdated thread on each page.
+ft_check "${FT_BIG_CASE}" "outdated thread on page 1 resolved" ft_resolved T81
+ft_check "${FT_BIG_CASE}" "outdated thread on page 2 resolved" ft_resolved T82
+ft_check "${FT_BIG_CASE}" "outdated threads counted" ft_stdout_has "${FT_BIG_CASE}" "Resolved 2 outdated review-agent thread(s)"
+# forge_get_finding_comment_links: a blocker whose comment is on page 2.
+assert_last_result "${FT_BIG_CASE}" \
+  '(.body | contains("[original inline comment](https://github.com/test-org/test-repo/pull/99#discussion_r11)")) and (.body | contains("[original inline comment](https://github.com/test-org/test-repo/pull/99#discussion_r177)"))'
+# forge_fetch_finding_threads: the open finding's copies on both pages.
+ft_check "${FT_BIG_CASE}" "threads read" \
+  bash -c '! grep -qF "Could not read review threads" "$1"' _ "${TMPDIR}/stdout-${FT_BIG_CASE}.log"
+ft_check "${FT_BIG_CASE}" "no open-fetch-failed entry" \
+  bash -c '! grep -qF "could not be read" "$1"' _ "${TMPDIR}/last-thread-notice.txt"
+ft_check "${FT_BIG_CASE}" "older copy on page 1 explained" ft_stale_reply_on T1
+ft_check "${FT_BIG_CASE}" "older copy on page 1 resolved" ft_resolved T1
+ft_check "${FT_BIG_CASE}" "current thread on page 2 not changed" ft_not_mutated T2
+ft_check "${FT_BIG_CASE}" "notice lists the duplicate" \
+  ft_notice_has "**Duplicate finding threads:** resolved 1 older copy(ies) of a finding that a newer thread carries: [1](https://github.com/test-org/test-repo/pull/99#discussion_r11)."
+unset MOCK_REVIEW_THREADS_PAGES_DIR
+
 # GitLab: merge-request discussions. The review bot is the review-token user.
 export MOCK_GITLAB_REVIEW_ACTOR="review-bot"
 ft_discussion() {
@@ -6649,6 +6931,51 @@ ft_gitlab_case "finding-thread-gitlab-fetch-failure-leaves-open" "${FT_REVIEW}" 
 ft_check "finding-thread-gitlab-fetch-failure-leaves-open" "no reply" ft_no_reply
 ft_check "finding-thread-gitlab-fetch-failure-leaves-open" "notice explains" ft_notice_has "the review threads could not be read"
 unset MOCK_GITLAB_DISCUSSIONS_FAIL MOCK_GITLAB_DISCUSSIONS_JSON
+
+# Discussion pages above the 128 KiB single-argument limit (issue #2321):
+# forge_fetch_finding_threads must merge them without passing them through
+# argv. A full first page (100 discussions) makes it read page 2.
+# ft_big_discussion_page PAGE FILLER_COUNT DISCUSSION... — the given
+# discussions plus FILLER_COUNT review-bot discussions with long bodies,
+# built inside jq so the payload never goes through argv.
+ft_big_discussion_page() {
+  local page="$1" count="$2"
+  shift 2
+  printf '%s\n' "$@" | jq -sc --argjson page "${page}" --argjson count "${count}" '
+    . + [range(1; $count + 1) | ($page * 1000 + .) as $n | {
+      id: ("DB" + ($n | tostring)), individual_note: false,
+      notes: [{id: $n, body: ("x" * 2000), system: false, resolvable: true, resolved: false,
+               created_at: "2026-11-26T12:00:00.000Z", author: {username: "review-bot"}}]}]'
+}
+FT_BIG_GL_DIR="${TMPDIR}/big-gitlab-discussions"
+mkdir -p "${FT_BIG_GL_DIR}"
+ft_big_discussion_page 1 99 \
+  "$(ft_discussion D1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' review-bot 2026-11-26T12:21:48.120Z 11)" \
+  > "${FT_BIG_GL_DIR}/page-1.json"
+# 99 discussions: a short last page.
+ft_big_discussion_page 2 98 \
+  "$(ft_discussion D2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' review-bot 2026-11-26T13:15:09.450Z 21)" \
+  > "${FT_BIG_GL_DIR}/page-2.json"
+export MOCK_GITLAB_DISCUSSIONS_PAGES_DIR="${FT_BIG_GL_DIR}"
+FT_BIG_GL_CASE="finding-thread-gitlab-large-discussion-pages"
+ft_gitlab_case "${FT_BIG_GL_CASE}" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "${FT_BIG_GL_CASE}" "page 1 is above 128 KiB" ft_page_over_128k "${FT_BIG_GL_DIR}/page-1.json"
+ft_check "${FT_BIG_GL_CASE}" "page 2 is above 128 KiB" ft_page_over_128k "${FT_BIG_GL_DIR}/page-2.json"
+ft_check "${FT_BIG_GL_CASE}" "both pages requested" ft_log_has "discussions?per_page=100&page=2"
+ft_check "${FT_BIG_GL_CASE}" "no argument-list error" \
+  bash -c '! grep -qF "Argument list too long" "$1"' _ "${TMPDIR}/stdout-${FT_BIG_GL_CASE}.log"
+ft_check "${FT_BIG_GL_CASE}" "threads read" \
+  bash -c '! grep -qF "Could not read review threads" "$1"' _ "${TMPDIR}/stdout-${FT_BIG_GL_CASE}.log"
+ft_check "${FT_BIG_GL_CASE}" "no open-fetch-failed entry" \
+  bash -c '! grep -qF "could not be read" "$1"' _ "${TMPDIR}/last-thread-notice.txt"
+ft_check "${FT_BIG_GL_CASE}" "older copy on page 1 explained" ft_reply_has "${FT_STALE_MARKER}"
+ft_check "${FT_BIG_GL_CASE}" "older copy on page 1 resolved" \
+  ft_log_has "curl PUT https://gitlab.com/api/v4/projects/test-org%2Ftest-repo/merge_requests/99/discussions/D1"
+ft_check "${FT_BIG_GL_CASE}" "current discussion on page 2 untouched" \
+  ft_log_lacks "curl PUT https://gitlab.com/api/v4/projects/test-org%2Ftest-repo/merge_requests/99/discussions/D2"
+ft_check "${FT_BIG_GL_CASE}" "notice lists the duplicate" \
+  ft_notice_has "resolved 1 older copy(ies) of a finding that a newer thread carries: [1](https://gitlab.com/test-org/test-repo/-/merge_requests/99#note_11)."
+unset MOCK_GITLAB_DISCUSSIONS_PAGES_DIR
 
 # --- Summary ---
 
