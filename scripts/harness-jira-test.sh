@@ -263,6 +263,85 @@ else
   assert_pass "code-no-issue-context-host-file"
 fi
 
+# Jira documents travel as two optional, verbatim copies from runner staging.
+jira_attachment_stage_dir='fullsend-code-jira-attachments'
+jira_attachment_src_dir='${RUNNER_TEMP}/'"${jira_attachment_stage_dir}"'/run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}-${CI_JOB_ID}'
+jira_attachment_dest_dir='/tmp/jira-attachments'
+jira_attachment_names=(manifest.json attachments.tar)
+
+jira_source_when='event.source.system == "jira"'
+jira_source_filter='(.when // "" | contains(strenv(JIRA_SOURCE_WHEN)))'
+jira_attachment_filter="select(
+  ((.dest // \"\") | test(\"^${jira_attachment_dest_dir}(/|$)\"))
+  or ((.src // \"\") | test(\"(^|/)${jira_attachment_stage_dir}(/|$)\")))"
+jira_attachment_count="$(JIRA_SOURCE_WHEN="${jira_source_when}" jira_overlay_field "${CODE_HARNESS}" \
+  "select(${jira_source_filter}) | [.host_files[]? | ${jira_attachment_filter}] | length")"
+if [[ "${jira_attachment_count}" == "${#jira_attachment_names[@]}" ]]; then
+  assert_pass "code-jira-attachment-mount-count"
+else
+  assert_fail "code-jira-attachment-mount-count" \
+    "expected ${#jira_attachment_names[@]} attachment mounts in the Jira overlay, got '${jira_attachment_count}'"
+fi
+
+attachment_mounts=()
+for attachment_name in "${jira_attachment_names[@]}"; do
+  attachment_src="${jira_attachment_src_dir}/${attachment_name}"
+  attachment_dest="${jira_attachment_dest_dir}/${attachment_name}"
+  attachment_mount="$(JIRA_SOURCE_WHEN="${jira_source_when}" jira_overlay_field "${CODE_HARNESS}" \
+    "select(${jira_source_filter}) | .host_files[]? | select(
+      .dest == \"${attachment_dest}\" and .optional == true and (.optional | tag) == \"!!bool\"
+      and (has(\"expand\") | not) and (has(\"allow_durable\") | not)) | .src")"
+  attachment_mounts+=("${attachment_mount}")
+  if [[ "${attachment_mount}" == "${attachment_src}" ]]; then
+    assert_pass "code-jira-mounts-${attachment_name}"
+  else
+    assert_fail "code-jira-mounts-${attachment_name}" \
+      "expected ${attachment_src} -> ${attachment_dest} with optional: true and no expansion or durable access"
+  fi
+done
+
+# Run the staging library against an empty Jira response, then check that the
+# harness's expanded sources point at the two files it actually wrote.
+# shellcheck disable=SC2317  # stubs are called by the sourced staging library
+jira_attachment_mounts_match_staging() (
+  RUNNER_TEMP="$(mktemp -d)" || return 1
+  trap 'rm -rf "${RUNNER_TEMP}"' EXIT
+  export RUNNER_TEMP GITHUB_RUN_ID=1001 GITHUB_RUN_ATTEMPT=2 GITHUB_JOB=code CI_JOB_ID=7001
+  export JIRA_AUTH_MODE=token JIRA_TOKEN="" JIRA_USER_EMAIL=""
+  unset _JIRA_AUTH_ACCESS_TOKEN _JIRA_AUTH_CLIENT_SECRET
+  _jira_require_vars() { return 0; }
+  _jira_api_base() { printf '%s\n' 'https://acme.atlassian.net'; }
+  jira_auth_curl() { printf '%s\n' '{"fields":{"attachment":[]}}'; }
+  # shellcheck source=lib/jira-code-attachments.lib.sh
+  source "${SCRIPT_DIR}/lib/jira-code-attachments.lib.sh"
+  code_stage_jira_attachments PROJ-42 || return 1
+
+  local src
+  for src in "$@"; do
+    src=${src//'${RUNNER_TEMP}'/"${RUNNER_TEMP}"}
+    src=${src//'${GITHUB_RUN_ID}'/"${GITHUB_RUN_ID}"}
+    src=${src//'${GITHUB_RUN_ATTEMPT}'/"${GITHUB_RUN_ATTEMPT}"}
+    src=${src//'${GITHUB_JOB}'/"${GITHUB_JOB}"}
+    src=${src//'${CI_JOB_ID}'/"${CI_JOB_ID}"}
+    [[ -f "${src}" && -s "${src}" ]] || return 1
+  done
+)
+if jira_attachment_mounts_match_staging "${attachment_mounts[@]}"; then
+  assert_pass "code-jira-attachment-staging-dir"
+else
+  assert_fail "code-jira-attachment-staging-dir" "expanded harness sources do not match the files staged by the runner library"
+fi
+
+non_jira_attachment_mounts="$(JIRA_SOURCE_WHEN="${jira_source_when}" yq -r \
+  "[.host_files[]?, (.overlays[]? | select(${jira_source_filter} | not) | .host_files[]?)]
+  | .[] | ${jira_attachment_filter} | .src + \" -> \" + .dest" "${CODE_HARNESS}")"
+if [[ -z "${non_jira_attachment_mounts}" ]]; then
+  assert_pass "code-jira-attachment-mounts-only-in-jira-overlay"
+else
+  assert_fail "code-jira-attachment-mounts-only-in-jira-overlay" \
+    "found attachment mounts outside the Jira overlay: ${non_jira_attachment_mounts//$'\n'/; }"
+fi
+
 # JIRA_ISSUE_CONTEXT_FILE not in runner env (prefetch removed)
 if jira_overlay_has "${CODE_HARNESS}" "(.env.runner // {}) | keys | .[]" "JIRA_ISSUE_CONTEXT_FILE"; then
   assert_fail "code-no-issue-context-file-env" "JIRA_ISSUE_CONTEXT_FILE still in runner env"

@@ -1,0 +1,37 @@
+{
+  "PROJ-42": {
+    "key": "PROJ-42",
+    "fields": {
+      "parent": {"key": "FEAT-8"},
+      "attachment": [
+        {
+          "id": "311",
+          "filename": "first.md",
+          "size": 6,
+          "mock_delay_seconds": 2,
+          "mock_body": "first\n"
+        }
+      ]
+    }
+  },
+  "FEAT-8": {
+    "key": "FEAT-8",
+    "fields": {
+      "attachment": [
+        {
+          "id": "312",
+          "filename": "a-slow.md",
+          "size": 5,
+          "mock_delay_seconds": 4,
+          "mock_body": "slow\n"
+        },
+        {
+          "id": "313",
+          "filename": "z-remaining.md",
+          "size": 10,
+          "mock_body": "remaining\n"
+        }
+      ]
+    }
+  }
+}

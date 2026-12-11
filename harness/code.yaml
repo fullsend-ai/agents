@@ -234,6 +234,24 @@ overlays:
       - src: env/jira/code.env
         dest: /sandbox/workspace/.env.d/jira-code.env
         expand: true
+      # Jira document attachments
+      # (skills/code-implementation/references/jira-attachments.md, #2244).
+      # pre-code-jira stages a manifest and tar archive for the issue and its
+      # immediate parent in a directory named for this CI job under
+      # ${RUNNER_TEMP}/fullsend-code-jira-attachments. GitLab defaults
+      # RUNNER_TEMP to /tmp, which concurrent jobs can share, so job IDs
+      # prevent one job from replacing or deleting another's files.
+      # Keep these paths in step with _jira_code_attachments_dir in
+      # scripts/lib/jira-code-attachments.lib.sh. The src is ${VAR}-expanded
+      # because fullsend refuses a literal absolute path in a harness loaded
+      # from a URL or used as a `base:`. Both slots are optional: staging can
+      # fail or be skipped, including without RUNNER_TEMP or a job identifier.
+      - src: ${RUNNER_TEMP}/fullsend-code-jira-attachments/run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}-${CI_JOB_ID}/manifest.json
+        dest: /tmp/jira-attachments/manifest.json
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-jira-attachments/run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}-${CI_JOB_ID}/attachments.tar
+        dest: /tmp/jira-attachments/attachments.tar
+        optional: true
     env:
       runner:
         JIRA_BASE_URL: "${JIRA_BASE_URL}"

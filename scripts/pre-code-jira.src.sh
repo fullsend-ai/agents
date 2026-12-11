@@ -2,10 +2,10 @@
 # Pre-script for Jira-sourced code agent runs.
 #
 # Validates the Jira issue URL, skips the run when an open human PR already
-# addresses the issue or the issue has child issues (like pre-code.sh), and
-# auto-installs pre-commit tool dependencies.  The sandbox reads Jira work
-# items directly through provider-backed API access — no .issue-context.json
-# prefetching.
+# addresses the issue or the issue has child issues (like pre-code.sh), stages
+# document attachments from the issue and its immediate parent, and
+# auto-installs pre-commit tool dependencies. The sandbox still reads Jira
+# work items directly through provider-backed API access.
 #
 # Runs on the CI runner BEFORE sandbox creation.
 #
@@ -18,14 +18,17 @@
 # Optional environment variables:
 #   JIRA_BASE_URL      — Jira instance base URL; derived from ISSUE_URL when unset,
 #                         cross-checked when set
-#   JIRA_TOKEN         — Jira token for the child-issue check and the skip
-#                         comment; both are skipped when it and the client
-#                         credentials are unset
+#   JIRA_TOKEN         — Jira token for the child-issue check, skip comment
+#                         and attachment staging; all are skipped when it
+#                         and the client credentials are unset
 #   JIRA_USER_EMAIL    — bot-user email (Basic auth); unset means a
 #                         service-account token (Bearer auth)
 #   FULLSEND_JIRA_CLIENT_ID, FULLSEND_JIRA_CLIENT_SECRET
 #                      — service-account OAuth 2.0 client credentials,
 #                         instead of JIRA_TOKEN (needs JIRA_API_URL)
+#   RUNNER_TEMP        — required for Jira attachment staging; holds per-job
+#                         manifest.json and attachments.tar under fullsend-code-jira-attachments/
+#   GITHUB_RUN_ID or CI_JOB_ID — required to identify this job for attachment staging
 #   GH_TOKEN / GITLAB_TOKEN — target forge token for the existing-PR check;
 #                         the check is skipped when unset
 #   COMMENT_BODY       — trigger comment; when unset, read from the dispatch
@@ -76,6 +79,11 @@ unset _jira_xtrace_was_on
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/prescript-output.lib.sh
 source "${SCRIPT_DIR}/lib/prescript-output.lib.sh"
+# shellcheck source=lib/jira-code-attachments.lib.sh
+source "${SCRIPT_DIR}/lib/jira-code-attachments.lib.sh"
+
+JIRA_ATTACHMENT_CLEANUP_OK=1
+code_clear_jira_attachments || JIRA_ATTACHMENT_CLEANUP_OK=0
 
 : "${ISSUE_URL:?ISSUE_URL must be set}"
 : "${REPO_FULL_NAME:?REPO_FULL_NAME must be set}"
@@ -189,7 +197,7 @@ if (( _jira_creds_set )); then
   # shellcheck disable=SC2034
   JIRA_ISSUE_NUM="${ISSUE_KEY##*-}"
 else
-  echo "No Jira credentials set — skipping child-issue check and skip comment"
+  echo "No Jira credentials set — skipping child-issue check, skip comment and attachment staging"
 fi
 
 SKIP_COMMENT_MARKER="<!-- fullsend:pre-code-jira-skip -->"
@@ -359,6 +367,7 @@ ${PR_LIST_MD}
 To override, comment \`/fs-code --force\` on this issue."
 
       echo "Skipping code agent — existing PR(s) found for ${ISSUE_KEY}"
+      code_clear_jira_attachments || true
       prescript_output "skipped" "true"
       prescript_output "reason" "open PR ${_pr_prefix}${FIRST_PR_NUM} by @${FIRST_PR_AUTHOR} already addresses ${ISSUE_KEY}"
       exit 0
@@ -377,6 +386,7 @@ To override, comment \`/fs-code --force\` on this issue."
 
 The code agent implements leaf work items. Use the child issues for implementation, or comment \`/fs-code --force\` to implement this parent issue anyway."
 
+      code_clear_jira_attachments || true
       prescript_output "skipped" "true"
       prescript_output "reason" "${ISSUE_KEY} has child issue(s); implement the child issues instead"
       exit 0
@@ -384,6 +394,10 @@ The code agent implements leaf work items. Use the child issues for implementati
       echo "No child issues found"
     fi
   fi
+fi
+
+if [[ "${JIRA_CREDS_OK}" -eq 1 && "${JIRA_ATTACHMENT_CLEANUP_OK}" -eq 1 ]]; then
+  code_stage_jira_attachments "${ISSUE_KEY}"
 fi
 
 # Resolve the trusted CLI before repository-controlled tool installation or

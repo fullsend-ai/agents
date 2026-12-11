@@ -1,0 +1,80 @@
+{
+  "PROJ-42": {
+    "key": "PROJ-42",
+    "fields": {
+      "description": null,
+      "parent": {"key": "RHAISTRAT-2064"},
+      "attachment": [
+        {
+          "id": "101",
+          "filename": "design-101.md",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 11,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/101",
+          "mock_body": "plan\nalpha\n"
+        },
+        {
+          "id": "102",
+          "filename": "design-102.md",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 11,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/102",
+          "mock_body": "plan\nbravo\n"
+        },
+        {
+          "id": "103",
+          "filename": "design-103.md",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 11,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/103",
+          "mock_body": "plan\ndelta\n"
+        },
+        {
+          "id": "104",
+          "filename": "design-104.md",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 11,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/104",
+          "mock_body": "plan\ngamma\n"
+        }
+      ]
+    }
+  },
+  "RHAISTRAT-2064": {
+    "key": "RHAISTRAT-2064",
+    "fields": {
+      "parent": {"key": "TOP-1"},
+      "attachment": [
+        {
+          "id": "201",
+          "filename": "RHAISTRAT-2064-review.md",
+          "created": "2026-11-10T10:00:00.000+0000",
+          "size": 10,
+          "mimeType": "application/octet-stream",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/201",
+          "mock_body": "review\nv1\n"
+        }
+      ]
+    }
+  },
+  "TOP-1": {
+    "key": "TOP-1",
+    "fields": {
+      "attachment": [
+        {
+          "id": "301",
+          "filename": "out-of-scope.md",
+          "created": "2026-11-10T10:00:00.000+0000",
+          "size": 12,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/301",
+          "mock_body": "grandparent\n"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "PROJ-42": {
+    "key": "PROJ-42",
+    "fields": {
+      "attachment": [
+        {
+          "id": "71",
+          "filename": "underreported.md",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 1,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/71",
+          "mock_body": "too long!\n"
+        },
+        {
+          "id": "72",
+          "filename": "unknown-length.md",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 1,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/72",
+          "mock_ignore_max_filesize": true,
+          "mock_body": "stream longer than the cap\n"
+        }
+      ]
+    }
+  }
+}
