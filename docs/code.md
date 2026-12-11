@@ -352,6 +352,9 @@ vars. Key differences from single-forge setup:
     context, one level only. A failed parent read is reported as
     unavailable context. Parent-only details stay out of commits and the
     PR description.
+  - It stages the work item's document attachments, and its immediate
+    parent's, on the runner and delivers them to the sandbox; see
+    [Jira document attachments](#jira-document-attachments).
   - The overlay composes with the target-forge overlay (GitHub or GitLab)
     via merge-all-matching.
 - **External work-item identity** — when the source tracker differs from the
@@ -572,6 +575,55 @@ harness that still lists them must drop them. The code agent no longer
 downloads issue images itself, so a custom agent or skill that fetched
 them with `curl` has no route to the image hosts any more. It reads the
 staged copies listed in `/tmp/issue-attachments/manifest.json`.
+
+### Jira document attachments
+
+A Jira-sourced run stages documents instead of images. The Jira
+pre-script (`scripts/pre-code-jira.sh`, using
+`scripts/lib/jira-code-attachments.lib.sh`) selects the work item's
+attachments and its immediate parent's (`fields.parent`, one hop, no
+further ancestors) and writes them, before repository-controlled tool
+installation, under `${RUNNER_TEMP}/fullsend-code-jira-attachments/` as
+a `manifest.json` and an `attachments.tar`. The Jira overlay in
+`harness/code.yaml` copies both into the sandbox at
+`/tmp/jira-attachments/` through two optional `host_files` entries.
+Staging requires `RUNNER_TEMP`: GitHub Actions sets it and the GitLab
+job script defaults it to `/tmp`. When the run has no Jira
+credentials, `RUNNER_TEMP` is unset, or staging fails, nothing is
+staged and the run proceeds.
+
+Selection picks `.md`, `.txt`, `.yaml` and `.yml` attachments
+(case-insensitive) whose bytes pass a text check with no NUL bytes; the
+Jira `mimeType` is ignored. Same-name copies resolve to the newest by
+Jira `created`, then numeric attachment id, then the `content` URL, and
+older copies are only counted as skipped — a front-matter timestamp
+rule from an earlier design was replaced because the producing
+workflows attach no such field. Caps: 10 MiB per file, 25 MiB total per
+run (issue files count before parent files), at most 200 attachments
+considered per issue, and a 120-second staging deadline. A document
+whose content matches a private key or a Jira credential is never
+staged.
+
+Anything skipped or failed is recorded in the manifest as unavailable
+with a fixed reason (`unsupported format`, `not text`, `too large`,
+`over total limit`, `over limit`, `download failed`,
+`invalid attachment ID`, `contains private key`,
+`contains Jira credential`, `time limit`); a failed metadata lookup is
+recorded as a lookup error and the run continues.
+
+The agent reads the staged files per
+`skills/code-implementation/references/jira-attachments.md`, never
+downloading anything. The work item's own attachments are part of its
+content: the agent reads each and judges its relevance, within the
+issue's scope. Parent attachments are context only — never scope — and
+follow the parent publication rule: parent-only details stay out of
+commits, the PR description and other published output. When an
+attachment conflicts with the issue description, the description wins
+and the PR description mentions the conflict. Unavailable issue
+attachments are named in the PR description (or the no-PR notice);
+unavailable parent attachments are only counted. An issue with no
+attachments changes nothing: staging still writes an empty manifest,
+and the agent proceeds exactly as before.
 
 ## Custom network policy
 

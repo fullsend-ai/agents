@@ -234,6 +234,25 @@ overlays:
       - src: env/jira/code.env
         dest: /sandbox/workspace/.env.d/jira-code.env
         expand: true
+      # Jira document attachments
+      # (skills/code-implementation/references/jira-attachments.md, #2244).
+      # pre-code-jira stages the selected attachments of the issue and
+      # its immediate parent under
+      # ${RUNNER_TEMP}/fullsend-code-jira-attachments
+      # (scripts/lib/jira-code-attachments.lib.sh) as a manifest plus a
+      # tar archive, and refuses private keys, so the copies never need
+      # durable access. Both entries are optional: staging legitimately
+      # publishes nothing when the run has no Jira credentials,
+      # RUNNER_TEMP is unset, or staging failed. The sandbox has no
+      # route to the attachment hosts; the src is ${VAR}-expanded
+      # because fullsend refuses a literal absolute path in a harness
+      # loaded from a URL or used as a `base:`.
+      - src: ${RUNNER_TEMP}/fullsend-code-jira-attachments/manifest.json
+        dest: /tmp/jira-attachments/manifest.json
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-jira-attachments/attachments.tar
+        dest: /tmp/jira-attachments/attachments.tar
+        optional: true
     env:
       runner:
         JIRA_BASE_URL: "${JIRA_BASE_URL}"
