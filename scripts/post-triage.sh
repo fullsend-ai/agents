@@ -1562,8 +1562,11 @@ TRIAGE_STATE_FOLD_RE='(?i)<(?=summary\b[^>]*>(?:\s|&nbsp;|&#x?[0-9a-f]+;|<[^>]*>
 # posted, if the names alone still do not fit. The evidence of an "Other
 # open candidates" entry (agents/triage.md) names the causes past the ninth,
 # so it is never emptied or cut, not even to the 300 characters other
-# evidence keeps: those names are causes too, and the state's escaped-length
-# cap is what bounds it.
+# evidence keeps: those names are causes too. That entry's evidence is
+# bounded at validation (the triage result schema caps it at 4000
+# characters, so the agent is asked to merge the names and retry); when it
+# is still what does not fit the escaped-length cap, the failure names it,
+# so the log points at the evidence rather than the cause names.
 triage_state_json() {
   jq -c '
     def text($n):
@@ -1596,7 +1599,13 @@ triage_state_json() {
                 | ([600, 400, 300, 200, 120, 80, 40]
                    | map(. as $n | $bare | (.open_causes, .ruled_out) |= map(.cause |= charcut($n)) | select(fits))
                    | first)
-                  // error("the triage state does not fit \($max_chars) characters of escaped JSON even with its cause names cut")
+                  // (($bare
+                      | (.open_causes, .ruled_out) |= map(if .cause == "Other open candidates" then .evidence = "" else . end)
+                      | fits) as $fits_without_other
+                     | error("the triage state does not fit \($max_chars) characters of escaped JSON even with its cause names cut"
+                             + (if $fits_without_other
+                                then "; the \"Other open candidates\" evidence (kept whole here, capped at 4000 characters by the triage result schema) is what does not fit: merge the names it lists into fewer, broader causes"
+                                else "" end)))
               end
           end
       end
