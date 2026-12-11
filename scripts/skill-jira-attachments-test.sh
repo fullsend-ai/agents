@@ -7,8 +7,8 @@
 #   - the list recipe prints id, file name, media type and size, and an
 #     issue without attachments lists [] after one request;
 #   - the read recipe prints .txt and .md text, and fails (no output, file
-#     removed) for an oversized, binary, non-UTF-8, redirected or failed
-#     download;
+#     removed) for an oversized, binary, non-UTF-8, redirected, truncated
+#     or failed download;
 #   - the read asks for redirect=false, never follows a redirect, and the
 #     Jira credential placeholder never appears in the output.
 #
@@ -65,6 +65,7 @@ printf 'text\000with a NUL byte\n' > "${tmp}/fixtures/103"
 printf '%070000d' 0 > "${tmp}/fixtures/104"
 cp "${tmp}/fixtures/104" "${tmp}/fixtures/105"
 printf '\377\376not utf-8\n' > "${tmp}/fixtures/108"
+printf 'Requirement: the first half of a truncated document\n' > "${tmp}/fixtures/109"
 
 # Attachment ids:
 #   101 .txt, 102 .md — readable
@@ -72,6 +73,8 @@ printf '\377\376not utf-8\n' > "${tmp}/fixtures/108"
 #   104 oversized with a known length — curl stops (exit 63)
 #   105 oversized with no known length — written in full, rejected by size
 #   106 303 redirect, 107 404 — rejected by status
+#   109 valid UTF-8 partial body, status 200, curl exits nonzero (18) —
+#       rejected because the transfer failed
 cat > "${tmp}/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 set -u
@@ -108,6 +111,9 @@ case "${url}" in
     fi
     cp "${fixture}" "${out}"
     [[ -n "${wout}" ]] && printf '200'
+    # 109: a truncated transfer; curl wrote part of the body, reported 200
+    # and still exited nonzero (18, partial file).
+    [[ "${id}" == 109 ]] && exit 18
     exit 0 ;;
   *)
     echo "unexpected url ${url}" >> "${STUB_DIR}/violations.log"
@@ -163,7 +169,7 @@ for id in 101 102; do
   fi
 done
 
-for case in 103:nul 104:oversized-known 105:oversized-unknown 106:redirect 107:not-found 108:not-utf8; do
+for case in 103:nul 104:oversized-known 105:oversized-unknown 106:redirect 107:not-found 108:not-utf8 109:truncated-after-200; do
   id="${case%%:*}"
   name="${case#*:}"
   if got="$(read_attachment "${id}")"; then
