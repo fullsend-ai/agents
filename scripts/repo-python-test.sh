@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# repo-python-test.sh — Tests for ensure_repo_python_on_path.
+# repo-python-test.sh — Tests for exposing a cached Python to pre-commit.
 #
 # pre-commit resolves a hook's language_version through PATH, and the GitHub
 # runner images keep newer interpreters off it (3.14 sits in the tool cache
-# until actions/setup-python or setup-uv runs). These cases pin the declaration
-# precedence and the no-op guarantees against a fake tool cache. Versions are
+# until actions/setup-python or setup-uv runs). These cases cover interpreter
+# discovery and PATH isolation against a fake tool cache. Versions are
 # deliberately impossible (9.x) so no host interpreter can shadow them.
 #
 # Run from the repo root:
@@ -50,7 +50,6 @@ mk_toolcache() {
            "${root}/${version}/${arch}/bin/python${minor}"
 }
 
-# The helper runs in its own process so its PATH changes stay inside the test.
 # Keep the runner's YAML parser on PATH; the fake versions cannot match it.
 SHIM="${TMPROOT}/run-helper.sh"
 cat > "${SHIM}" <<SHIMEOF
@@ -58,8 +57,7 @@ cat > "${SHIM}" <<SHIMEOF
 set -uo pipefail
 gha_echo() { printf '::%s::%s\n' "\${1:-}" "\${2:-}"; }
 source "${SCRIPT_DIR}/lib/precommit-gate.lib.sh"
-ensure_repo_python_on_path
-printf '\n__PATH__=%s\n' "\${PATH}"
+printf '__PYTHON__=<%s>\n' "\$(_precommit_cached_python)"
 SHIMEOF
 chmod +x "${SHIM}"
 
@@ -103,61 +101,73 @@ mk_toolcache "${CACHE}" 9.13.9 arm64
 mk_toolcache "${CACHE}" 9.12.4 x64
 mk_toolcache "${CACHE}" 9.11.1 x64
 
-# The selected interpreter is visible to pre-commit without replacing the
-# caller's Python for the rest of the post-script.
+# Bootstrap without the versioned link, then expose it only to pre-commit.
 repo="$(mk_repo gate-path)"
 printf 'default_language_version:\n  python: python9.14\nrepos: []\n' \
   > "${repo}/.pre-commit-config.yaml"
 runner_bin="${TMPROOT}/runner-bin"
+cache_bin="${CACHE}/9.14.7/x64/bin"
 mkdir -p "${runner_bin}"
-cat > "${runner_bin}/pre-commit" <<'EOF'
+for tool in awk cat ln mktemp readlink rm tr; do
+  ln -s "$(command -v "${tool}")" "${runner_bin}/${tool}"
+done
+cp "${cache_bin}/python3" "${cache_bin}/python"
+cp "${cache_bin}/python3" "${cache_bin}/pip"
+printf '#!/bin/sh\nexit 127\n' > "${runner_bin}/python3"
+cp "${runner_bin}/python3" "${runner_bin}/python"
+cat > "${runner_bin}/pip" <<'EOF'
 #!/bin/sh
-test "$(command -v python3)" = "${EXPECTED_GATE_PYTHON}"
+set -eu
+if command -v python9.14 >/dev/null 2>&1; then exit 1; fi
+ln -s "${PRE_COMMIT_STUB}" "${RUNNER_BIN}/pre-commit"
 EOF
-cat > "${runner_bin}/python3" <<'EOF'
+cat > "${TMPROOT}/pre-commit-stub" <<'EOF'
 #!/bin/sh
-exec "${RUNNER_PYTHON}" "$@"
+set -eu
+link="$(command -v python9.14)"
+test "$(readlink "${link}")" = "${EXPECTED_GATE_PYTHON}"
+test "$(command -v python3)" = "${RUNNER_BIN}/python3"
+test "$(command -v python)" = "${RUNNER_BIN}/python"
+test "$(command -v pip)" = "${RUNNER_BIN}/pip"
+printf '%s\n' "${link}" > "${GATE_LINK_FILE}"
 EOF
-chmod +x "${runner_bin}/pre-commit" "${runner_bin}/python3"
+chmod +x "${runner_bin}/pip" "${runner_bin}/python" "${runner_bin}/python3" \
+  "${TMPROOT}/pre-commit-stub"
 LOG="${TMPROOT}/gate-path.log"
 if (
   cd "${repo}" || exit 1
-  RUNNER_PYTHON="$(command -v python3)"
-  export RUNNER_PYTHON
-  export PATH="${runner_bin}:${PATH}"
+  export PATH="${runner_bin}" RUNNER_BIN="${runner_bin}"
   export PRECOMMIT_PYTHON_TOOLCACHE_DIR="${CACHE}"
-  export EXPECTED_GATE_PYTHON="${CACHE}/9.14.7/x64/bin/python3"
-  original_path="${PATH}"
+  export EXPECTED_GATE_PYTHON="${cache_bin}/python9.14"
+  export PRE_COMMIT_STUB="${TMPROOT}/pre-commit-stub" GATE_LINK_FILE="${TMPROOT}/gate-link"
   files=(README.md)
   PRECOMMIT_GATE_AUTOFIX=false precommit_run_gate files base..HEAD main base
-  [[ "${PRECOMMIT_GATE_RESULT}" == pass && "${PATH}" == "${original_path}" &&
-     "$(command -v python3)" == "${runner_bin}/python3" && "${files[*]}" == README.md ]]
+  [[ "${PRECOMMIT_GATE_RESULT}" == pass && "${PATH}" == "${runner_bin}" &&
+     "${files[*]}" == README.md && -s "${GATE_LINK_FILE}" ]] || exit 1
+  IFS= read -r link < "${GATE_LINK_FILE}"
+  [[ ! -e "${link%/*}" ]]
 ) > "${LOG}" 2>&1; then
-  pass "gate-keeps-selected-python-local"
+  pass "gate-exposes-only-versioned-python"
 else
-  fail "gate-keeps-selected-python-local" "expected a pass and unchanged PATH, Python, and file list; got: $(cat "${LOG}")"
+  fail "gate-exposes-only-versioned-python" "expected runner tools and a temporary Python link; got: $(cat "${LOG}")"
 fi
 
 # ---------------------------------------------------------------------------
-# Declaration precedence
+# Pre-commit Python declarations
 # ---------------------------------------------------------------------------
 
-# default_language_version is what pre-commit enforces, so it outranks the
-# dev-facing .python-version.
-repo="$(mk_repo pin-wins)"
+repo="$(mk_repo precommit-pin)"
 printf 'default_language_version:\n  python: python9.14\nrepos: []\n' \
   > "${repo}/.pre-commit-config.yaml"
-printf '9.13.9\n' > "${repo}/.python-version"
-run_helper pin-wins "${repo}" "${CACHE}"
-assert_contains "precommit-pin-wins-over-python-version" "using Python 9.14 from"
-assert_contains "precommit-pin-prepends-to-path" "__PATH__=${CACHE}/9.14.7/x64/bin:"
+run_helper precommit-pin "${repo}" "${CACHE}"
+assert_contains "precommit-pin-resolves" "__PYTHON__=<${CACHE}/9.14.7/x64/bin/python9.14>"
 
 # The pin may be quoted; normalization strips quotes before the lookup.
 repo="$(mk_repo pin-quoted)"
 printf 'default_language_version:\n  python: "9.14"\nrepos: []\n' \
   > "${repo}/.pre-commit-config.yaml"
 run_helper pin-quoted "${repo}" "${CACHE}"
-assert_contains "quoted-pin-normalized" "using Python 9.14 from"
+assert_contains "quoted-pin-normalized" "__PYTHON__=<${CACHE}/9.14.7/x64/bin/python9.14>"
 
 # Exercise the awk fallback without yq or python3.
 no_parser_bin="${TMPROOT}/no-parser"
@@ -176,11 +186,10 @@ for yaml_case in flow-mapping key-comment value-comment intervening-comment; do
   esac
   repo="$(mk_repo "${yaml_case}")"
   printf '%s\nrepos: []\n' "${pin}" > "${repo}/.pre-commit-config.yaml"
-  printf '9.13.9\n' > "${repo}/.python-version"
   run_helper "${yaml_case}" "${repo}" "${CACHE}"
-  assert_contains "${yaml_case}-resolves-precommit-pin" "__PATH__=${CACHE}/9.14.7/x64/bin:"
+  assert_contains "${yaml_case}-resolves-precommit-pin" "__PYTHON__=<${CACHE}/9.14.7/x64/bin/python9.14>"
   run_helper "${yaml_case}-no-parser" "${repo}" "${CACHE}" "${no_parser_bin}"
-  assert_contains "${yaml_case}-resolves-without-yq-or-pyyaml" "__PATH__=${CACHE}/9.14.7/x64/bin:"
+  assert_contains "${yaml_case}-resolves-without-yq-or-pyyaml" "__PYTHON__=<${CACHE}/9.14.7/x64/bin/python9.14>"
 done
 
 # Fullsend's container runner ships PyYAML; it need not have yq.
@@ -192,7 +201,7 @@ repo="$(mk_repo pyyaml)"
 printf 'default_language_version: {python: &version python9.14} # CI pin\nrepos: []\n' \
   > "${repo}/.pre-commit-config.yaml"
 run_helper pyyaml "${repo}" "${CACHE}" "${no_yq_bin}"
-assert_contains "pyyaml-resolves-precommit-pin-without-yq" "__PATH__=${CACHE}/9.14.7/x64/bin:"
+assert_contains "pyyaml-resolves-precommit-pin-without-yq" "__PYTHON__=<${CACHE}/9.14.7/x64/bin/python9.14>"
 
 # Actions exposes its actual cache root on both hosted and self-hosted runners.
 repo="$(mk_repo runner-cache)"
@@ -201,56 +210,25 @@ printf 'default_language_version:\n  python: python9.14\nrepos: []\n' \
 runner_cache="${TMPROOT}/self-hosted/_work/_tool"
 mk_toolcache "${runner_cache}/Python" 9.14.5 x64
 run_helper runner-cache "${repo}" "" "" "${runner_cache}"
-assert_contains "runner-tool-cache-root-resolved" "__PATH__=${runner_cache}/Python/9.14.5/x64/bin:"
+assert_contains "runner-tool-cache-root-resolved" "__PYTHON__=<${runner_cache}/Python/9.14.5/x64/bin/python9.14>"
 run_helper cache-override "${repo}" "${CACHE}" "" "${runner_cache}"
-assert_contains "explicit-cache-override-wins" "__PATH__=${CACHE}/9.14.7/x64/bin:"
+assert_contains "explicit-cache-override-wins" "__PYTHON__=<${CACHE}/9.14.7/x64/bin/python9.14>"
 
-# No pin in the config: fall back to .python-version, and to the arm64
-# tool-cache layout when that is the only one present.
-repo="$(mk_repo python-version)"
-printf 'repos: []\n' > "${repo}/.pre-commit-config.yaml"
-printf '9.13.9\n' > "${repo}/.python-version"
-run_helper python-version "${repo}" "${CACHE}"
-assert_contains "python-version-file-resolved" \
-  "using Python 9.13 from ${CACHE}/9.13.9/arm64/bin"
+# A cached version can be exposed when the arm64 entry is the only one present.
+repo="$(mk_repo arm64-pin)"
+printf 'default_language_version:\n  python: python9.13\nrepos: []\n' \
+  > "${repo}/.pre-commit-config.yaml"
+run_helper arm64-pin "${repo}" "${CACHE}"
+assert_contains "arm64-pin-resolves" "__PYTHON__=<${CACHE}/9.13.9/arm64/bin/python9.13>"
 
-# .python-version may carry the uv form (cpython-3.14.10) or a full patch.
-repo="$(mk_repo python-version-uv-form)"
-printf 'repos: []\n' > "${repo}/.pre-commit-config.yaml"
-printf 'cpython-9.13.9\n' > "${repo}/.python-version"
-run_helper python-version-uv-form "${repo}" "${CACHE}"
-assert_contains "python-version-uv-form-normalized" "using Python 9.13 from"
-
-# requires-python pinned to one minor is a usable declaration.
-repo="$(mk_repo requires-python)"
-printf 'repos: []\n' > "${repo}/.pre-commit-config.yaml"
-printf '[project]\nrequires-python = "==9.12.*"\n' > "${repo}/pyproject.toml"
-run_helper requires-python "${repo}" "${CACHE}"
-assert_contains "requires-python-pin-resolved" "using Python 9.12 from"
-
-# "==9.12" without the wildcard names the same pin.
-repo="$(mk_repo requires-python-exact)"
-printf 'repos: []\n' > "${repo}/.pre-commit-config.yaml"
-printf '[project]\nrequires-python = "==9.12"\n' > "${repo}/pyproject.toml"
-run_helper requires-python-exact "${repo}" "${CACHE}"
-assert_contains "requires-python-exact-resolved" "using Python 9.12 from"
-
-# .python-version outranks requires-python: it names the interpreter the repo
-# develops against, while requires-python only bounds what the package supports.
-repo="$(mk_repo python-version-beats-requires-python)"
+# Project metadata does not pin the interpreter pre-commit asks virtualenv for.
+repo="$(mk_repo project-metadata)"
 printf 'repos: []\n' > "${repo}/.pre-commit-config.yaml"
 printf '9.13.9\n' > "${repo}/.python-version"
 printf '[project]\nrequires-python = "==9.12.*"\n' > "${repo}/pyproject.toml"
-run_helper python-version-beats-requires-python "${repo}" "${CACHE}"
-assert_contains "python-version-outranks-requires-python" "using Python 9.13 from"
-
-# A range says nothing about which interpreter the hooks need.
-repo="$(mk_repo requires-python-range)"
-printf 'repos: []\n' > "${repo}/.pre-commit-config.yaml"
-printf '[project]\nrequires-python = ">=9.12"\n' > "${repo}/pyproject.toml"
-run_helper requires-python-range "${repo}" "${CACHE}"
-assert_missing "requires-python-range-ignored" "using Python"
-assert_missing "requires-python-range-no-warning" "::warning::"
+run_helper project-metadata "${repo}" "${CACHE}"
+assert_contains "project-metadata-ignored" "__PYTHON__=<>"
+assert_missing "project-metadata-no-warning" "::warning::"
 
 # ---------------------------------------------------------------------------
 # No-ops and the unsatisfiable case
@@ -261,16 +239,8 @@ repo="$(mk_repo unpinned)"
 printf 'default_language_version:\n  python: python3\nrepos: []\n' \
   > "${repo}/.pre-commit-config.yaml"
 run_helper unpinned "${repo}" "${CACHE}"
-assert_missing "unpinned-python3-noop" "using Python"
+assert_contains "unpinned-python3-noop" "__PYTHON__=<>"
 assert_missing "unpinned-python3-no-warning" "::warning::"
-
-# An unpinned default_language_version must not shadow the other sources.
-repo="$(mk_repo unpinned-falls-through)"
-printf 'default_language_version:\n  python: python3\nrepos: []\n' \
-  > "${repo}/.pre-commit-config.yaml"
-printf '9.13.9\n' > "${repo}/.python-version"
-run_helper unpinned-falls-through "${repo}" "${CACHE}"
-assert_contains "unpinned-pin-falls-through-to-python-version" "using Python 9.13 from"
 
 # Already on PATH: nothing to do, nothing to say.
 repo="$(mk_repo on-path)"
@@ -281,7 +251,8 @@ mkdir -p "${ONPATH}"
 printf '#!/bin/sh\nexit 0\n' > "${ONPATH}/python9.11"
 chmod +x "${ONPATH}/python9.11"
 run_helper on-path "${repo}" "${CACHE}" "${ONPATH}"
-assert_missing "already-on-path-no-message" "using Python"
+assert_contains "already-on-path-noop" "__PYTHON__=<>"
+assert_missing "already-on-path-no-warning" "::warning::"
 
 # Nothing in the cache: warn, but never fail the run — the gate must still
 # report the real pre-commit failure.
@@ -294,7 +265,7 @@ assert_contains "unsatisfiable-warns" "::warning::Pre-commit pins Python 9.15"
 # No declaration anywhere: silent no-op.
 repo="$(mk_repo no-declaration)"
 run_helper no-declaration "${repo}" "${CACHE}"
-assert_missing "no-declaration-noop" "using Python"
+assert_contains "no-declaration-noop" "__PYTHON__=<>"
 assert_missing "no-declaration-no-warning" "::warning::"
 
 echo

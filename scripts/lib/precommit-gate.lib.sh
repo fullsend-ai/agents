@@ -7,7 +7,6 @@
 # Provides:
 #   precommit_install_deps     — Auto-install pre-commit tool dependencies
 #   precommit_run_gate         — Run pre-commit with optional auto-fix retry
-#   ensure_repo_python_on_path — Put the repo's declared Python on PATH
 #
 # Output contract (set by precommit_run_gate, read by callers):
 #   PRECOMMIT_GATE_RESULT       — "pass" | "fail" | "skip"
@@ -281,14 +280,13 @@ _precommit_python_minor() {
   spec="${spec//\'/}"
   spec="${spec#cpython-}"
   spec="${spec#python}"
-  case "${spec}" in
-    [0-9]*.[0-9]*) printf '%s' "${spec}" | cut -d. -f1,2 ;;
-    *) printf '' ;;
-  esac
+  if [[ "${spec}" =~ ^([0-9]+\.[0-9]+)(\.[0-9]+)?$ ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  fi
 }
 
 # ---------------------------------------------------------------------------
-# ensure_repo_python_on_path
+# _precommit_cached_python
 #
 # pre-commit resolves a hook's language_version through PATH: when
 # default_language_version is set, it asks virtualenv for that interpreter
@@ -301,12 +299,8 @@ _precommit_python_minor() {
 # because the text-file hooks (trailing-whitespace, end-of-file-fixer) live in
 # a language:python repository.
 #
-# Puts the repo's declared interpreter first on PATH. Declaration precedence:
-#   1. default_language_version.python in .pre-commit-config.yaml: the value
-#      pre-commit itself enforces, so it is the one that must be satisfied.
-#   2. .python-version (uv/pyenv convention).
-#   3. requires-python in pyproject.toml, only when pinned to a single minor
-#      (==3.14 or ==3.14.*). Ranges are ambiguous and deliberately ignored.
+# Prints the cached executable for the explicit pre-commit default Python
+# declaration. Project metadata does not select pre-commit's hook interpreter.
 #
 # Uses an interpreter already in the runner's tool cache, on hosted or
 # self-hosted runners. Warns rather than downloading one in a post-script.
@@ -317,10 +311,10 @@ _precommit_python_minor() {
 #
 # PRECOMMIT_PYTHON_TOOLCACHE_DIR overrides the tool-cache root (tests).
 # ---------------------------------------------------------------------------
-ensure_repo_python_on_path() {
+_precommit_cached_python() {
   local raw="" spec=""
   local cache_dir="${PRECOMMIT_PYTHON_TOOLCACHE_DIR:-${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}/Python}"
-  local candidate="" bin_dir=""
+  local candidate=""
 
   if [ -f .pre-commit-config.yaml ]; then
     if ! raw="$(
@@ -371,21 +365,11 @@ PY
         ' .pre-commit-config.yaml
       fi
 )"; then
-      gha_echo warning "Could not read the Python declaration in .pre-commit-config.yaml"
+      gha_echo warning "Could not read the Python declaration in .pre-commit-config.yaml" >&2
+      return 0
     fi
   fi
   spec="$(_precommit_python_minor "${raw}")"
-
-  if [ -z "${spec}" ] && [ -f .python-version ]; then
-    spec="$(_precommit_python_minor "$(head -n1 .python-version)")"
-  fi
-
-  if [ -z "${spec}" ] && [ -f pyproject.toml ]; then
-    raw="$(sed -nE \
-      's/^[[:space:]]*requires-python[[:space:]]*=[[:space:]]*"==([0-9]+\.[0-9]+).*/\1/p' \
-      pyproject.toml | head -n1)"
-    spec="$(_precommit_python_minor "${raw}")"
-  fi
 
   [ -z "${spec}" ] && return 0
   if command -v "python${spec}" >/dev/null 2>&1; then
@@ -393,18 +377,36 @@ PY
   fi
 
   # The runner may already have the interpreter on disk, just off PATH.
-  for candidate in "${cache_dir}/${spec}".*/x64/bin/python3 \
-                   "${cache_dir}/${spec}".*/arm64/bin/python3; do
+  [[ "${cache_dir}" == /* ]] || cache_dir="${PWD}/${cache_dir}"
+  for candidate in "${cache_dir}/${spec}".*/x64/bin/python"${spec}" \
+                   "${cache_dir}/${spec}".*/arm64/bin/python"${spec}"; do
     [ -x "${candidate}" ] || continue
-    bin_dir="$(dirname "${candidate}")"
-    echo "Pre-commit interpreter: using Python ${spec} from ${bin_dir}"
-    export PATH="${bin_dir}:${PATH}"
+    printf '%s\n' "${candidate}"
     return 0
   done
 
-  gha_echo warning "Pre-commit pins Python ${spec}, which is not on PATH — language:python hook environments will fail to build"
+  gha_echo warning "Pre-commit pins Python ${spec}, which is not on PATH — language:python hook environments will fail to build" >&2
   return 0
 }
+
+# Give virtualenv the versioned executable without shadowing the runner's
+# python or pip. The subshell owns both PATH and the temporary directory.
+_precommit_run_with_python() (
+  local interpreter="$1" link_dir="" hook_path="${PATH}"
+  shift
+  if [ -n "${interpreter}" ]; then
+    if link_dir="$(mktemp -d)"; then
+      trap 'rm -rf -- "${link_dir}"' EXIT
+    fi
+    if [ -n "${link_dir}" ] && ln -s "${interpreter}" "${link_dir}/${interpreter##*/}"; then
+      echo "Pre-commit interpreter: using ${interpreter}"
+      hook_path="${link_dir}:${PATH}"
+    else
+      gha_echo warning "Could not expose ${interpreter} to pre-commit"
+    fi
+  fi
+  PATH="${hook_path}" pre-commit run --files "$@"
+)
 
 # ---------------------------------------------------------------------------
 # precommit_run_gate <changed_files_var> <scan_range> <target_branch> <merge_base>
@@ -456,10 +458,6 @@ precommit_run_gate() {
     return 0
   fi
 
-  # Preserve the caller's runner Python after the gate (including retries).
-  local -x PATH="${PATH}"
-  ensure_repo_python_on_path
-
   if ! command -v pre-commit >/dev/null 2>&1; then
     echo "Installing pre-commit..."
     pip install "pre-commit==4.5.1" 2>/dev/null \
@@ -474,8 +472,9 @@ precommit_run_gate() {
   fi
 
   echo "Running pre-commit on changed files..."
-  local _pg_output=""
-  if _pg_output="$(pre-commit run --files "${_pg_files[@]}" 2>&1)"; then
+  local _pg_output="" _pg_python
+  _pg_python="$(_precommit_cached_python)"
+  if _pg_output="$(_precommit_run_with_python "${_pg_python}" "${_pg_files[@]}" 2>&1)"; then
     print_sanitized_gha_log "${_pg_output}"
     echo "Pre-commit passed — all hooks clean"
     # shellcheck disable=SC2034
@@ -583,7 +582,7 @@ precommit_run_gate() {
 
     # Single retry.
     local _pg_retry_output=""
-    if _pg_retry_output="$(pre-commit run --files "${_pg_files[@]}" 2>&1)"; then
+    if _pg_retry_output="$(_precommit_run_with_python "${_pg_python}" "${_pg_files[@]}" 2>&1)"; then
       print_sanitized_gha_log "${_pg_retry_output}"
       if git diff --name-only -- "${_pg_files[@]}" | grep -q .; then
         # shellcheck disable=SC2034
