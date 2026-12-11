@@ -264,6 +264,13 @@ creation, so Jira rejecting one cannot block the other or fail the run. Field
 warnings appear in logs, the step summary and Slack (when configured). Dry
 runs show the planned field routing without creating or updating issues.
 
+If Jira rejects the Acceptance Criteria write, the created issue has no
+checklist in either the field or the description. Scribe does not restore the
+description, and rerunning skips the existing issue as a duplicate. After
+correcting the field configuration or permissions, recover the checklist from
+the private, validated `agent-result.json` and manually update the issue named
+in the warning.
+
 Meeting-derived content is sensitive. Run Jira-backed scribe in a private
 deployment and keep CI logs and artifacts private, including on dry-runs.
 
