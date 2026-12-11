@@ -289,6 +289,16 @@ else
   assert_fail "code-skill-jira-parent-one-level" "code-implementation lacks the one-level Jira parent read"
 fi
 
+# code-implementation reads Jira document attachments with the jira-forge
+# Attachments recipe and reports unread ones as unavailable context (#2244).
+if grep -qF '**Attachments**' "${CODE_SKILL}" \
+  && grep -qF 'as unavailable' "${CODE_SKILL}" \
+  && grep -qF '## Attachments' "${REPO_ROOT}/skills/jira-forge/SKILL.md"; then
+  assert_pass "code-skill-jira-attachments"
+else
+  assert_fail "code-skill-jira-attachments" "code-implementation lacks the Jira document-attachment read"
+fi
+
 # ---------------------------------------------------------------------------
 # Prioritize harness tests (forge.jira map, not overlays — dark / opt-in)
 # ---------------------------------------------------------------------------
