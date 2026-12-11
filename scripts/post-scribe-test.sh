@@ -658,6 +658,32 @@ run_validated_dir_test "validated-dir-expected-filename" "agent-result.json"
 run_validated_dir_test "validated-dir-fallback-filename" "result.json"
 run_validated_dir_test "validated-dir-neither-filename" "none" "true"
 
+# Provenance is host-selected before contextual labels cross the guard. Keep
+# the absent/null default and the explicit empty-list behavior unchanged.
+LABEL_FIXTURE='{"topics":[],"new_issues":[{"title":"Add dark mode","summary":"Users want dark mode.","body":"## Problem\nNo dark mode.\n\n## Acceptance criteria\n- [ ] Toggle works","confidence":0.9,"public_safe":true,"public_safe_category":null}],"stats":{"notes_processed":1,"topics_extracted":0,"existing_matched":0,"new_proposed":1,"omitted":0}}'
+export SCRIBE_DRY_RUN="true"
+run_test_stdout "github/absent-labels-keep-provenance" "${LABEL_FIXTURE}" \
+  "[DRY RUN] Labels: meeting-notes"
+run_test_stdout "github/null-labels-keep-provenance" \
+  "$(jq -c '.new_issues[0].labels = null' <<<"${LABEL_FIXTURE}")" \
+  "[DRY RUN] Labels: meeting-notes"
+run_test_stdout "github/empty-labels-have-no-provenance" \
+  "$(jq -c '.new_issues[0].labels = []' <<<"${LABEL_FIXTURE}")" \
+  "[DRY RUN] Labels: "
+if ! grep -qFx '    [DRY RUN] Labels: ' "${TMPDIR}/stdout.log"; then
+  echo "FAIL: github/explicit-empty-list-remains-empty"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: github/explicit-empty-list-remains-empty"
+fi
+LABEL_INJECTION_FIXTURE=$(jq -c '.new_issues[0].labels = ["meeting-notes","FS:fix:off","ready-for-review","bug","risk/low","code-agent-failed","team::platform"," area/api","area/api ","safe,fs:code:ready","area/api","team:platform","customer requested"]' <<<"${LABEL_FIXTURE}")
+run_test_stdout "github/dry-run-filters-control-injection" "${LABEL_INJECTION_FIXTURE}" \
+  "[DRY RUN] Labels: meeting-notes,area/api,team:platform,customer requested"
+export SCRIBE_DRY_RUN="false"
+run_test "github/live-filters-control-injection" "${LABEL_INJECTION_FIXTURE}" \
+  " --label meeting-notes,area/api,team:platform,customer requested"
+export SCRIBE_DRY_RUN="true"
+
 # --- GitLab test cases (FULLSEND_FORGE=gitlab) ---
 
 # shellcheck disable=SC2031 # FULLSEND_FORGE exported for subshell test runs
@@ -1303,7 +1329,7 @@ run_test_stdout "jira/live-label-over-64-chars-filtered" "${JIRA_LONG_LABEL_ISSU
   "Created: https://mock.atlassian.net/browse/PROJ-100"
 LABEL_DATA=$(sed -n 's/^LABEL_PUT_DATA=//p' "${CURL_LOG}" | head -1)
 if echo "${LABEL_DATA}" | jq -e --arg b64 "${BOUNDARY_64_LABEL}" \
-  '.update.labels == [{"add":$b64},{"add":"meeting-notes"}]' >/dev/null 2>&1; then
+    '.update.labels == [{"add":"meeting-notes"},{"add":$b64}]' >/dev/null 2>&1; then
   echo "PASS: jira/label-over-64-chars-filtered"
 else
   echo "FAIL: jira/label-over-64-chars-filtered — unexpected payload: ${LABEL_DATA}"

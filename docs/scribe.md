@@ -208,7 +208,7 @@ Behavior:
   sensitive-content and suspicious-Unicode gates cover labels as well as
   the title and body. In Jira mode, agent-proposed labels are intersected with
   an operator allowlist (`SCRIBE_JIRA_LABELS`, default `meeting-notes`),
-  validated against `^[A-Za-z0-9._-]{1,64}$`, and capped at 10 labels before
+  validated against `^[A-Za-z0-9._:/-]{1,64}$` (single `:` and `/` are allowed, `::` is rejected), and capped at 10 labels before
   being added to created issues.
 
 Issue creation delegates to `fullsend issues create --tracker jira`

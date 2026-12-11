@@ -246,7 +246,7 @@ and commit messages. When the source tracker differs from the target forge,
 derive it from `ISSUE_URL`; do not assume a target-forge issue
 number exists.
 
-If the issue does not have a `ready-to-code` label (or equivalent signal
+If the issue does not have a `ready-to-code` (or canonical `fs:code:ready`) label (or equivalent signal
 that triage is complete), follow "Stopping without a commit" in `agents/code.md`
 to initialize output, set `no_pr_reason`, validate, and stop.
 

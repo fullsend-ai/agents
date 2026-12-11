@@ -61,6 +61,9 @@ JIRA_SCRIBE_OPS_SH_LOADED=1
 # JIRA_USER_EMAIL is optional: without it, requests use Bearer auth.
 # shellcheck source=jira-auth.lib.sh
 source "${SCRIPT_DIR}/lib/jira-auth.lib.sh"
+
+# shellcheck source=scribe-labels.lib.sh
+source "${BASH_SOURCE[0]%/*}/scribe-labels.lib.sh"
 jira_auth_select "${JIRA_TOKEN:-}" FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET || exit 1
 if [[ "${JIRA_AUTH_MODE}" == "none" ]]; then
   echo "ERROR: JIRA_TOKEN must be set, or FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET" >&2
@@ -292,29 +295,26 @@ forge_post_issue_comment() {
   return 1
 }
 
-# Filter and sanitize labels for Jira:
+# Filter labels for Jira without repairing invalid input:
 # 1. Accepts either a JSON array or a comma-separated list.
 # 2. Intersects with the operator allowlist SCRIBE_JIRA_LABELS (default: "meeting-notes").
-# 3. Enforces ^[A-Za-z0-9._-]{1,64}$ per label.
+# 3. Allows single colons and slashes, but rejects double colons and whitespace.
 # 4. Caps at 10 labels and deduplicates while preserving order.
 _scribe_jira_filter_labels() {
-  local raw="$1"
+  local labels
+  labels=$(scribe_filter_labels "$1" "${2:-}")
   jq -cn \
-    --arg raw "${raw}" \
+    --argjson labels "${labels}" \
     --arg allowlist "${SCRIBE_JIRA_LABELS:-meeting-notes}" '
-    def parse_list:
-      if (type == "array") then .
-      elif (type == "string") then [split(",")[] | gsub("^\\s+|\\s+$"; "")]
-      else [] end;
-    def parse_raw:
-      ($raw | try fromjson catch $raw) | parse_list;
+    def valid_label:
+      test("^[A-Za-z0-9._:/-]{1,64}$") and (contains("::") | not);
     def parse_allowlist:
-      $allowlist | split(",") | map(gsub("^\\s+|\\s+$"; "") | select(test("^[A-Za-z0-9._-]{1,64}$")));
+      $allowlist | split(",") | map(gsub("^\\s+|\\s+$"; "") | select(valid_label)) |
+      map(if . == "meeting-notes" or . == "fs:scribe:meeting-notes"
+          then ["meeting-notes", "fs:scribe:meeting-notes"] else [.] end) | add // [];
     (parse_allowlist) as $allowed |
-    [parse_raw[]?
-      | select(type == "string")
-      | gsub("^\\s+|\\s+$"; "")
-      | select(test("^[A-Za-z0-9._-]{1,64}$"))
+    [$labels[]
+      | select(valid_label)
       | select(. as $item | $allowed | index($item))
     ] | reduce .[] as $item ([]; if index($item) then . else . + [$item] end) | .[0:10]
   '
@@ -326,7 +326,7 @@ _scribe_jira_filter_labels() {
 _scribe_jira_add_labels() {
   local key="$1" labels="$2"
   local labels_json ops
-  labels_json=$(_scribe_jira_filter_labels "${labels}")
+  labels_json=$(_scribe_jira_filter_labels "${labels}" "${3:-}")
   if [[ "$(printf '%s' "${labels_json}" | jq 'length')" -eq 0 ]]; then
     return 0
   fi
@@ -503,8 +503,8 @@ forge_create_issue() {
   # edit screen differs, the PUT will fail and the issue is created without
   # labels — surfaced in the step summary and Slack output below.
   local label_failed=false
-  if [[ "${SCRIBE_JIRA_LABELS_AVAILABLE:-true}" == "true" ]] && [[ -n "${labels}" ]]; then
-    if ! _scribe_jira_add_labels "${key}" "${labels}"; then
+  if [[ "${SCRIBE_JIRA_LABELS_AVAILABLE:-true}" == "true" ]] && [[ -n "${labels}" || -n "${4:-}" ]]; then
+    if ! _scribe_jira_add_labels "${key}" "${labels}" "${4:-}"; then
       echo "WARNING: forge_create_issue: failed to add labels to ${key} (issue created without labels)" >&2
       label_failed=true
     fi
@@ -527,6 +527,5 @@ forge_issue_url_base() {
 # Normalize and filter labels for Jira against allowlist, format, and cap.
 # Returns comma-separated string for display and logging.
 forge_normalize_labels() {
-  local labels="$1"
-  printf '%s' "$(_scribe_jira_filter_labels "${labels}")" | jq -r 'join(",")'
+  _scribe_jira_filter_labels "$1" "${2:-}" | jq -r 'join(",")'
 }

@@ -1311,14 +1311,14 @@ tracker_post_comment() {
 
 # triage_find_skip_label — print the first skip label on the issue (#2076).
 # A skip label keeps an issue with a planning process: the built-in
-# skip-triage, plus each label in the comma-separated TRIAGE_SKIP_LABELS.
+# skip-triage or fs:triage:skip, plus each label in TRIAGE_SKIP_LABELS.
 # Returns 0 when the issue carries one, 1 when it carries none, and 2 when
 # its labels cannot be read. Call after tracker_parse_issue_url.
 triage_find_skip_label() {
   local issue_labels
   issue_labels=$(tracker_list_issue_labels) || return 2
 
-  local skip_labels=("skip-triage") extra_labels label
+  local skip_labels=("skip-triage" "fs:triage:skip") extra_labels label
   IFS=',' read -ra extra_labels <<< "${TRIAGE_SKIP_LABELS:-}"
   for label in "${extra_labels[@]}"; do
     label="${label#"${label%%[![:space:]]*}"}"
@@ -1351,13 +1351,19 @@ triage_find_skip_label() {
 [[ -n "${LABELS_SH_LOADED:-}" ]] && return 0
 LABELS_SH_LOADED=1
 
-MANDATORY_LABELS=("ready-for-review" "ready-to-code" "ready-for-triage")
+MANDATORY_LABELS=(
+  "ready-for-review" "ready-to-code" "ready-for-triage"
+  "fs:review:ready" "fs:code:ready" "fs:triage:ready"
+)
 
 _labels_mandatory_defaults() {
   printf '%s\t%s\t%s\n' \
     "ready-for-review" "Triggers review agent dispatch" "0E8A16" \
     "ready-to-code" "Triggers code agent dispatch" "0E8A16" \
-    "ready-for-triage" "Triggers triage agent dispatch" "0E8A16"
+    "ready-for-triage" "Triggers triage agent dispatch" "0E8A16" \
+    "fs:review:ready" "Triggers review agent dispatch" "0E8A16" \
+    "fs:code:ready" "Triggers code agent dispatch" "0E8A16" \
+    "fs:triage:ready" "Triggers triage agent dispatch" "0E8A16"
 }
 
 forge_ensure_label() {
@@ -1389,6 +1395,47 @@ forge_ensure_label() {
   forge_create_label "${name}" "${description}" "${color}"
 }
 # END bundled: lib/labels.lib.sh
+# shellcheck source=lib/label-guard.lib.sh
+# BEGIN bundled: lib/label-guard.lib.sh
+# shellcheck shell=bash
+# Shared boundary for model-proposed contextual labels. Deterministic agent
+# writers apply their own labels outside this boundary.
+
+[[ -n "${LABEL_GUARD_SH_LOADED:-}" ]] && return 0
+LABEL_GUARD_SH_LOADED=1
+
+# Keep one inventory for shell callers and JSON label arrays. Prefixes reserve
+# the whole namespace, including unknown fs: owners and malformed budgets.
+LABEL_RESERVED_OR_LEGACY_RE='^(fs:|risk/|fullsend-fix-budget/)|^(ready-for-triage|ready-to-code|ready-for-review|skip-triage|needs-info|duplicate|blocked|triaged|question|not-planned|completed|pr-open|ready-for-merge|requires-manual-review|rejected|fullsend-no-fix|fullsend-fix|needs-human|code-agent-failed|fix-agent-failed|meeting-notes|bug|documentation|feature)$'
+
+label_has_edge_whitespace() {
+  [[ "$1" =~ ^[[:space:]]|[[:space:]]$ ]]
+}
+
+label_has_double_colon() {
+  [[ "$1" == *::* ]]
+}
+
+label_is_reserved_or_legacy_control() {
+  local label="${1,,}"
+  [[ "${label}" =~ ${LABEL_RESERVED_OR_LEGACY_RE} ]]
+}
+
+# Accept a JSON array; preserve names verbatim until after validation. In
+# particular, neither commas nor newlines in one label may become two labels,
+# and double quotes are rejected so a quoted "fs:..." cannot slip the ^fs:
+# reserved check.
+label_filter_untrusted_json() {
+  jq -c --arg reserved "${LABEL_RESERVED_OR_LEGACY_RE}" '
+    [ .[]? | select(type == "string")
+      | select(test("^\\s|\\s$") | not)
+      | select(contains("::") | not)
+      | select(ascii_downcase | test($reserved) | not)
+      | select(length > 0 and (test("[,\"\\x00-\\x1f\\x7f]") | not))
+    ]
+  ' <<<"$1"
+}
+# END bundled: lib/label-guard.lib.sh
 
 # Find the triage result JSON — prefer the validated iteration when set.
 # Trust boundary: FULLSEND_VALIDATED_ITERATION_DIR is set by the fullsend CLI
@@ -1457,16 +1504,22 @@ echo "Issue: #${ISSUE_NUMBER}"
 # ready-for-triage dispatches triage, from a human or a bot, so an agent that
 # adds it to the issue it is triaging starts its own next run; the
 # post-script applies it only to the sub-issues it creates (#2082).
-CONTROL_LABELS=("needs-info" "ready-to-code" "duplicate" "feature" "blocked" "triaged" "question" "bug" "documentation" "not-planned" "completed" "pr-open" "ready-for-triage")
-
 is_control_label() {
-  local label="$1"
-  for cl in "${CONTROL_LABELS[@]}"; do
-    if [[ "${cl}" == "${label}" ]]; then
-      return 0
-    fi
-  done
-  return 1
+  label_is_reserved_or_legacy_control "$1"
+}
+
+# Compatibility readers must clear both spellings before canonical writers
+# roll out. Keep the existing branch-specific reset sets and legacy writes.
+triage_remove_control_label() {
+  local label="$1" canonical
+  case "${label}" in
+    ready-to-code) canonical="fs:code:ready" ;;
+    pr-open) canonical="fs:code:pr-open" ;;
+    bug|documentation|feature) canonical="fs:triage:category/${label}" ;;
+    *) canonical="fs:triage:${label}" ;;
+  esac
+  tracker_remove_label "${label}"
+  tracker_remove_label "${canonical}"
 }
 
 # --- Action-specific validation and control labels ---
@@ -1480,7 +1533,7 @@ DEFERRED_LABEL=""
 # the new action. Every terminal action below resets its own set of control
 # labels, but "triaged" is only ever re-applied (never removed) by the
 # handlers themselves, so it must be cleared up front rather than per-branch.
-tracker_remove_label "triaged"
+triage_remove_control_label "triaged"
 
 # Classification updates the Jira tracker could not apply. Jira users do not
 # see workflow annotations, so these are also listed in the Jira comment
@@ -1510,8 +1563,8 @@ case "${ACTION}" in
       echo "ERROR: action is 'insufficient' but no comment provided" >&2
       exit 1
     fi
-    tracker_remove_label "blocked"
-    tracker_remove_label "pr-open"
+    triage_remove_control_label "blocked"
+    triage_remove_control_label "pr-open"
     tracker_add_label "needs-info"
     ;;
 
@@ -1525,8 +1578,8 @@ case "${ACTION}" in
       echo "ERROR: issue cannot be a duplicate of itself (#${ISSUE_NUMBER})" >&2
       exit 1
     fi
-    tracker_remove_label "blocked"
-    tracker_remove_label "pr-open"
+    triage_remove_control_label "blocked"
+    triage_remove_control_label "pr-open"
     tracker_add_label "duplicate"
     ;;
 
@@ -1601,9 +1654,9 @@ ${FAILED_CREATES_HINT}
 ${FAILED_CREATES}"
     fi
 
-    tracker_remove_label "ready-to-code"
-    tracker_remove_label "needs-info"
-    tracker_remove_label "pr-open"
+    triage_remove_control_label "ready-to-code"
+    triage_remove_control_label "needs-info"
+    triage_remove_control_label "pr-open"
     tracker_add_label "blocked"
     ;;
 
@@ -1648,9 +1701,9 @@ ${FAILED_CREATES}"
 
 **Addressed by:**${PR_LIST}"
 
-    tracker_remove_label "blocked"
-    tracker_remove_label "ready-to-code"
-    tracker_remove_label "needs-info"
+    triage_remove_control_label "blocked"
+    triage_remove_control_label "ready-to-code"
+    triage_remove_control_label "needs-info"
     tracker_add_label "pr-open" "An open PR already addresses this issue" "D4C5F9"
     ;;
 
@@ -1717,9 +1770,9 @@ ${FAILED_CREATES}"
       fi
     fi
 
-    tracker_remove_label "blocked"
-    tracker_remove_label "needs-info"
-    tracker_remove_label "pr-open"
+    triage_remove_control_label "blocked"
+    triage_remove_control_label "needs-info"
+    triage_remove_control_label "pr-open"
 
     # Low-risk categories (bug, documentation, performance) auto-promote to
     # ready-to-code, which triggers the code agent. Feature work and anything
@@ -1827,7 +1880,7 @@ ${FAILED_CREATES}"
     # category's own label to avoid remove/re-add churn.
     for category_label in bug documentation feature; do
       if [[ "${category_label}" != "${CATEGORY}" ]]; then
-        tracker_remove_label "${category_label}"
+        triage_remove_control_label "${category_label}"
       fi
     done
     case "${CATEGORY}" in
@@ -1963,12 +2016,12 @@ ${FAILED_DISPATCHES}"
     fi
 
     # Only clear workflow labels when the split really happened; otherwise the
-    # issue keeps its current state.
+    # issue keeps its current state. Clear both legacy and canonical spellings.
     if [[ -n "${CREATED_URLS}" ]]; then
-      tracker_remove_label "blocked"
-      tracker_remove_label "needs-info"
-      tracker_remove_label "ready-to-code"
-      tracker_remove_label "pr-open"
+      triage_remove_control_label "blocked"
+      triage_remove_control_label "needs-info"
+      triage_remove_control_label "ready-to-code"
+      triage_remove_control_label "pr-open"
     fi
     ;;
 
@@ -1977,9 +2030,9 @@ ${FAILED_DISPATCHES}"
       echo "ERROR: action is 'question' but no comment provided" >&2
       exit 1
     fi
-    tracker_remove_label "blocked"
-    tracker_remove_label "needs-info"
-    tracker_remove_label "pr-open"
+    triage_remove_control_label "blocked"
+    triage_remove_control_label "needs-info"
+    triage_remove_control_label "pr-open"
     tracker_add_label "question"
     ;;
 
@@ -1988,9 +2041,9 @@ ${FAILED_DISPATCHES}"
       echo "ERROR: action is 'not-planned' but no comment provided" >&2
       exit 1
     fi
-    tracker_remove_label "blocked"
-    tracker_remove_label "needs-info"
-    tracker_remove_label "pr-open"
+    triage_remove_control_label "blocked"
+    triage_remove_control_label "needs-info"
+    triage_remove_control_label "pr-open"
     tracker_add_label "not-planned"
     ;;
 
@@ -1999,9 +2052,9 @@ ${FAILED_DISPATCHES}"
       echo "ERROR: action is 'completed' but no comment provided" >&2
       exit 1
     fi
-    tracker_remove_label "blocked"
-    tracker_remove_label "needs-info"
-    tracker_remove_label "pr-open"
+    triage_remove_control_label "blocked"
+    triage_remove_control_label "needs-info"
+    triage_remove_control_label "pr-open"
     tracker_add_label "completed"
     ;;
 
@@ -2026,7 +2079,8 @@ if [[ "${HAS_LABEL_ACTIONS}" == "true" ]]; then
     LA_LABEL=$(jq -r ".label_actions.actions[${i}].label" "${RESULT_FILE}")
 
     # Validate label name to prevent path injection from untrusted agent output.
-    if [[ ! "${LA_LABEL}" =~ ^[a-zA-Z0-9._/:\ +\-]+$ ]]; then
+    if label_has_edge_whitespace "${LA_LABEL}" || label_has_double_colon "${LA_LABEL}" \
+        || [[ ! "${LA_LABEL}" =~ ^[a-zA-Z0-9._/:\ +\-]+$ ]]; then
       echo "::warning::Refused label '$(_gha_sanitize "${LA_LABEL}")' -- contains invalid characters"
       continue
     fi

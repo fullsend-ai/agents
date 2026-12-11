@@ -260,14 +260,14 @@ tracker_post_comment() {
 
 # triage_find_skip_label — print the first skip label on the issue (#2076).
 # A skip label keeps an issue with a planning process: the built-in
-# skip-triage, plus each label in the comma-separated TRIAGE_SKIP_LABELS.
+# skip-triage or fs:triage:skip, plus each label in TRIAGE_SKIP_LABELS.
 # Returns 0 when the issue carries one, 1 when it carries none, and 2 when
 # its labels cannot be read. Call after tracker_parse_issue_url.
 triage_find_skip_label() {
   local issue_labels
   issue_labels=$(tracker_list_issue_labels) || return 2
 
-  local skip_labels=("skip-triage") extra_labels label
+  local skip_labels=("skip-triage" "fs:triage:skip") extra_labels label
   IFS=',' read -ra extra_labels <<< "${TRIAGE_SKIP_LABELS:-}"
   for label in "${extra_labels[@]}"; do
     label="${label#"${label%%[![:space:]]*}"}"

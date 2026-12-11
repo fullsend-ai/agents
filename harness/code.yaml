@@ -51,7 +51,7 @@ trigger: >
         && event.transition.comment.command == "/fs-code"
         && event.actor.kind == "human")
       || (event.transition.kind == "label_changed"
-        && event.transition.label.name == "ready-to-code"
+        && event.transition.label.name in ["ready-to-code", "fs:code:ready"]
         && event.transition.label.action == "added"))
 
 host_files:

@@ -43,12 +43,12 @@ trigger: >
   (event.entity.kind == "work_item"
     && event.transition.kind in ["opened", "edited"]
     && event.actor.kind == "human"
-    && !("skip-triage" in event.state.labels))
+    && !("skip-triage" in event.state.labels || "fs:triage:skip" in event.state.labels))
   || (event.entity.kind == "work_item"
     && event.transition.kind == "label_changed"
-    && event.transition.label.name == "ready-for-triage"
+    && event.transition.label.name in ["ready-for-triage", "fs:triage:ready"]
     && event.transition.label.action == "added"
-    && !("skip-triage" in event.state.labels))
+    && !("skip-triage" in event.state.labels || "fs:triage:skip" in event.state.labels))
   || (event.entity.kind in ["work_item", "change_proposal"]
     && event.transition.kind == "comment_added"
     && has(event.transition.comment.command)

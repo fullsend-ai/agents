@@ -58,6 +58,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/lib/triage-ops.lib.sh"
 # shellcheck source=lib/labels.lib.sh
 source "${SCRIPT_DIR}/lib/labels.lib.sh"
+# shellcheck source=lib/label-guard.lib.sh
+source "${SCRIPT_DIR}/lib/label-guard.lib.sh"
 
 # Find the triage result JSON — prefer the validated iteration when set.
 # Trust boundary: FULLSEND_VALIDATED_ITERATION_DIR is set by the fullsend CLI
@@ -126,16 +128,22 @@ echo "Issue: #${ISSUE_NUMBER}"
 # ready-for-triage dispatches triage, from a human or a bot, so an agent that
 # adds it to the issue it is triaging starts its own next run; the
 # post-script applies it only to the sub-issues it creates (#2082).
-CONTROL_LABELS=("needs-info" "ready-to-code" "duplicate" "feature" "blocked" "triaged" "question" "bug" "documentation" "not-planned" "completed" "pr-open" "ready-for-triage")
-
 is_control_label() {
-  local label="$1"
-  for cl in "${CONTROL_LABELS[@]}"; do
-    if [[ "${cl}" == "${label}" ]]; then
-      return 0
-    fi
-  done
-  return 1
+  label_is_reserved_or_legacy_control "$1"
+}
+
+# Compatibility readers must clear both spellings before canonical writers
+# roll out. Keep the existing branch-specific reset sets and legacy writes.
+triage_remove_control_label() {
+  local label="$1" canonical
+  case "${label}" in
+    ready-to-code) canonical="fs:code:ready" ;;
+    pr-open) canonical="fs:code:pr-open" ;;
+    bug|documentation|feature) canonical="fs:triage:category/${label}" ;;
+    *) canonical="fs:triage:${label}" ;;
+  esac
+  tracker_remove_label "${label}"
+  tracker_remove_label "${canonical}"
 }
 
 # --- Action-specific validation and control labels ---
@@ -149,7 +157,7 @@ DEFERRED_LABEL=""
 # the new action. Every terminal action below resets its own set of control
 # labels, but "triaged" is only ever re-applied (never removed) by the
 # handlers themselves, so it must be cleared up front rather than per-branch.
-tracker_remove_label "triaged"
+triage_remove_control_label "triaged"
 
 # Classification updates the Jira tracker could not apply. Jira users do not
 # see workflow annotations, so these are also listed in the Jira comment
@@ -179,8 +187,8 @@ case "${ACTION}" in
       echo "ERROR: action is 'insufficient' but no comment provided" >&2
       exit 1
     fi
-    tracker_remove_label "blocked"
-    tracker_remove_label "pr-open"
+    triage_remove_control_label "blocked"
+    triage_remove_control_label "pr-open"
     tracker_add_label "needs-info"
     ;;
 
@@ -194,8 +202,8 @@ case "${ACTION}" in
       echo "ERROR: issue cannot be a duplicate of itself (#${ISSUE_NUMBER})" >&2
       exit 1
     fi
-    tracker_remove_label "blocked"
-    tracker_remove_label "pr-open"
+    triage_remove_control_label "blocked"
+    triage_remove_control_label "pr-open"
     tracker_add_label "duplicate"
     ;;
 
@@ -270,9 +278,9 @@ ${FAILED_CREATES_HINT}
 ${FAILED_CREATES}"
     fi
 
-    tracker_remove_label "ready-to-code"
-    tracker_remove_label "needs-info"
-    tracker_remove_label "pr-open"
+    triage_remove_control_label "ready-to-code"
+    triage_remove_control_label "needs-info"
+    triage_remove_control_label "pr-open"
     tracker_add_label "blocked"
     ;;
 
@@ -317,9 +325,9 @@ ${FAILED_CREATES}"
 
 **Addressed by:**${PR_LIST}"
 
-    tracker_remove_label "blocked"
-    tracker_remove_label "ready-to-code"
-    tracker_remove_label "needs-info"
+    triage_remove_control_label "blocked"
+    triage_remove_control_label "ready-to-code"
+    triage_remove_control_label "needs-info"
     tracker_add_label "pr-open" "An open PR already addresses this issue" "D4C5F9"
     ;;
 
@@ -386,9 +394,9 @@ ${FAILED_CREATES}"
       fi
     fi
 
-    tracker_remove_label "blocked"
-    tracker_remove_label "needs-info"
-    tracker_remove_label "pr-open"
+    triage_remove_control_label "blocked"
+    triage_remove_control_label "needs-info"
+    triage_remove_control_label "pr-open"
 
     # Low-risk categories (bug, documentation, performance) auto-promote to
     # ready-to-code, which triggers the code agent. Feature work and anything
@@ -496,7 +504,7 @@ ${FAILED_CREATES}"
     # category's own label to avoid remove/re-add churn.
     for category_label in bug documentation feature; do
       if [[ "${category_label}" != "${CATEGORY}" ]]; then
-        tracker_remove_label "${category_label}"
+        triage_remove_control_label "${category_label}"
       fi
     done
     case "${CATEGORY}" in
@@ -632,12 +640,12 @@ ${FAILED_DISPATCHES}"
     fi
 
     # Only clear workflow labels when the split really happened; otherwise the
-    # issue keeps its current state.
+    # issue keeps its current state. Clear both legacy and canonical spellings.
     if [[ -n "${CREATED_URLS}" ]]; then
-      tracker_remove_label "blocked"
-      tracker_remove_label "needs-info"
-      tracker_remove_label "ready-to-code"
-      tracker_remove_label "pr-open"
+      triage_remove_control_label "blocked"
+      triage_remove_control_label "needs-info"
+      triage_remove_control_label "ready-to-code"
+      triage_remove_control_label "pr-open"
     fi
     ;;
 
@@ -646,9 +654,9 @@ ${FAILED_DISPATCHES}"
       echo "ERROR: action is 'question' but no comment provided" >&2
       exit 1
     fi
-    tracker_remove_label "blocked"
-    tracker_remove_label "needs-info"
-    tracker_remove_label "pr-open"
+    triage_remove_control_label "blocked"
+    triage_remove_control_label "needs-info"
+    triage_remove_control_label "pr-open"
     tracker_add_label "question"
     ;;
 
@@ -657,9 +665,9 @@ ${FAILED_DISPATCHES}"
       echo "ERROR: action is 'not-planned' but no comment provided" >&2
       exit 1
     fi
-    tracker_remove_label "blocked"
-    tracker_remove_label "needs-info"
-    tracker_remove_label "pr-open"
+    triage_remove_control_label "blocked"
+    triage_remove_control_label "needs-info"
+    triage_remove_control_label "pr-open"
     tracker_add_label "not-planned"
     ;;
 
@@ -668,9 +676,9 @@ ${FAILED_DISPATCHES}"
       echo "ERROR: action is 'completed' but no comment provided" >&2
       exit 1
     fi
-    tracker_remove_label "blocked"
-    tracker_remove_label "needs-info"
-    tracker_remove_label "pr-open"
+    triage_remove_control_label "blocked"
+    triage_remove_control_label "needs-info"
+    triage_remove_control_label "pr-open"
     tracker_add_label "completed"
     ;;
 
@@ -695,7 +703,8 @@ if [[ "${HAS_LABEL_ACTIONS}" == "true" ]]; then
     LA_LABEL=$(jq -r ".label_actions.actions[${i}].label" "${RESULT_FILE}")
 
     # Validate label name to prevent path injection from untrusted agent output.
-    if [[ ! "${LA_LABEL}" =~ ^[a-zA-Z0-9._/:\ +\-]+$ ]]; then
+    if label_has_edge_whitespace "${LA_LABEL}" || label_has_double_colon "${LA_LABEL}" \
+        || [[ ! "${LA_LABEL}" =~ ^[a-zA-Z0-9._/:\ +\-]+$ ]]; then
       echo "::warning::Refused label '$(_gha_sanitize "${LA_LABEL}")' -- contains invalid characters"
       continue
     fi

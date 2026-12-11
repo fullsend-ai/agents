@@ -1411,21 +1411,27 @@ _retro_jira_filter_labels() {
   jq -cn \
     --arg raw "${raw}" \
     --arg allowlist "${RETRO_JIRA_LABELS_CONFIGURED}" '
+    def valid_label:
+      test("^[A-Za-z0-9._:/-]{1,64}$") and (contains("::") | not);
     def parse_list:
       if (type == "array") then .
-      elif (type == "string") then [split(",")[] | gsub("^\\s+|\\s+$"; "")]
+      elif (type == "string") then split(",") | map(gsub("^\\s+|\\s+$"; ""))
       else [] end;
     def parse_raw:
       ($raw | try fromjson catch $raw) | parse_list;
     def parse_allowlist:
-      if $allowlist == "" then [] else $allowlist | split(",") | map(gsub("^\\s+|\\s+$"; "") | select(test("^[A-Za-z0-9._-]{1,64}$"))) end;
+      $allowlist | split(",") | map(gsub("^\\s+|\\s+$"; "") | select(valid_label)) |
+      map(if . == "ready-for-triage" or . == "fs:triage:ready"
+          then ["ready-for-triage", "fs:triage:ready"] else [.] end) | add // [];
     (parse_allowlist) as $allowed |
     [parse_raw[]?
       | select(type == "string")
-      | gsub("^\\s+|\\s+$"; "")
-      | select(test("^[A-Za-z0-9._-]{1,64}$"))
+      | select(valid_label)
       | select(. as $item | $allowed | index($item))
-    ] | reduce .[] as $item ([]; if index($item) then . else . + [$item] end) | .[0:10]
+    ] | reduce .[] as $item ([]; if index($item) then . else . + [$item] end)
+    # Emit one queue spelling per issue: the legacy one wins.
+    | if index("ready-for-triage") then map(select(. != "fs:triage:ready")) else . end
+    | .[0:10]
   '
 }
 

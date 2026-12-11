@@ -15,6 +15,9 @@ GITHUB_SCRIBE_OPS_SH_LOADED=1
 # shellcheck source=github-host.lib.sh
 source "${BASH_SOURCE[0]%/*}/github-host.lib.sh"
 
+# shellcheck source=scribe-labels.lib.sh
+source "${BASH_SOURCE[0]%/*}/scribe-labels.lib.sh"
+
 # --- Pre-script: repo context ---
 
 # Fetch all open items from the issues endpoint (paginated). GitHub's REST
@@ -90,6 +93,7 @@ forge_post_issue_comment() {
 # issue URL. Falls back to label-less creation if labels don't exist.
 forge_create_issue() {
   local repo="$1" title="$2" labels="$3"
+  labels=$(forge_normalize_labels "${labels}" "${4:-}")
   local url body_file
   body_file=$(mktemp)
   cat > "${body_file}"
@@ -113,8 +117,7 @@ forge_issue_url_base() {
 
 # Normalize labels for display and creation. Returns comma-separated string.
 forge_normalize_labels() {
-  local labels="$1"
-  printf '%s' "${labels}"
+  scribe_filter_labels "$1" "${2:-}" | jq -r 'join(",")'
 }
 
 # Return the CI run URL for notifications.
