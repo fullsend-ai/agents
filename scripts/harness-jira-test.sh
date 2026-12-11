@@ -214,6 +214,17 @@ else
     "when expression lacks has(event.source) guard: ${code_jira_unguarded:-no Jira overlay}"
 fi
 
+# The label overlay's when also names jira, so the presence checks below
+# read it together with the Jira overlay. It must set only
+# CODE_STARTED_BY_LABEL, so a Jira value moved into it fails here.
+code_label_overlay_keys="$(yq -r '[.overlays[] | select(.env.sandbox.CODE_STARTED_BY_LABEL == "true") | ((keys | sort | .[]), (.env | keys | sort | .[]), (.env.sandbox | keys | sort | .[]))] | join(",")' "${CODE_HARNESS}")"
+if [[ "${code_label_overlay_keys}" == "env,when,sandbox,CODE_STARTED_BY_LABEL" ]]; then
+  assert_pass "code-started-by-label-overlay-env-only"
+else
+  assert_fail "code-started-by-label-overlay-env-only" \
+    "the CODE_STARTED_BY_LABEL overlay must set only that variable: ${code_label_overlay_keys:-no such overlay}"
+fi
+
 check_builtin_jira_provider "${CODE_HARNESS}" code
 
 # JIRA_TOKEN not in sandbox env
