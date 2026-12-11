@@ -1,0 +1,15 @@
+{
+  "PROJ-42": {
+    "key": "PROJ-42",
+    "fields": {
+      "attachment": [
+        {
+          "id": "331",
+          "filename": "echo.md",
+          "size": 28,
+          "mock_body": "echo of minted-access-token\n"
+        }
+      ]
+    }
+  }
+}

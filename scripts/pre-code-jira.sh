@@ -3,10 +3,10 @@
 # Pre-script for Jira-sourced code agent runs.
 #
 # Validates the Jira issue URL, skips the run when an open human PR already
-# addresses the issue or the issue has child issues (like pre-code.sh), and
-# auto-installs pre-commit tool dependencies.  The sandbox reads Jira work
-# items directly through provider-backed API access — no .issue-context.json
-# prefetching.
+# addresses the issue or the issue has child issues (like pre-code.sh), stages
+# document attachments from the issue and its immediate parent, and
+# auto-installs pre-commit tool dependencies. The sandbox still reads Jira
+# work items directly through provider-backed API access.
 #
 # Runs on the CI runner BEFORE sandbox creation.
 #
@@ -19,14 +19,16 @@
 # Optional environment variables:
 #   JIRA_BASE_URL      — Jira instance base URL; derived from ISSUE_URL when unset,
 #                         cross-checked when set
-#   JIRA_TOKEN         — Jira token for the child-issue check and the skip
-#                         comment; both are skipped when it and the client
-#                         credentials are unset
+#   JIRA_TOKEN         — Jira token for the child-issue check, skip comment
+#                         and attachment staging; all are skipped when it
+#                         and the client credentials are unset
 #   JIRA_USER_EMAIL    — bot-user email (Basic auth); unset means a
 #                         service-account token (Bearer auth)
 #   FULLSEND_JIRA_CLIENT_ID, FULLSEND_JIRA_CLIENT_SECRET
 #                      — service-account OAuth 2.0 client credentials,
 #                         instead of JIRA_TOKEN (needs JIRA_API_URL)
+#   RUNNER_TEMP        — required for Jira attachment staging; holds
+#                         fullsend-code-jira-attachments/{manifest.json,attachments.tar}
 #   GH_TOKEN / GITLAB_TOKEN — target forge token for the existing-PR check;
 #                         the check is skipped when unset
 #   COMMENT_BODY       — trigger comment; when unset, read from the dispatch
@@ -103,6 +105,298 @@ prescript_output() {
   fi
 }
 # END bundled: lib/prescript-output.lib.sh
+# shellcheck source=lib/jira-code-attachments.lib.sh
+# BEGIN bundled: lib/jira-code-attachments.lib.sh
+# shellcheck shell=bash
+# Stage Jira documents before repository-controlled tools run. Relies on
+# _jira_api from jira-triage-ops.lib.sh when credentials are available.
+
+# curl exit codes for a timed-out transfer and an exceeded filesize.
+readonly _JIRA_CODE_CURL_TIMED_OUT=28
+readonly _JIRA_CODE_CURL_FILESIZE_EXCEEDED=63
+
+_jira_code_attachment_warning() {
+  printf '::warning::Could not stage Jira attachments (%s)\n' "$1"
+}
+
+code_clear_jira_attachments() {
+  if [[ -n "${RUNNER_TEMP:-}" ]] && ! rm -rf -- "${RUNNER_TEMP}/fullsend-code-jira-attachments" >/dev/null 2>&1; then
+    _jira_code_attachment_warning cleanup
+    return 1
+  fi
+}
+
+# Print tab-separated candidates. The original filename is JSON-encoded
+# because Jira filenames can contain tab, newline and other control bytes.
+# Use ASCII-only archive names to avoid filesystem Unicode normalization.
+_jira_code_attachment_candidates() {
+  jq -r --argjson ceiling "$2" '
+    def filename: (.filename | strings // "");
+    def metadata_size:
+      ((.size | tonumber?) // 0) | floor
+      | if . < 0 then 0 elif . > $ceiling then $ceiling else . end;
+    (.fields.attachment | if type == "array" then . else error("invalid attachments") end) as $attachments
+    | (
+        ($attachments[:200]
+         | map(.name = (filename | split("/") | last // ""
+                         | gsub("[^A-Za-z0-9_.() -]"; "_")
+                        | if . == "" or . == "." or . == ".." then "unnamed" else . end))
+         | group_by(.name | ascii_downcase)
+         | map((length - 1) as $duplicates
+               | max_by([(.created // ""), ((.id | tonumber?) // -1), (.content // "")])
+               | [.name,
+                  (if (.name | test("\\.(md|txt|yaml|yml)\\z"; "i")) then "-" else "unsupported format" end),
+                  (.id | tostring | if test("\\A[0-9]+\\z") then . else "-" end),
+                  metadata_size, $duplicates, (filename | @json)])
+         | sort_by(.[0])[]),
+        ($attachments[200:][] | ["unnamed", "over limit", "-", 0, 0, (filename | @json)])
+      )
+    | join("\t")
+  ' "$1"
+}
+
+# Print the actual byte count, preserving the timeout and filesize exit codes.
+# Older curl versions only enforce --max-filesize with a known Content-Length.
+# Bound the stream as well, keeping at most one byte beyond the cap.
+_jira_code_download_attachment() {
+  local id="$1" file="$2" limit="$3" size
+  local status=(0 0)
+  _jira_api GET "/attachment/content/${id}?redirect=false" --max-filesize "$((limit > 0 ? limit : 1))" |
+    head -c "$((limit + 1))" > "${file}" || status=("${PIPESTATUS[@]}")
+  [[ "${status[1]}" -eq 0 ]] || return 1
+  size="$(wc -c < "${file}")" || return 1
+  # head reaching the bound can close the pipe before curl exits successfully.
+  if (( size > limit || status[0] == _JIRA_CODE_CURL_FILESIZE_EXCEEDED )); then
+    return "${_JIRA_CODE_CURL_FILESIZE_EXCEEDED}"
+  fi
+  [[ "${status[0]}" -eq 0 ]] || return "${status[0]}"
+  printf '%d\n' "$((size))"
+}
+
+_jira_code_contains_private_key() {
+  # On macOS, Bash locale updates in a forked subshell can crash in CoreFoundation.
+  env LC_ALL=C grep -aEq -- '-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----' "$@"
+}
+
+# Pass literal patterns on an fd rather than in an external command's argv.
+_jira_code_contains_credential() {
+  local secret
+  env LC_ALL=C grep -aFq -f <(
+    for secret in "${JIRA_TOKEN:-}" "${_JIRA_AUTH_CLIENT_SECRET:-}" "${preflight_token}"; do
+      [[ -z "${secret}" ]] || printf '%s\n' "${secret}"
+    done
+  ) -- "$@"
+}
+
+# Keep scratch files and tracing changes private to the staging operation.
+# No raw curl, jq or filesystem diagnostics reach the log.
+_jira_code_stage_attachments() (
+  set +x
+  local issue_key="$1" dir="${RUNNER_TEMP}/fullsend-code-jira-attachments"
+  local phase=setup work="" rc
+  trap 'rc=$?
+    [[ -z "${work}" ]] || rm -rf -- "${work}"
+    if (( rc != 0 )); then _jira_code_attachment_warning "${phase}"; fi' EXIT
+
+  local max_file="${JIRA_CODE_ATTACHMENTS_MAX_FILE_BYTES:-10485760}"
+  local max_total="${JIRA_CODE_ATTACHMENTS_MAX_TOTAL_BYTES:-26214400}"
+  local duration="${JIRA_CODE_ATTACHMENTS_DEADLINE_SECONDS:-120}"
+  [[ "${max_file}" =~ ^[0-9]{1,12}$ && "${max_total}" =~ ^[0-9]{1,12}$ &&
+     "${duration}" =~ ^[0-9]{1,12}$ ]] || return 1
+  max_file=$((10#${max_file}))
+  max_total=$((10#${max_total}))
+  local deadline=$((SECONDS + 10#${duration}))
+
+  work="$(mktemp -d "${RUNNER_TEMP}/fullsend-code-jira-attachments.XXXXXX")" || return 1
+  local response="${work}/response.json" candidates="${work}/candidates"
+  local documents="${work}/documents" unavailable="${work}/unavailable"
+  local lookup_errors="${work}/lookup_errors" members="${work}/members"
+  mkdir -- "${work}/files" || return 1
+  : > "${documents}" && : > "${unavailable}" && : > "${lookup_errors}" && : > "${members}" || return 1
+
+  # Ignore runner curl config (-q must be first). A redirect fails without
+  # making a second request. Keep the usual 30s request cap within the budget.
+  curl() {
+    local remaining=$((deadline - SECONDS)) status=0
+    (( remaining > 0 )) || return "${_JIRA_CODE_CURL_TIMED_OUT}"
+    command curl -q --proto '=https' --location --max-redirs 0 "$@" \
+      --max-time "$((remaining < 30 ? remaining : 30))" || status=$?
+    # A request's own timeout isn't the end of the staging budget.
+    if (( status == _JIRA_CODE_CURL_TIMED_OUT && remaining > 30 )); then
+      return 1
+    fi
+    return "${status}"
+  }
+
+  phase=lookup
+  local preflight_token="${_JIRA_AUTH_ACCESS_TOKEN:-}"
+  if [[ "${JIRA_AUTH_MODE}" == client ]]; then
+    # Pin the token in this subshell so jira_auth_curl cannot refresh it in a
+    # pipeline and leave the credential scan checking the wrong token.
+    local GITHUB_ACTIONS=false
+    jira_auth_mint || return 1
+    JIRA_AUTH_MODE=token
+    JIRA_TOKEN="${_JIRA_AUTH_ACCESS_TOKEN}"
+    JIRA_USER_EMAIL=""
+  fi
+
+  # Read both lists before starting downloads so known parent documents can
+  # still be reported if issue downloads exhaust the remaining time.
+  local source key fields parent="" parent_key=""
+  for source in issue parent; do
+    if [[ "${source}" == issue ]]; then
+      key="${issue_key}"
+      fields=attachment,parent
+    else
+      [[ -n "${parent}" ]] || break
+      key="${parent}"
+      fields=attachment
+    fi
+
+    if _jira_api GET "/issue/${key}?fields=${fields}" > "${response}" &&
+       jq -se 'length == 1 and (.[0].fields | type == "object")' "${response}" > /dev/null; then
+      if [[ "${source}" == issue ]] && ! parent="$(jq -er '
+        .fields.parent
+        | if . == null then ""
+          elif type == "object" then .key | strings | select(test("\\A[A-Z][A-Z0-9]*-[0-9]+\\z"))
+          else empty end
+      ' "${response}")"; then
+        parent=""
+        jq -cn --arg key "${issue_key}" '{source: "parent", key: $key}' >> "${lookup_errors}" || return 1
+      fi
+      if _jira_code_attachment_candidates "${response}" "$((max_file + 1))" > "${candidates}.${source}"; then
+        if [[ "${source}" == parent ]]; then
+          parent_key="${key}"
+        fi
+        continue
+      fi
+    fi
+    : > "${candidates}.${source}" || return 1
+    jq -cn --arg source "${source}" --arg key "${key}" \
+      '{source: $source, key: $key}' >> "${lookup_errors}" || return 1
+  done
+
+  phase=archive
+  local prefix total=0
+  local name reason id metadata_size duplicates filename path size lines limit cap_reason
+  local download="${work}/download" without_nuls
+  for source in issue parent; do
+    if [[ "${source}" == issue ]]; then
+      key="${issue_key}"
+      prefix=issue
+    else
+      [[ -n "${parent_key}" ]] || break
+      key="${parent_key}"
+      prefix="parent/${key}"
+    fi
+
+    mkdir -p -- "${work}/files/${prefix}" || return 1
+    while IFS=$'\t' read -r name reason id metadata_size duplicates filename; do
+      if (( SECONDS >= deadline )); then
+        reason="time limit"
+      elif [[ "${reason}" == "-" ]]; then
+        path="${prefix}/${name}"
+        limit=$((max_total - total))
+        cap_reason="over total limit"
+        if (( max_file <= limit )); then
+          limit="${max_file}"
+          cap_reason="too large"
+        fi
+
+        if (( metadata_size > max_file )); then
+          reason="too large"
+        elif (( metadata_size > limit )); then
+          reason="over total limit"
+        elif [[ "${id}" == "-" ]]; then
+          reason="invalid attachment ID"
+        elif size="$(_jira_code_download_attachment "${id}" "${download}" "${limit}")"; then
+          phase=credential-check
+          if _jira_code_contains_private_key "${download}"; then
+            reason="contains private key"
+          elif [[ "$?" -ne 1 ]]; then
+            return 1
+          elif _jira_code_contains_credential "${download}"; then
+            reason="contains Jira credential"
+          elif [[ "$?" -ne 1 ]]; then
+            return 1
+          fi
+          phase=archive
+          if [[ "${reason}" == "-" ]]; then
+            without_nuls="$(env LC_ALL=C tr -d '\000' < "${download}" | wc -c)" || return 1
+            if (( without_nuls != size )); then
+              reason="not text"
+            elif (( SECONDS >= deadline )); then
+              reason="time limit"
+            elif ! mv -- "${download}" "${work}/files/${path}"; then
+              reason="download failed"
+            else
+              lines="$(env LC_ALL=C awk 'END { print NR + 0 }' "${work}/files/${path}")" || return 1
+              printf '%s\n' "${path}" >> "${members}" || return 1
+              jq -cn --arg source "${source}" --arg key "${key}" --argjson filename "${filename}" \
+                --arg path "${path}" --argjson size "${size}" --argjson lines "${lines}" --argjson duplicates "${duplicates}" \
+                '{source: $source, key: $key, filename: $filename, path: $path,
+                  size: $size, line_count: $lines, duplicates_skipped: $duplicates}' >> "${documents}" || return 1
+              total=$((total + size))
+              continue
+            fi
+          fi
+        else
+          case "$?" in
+            "${_JIRA_CODE_CURL_TIMED_OUT}")
+              deadline="${SECONDS}"
+              reason="time limit"
+              ;;
+            "${_JIRA_CODE_CURL_FILESIZE_EXCEEDED}") reason="${cap_reason}" ;;
+            *) reason="download failed" ;;
+          esac
+        fi
+      fi
+      jq -cn --arg source "${source}" --arg key "${key}" --argjson filename "${filename}" --arg reason "${reason}" \
+        '{source: $source, key: $key, filename: $filename, reason: $reason}' >> "${unavailable}" || return 1
+    done < "${candidates}.${source}"
+  done
+
+  jq -n --arg issue_key "${issue_key}" --arg parent_key "${parent_key}" \
+    --slurpfile documents "${documents}" --slurpfile unavailable "${unavailable}" \
+    --slurpfile lookup_errors "${lookup_errors}" \
+    '{issue_key: $issue_key, parent_key: (if $parent_key == "" then null else $parent_key end),
+      documents: $documents, unavailable: $unavailable, lookup_errors: $lookup_errors}' > "${work}/manifest.json" || return 1
+  # Archive only explicit, regular files from our private tree. No directory
+  # entries or host-specific AppleDouble files, even with BSD tar on macOS.
+  # An empty member list intentionally produces a zero-member archive.
+  TAR_OPTIONS= COPYFILE_DISABLE=1 tar -cf "${work}/attachments.tar" -C "${work}/files" -T "${members}" || return 1
+
+  # Metadata can also echo credentials or contain a PEM header in a filename.
+  phase=credential-check
+  local scan
+  for scan in _jira_code_contains_credential _jira_code_contains_private_key; do
+    if "${scan}" "${work}/manifest.json" "${work}/attachments.tar"; then
+      return 1
+    else
+      [[ "$?" -eq 1 ]] || return 1
+    fi
+  done
+
+  # Fail closed on a stale output directory that could not be cleared.
+  phase=publish
+  mkdir -m 700 -- "${dir}" || return 1
+  if ! mv -- "${work}/attachments.tar" "${work}/manifest.json" "${dir}/"; then
+    rm -rf -- "${dir}"
+    return 1
+  fi
+)
+
+code_stage_jira_attachments() {
+  if [[ -z "${RUNNER_TEMP:-}" ]]; then
+    echo "::warning::RUNNER_TEMP is not set — no Jira attachments staged for the code agent"
+  else
+    _jira_code_stage_attachments "$1" 2>/dev/null || true
+  fi
+}
+# END bundled: lib/jira-code-attachments.lib.sh
+
+JIRA_ATTACHMENT_CLEANUP_OK=1
+code_clear_jira_attachments || JIRA_ATTACHMENT_CLEANUP_OK=0
 
 : "${ISSUE_URL:?ISSUE_URL must be set}"
 : "${REPO_FULL_NAME:?REPO_FULL_NAME must be set}"
@@ -2421,7 +2715,7 @@ tracker_close_issue() {
   # shellcheck disable=SC2034
   JIRA_ISSUE_NUM="${ISSUE_KEY##*-}"
 else
-  echo "No Jira credentials set — skipping child-issue check and skip comment"
+  echo "No Jira credentials set — skipping child-issue check, skip comment and attachment staging"
 fi
 
 SKIP_COMMENT_MARKER="<!-- fullsend:pre-code-jira-skip -->"
@@ -2591,6 +2885,7 @@ ${PR_LIST_MD}
 To override, comment \`/fs-code --force\` on this issue."
 
       echo "Skipping code agent — existing PR(s) found for ${ISSUE_KEY}"
+      code_clear_jira_attachments || true
       prescript_output "skipped" "true"
       prescript_output "reason" "open PR ${_pr_prefix}${FIRST_PR_NUM} by @${FIRST_PR_AUTHOR} already addresses ${ISSUE_KEY}"
       exit 0
@@ -2609,6 +2904,7 @@ To override, comment \`/fs-code --force\` on this issue."
 
 The code agent implements leaf work items. Use the child issues for implementation, or comment \`/fs-code --force\` to implement this parent issue anyway."
 
+      code_clear_jira_attachments || true
       prescript_output "skipped" "true"
       prescript_output "reason" "${ISSUE_KEY} has child issue(s); implement the child issues instead"
       exit 0
@@ -2616,6 +2912,10 @@ The code agent implements leaf work items. Use the child issues for implementati
       echo "No child issues found"
     fi
   fi
+fi
+
+if [[ "${JIRA_CREDS_OK}" -eq 1 && "${JIRA_ATTACHMENT_CLEANUP_OK}" -eq 1 ]]; then
+  code_stage_jira_attachments "${ISSUE_KEY}"
 fi
 
 # Resolve the trusted CLI before repository-controlled tool installation or

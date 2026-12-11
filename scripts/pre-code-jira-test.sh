@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # pre-code-jira-test.sh — Test pre-code-jira.sh Jira-source pre-script.
 #
-# Validates URL parsing and error handling, and the existing human-PR,
-# child-issue, and --force checks.  gh, curl, and fullsend are stubbed;
+# Validates URL parsing, preflight skip checks, and runner attachment staging.
+# gh, curl, and fullsend are stubbed;
 # the stubs read MOCK_* env vars and record their calls under TMPDIR.
 # Run from the repo root: bash scripts/pre-code-jira-test.sh
 
@@ -59,22 +59,89 @@ exit 0
 GHEOF
   chmod +x "${mock_bin}/gh"
 
-  # Mock curl: Jira JQL search and GitLab MR listing.
+  # Mock curl: Jira search, issue metadata and attachment downloads; GitLab MRs.
   cat > "${mock_bin}/curl" <<'CURLEOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${CURL_ARGV_LOG}"
 data=""
+output=""
+method="GET"
+max_file_size=""
+max_time=""
 prev=""
 for arg in "$@"; do
-  [[ "${prev}" == "--data" ]] && data="${arg}"
+  case "${prev}" in
+    --data) data="${arg}"; method=POST ;;
+    --output|-o) output="${arg}" ;;
+    --request|-X) method="${arg}" ;;
+    --max-filesize) max_file_size="${arg}" ;;
+    --max-time|-m) max_time="${arg}" ;;
+  esac
+  case "${arg}" in
+    --output=*) output="${arg#*=}" ;;
+    --max-filesize=*) max_file_size="${arg#*=}" ;;
+    --max-time=*) max_time="${arg#*=}" ;;
+  esac
   prev="${arg}"
 done
+
+curl_http_error=22       # CURLE_HTTP_RETURNED_ERROR
+curl_timed_out=28        # CURLE_OPERATION_TIMEDOUT
+curl_size_exceeded=63   # CURLE_FILESIZE_EXCEEDED
+
+attachment_response() {
+  case "$1" in
+    */issue/*)
+      [[ ! -e "${RUNNER_TEMP}/fullsend-code-jira-attachments/stale" ]] || return "${curl_http_error}"
+      local key="${1%%\?*}"
+      jq -ce --arg key "${key##*/}" '.[$key]' "${MOCK_ATTACHMENT_FIXTURE}" || return "${curl_http_error}"
+      ;;
+    */attachment/content/*)
+      local id="${1##*/}" attachment pem_variant size delay
+      id="${id%%\?*}"
+      attachment="$(jq -ce --arg id "${id}" \
+        '[.[].fields.attachment | arrays | .[] | select(.id == $id)][0]' "${MOCK_ATTACHMENT_FIXTURE}")" || return "${curl_http_error}"
+      if jq -e '.mock == "fail"' <<< "${attachment}" > /dev/null; then
+        return "${curl_http_error}"
+      fi
+      pem_variant="$(jq -r '.mock_pem_header // empty' <<< "${attachment}")"
+      if [[ -n "${pem_variant}" ]]; then
+        # Build the fake header at runtime so secret scanners don't flag the fixture.
+        attachment="$(jq -c --arg header "$(printf '%s%s %s %s-----' '-----' "BEGIN ${pem_variant}" 'PRIVATE' 'KEY')" \
+          '.mock_body = ((.mock_body_prefix // "") + $header + "\n")' <<< "${attachment}")" || return "${curl_http_error}"
+      fi
+      size="$(jq -er '(.mock_body | strings | utf8bytelength) // .size' <<< "${attachment}")" || return "${curl_http_error}"
+      if ! jq -e '.mock_ignore_max_filesize == true' <<< "${attachment}" > /dev/null &&
+         [[ "${max_file_size}" =~ ^[0-9]+$ ]] && (( size > max_file_size )); then
+        return "${curl_size_exceeded}"
+      fi
+      delay="$(jq -r '.mock_delay_seconds // 0' <<< "${attachment}")"
+      if [[ "${delay}" != 0 ]]; then
+        if [[ -n "${max_time}" ]] &&
+           awk -v limit="${max_time}" -v delay="${delay}" 'BEGIN { exit !(limit > 0 && limit <= delay) }'; then
+          sleep "${max_time}"
+          return "${curl_timed_out}"
+        fi
+        sleep "${delay}"
+      fi
+      # Decode directly to stdout: storing the decoded body in Bash would drop NUL bytes.
+      jq -ej '.mock_body | strings' <<< "${attachment}" || return "${curl_http_error}"
+      ;;
+  esac
+}
+
 for arg in "$@"; do
   case "${arg}" in
     https://auth.atlassian.com/oauth/token)
       # OAuth 2.0 client-credentials token request: the body comes on stdin.
       cat > /dev/null
-      printf '{"access_token":"minted-access-token","expires_in":3600}\n200'
+      if [[ "${MOCK_ATTACHMENT_OAUTH_REFRESH:-}" == 1 ]] &&
+         [[ "$(grep -Fc -- "${arg}" "${CURL_ARGV_LOG}")" == 1 ]]; then
+        # Already within the refresh window, without waiting for wall time.
+        printf '{"access_token":"bootstrap-access-token","expires_in":1}\n200'
+      else
+        printf '{"access_token":"minted-access-token","expires_in":3600}\n200'
+      fi
       exit 0
       ;;
     */rest/api/3/search/jql)
@@ -96,6 +163,17 @@ for arg in "$@"; do
       fi
       printf '%s\n' "${MOCK_JIRA_CHILDREN:-{\"issues\":[]\}}"
       exit 0
+      ;;
+    */rest/api/3/issue/PROJ-42\?fields=attachment,parent|*/rest/api/3/issue/*\?fields=attachment|*/rest/api/3/attachment/content/[0-9]*\?redirect=false)
+      [[ -n "${MOCK_ATTACHMENT_FIXTURE:-}" && "${method}" == GET ]] || exit "${curl_http_error}"
+      [[ "${arg}" == "${MOCK_ATTACHMENT_BASE:-https://acme.atlassian.net}/rest/api/3/"* ]] || exit "${curl_http_error}"
+      [[ " $* " == *" ${MOCK_ATTACHMENT_AUTH:---user bot@acme.com:fake-jira-token} "* ]] || exit "${curl_http_error}"
+      if [[ -n "${output}" && "${output}" != "-" ]]; then
+        attachment_response "${arg}" > "${output}"
+      else
+        attachment_response "${arg}"
+      fi
+      exit $?
       ;;
     */merge_requests*page=1)
       printf '%s\n' "${MOCK_GL_MRS:-[]}"
@@ -210,6 +288,11 @@ if [[ "$(uname -s)" == Linux ]]; then
   done
 fi
 echo "installer jira=${JIRA_TOKEN:-unset} email=${JIRA_USER_EMAIL:-unset} fullsend=${FULLSEND_JIRA_TOKEN:-unset} fullsend-email=${FULLSEND_JIRA_EMAIL:-unset} proc-leak=${leak} client-id=${FULLSEND_JIRA_CLIENT_ID:-unset} client-secret=${FULLSEND_JIRA_CLIENT_SECRET:+set}" >> "${TOOL_CALLS}"
+if [[ "${MOCK_ATTACHMENT_ORDER:-}" == 1 ]]; then
+  stage="${RUNNER_TEMP}/fullsend-code-jira-attachments"
+  [[ -s "${stage}/manifest.json" && -s "${stage}/attachments.tar" ]] || exit 1
+  echo "installer sees staged attachments" >> "${TOOL_CALLS}"
+fi
 mkdir -p "${HOME}/.local/bin"
 printf '#!/usr/bin/env bash\necho SHADOW >> "${FULLSEND_CALLS}"\n' > "${HOME}/.local/bin/fullsend"
 chmod +x "${HOME}/.local/bin/fullsend"
@@ -217,7 +300,7 @@ exit "${MOCK_INSTALL_EXIT:-0}"
 INSTALL
   fi
 
-  local env_cmd=(env)
+  local env_cmd=(env -u RUNNER_TEMP)
 
   # Read base env
   while IFS= read -r kv; do
@@ -863,6 +946,436 @@ else
   echo "FAIL: stale-images-gitlab-target-leaves-directory"
   FAILURES=$((FAILURES + 1))
 fi
+
+# --- Jira document attachment staging ---
+
+ATTACHMENT_TEMP="${TMPDIR}/attachment-runner-temp"
+ATTACHMENT_DIR="${ATTACHMENT_TEMP}/fullsend-code-jira-attachments"
+ATTACHMENT_MANIFEST="${ATTACHMENT_DIR}/manifest.json"
+ATTACHMENT_ARCHIVE="${ATTACHMENT_DIR}/attachments.tar"
+ATTACHMENT_FIXTURE_DIR="${SCRIPT_DIR}/test-fixtures/jira-code-attachments"
+ATTACHMENT_ISSUE_QUERY='/issue/PROJ-42?fields=attachment,parent'
+
+reset_attachment_stage() {
+  rm -rf "${ATTACHMENT_TEMP}"
+  mkdir -p "${ATTACHMENT_TEMP}"
+}
+
+seed_stale_attachments() {
+  reset_attachment_stage
+  mkdir -p "${ATTACHMENT_DIR}"
+  touch "${ATTACHMENT_DIR}/stale" "${ATTACHMENT_MANIFEST}" "${ATTACHMENT_ARCHIVE}"
+  touch "${ATTACHMENT_TEMP}/keep"
+}
+
+run_attachment_case() {
+  local scenario="$1" extra="${2:-}" runner_temp="RUNNER_TEMP=${ATTACHMENT_TEMP}" fixture
+  if [[ "${scenario}" == "unset-temp" ]]; then
+    scenario=one
+    runner_temp="" # run_script removes the inherited value before adding overrides.
+  fi
+  fixture="${ATTACHMENT_FIXTURE_DIR}/${scenario}.json"
+  if [[ "${scenario}" == count-limit ]]; then
+    # Generate only the 201 issue entries required to cross the per-issue cap.
+    jq -n --slurpfile fixture "${fixture}" \
+      '[range(1000; 1201) | tostring as $id | {id: $id, filename: "\($id).json", created: "2026-11-02T09:00:00.000+0000", size: 0, mimeType: "application/json", content: "https://acme.atlassian.net/rest/api/3/attachment/content/\($id)", mock_body: ""}] as $bulk | $fixture[0] | .["PROJ-42"].fields.attachment = $bulk' \
+      > "${TMPDIR}/attachment-count-limit.json"
+    fixture="${TMPDIR}/attachment-count-limit.json"
+  fi
+  run_script "${runner_temp}
+MOCK_ATTACHMENT_FIXTURE=${fixture}
+${extra}"
+}
+
+attachment_check() {
+  local label="$1"
+  shift
+  if "$@"; then
+    echo "PASS: attachments-${label}"
+  else
+    echo "FAIL: attachments-${label}"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+
+attachment_manifest_matches() {
+  jq -e "$@" "${ATTACHMENT_MANIFEST}" > /dev/null
+}
+
+attachment_members() {
+  local members
+  members="$(tar -tf "${ATTACHMENT_ARCHIVE}")" || return 1
+  diff -u <(printf '%s\n' "$@" | LC_ALL=C sort) <(printf '%s\n' "${members}" | LC_ALL=C sort)
+}
+
+attachment_content() {
+  tar -xOf "${ATTACHMENT_ARCHIVE}" "$1" | cmp - <(printf '%s' "$2")
+}
+
+attachment_artifacts_exclude() {
+  local status=0
+  LC_ALL=C grep -aFq -- "$1" "${ATTACHMENT_MANIFEST}" "${ATTACHMENT_ARCHIVE}" || status=$?
+  [[ "${status}" -eq 1 ]]
+}
+
+attachment_requests() {
+  local kind="$1"
+  shift
+  diff -u <(printf '%s\n' "$@" | sed '/^$/d' | LC_ALL=C sort) <(
+    if [[ -f "${CURL_ARGV_LOG}" ]]; then
+      awk -v kind="${kind}" '{
+        for (i = 1; i <= NF; i++) {
+          if ($i ~ ("^https://[^ ]*/rest/api/3/(" kind ")/")) {
+            sub(/^.*\/rest\/api\/3/, "", $i)
+            print $i
+          }
+        }
+      }' "${CURL_ARGV_LOG}" | LC_ALL=C sort
+    fi
+  )
+}
+
+reset_attachment_stage
+TEST_TOOL_INSTALL=1 run_attachment_case epic 'MOCK_TOOL_SETUP=1
+MOCK_ATTACHMENT_ORDER=1'
+attachment_check epic-exit test "${RUN_EXIT}" -eq 0
+attachment_check before-tool-install grep -qx 'installer sees staged attachments' "${TMPDIR}/tool-calls.log"
+attachment_check epic-manifest attachment_manifest_matches '
+  def document($source; $key; $filename; $path; $size):
+    {source: $source, key: $key, filename: $filename, path: $path, size: $size, line_count: 2, duplicates_skipped: 0};
+  .issue_key == "PROJ-42" and .parent_key == "RHAISTRAT-2064" and
+  .unavailable == [] and .lookup_errors == [] and
+  (.documents | sort_by(.path)) ==
+    ([["design-101.md", "design-102.md", "design-103.md", "design-104.md"][] |
+      document("issue"; "PROJ-42"; .; "issue/\(.)"; 11)] +
+     [document("parent"; "RHAISTRAT-2064"; "RHAISTRAT-2064-review.md"; "parent/RHAISTRAT-2064/RHAISTRAT-2064-review.md"; 10)])
+'
+attachment_check epic-members attachment_members issue/design-101.md issue/design-102.md \
+  issue/design-103.md issue/design-104.md parent/RHAISTRAT-2064/RHAISTRAT-2064-review.md
+attachment_check epic-parent-content attachment_content parent/RHAISTRAT-2064/RHAISTRAT-2064-review.md $'review\nv1\n'
+attachment_check one-hop attachment_requests issue "${ATTACHMENT_ISSUE_QUERY}" '/issue/RHAISTRAT-2064?fields=attachment'
+attachment_check epic-downloads attachment_requests attachment \
+  '/attachment/content/101?redirect=false' '/attachment/content/102?redirect=false' \
+  '/attachment/content/103?redirect=false' '/attachment/content/104?redirect=false' \
+  '/attachment/content/201?redirect=false'
+
+reset_attachment_stage
+run_attachment_case formats
+attachment_check formats-exit test "${RUN_EXIT}" -eq 0
+attachment_check formats-members attachment_members issue/PROJ-42-frontmatter.yaml \
+  issue/PROJ-42-repository-evidence.md issue/settings.yml issue/notes.TXT issue/README.MD \
+  parent/RHAISTRAT-4578/RHAISTRAT-4578-review.md
+attachment_check formats-parent-newest attachment_content parent/RHAISTRAT-4578/RHAISTRAT-4578-review.md $'review v3\n'
+attachment_check formats-manifest attachment_manifest_matches '
+  ([.documents[] | select(.source == "issue")] | length) == 5 and .lookup_errors == [] and
+  [.documents[] | select(.source == "parent")] == [
+    {source: "parent", key: "RHAISTRAT-4578", filename: "RHAISTRAT-4578-review.md",
+     path: "parent/RHAISTRAT-4578/RHAISTRAT-4578-review.md", size: 10, line_count: 1, duplicates_skipped: 2}
+  ] and
+  (.unavailable | sort_by(.filename)) == [
+    {source: "issue", key: "PROJ-42", filename: "binary.md", reason: "not text"},
+    {source: "issue", key: "PROJ-42", filename: "brief.docx", reason: "unsupported format"},
+    {source: "issue", key: "PROJ-42", filename: "data.json", reason: "unsupported format"}
+  ]
+'
+format_downloads=()
+for id in 41 42 43 44 45 53 57; do
+  format_downloads+=("/attachment/content/${id}?redirect=false")
+done
+attachment_check formats-downloads attachment_requests attachment "${format_downloads[@]}"
+
+reset_attachment_stage
+run_attachment_case versions
+attachment_check versions-exit test "${RUN_EXIT}" -eq 0
+attachment_check versions-members attachment_members issue/RHAISTRAT-3189-review.md issue/numeric-id.md \
+  issue/url.md issue/x.md 'issue/caf_ _ notes.md' issue/readme.md
+attachment_check created-winner attachment_content issue/RHAISTRAT-3189-review.md $'revised review\n'
+attachment_check numeric-id-winner attachment_content issue/numeric-id.md $'numeric winner\n'
+attachment_check basename-collision-winner attachment_content issue/x.md $'basename winner\n'
+attachment_check replaced-character-collision-winner attachment_content 'issue/caf_ _ notes.md' $'newer notes\n'
+attachment_check case-only-collision-winner attachment_content issue/readme.md $'newer case variant\n'
+# The URL tie has the same numeric ID, hence the same download endpoint. Its
+# winning metadata is observable via the original filename in the manifest.
+attachment_check versions-manifest attachment_manifest_matches '
+  .unavailable == [] and .lookup_errors == [] and
+  (.documents | sort_by(.path) | map([.path, .filename, .duplicates_skipped])) == [
+    ["issue/RHAISTRAT-3189-review.md", "RHAISTRAT-3189-review.md", 1],
+    ["issue/caf_ _ notes.md", "café # notes.md", 1],
+    ["issue/numeric-id.md", "numeric-id.md", 1],
+    ["issue/readme.md", "readme.md", 1],
+    ["issue/url.md", "../url.md", 1],
+    ["issue/x.md", "../x.md", 1]
+  ]
+'
+version_downloads=()
+for id in 1317730 10 23 25 26 28; do
+  version_downloads+=("/attachment/content/${id}?redirect=false")
+done
+attachment_check versions-only-download-winners attachment_requests attachment "${version_downloads[@]}"
+
+reset_attachment_stage
+run_attachment_case too-large
+attachment_check too-large-exit test "${RUN_EXIT}" -eq 0
+attachment_check too-large-manifest attachment_manifest_matches '
+  .documents == [] and .lookup_errors == [] and .unavailable == [
+    {source: "issue", key: "PROJ-42", filename: "too-large.md", reason: "too large"}
+  ]
+'
+attachment_check too-large-no-download attachment_requests attachment
+
+# Exercise byte accounting with real response bytes, without large fixtures.
+reset_attachment_stage
+run_attachment_case total-limit 'JIRA_CODE_ATTACHMENTS_MAX_TOTAL_BYTES=25'
+attachment_check total-limit-exit test "${RUN_EXIT}" -eq 0
+attachment_check total-limit-members attachment_members issue/issue-a.md issue/issue-b.md
+attachment_check total-limit-manifest attachment_manifest_matches '
+  (.documents | sort_by(.filename) | map([.source, .filename, .size])) ==
+    [["issue", "issue-a.md", 9], ["issue", "issue-b.md", 9]] and
+  .lookup_errors == [] and .unavailable == [
+    {source: "parent", key: "FEAT-8", filename: "parent.md", reason: "over total limit"}
+  ]
+'
+
+reset_attachment_stage
+run_attachment_case actual-size 'JIRA_CODE_ATTACHMENTS_MAX_FILE_BYTES=8'
+attachment_check actual-size-exit test "${RUN_EXIT}" -eq 0
+attachment_check actual-size-downloaded attachment_requests attachment \
+  '/attachment/content/71?redirect=false' '/attachment/content/72?redirect=false'
+attachment_check actual-size-no-archive-members attachment_members
+attachment_check actual-size-manifest attachment_manifest_matches '
+  .documents == [] and .lookup_errors == [] and (.unavailable | sort_by(.filename)) == [
+    {source: "issue", key: "PROJ-42", filename: "underreported.md", reason: "too large"},
+    {source: "issue", key: "PROJ-42", filename: "unknown-length.md", reason: "too large"}
+  ]
+'
+
+reset_attachment_stage
+run_attachment_case count-limit
+attachment_check count-limit-exit test "${RUN_EXIT}" -eq 0
+attachment_check count-limit-parent-still-stages attachment_members parent/FEAT-8/review.md
+attachment_check count-limit-manifest attachment_manifest_matches '
+  .lookup_errors == [] and
+  (.unavailable | length) == 201 and
+  all(.unavailable[]; .source == "issue" and .key == "PROJ-42") and
+  ([.unavailable[] | select(.reason == "unsupported format")] | length) == 200 and
+  ([.unavailable[] | select(.reason == "over limit")] | length) == 1
+'
+attachment_check count-limit-downloads attachment_requests attachment '/attachment/content/201?redirect=false'
+
+reset_attachment_stage
+run_attachment_case download-failure
+attachment_check download-failure-exit test "${RUN_EXIT}" -eq 0
+attachment_check download-failure-keeps-other-file attachment_members issue/notes.md
+attachment_check download-failure-manifest attachment_manifest_matches '
+  (.documents | map(.filename)) == ["notes.md"] and .lookup_errors == [] and .unavailable == [
+    {source: "issue", key: "PROJ-42", filename: "broken.md", reason: "download failed"}
+  ]
+'
+
+reset_attachment_stage
+run_attachment_case private-key
+attachment_check private-key-exit test "${RUN_EXIT}" -eq 0
+attachment_check private-key-keeps-public-key attachment_members issue/public.md
+attachment_check private-key-public-content attachment_content issue/public.md $'-----BEGIN PUBLIC KEY-----\n'
+attachment_check private-key-manifest attachment_manifest_matches '
+  (.documents | map(.filename)) == ["public.md"] and .lookup_errors == [] and
+  (.unavailable | sort_by(.filename)) == [
+    {source: "issue", key: "PROJ-42", filename: "openssh.md", reason: "contains private key"},
+    {source: "issue", key: "PROJ-42", filename: "rsa.md", reason: "contains private key"}
+  ]
+'
+attachment_check private-key-downloads attachment_requests attachment \
+  '/attachment/content/301?redirect=false' '/attachment/content/302?redirect=false' \
+  '/attachment/content/303?redirect=false'
+for variant in RSA OPENSSH; do
+  attachment_check "private-key-${variant}-header-not-staged" attachment_artifacts_exclude \
+    "$(printf '%sBEGIN %s %s %s' '-----' "${variant}" 'PRIVATE' 'KEY-----')"
+done
+
+# Each download delay is individually below the deadline; together they cross it.
+reset_attachment_stage
+run_attachment_case deadline 'JIRA_CODE_ATTACHMENTS_DEADLINE_SECONDS=5'
+attachment_check deadline-exit test "${RUN_EXIT}" -eq 0
+attachment_check deadline-keeps-staged-file attachment_members issue/first.md
+attachment_check deadline-keeps-staged-content attachment_content issue/first.md $'first\n'
+attachment_check deadline-manifest attachment_manifest_matches '
+  (.documents | map(.filename)) == ["first.md"] and .lookup_errors == [] and
+  (.unavailable | sort_by(.filename)) == [
+    {source: "parent", key: "FEAT-8", filename: "a-slow.md", reason: "time limit"},
+    {source: "parent", key: "FEAT-8", filename: "z-remaining.md", reason: "time limit"}
+  ]
+'
+attachment_check deadline-no-download-after-expiry attachment_requests attachment \
+  '/attachment/content/311?redirect=false' '/attachment/content/312?redirect=false'
+
+for source in issue parent; do
+  reset_attachment_stage
+  run_attachment_case "missing-${source}"
+  key=PROJ-42
+  expected_docs='[]'
+  if [[ "${source}" == parent ]]; then
+    key=FEAT-8
+    expected_docs='["notes.md"]'
+    attachment_check missing-parent-keeps-issue-file attachment_members issue/notes.md
+  fi
+  attachment_check "missing-${source}-exit" test "${RUN_EXIT}" -eq 0
+  attachment_check "missing-${source}-manifest" attachment_manifest_matches '
+    (.documents | map(.filename)) == $files and .unavailable == [] and
+    .lookup_errors == [{source: $source, key: $key}]
+  ' --arg source "${source}" --arg key "${key}" --argjson files "${expected_docs}"
+done
+
+for shape in missing-attachment false-attachment non-array-attachment invalid-attachment-with-parent; do
+  reset_attachment_stage
+  run_attachment_case "${shape}"
+  expected_docs='[]'
+  expected_queries=("${ATTACHMENT_ISSUE_QUERY}")
+  if [[ "${shape}" == invalid-attachment-with-parent ]]; then
+    expected_docs='[["parent", "FEAT-8", "review.md"]]'
+    expected_queries+=('/issue/FEAT-8?fields=attachment')
+    attachment_check "${shape}-keeps-parent-file" attachment_content parent/FEAT-8/review.md $'review\n'
+  fi
+  attachment_check "${shape}-exit" test "${RUN_EXIT}" -eq 0
+  attachment_check "${shape}-manifest" attachment_manifest_matches '
+    (.documents | map([.source, .key, .filename])) == $files and .unavailable == [] and
+    .lookup_errors == [{source: "issue", key: "PROJ-42"}]
+  ' --argjson files "${expected_docs}"
+  attachment_check "${shape}-issue-requests" attachment_requests issue "${expected_queries[@]}"
+done
+
+reset_attachment_stage
+run_attachment_case invalid-parent-key
+attachment_check invalid-parent-key-exit test "${RUN_EXIT}" -eq 0
+attachment_check invalid-parent-key-keeps-issue-file attachment_members issue/notes.md
+attachment_check invalid-parent-key-no-parent-request attachment_requests issue "${ATTACHMENT_ISSUE_QUERY}"
+attachment_check invalid-parent-key-manifest attachment_manifest_matches '
+  has("parent_key") and .parent_key == null and
+  (.documents | map([.source, .key, .filename])) == [["issue", "PROJ-42", "notes.md"]] and
+  .unavailable == [] and (.lookup_errors | map(.source)) == ["parent"]
+'
+
+for mode in basic bearer client; do
+  reset_attachment_stage
+  auth_env=""
+  expected_token=fake-jira-token
+  case "${mode}" in
+    bearer) auth_env='JIRA_USER_EMAIL=
+MOCK_ATTACHMENT_AUTH=--oauth2-bearer fake-jira-token' ;;
+    client)
+      expected_token=minted-access-token
+      auth_env="JIRA_TOKEN=
+JIRA_USER_EMAIL=
+JIRA_API_URL=${GATEWAY_URL}
+FULLSEND_JIRA_CLIENT_ID=client-id-1
+FULLSEND_JIRA_CLIENT_SECRET=${XTRACE_SECRET_VALUE}
+MOCK_ATTACHMENT_BASE=${GATEWAY_URL}
+MOCK_ATTACHMENT_AUTH=--oauth2-bearer minted-access-token"
+      ;;
+  esac
+  # GHA's existing ::add-mask:: registration is not ordinary log output.
+  RUN_XTRACE=1 run_attachment_case one "GITHUB_ACTIONS=false
+${auth_env}"
+  attachment_check "${mode}-exit" test "${RUN_EXIT}" -eq 0
+  attachment_check "${mode}-archive-members" attachment_members issue/notes.md
+  attachment_check "${mode}-authenticated-stage" attachment_content issue/notes.md $'test notes\n'
+  attachment_check "${mode}-single-issue-query" attachment_requests issue "${ATTACHMENT_ISSUE_QUERY}"
+  attachment_check "${mode}-download" attachment_requests attachment '/attachment/content/81?redirect=false'
+  attachment_check "${mode}-trace-enabled" grep -q '^+ SCRIPT_DIR=' "${TMPDIR}/stdout.log"
+  attachment_check "${mode}-manifest-identity" attachment_manifest_matches '
+    .issue_key == "PROJ-42" and has("parent_key") and .parent_key == null
+  '
+  # CURL_ARGV_LOG is private test instrumentation, not prescript log output.
+  attachment_check "${mode}-credential-not-printed-or-staged" test \
+    "$(grep -alF -e "${expected_token}" -e "${XTRACE_SECRET_VALUE}" \
+      "${TMPDIR}/stdout.log" "${ATTACHMENT_MANIFEST}" "${ATTACHMENT_ARCHIVE}" 2>/dev/null || true)" = ""
+  if [[ "${mode}" == client ]]; then
+    reset_attachment_stage
+    RUN_XTRACE=1 run_attachment_case oauth-echo "GITHUB_ACTIONS=false
+CODE_FORCE=true
+MOCK_ATTACHMENT_OAUTH_REFRESH=1
+${auth_env}"
+    attachment_check oauth-echo-exit test "${RUN_EXIT}" -eq 0
+    attachment_check oauth-echo-download-uses-refreshed-token grep -Eq -- \
+      '--oauth2-bearer minted-access-token .*https://[^ ]*/attachment/content/331\?redirect=false( |$)' \
+      "${CURL_ARGV_LOG}"
+    attachment_check oauth-echo-token-not-logged test \
+      "$(grep -acF -e "${expected_token}" -e 'bootstrap-access-token' "${TMPDIR}/stdout.log")" = 0
+    # The final credential scan may reject publication entirely. A published
+    # handoff must contain neither the echoing document nor the token.
+    if [[ -e "${ATTACHMENT_MANIFEST}" || -e "${ATTACHMENT_ARCHIVE}" ]]; then
+      attachment_check oauth-echo-manifest attachment_manifest_matches '.documents == []'
+      attachment_check oauth-echo-no-archive-members attachment_members
+      attachment_check oauth-echo-token-not-staged attachment_artifacts_exclude "${expected_token}"
+    fi
+  fi
+done
+
+seed_stale_attachments
+run_attachment_case empty
+attachment_check empty-exit test "${RUN_EXIT}" -eq 0
+if [[ ! -f "${ATTACHMENT_MANIFEST}" ]]; then
+  cat "${TMPDIR}/stdout.log" >&2
+fi
+attachment_check empty-manifest attachment_manifest_matches '
+  . == {issue_key: "PROJ-42", parent_key: null, documents: [], unavailable: [], lookup_errors: []}
+'
+attachment_check empty-valid-zero-member-archive attachment_members
+attachment_check empty-no-parent-query attachment_requests issue "${ATTACHMENT_ISSUE_QUERY}"
+attachment_check empty-no-download attachment_requests attachment
+attachment_check stale-file-removed test ! -e "${ATTACHMENT_DIR}/stale"
+attachment_check runner-temp-sibling-kept test -f "${ATTACHMENT_TEMP}/keep"
+
+reset_attachment_stage
+if [[ "${EUID}" -eq 0 ]]; then
+  echo 'SKIP: attachments-cleanup-failure (root can remove files from non-writable directories)'
+else
+  blocked_dir="${ATTACHMENT_DIR}/blocked"
+  mkdir -p "${blocked_dir}"
+  touch "${blocked_dir}/raw-cleanup-stderr-fake-jira-token"
+  chmod u-w "${blocked_dir}"
+  run_attachment_case one
+  if [[ -d "${blocked_dir}" ]]; then
+    chmod u+w "${blocked_dir}"
+  fi
+  attachment_check cleanup-failure-exit test "${RUN_EXIT}" -eq 0
+  attachment_check cleanup-failure-blocker-retained test -f "${blocked_dir}/raw-cleanup-stderr-fake-jira-token"
+  attachment_check cleanup-failure-no-manifest test ! -e "${ATTACHMENT_MANIFEST}"
+  attachment_check cleanup-failure-no-archive test ! -e "${ATTACHMENT_ARCHIVE}"
+  attachment_check cleanup-failure-no-attachment-requests attachment_requests 'issue|attachment'
+  attachment_check cleanup-failure-phase grep -Fxq \
+    '::warning::Could not stage Jira attachments (cleanup)' "${TMPDIR}/stdout.log"
+  attachment_check cleanup-failure-no-token-or-raw-stderr test \
+    "$(grep -acF -e 'fake-jira-token' -e 'raw-cleanup-stderr' "${TMPDIR}/stdout.log")" = 0
+fi
+
+for skip in existing-pr child-issue; do
+  seed_stale_attachments
+  case "${skip}" in
+    existing-pr) skip_env="MOCK_GH_PRS=${HUMAN_PR_URL_BODY}" ;;
+    child-issue) skip_env="MOCK_JIRA_CHILDREN=${HAS_CHILDREN}" ;;
+  esac
+  run_attachment_case one "${skip_env}"
+  attachment_check "${skip}-exit" test "${RUN_EXIT}" -eq 0
+  attachment_check "${skip}-skipped" grep -qx 'skipped=true' "${PRESCRIPT_OUT}"
+  attachment_check "${skip}-stale-dir-removed" test ! -e "${ATTACHMENT_DIR}"
+  attachment_check "${skip}-no-attachment-requests" attachment_requests 'issue|attachment'
+done
+
+seed_stale_attachments
+run_attachment_case one 'JIRA_TOKEN=
+JIRA_USER_EMAIL=
+FULLSEND_JIRA_TOKEN=
+FULLSEND_JIRA_EMAIL='
+attachment_check no-credentials-exit test "${RUN_EXIT}" -eq 0
+attachment_check no-credentials-not-staged test ! -e "${ATTACHMENT_DIR}"
+attachment_check no-credentials-no-attachment-requests attachment_requests 'issue|attachment'
+
+reset_attachment_stage
+run_attachment_case unset-temp
+attachment_check unset-temp-exit test "${RUN_EXIT}" -eq 0
+attachment_check unset-temp-warning grep -qiE 'warning.*RUNNER_TEMP' "${TMPDIR}/stdout.log"
+attachment_check unset-temp-not-staged test ! -e "${ATTACHMENT_DIR}"
+attachment_check unset-temp-no-attachment-requests attachment_requests 'issue|attachment'
 
 # --- Summary ---
 
