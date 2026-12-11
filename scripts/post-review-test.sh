@@ -454,19 +454,114 @@ cat > "${MOCK_BIN}/gh" <<MOCKEOF
 # gh api graphql — review-thread fetch and resolveReviewThread mutation.
 # MOCK_REVIEW_THREADS_JSON overrides the default empty-thread list.
 # MOCK_REVIEW_THREADS_FAIL / MOCK_RESOLVE_THREAD_FAIL simulate errors.
+# MOCK_RESOLVE_THREAD_FAIL picks how a resolve fails: graphql (a GraphQL error
+# in a successful response), transport (no response, an error on stderr),
+# secret (credentials on stderr), secret-start / secret-punct (a Bearer or
+# token keyword at the start or after punctuation), anything else a GraphQL
+# FORBIDDEN error the way gh reports one. MOCK_RESOLVE_THREAD_FAIL_ID limits it to one thread.
 if [[ "\$1" == "api" && "\$2" == "graphql" ]]; then
   echo "gh \$*" >> "${GH_LOG}"
   if [[ "\$*" == *"resolveReviewThread"* ]]; then
-    if [[ -n "\${MOCK_RESOLVE_THREAD_FAIL:-}" ]]; then
+    if [[ -n "\${MOCK_RESOLVE_THREAD_FAIL:-}" && ( -z "\${MOCK_RESOLVE_THREAD_FAIL_ID:-}" || "\$*" == *"threadId=\${MOCK_RESOLVE_THREAD_FAIL_ID} "* ) ]]; then
+      case "\${MOCK_RESOLVE_THREAD_FAIL}" in
+        graphql)
+          echo '{"data":{"resolveReviewThread":null},"errors":[{"type":"NOT_FOUND","message":"Could not resolve to a node with the \`global\` id"}]}'
+          exit 0
+          ;;
+        transport)
+          echo 'Post "https://api.github.com/graphql": dial tcp: lookup api.github.com: no such host' >&2
+          exit 1
+          ;;
+        secret)
+          printf '%s\n' "HTTP 401: Bad credentials" "Authorization: Bearer abc.def.ghi" \
+            "token ghs_\$(printf '%036d' 0) x-access-token:\${GH_TOKEN}@github.com \${GH_TOKEN}" \
+            "see https://alice:opaque-password@example.com/x" >&2
+          exit 1
+          ;;
+        secret-start)
+          echo 'Bearer x.y.z' >&2
+          exit 1
+          ;;
+        secret-punct)
+          echo '(Bearer x.y.z) (token abcdefghij0123456789klm)' >&2
+          exit 1
+          ;;
+        *)
+          # gh prints the response, then the error message on stderr.
+          echo '{"data":{"resolveReviewThread":null},"errors":[{"type":"FORBIDDEN","path":["resolveReviewThread"],"message":"Resource not accessible by integration"}]}'
+          echo 'gh: Resource not accessible by integration' >&2
+          exit 1
+          ;;
+      esac
+    fi
+    echo '{"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}'
+    exit 0
+  fi
+  # Finding-thread reply. MOCK_THREAD_REPLY_FAIL simulates an error. The
+  # reply body is saved for assertions.
+  if [[ "\$*" == *"addPullRequestReviewThreadReply"* ]]; then
+    for arg in "\$@"; do
+      [[ "\${arg}" == body=* ]] && printf '%s' "\${arg#body=}" > "${TMPDIR}/last-thread-reply.txt"
+    done
+    if [[ -n "\${MOCK_THREAD_REPLY_FAIL:-}" ]]; then
       echo '{"errors":[{"message":"forbidden"}]}' >&2
       exit 1
     fi
-    echo '{"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}'
+    echo '{"data":{"addPullRequestReviewThreadReply":{"comment":{"id":"C1"}}}}'
+    exit 0
+  fi
+  # Single-thread re-read: the node with the requested id from
+  # MOCK_REVIEW_THREAD_NODE_JSON (when set) or MOCK_REVIEW_THREADS_JSON, with
+  # the PR head of that response. MOCK_REVIEW_THREAD_NODE_FAIL simulates an error.
+  if [[ "\$*" == *"node(id:"* ]]; then
+    if [[ -n "\${MOCK_REVIEW_THREAD_NODE_FAIL:-}" ]]; then
+      echo "graphql failure" >&2
+      exit 1
+    fi
+    tid=""
+    for arg in "\$@"; do
+      [[ "\${arg}" == threadId=* ]] && tid="\${arg#threadId=}"
+    done
+    # With MOCK_REVIEW_THREADS_PAGES_DIR (and no node override) the node is
+    # looked up across every page file.
+    if [[ -n "\${MOCK_REVIEW_THREADS_PAGES_DIR:-}" && -z "\${MOCK_REVIEW_THREAD_NODE_JSON:-}" ]]; then
+      jq -cs --arg tid "\${tid}" '
+        {data: {node: (first(.[].data.repository.pullRequest as \$pr
+                             | \$pr.reviewThreads.nodes[]? | select(.id == \$tid)
+                             | . + {pullRequest: {headRefOid: \$pr.headRefOid}}) // null)}}
+      ' "\${MOCK_REVIEW_THREADS_PAGES_DIR}"/page-*.json
+      exit 0
+    fi
+    node_json="\${MOCK_REVIEW_THREAD_NODE_JSON:-\${MOCK_REVIEW_THREADS_JSON:-{\}}}"
+    # MOCK_REVIEW_THREAD_NODE_AFTER_RESOLVE_JSON (when set) replaces the node
+    # response once any thread has been resolved in this run, so a test can
+    # have the current thread change while older copies are being handled.
+    if [[ -n "\${MOCK_REVIEW_THREAD_NODE_AFTER_RESOLVE_JSON:-}" ]] \\
+        && grep -q 'threadId=.* -f query=mutation' "${GH_LOG}"; then
+      node_json="\${MOCK_REVIEW_THREAD_NODE_AFTER_RESOLVE_JSON}"
+    fi
+    jq -c --arg tid "\${tid}" '
+      .data.repository.pullRequest as \$pr
+      | {data: {node: (first(\$pr.reviewThreads.nodes[]? | select(.id == \$tid)
+                             | . + {pullRequest: {headRefOid: \$pr.headRefOid}}) // null)}}
+    ' <<< "\${node_json}"
     exit 0
   fi
   if [[ -n "\${MOCK_REVIEW_THREADS_FAIL:-}" ]]; then
     echo "graphql failure" >&2
     exit 1
+  fi
+  # MOCK_REVIEW_THREADS_PAGES_DIR serves one reviewThreads page per request
+  # from a file: page-1.json without a cursor, page-<cursor>.json after it.
+  # Files, not environment variables, so a page can exceed the 128 KiB
+  # single-string limit that applies to both argv and the environment.
+  if [[ -n "\${MOCK_REVIEW_THREADS_PAGES_DIR:-}" ]]; then
+    page_cursor=1
+    for arg in "\$@"; do
+      [[ "\${arg}" == cursor=* ]] && page_cursor="\${arg#cursor=}"
+    done
+    cat "\${MOCK_REVIEW_THREADS_PAGES_DIR}/page-\${page_cursor}.json"
+    exit
   fi
   if [[ -n "\${MOCK_REVIEW_THREADS_JSON:-}" ]]; then
     echo "\${MOCK_REVIEW_THREADS_JSON}"
@@ -561,6 +656,14 @@ if [[ "\$1" == "label" ]] && [[ "\$2" == "create" ]] && [[ "\$3" == risk/* ]]; t
   exit 0
 fi
 
+# gh issue comment --body-file - → the separate finding-thread notice. The
+# body is saved for assertions.
+if [[ "\$1" == "issue" ]] && [[ "\$2" == "comment" ]]; then
+  echo "gh \$*" >> "${GH_LOG}"
+  cat > "${TMPDIR}/last-thread-notice.txt"
+  exit 0
+fi
+
 # Log all other calls
 echo "gh \$*" >> "${GH_LOG}"
 MOCKEOF
@@ -588,7 +691,16 @@ if [[ "\$*" == *"fetch-review-threads"* ]]; then
     printf '%s\n' "\${MOCK_REVIEW_THREADS_RESPONSE}"
     exit 0
   fi
-  if [[ -n "\${MOCK_REVIEW_THREADS_JSON:-}" ]]; then
+  if [[ -n "\${MOCK_REVIEW_THREADS_JSON:-}" || -n "\${MOCK_REVIEW_THREADS_PAGES_DIR:-}" ]]; then
+    # Every page file joined into one response, or MOCK_REVIEW_THREADS_JSON.
+    mock_threads_json() {
+      if [[ -n "\${MOCK_REVIEW_THREADS_PAGES_DIR:-}" ]]; then
+        jq -cs '{data: {repository: {pullRequest: {reviewThreads: {nodes: [.[].data.repository.pullRequest.reviewThreads.nodes[]]}}}}}' \
+          "\${MOCK_REVIEW_THREADS_PAGES_DIR}"/page-*.json
+      else
+        printf '%s\n' "\${MOCK_REVIEW_THREADS_JSON}"
+      fi
+    }
     role="\${MOCK_COLLAB_ROLE:-write}"
     role_verified=true
     if [[ -n "\${MOCK_COLLAB_ROLE_FAIL:-}" ]]; then
@@ -621,7 +733,7 @@ if [[ "\$*" == *"fetch-review-threads"* ]]; then
         ],
         truncated: false
       }
-    ' <<< "\${MOCK_REVIEW_THREADS_JSON}"
+    ' < <(mock_threads_json)
   else
     echo '{"threads":[],"truncated":false}'
   fi
@@ -641,6 +753,10 @@ for arg in "\$@"; do
   PREV="\${arg}"
 done
 echo "fullsend \$*" >> "${GH_LOG}"
+# MOCK_POST_REVIEW_FAIL simulates a failed review publication.
+if [[ "\$1" == "post-review" ]] && [[ -n "\${MOCK_POST_REVIEW_FAIL:-}" ]]; then
+  exit 1
+fi
 MOCKEOF
 chmod +x "${MOCK_BIN}/fullsend"
 
@@ -666,14 +782,77 @@ for arg in "\$@"; do
   PREV="\${arg}"
 done
 
+# Merge-request discussions (finding threads). MOCK_GITLAB_DISCUSSIONS_JSON
+# is the discussion list; a single discussion is looked up in it by id.
+# Replies and resolves are logged; MOCK_GITLAB_REPLY_FAIL /
+# MOCK_GITLAB_RESOLVE_FAIL simulate errors.
+if [[ "\${URL}" == *"/discussions"* ]]; then
+  echo "curl \${METHOD} \${URL}" >> "${GH_LOG}"
+  if [[ "\${METHOD}" == "POST" ]]; then
+    for arg in "\$@"; do
+      [[ "\${arg}" == body=* ]] && printf '%s' "\${arg#body=}" > "${TMPDIR}/last-thread-reply.txt"
+    done
+    if [[ -n "\${MOCK_GITLAB_REPLY_FAIL:-}" ]]; then
+      echo "curl: (22) The requested URL returned error: 403" >&2
+      exit 22
+    fi
+    echo '{"id":2}'
+    exit 0
+  fi
+  if [[ "\${METHOD}" == "PUT" ]]; then
+    if [[ -n "\${MOCK_GITLAB_RESOLVE_FAIL:-}" ]]; then
+      echo "curl: (22) The requested URL returned error: 403" >&2
+      exit 22
+    fi
+    echo '{}'
+    exit 0
+  fi
+  if [[ -n "\${MOCK_GITLAB_DISCUSSIONS_FAIL:-}" ]]; then
+    echo "curl: (22) The requested URL returned error: 500" >&2
+    exit 22
+  fi
+  path="\${URL%%\?*}"
+  # MOCK_GITLAB_DISCUSSIONS_PAGES_DIR serves the list one page per request
+  # from page-<page>.json, and looks a single discussion up across every
+  # page file, so a page can exceed the 128 KiB single-string limit.
+  if [[ -n "\${MOCK_GITLAB_DISCUSSIONS_PAGES_DIR:-}" ]]; then
+    if [[ "\${path}" == *"/discussions" ]]; then
+      list_page="\${URL##*[?&]page=}"
+      list_page="\${list_page%%&*}"
+      cat "\${MOCK_GITLAB_DISCUSSIONS_PAGES_DIR}/page-\${list_page}.json"
+      exit
+    fi
+    did="\${path##*/}"
+    if ! jq -ces --arg did "\${did}" 'first(.[][] | select(.id == \$did))' "\${MOCK_GITLAB_DISCUSSIONS_PAGES_DIR}"/page-*.json; then
+      echo "curl: (22) The requested URL returned error: 404" >&2
+      exit 22
+    fi
+    exit 0
+  fi
+  if [[ "\${path}" == *"/discussions" ]]; then
+    printf '%s\n' "\${MOCK_GITLAB_DISCUSSIONS_JSON:-[]}"
+    exit 0
+  fi
+  did="\${path##*/}"
+  if ! jq -ce --arg did "\${did}" 'first(.[] | select(.id == \$did))' <<< "\${MOCK_GITLAB_DISCUSSIONS_JSON:-[]}"; then
+    echo "curl: (22) The requested URL returned error: 404" >&2
+    exit 22
+  fi
+  exit 0
+fi
+
 # PUT /merge_requests/:iid (add/remove labels) → success
 if [[ "\${METHOD}" == "PUT" ]]; then
   echo '{}'
   exit 0
 fi
 
-# POST /merge_requests/:iid/notes → success
+# POST /merge_requests/:iid/notes → success. The body is saved for the
+# finding-thread notice assertions.
 if [[ "\${METHOD}" == "POST" ]]; then
+  for arg in "\$@"; do
+    [[ "\${arg}" == body=* ]] && printf '%s' "\${arg#body=}" > "${TMPDIR}/last-thread-notice.txt"
+  done
   echo '{"id":1}'
   exit 0
 fi
@@ -687,7 +866,7 @@ fi
 # GET /merge_requests/:iid → MR metadata
 if [[ "\${URL}" == *"/merge_requests/"* ]] && [[ "\${URL}" != *"/notes"* ]] && [[ "\${URL}" != *"/changes"* ]] && [[ "\${URL}" != *"/labels"* ]]; then
   DRAFT="\${MOCK_MR_IS_DRAFT:-false}"
-  echo '{"state":"opened","draft":'"\${DRAFT}"',"author":{"username":"testuser"},"iid":99}'
+  echo '{"state":"opened","draft":'"\${DRAFT}"',"author":{"username":"testuser"},"iid":99,"sha":"'"\${MOCK_MR_SHA:-abcdef0123456789abcdef0123456789abcdef01}"'"}'
   exit 0
 fi
 
@@ -1142,6 +1321,70 @@ run_label_test_stdout "label-actions-url-encoded-newline" \
 run_label_test_stdout "label-actions-percent-adjacent-fragment-reassembly" \
   '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"Test.","actions":[{"action":"add","label":"%0%0aA"}]}}' \
   "::warning::Refused label '%250%250aA'"
+
+# --- Token masking (issue #2192) ---
+# ::add-mask:: is a GitHub Actions workflow command. On any other runner
+# the line is printed verbatim, token included, so post-review must emit
+# it only when GITHUB_ACTIONS is "true".
+
+run_review_token_mask_test() {
+  local test_name="$1"
+  local github_actions="$2"
+  local expect_mask="$3"
+  local token="review-token-mask-sentinel-2192"
+
+  local run_dir="${TMPDIR}/run-${test_name}"
+  mkdir -p "${run_dir}/iteration-1/output"
+  echo '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM"}' \
+    > "${run_dir}/iteration-1/output/agent-result.json"
+  : > "${GH_LOG}"
+
+  local exit_code=0
+  # shellcheck disable=SC2030,SC2031
+  (
+    cd "${run_dir}"
+    export PATH="${MOCK_BIN}:${PATH}"
+    export REVIEW_TOKEN="${token}"
+    export PR_NUMBER="99"
+    export REPO_FULL_NAME="test-org/test-repo"
+    export PR_URL="https://github.com/test-org/test-repo/pull/99"
+    export FULLSEND_FORGE="github"
+    export REVIEW_FINDING_SEVERITY_THRESHOLD="low"
+    if [[ -n "${github_actions}" ]]; then
+      export GITHUB_ACTIONS="${github_actions}"
+    else
+      unset GITHUB_ACTIONS
+    fi
+    bash "${POST_SCRIPT}"
+  ) > "${TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
+
+  if [[ ${exit_code} -ne 0 ]]; then
+    echo "FAIL: ${test_name} — exit code ${exit_code}"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  if [[ "${expect_mask}" == "true" ]]; then
+    if ! grep -qxF -- "::add-mask::${token}" "${TMPDIR}/stdout-${test_name}.log"; then
+      echo "FAIL: ${test_name} — expected '::add-mask::' line for REVIEW_TOKEN"
+      cat "${TMPDIR}/stdout-${test_name}.log"
+      FAILURES=$((FAILURES + 1))
+      return
+    fi
+  elif grep -qF -- "${token}" "${TMPDIR}/stdout-${test_name}.log"; then
+    echo "FAIL: ${test_name} — REVIEW_TOKEN printed outside GitHub Actions"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  echo "PASS: ${test_name}"
+}
+
+run_review_token_mask_test "review-token-not-printed-without-gha" "" "false"
+run_review_token_mask_test "review-token-not-printed-gha-false" "false" "false"
+run_review_token_mask_test "review-token-masked-on-gha" "true" "true"
 
 # --- Severity filtering integration tests ---
 # These invoke the real post-review.sh with REVIEW_FINDING_SEVERITY_THRESHOLD
@@ -4466,9 +4709,11 @@ run_select_test "select-skips-already-resolved" \
   "$(jq -nc --argjson t "${RESOLVED}" '[$t]')" \
   ""
 
-run_select_test "select-skips-no-permission" \
+# viewerCanResolve is unreliable for bot tokens: a false value does not
+# gate selection, the resolve mutation decides.
+run_select_test "select-ignores-viewer-cannot-resolve" \
   "$(jq -nc --argjson t "${NO_PERM}" '[$t]')" \
-  ""
+  "PRRT_noperm"
 
 run_select_test "select-skips-human-comment" \
   "$(jq -nc --argjson t "${HUMAN}" '[$t]')" \
@@ -4508,6 +4753,7 @@ run_outdated_integration() {
   mkdir -p "${run_dir}/iteration-1/output"
   echo "${COMMENT_RESULT}" > "${run_dir}/iteration-1/output/agent-result.json"
   : > "${GH_LOG}"
+  rm -f "${TMPDIR}/last-thread-notice.txt"
 
   local exit_code=0
   # shellcheck disable=SC2030,SC2031
@@ -4558,6 +4804,23 @@ run_outdated_integration() {
         return
       fi
       ;;
+    notice)
+      if ! grep -qF -- "${pattern}" "${TMPDIR}/last-thread-notice.txt" 2>/dev/null; then
+        echo "FAIL: ${test_name} — expected PR notice '${pattern}' not found"
+        echo "Actual notice:"
+        cat "${TMPDIR}/last-thread-notice.txt" 2>/dev/null
+        FAILURES=$((FAILURES + 1))
+        return
+      fi
+      ;;
+    no-notice)
+      if [[ -e "${TMPDIR}/last-thread-notice.txt" ]]; then
+        echo "FAIL: ${test_name} — unexpected PR notice"
+        cat "${TMPDIR}/last-thread-notice.txt"
+        FAILURES=$((FAILURES + 1))
+        return
+      fi
+      ;;
     no-gh-call)
       if grep -qF -- "${pattern}" "${GH_LOG}"; then
         echo "FAIL: ${test_name} — forbidden gh call '${pattern}' was found"
@@ -4598,8 +4861,14 @@ run_outdated_integration "human-comment-no-mutation" \
 run_outdated_integration "current-thread-no-mutation" \
   "${CURRENT_ENVELOPE}" no-gh-call "resolveReviewThread"
 
-run_outdated_integration "no-permission-no-mutation" \
-  "${NOPERM_ENVELOPE}" no-gh-call "resolveReviewThread"
+run_outdated_integration "no-permission-still-attempts-resolve" \
+  "${NOPERM_ENVELOPE}" gh-call "threadId=PRRT_noperm"
+
+run_outdated_integration "no-permission-resolve-succeeds-log" \
+  "${NOPERM_ENVELOPE}" stdout "Resolved 1 outdated review-agent thread(s)"
+
+run_outdated_integration "no-permission-resolve-fail-still-posts" \
+  "${NOPERM_ENVELOPE}" gh-call "fullsend post-review" "" "1"
 
 run_outdated_integration "threads-fetch-fail-nonfatal" \
   "" stdout "skipping outdated-thread resolution" "1"
@@ -4610,8 +4879,25 @@ run_outdated_integration "threads-fetch-fail-still-posts" \
 run_outdated_integration "resolve-fail-nonfatal" \
   "${ELIGIBLE_ENVELOPE}" stdout "Failed to resolve review thread" "" "1"
 
+run_outdated_integration "resolve-fail-gives-reason" \
+  "${ELIGIBLE_ENVELOPE}" stdout "::warning::Failed to resolve review thread PRRT_eligible: FORBIDDEN: Resource not accessible by integration" "" "1"
+
+run_outdated_integration "resolve-fail-links-thread" \
+  "$(wrap_threads "$(jq -nc --argjson t "${ELIGIBLE}" '[$t | .comments.nodes[0].url = "https://github.com/test-org/test-repo/pull/99#discussion_r7"]')")" \
+  stdout "::warning::Failed to resolve review thread https://github.com/test-org/test-repo/pull/99#discussion_r7: FORBIDDEN:" "" "1"
+
 run_outdated_integration "resolve-fail-still-posts" \
   "${ELIGIBLE_ENVELOPE}" gh-call "fullsend post-review" "" "1"
+
+# An outdated thread that fails to resolve is not part of any finding
+# reconciliation; the PR notice still lists it with its link, the reason and
+# the next step.
+OUTDATED_LINKED_ENVELOPE="$(wrap_threads "$(jq -nc --argjson t "${ELIGIBLE}" '[$t | .comments.nodes[0].url = "https://github.com/test-org/test-repo/pull/99#discussion_r7"]')")"
+run_outdated_integration "resolve-fail-outdated-notice" \
+  "${OUTDATED_LINKED_ENVELOPE}" notice $'**Outdated review threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r7): the review bot could not resolve this outdated thread. **Reason:** `FORBIDDEN: Resource not accessible by integration`. **Next step:** resolve it manually.' "" "1"
+
+run_outdated_integration "resolve-ok-no-outdated-notice" \
+  "${ELIGIBLE_ENVELOPE}" no-notice ""
 
 run_gitlab_outdated_noop_test() {
   local test_name="gitlab-outdated-threads-noop"
@@ -4876,6 +5162,146 @@ run_risk_invalid_threshold_test() {
   echo "PASS: ${test_name}"
 }
 run_risk_invalid_threshold_test
+
+# --- REVIEW_CLOSE_ON_REJECT: reject disposition close behavior ---
+# Runs the full post-review.sh with a reject result and asserts whether
+# the mock gh received a `pr close` call. Mirrors the reject disposition
+# branch in post-review.sh — keep in sync.
+REJECT_CLOSE_RESULT='{"version":2,"action":"reject","findings":[{"severity":"medium","category":"design-direction","file":"old.go","line":1,"id":"f_close_reject_1","actionable":false}]}'
+
+run_close_on_reject_test() {
+  local test_name="$1"
+  local close_value="$2"    # "UNSET" leaves the variable unset (default)
+  local expect_close="$3"   # "true" | "false"
+
+  local run_dir="${TMPDIR}/run-close-${test_name}"
+  mkdir -p "${run_dir}/iteration-1/output"
+  echo "${REJECT_CLOSE_RESULT}" > "${run_dir}/iteration-1/output/agent-result.json"
+  : > "${GH_LOG}"
+
+  local exit_code=0
+  (
+    # shellcheck disable=SC2030,SC2031
+    cd "${run_dir}"
+    export PATH="${MOCK_BIN}:${PATH}"
+    export REVIEW_TOKEN="fake-token"
+    export PR_NUMBER="99"
+    export REPO_FULL_NAME="test-org/test-repo"
+    export PR_URL="https://github.com/test-org/test-repo/pull/99"
+    export FULLSEND_FORGE="github"
+    export REVIEW_FINDING_SEVERITY_THRESHOLD="low"
+    export REVIEW_RISK_ASSESSMENT_ENABLED="false"
+    export MOCK_PR_FILES="README.md"
+    if [ "${close_value}" != "UNSET" ]; then
+      export REVIEW_CLOSE_ON_REJECT="${close_value}"
+    else
+      # Explicitly unset: an inherited value from the caller's environment
+      # would otherwise silently change what the default case tests.
+      unset REVIEW_CLOSE_ON_REJECT
+    fi
+    bash "${POST_SCRIPT}"
+  ) > "${TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
+
+  if [[ ${exit_code} -ne 0 ]]; then
+    echo "FAIL: ${test_name} — exit code ${exit_code}"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  if ! grep -qF "Reject disposition" "${TMPDIR}/stdout-${test_name}.log"; then
+    echo "FAIL: ${test_name} — expected reject disposition not reached"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  # The rejected label applies in both dispositions — verify it was
+  # actually requested, not just logged about. Anchor to end of line:
+  # the label is the final argument, so "--add-label rejected" must not
+  # match a longer label like "rejected-by-bot".
+  if ! grep -qE -- ' --add-label rejected$' "${GH_LOG}"; then
+    echo "FAIL: ${test_name} — expected rejected label application, none found"
+    cat "${GH_LOG}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  local close_calls
+  close_calls=$(grep -cF "pr close" "${GH_LOG}" || true)
+
+  if [ "${expect_close}" = "true" ] && [ "${close_calls}" -eq 0 ]; then
+    echo "FAIL: ${test_name} — expected gh pr close call, none found"
+    cat "${GH_LOG}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  if [ "${expect_close}" = "false" ] && [ "${close_calls}" -ne 0 ]; then
+    echo "FAIL: ${test_name} — unexpected gh pr close call"
+    cat "${GH_LOG}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  echo "PASS: ${test_name}"
+}
+
+# Default (unset) keeps the historic close-on-reject behavior.
+run_close_on_reject_test "reject-closes-by-default" "UNSET" "true"
+run_close_on_reject_test "reject-closes-when-true" "true" "true"
+# "false" applies the rejected label but leaves the PR open.
+run_close_on_reject_test "reject-label-only-when-false" "false" "false"
+
+run_close_on_reject_invalid_test() {
+  local test_name="$1"
+  local invalid_value="$2"   # "banana" (unrecognized) or "EMPTY" (explicitly empty)
+  local close_value="${invalid_value}"
+  if [ "${invalid_value}" = "EMPTY" ]; then
+    close_value=""
+  fi
+  local run_dir="${TMPDIR}/run-close-${test_name}"
+  mkdir -p "${run_dir}/iteration-1/output"
+  echo "${REJECT_CLOSE_RESULT}" > "${run_dir}/iteration-1/output/agent-result.json"
+  : > "${GH_LOG}"
+
+  local exit_code=0
+  (
+    # shellcheck disable=SC2030,SC2031
+    cd "${run_dir}"
+    export PATH="${MOCK_BIN}:${PATH}"
+    export REVIEW_TOKEN="fake-token"
+    export PR_NUMBER="99"
+    export REPO_FULL_NAME="test-org/test-repo"
+    export PR_URL="https://github.com/test-org/test-repo/pull/99"
+    export FULLSEND_FORGE="github"
+    export REVIEW_FINDING_SEVERITY_THRESHOLD="low"
+    export REVIEW_RISK_ASSESSMENT_ENABLED="false"
+    export MOCK_PR_FILES="README.md"
+    export REVIEW_CLOSE_ON_REJECT="${close_value}"
+    bash "${POST_SCRIPT}"
+  ) > "${TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
+
+  if [[ ${exit_code} -ne 1 ]]; then
+    echo "FAIL: ${test_name} — expected exit code 1, got ${exit_code}"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  if ! grep -qF "REVIEW_CLOSE_ON_REJECT='${close_value}' is invalid" "${TMPDIR}/stdout-${test_name}.log"; then
+    echo "FAIL: ${test_name} — expected invalid value error not found"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  echo "PASS: ${test_name}"
+}
+# Unrecognized value fails closed.
+run_close_on_reject_invalid_test "reject-invalid-close-value-fails-closed" "banana"
+# An explicitly empty value fails closed too (unset-only default; an empty
+# override must not silently enable closing).
+run_close_on_reject_invalid_test "reject-empty-close-value-fails-closed" "EMPTY"
 
 # --- Injection-vuln: sanitization strips workflow delimiters ---
 run_risk_sanitization_test() {
@@ -5702,6 +6128,854 @@ run_persona_drop_test "projection-carries-dimension" "none" \
   "request-changes" \
   '[.findings[] | select(.dimension == "correctness")] | length == 1' \
   '([.findings[] | select(.dimension == "correctness" and .category == "logic-error")] | length == 1) and ([.findings[] | select(.id == "f_uxprior" and .dimension == "user-experience")] | length == 1) and ([.findings[] | select(.category == "naming-convention" and has("dimension"))] | length == 0)'
+
+# ---------------------------------------------------------------------------
+# Finding threads: a prior finding the review settles (resolved_by_change with
+# rationale and evidence, and not reported again) gets an explanation in its
+# one exact review-bot thread, then the thread is resolved. Everything else
+# stays open; the ones that need a human are listed in a separate comment
+# posted after the review is published.
+# ---------------------------------------------------------------------------
+unset MOCK_REVIEW_THREADS_JSON MOCK_REVIEW_THREADS_RESPONSE MOCK_PR_AUTHOR
+FT_HEAD_SHA="abcdef0123456789abcdef0123456789abcdef01"
+FT_PRIOR='{"version":2,"action":"request-changes","findings":[{"severity":"medium","category":"logic-error","file":"src/add.go","line":2,"id":"f_fix1"}]}'
+FT_DISPOSITION='{"id":"f_fix1","status":"resolved_by_change","rationale":"The sum is now correct.","evidence":"src/add.go:2 returns a + b"}'
+FT_REVIEW="$(jq -c --argjson d "${FT_DISPOSITION}" '.dispositions = [$d]' <<< "${BASE_REVIEW}")"
+FT_RESOLVED_LEDGER='.dispositions == [{id: "f_fix1", status: "resolved_by_change"}]'
+
+# A GitHub review thread. $1 id, $2 first comment body, $3 isResolved,
+# $4 extra comment nodes (JSON array), $5 first comment author login,
+# $6 first comment author type, $7 first comment time (every thread gets the
+# same time by default, so threads of one id tie unless a case sets it).
+ft_thread() {
+  jq -nc --arg id "$1" --arg body "$2" --argjson resolved "${3:-false}" --argjson extra "${4:-[]}" \
+    --arg login "${5:-fullsend-ai-review}" --arg type "${6:-Bot}" --arg created "${7-2026-11-26T12:00:00Z}" '
+    {id: $id, isResolved: $resolved, isOutdated: false, viewerCanResolve: true,
+     path: "src/add.go", line: 2, originalLine: 2, resolvedBy: null,
+     comments: {pageInfo: {hasNextPage: false}, nodes: ([
+       {body: $body, outdated: false, viewerDidAuthor: ($type == "Bot"), createdAt: $created,
+        url: ("https://github.com/test-org/test-repo/pull/99#discussion_r1" + ($id | ltrimstr("T"))),
+        author: {__typename: $type, login: $login}}] + $extra)}}'
+}
+# Wrap thread nodes (one per argument) in a reviewThreads response at head $FT_HEAD.
+ft_threads() {
+  printf '%s\n' "$@" | jq -sc --arg head "${FT_HEAD:-${FT_HEAD_SHA}}" \
+    '{data: {repository: {pullRequest: {headRefOid: $head, reviewThreads: {pageInfo: {hasNextPage: false, endCursor: null}, nodes: .}}}}}'
+}
+FT_HUMAN_REPLY='[{"body":"Can you also cover zero?","outdated":false,"viewerDidAuthor":false,"url":"https://github.com/test-org/test-repo/pull/99#discussion_r200","author":{"__typename":"User","login":"alice"}}]'
+
+ft_check() {
+  local test_name="$1" desc="$2"
+  shift 2
+  if "$@"; then
+    echo "PASS: ${test_name} (${desc})"
+  else
+    echo "FAIL: ${test_name} — ${desc}"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+ft_log_has() { grep -qF -- "$1" "${GH_LOG}"; }
+ft_log_lacks() { ! grep -qF -- "$1" "${GH_LOG}"; }
+# $1 test name, $2 text expected in that case's script output.
+ft_stdout_has() { grep -qF -- "$2" "${TMPDIR}/stdout-$1.log"; }
+ft_reply_has() { grep -qF -- "$1" "${TMPDIR}/last-thread-reply.txt" 2>/dev/null; }
+ft_no_reply() { [[ ! -e "${TMPDIR}/last-thread-reply.txt" ]]; }
+# The finding-thread notice is a separate comment posted after the review, not
+# part of the review body.
+ft_notice_has() { grep -qF -- "$1" "${TMPDIR}/last-thread-notice.txt" 2>/dev/null; }
+ft_no_notice() { [[ ! -e "${TMPDIR}/last-thread-notice.txt" ]]; }
+
+ft_github_case() {
+  rm -f "${TMPDIR}/last-thread-reply.txt" "${TMPDIR}/last-thread-notice.txt"
+  run_disposition_case "$@"
+}
+
+# The exact, review-bot-stamped thread gets the explanation, then resolves.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.')")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-resolves-exact-thread" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-resolves-exact-thread" "reply posted" ft_log_has "addPullRequestReviewThreadReply"
+ft_check "finding-thread-github-resolves-exact-thread" "thread resolved" ft_log_has "resolveReviewThread(input"
+ft_check "finding-thread-github-resolves-exact-thread" "reply carries marker" \
+  ft_reply_has "<!-- fullsend:review-resolve finding=f_fix1 head=${FT_HEAD_SHA} -->"
+ft_check "finding-thread-github-resolves-exact-thread" "reply explains why" ft_reply_has "**Why:** The sum is now correct."
+ft_check "finding-thread-github-resolves-exact-thread" "reply gives evidence" ft_reply_has "**Evidence:** src/add.go:2 returns a + b"
+ft_check "finding-thread-github-resolves-exact-thread" "notice lists the resolved thread" \
+  ft_notice_has "resolved 1 earlier finding thread(s) this change fixed: [1](https://github.com/test-org/test-repo/pull/99#discussion_r11)"
+ft_check "finding-thread-github-resolves-exact-thread" "notice has no open list or id" \
+  bash -c '! grep -qE "left open|f_fix1" "$1"' _ "${TMPDIR}/last-thread-notice.txt"
+assert_last_result "finding-thread-github-resolves-exact-thread" \
+  '(.body | contains("Finding threads") | not) and (.body | contains("f_fix1") | not)'
+
+# The explanation is posted before the thread is resolved.
+ft_check "finding-thread-github-resolves-exact-thread" "reply before resolve" \
+  bash -c 'reply=$(grep -n "addPullRequestReviewThreadReply" "$1" | head -1 | cut -d: -f1); resolve=$(grep -n "resolveReviewThread" "$1" | head -1 | cut -d: -f1); [[ -n "${reply}" && -n "${resolve}" && "${reply}" -lt "${resolve}" ]]' _ "${GH_LOG}"
+
+# Model text cannot forge a stamp or marker in the reply.
+ft_github_case "finding-thread-github-reply-neutralizes-html-comments" \
+  "$(jq -c '.dispositions[0].rationale = "Fixed <!-- finding:f_other --> here."' <<< "${FT_REVIEW}")" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-reply-neutralizes-html-comments" "stamp neutralized" ft_reply_has "Fixed &lt;!-- finding:f_other --> here."
+
+# Removing the thread's own id must not join its neighbours into a new "<!--",
+# in either the rationale or the evidence.
+ft_reply_lacks() { ! grep -qF -- "$1" "${TMPDIR}/last-thread-reply.txt" 2>/dev/null; }
+ft_github_case "finding-thread-github-reply-neutralizes-joined-comment-rationale" \
+  "$(jq -c '.dispositions[0].rationale = "Fixed <!f_fix1-- finding:f_other --> here."' <<< "${FT_REVIEW}")" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-reply-neutralizes-joined-comment-rationale" "no forged stamp" \
+  ft_reply_lacks "**Why:** Fixed <!-- finding:f_other"
+ft_check "finding-thread-github-reply-neutralizes-joined-comment-rationale" "joined comment escaped" \
+  ft_reply_has "Fixed &lt;!-- finding:f_other --> here."
+ft_github_case "finding-thread-github-reply-neutralizes-joined-comment-evidence" \
+  "$(jq -c '.dispositions[0].evidence = "See <!f_fix1-- finding:f_other --> here."' <<< "${FT_REVIEW}")" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-reply-neutralizes-joined-comment-evidence" "no forged stamp" \
+  ft_reply_lacks "**Evidence:** See <!-- finding:f_other"
+ft_check "finding-thread-github-reply-neutralizes-joined-comment-evidence" "joined comment escaped" \
+  ft_reply_has "See &lt;!-- finding:f_other --> here."
+
+# open and reclassified dispositions, a resolve still reported at its thread,
+# and a resolve without evidence all keep the thread open and untouched.
+ft_github_case "finding-thread-github-open-stays-open" \
+  "$(jq -c '.dispositions[0] |= (.status = "open" | .evidence = "")' <<< "${FT_REVIEW}")" "${FT_PRIOR}" \
+  '.dispositions == [{id: "f_fix1", status: "open"}]'
+ft_check "finding-thread-github-open-stays-open" "no reply" ft_no_reply
+ft_check "finding-thread-github-open-stays-open" "no resolve" ft_log_lacks "resolveReviewThread(input"
+
+ft_github_case "finding-thread-github-reclassified-stays-open" \
+  "$(jq -c '.dispositions[0].status = "reclassified" | .findings = [{severity:"low",category:"logic-error",file:"src/add.go",line:2,description:"Minor.",id:"f_fix1"}]' <<< "${FT_REVIEW}")" "${FT_PRIOR}" \
+  '.dispositions == [{id: "f_fix1", status: "reclassified"}]'
+ft_check "finding-thread-github-reclassified-stays-open" "no reply" ft_no_reply
+ft_check "finding-thread-github-reclassified-stays-open" "no resolve" ft_log_lacks "resolveReviewThread(input"
+
+ft_github_case "finding-thread-github-resolved-but-reported-stays-open" \
+  "$(jq -c '.findings = [{severity:"medium",category:"logic-error",file:"src/add.go",line:2,description:"Still wrong.",id:"f_fix1"}]' <<< "${FT_REVIEW}")" "${FT_PRIOR}" \
+  '.dispositions == [{id: "f_fix1", status: "open"}]'
+ft_check "finding-thread-github-resolved-but-reported-stays-open" "no reply" ft_no_reply
+ft_check "finding-thread-github-resolved-but-reported-stays-open" "no resolve" ft_log_lacks "resolveReviewThread(input"
+
+ft_github_case "finding-thread-github-resolved-without-evidence-stays-open" \
+  "$(jq -c '.dispositions[0].evidence = ""' <<< "${FT_REVIEW}")" "${FT_PRIOR}" \
+  '.dispositions == [{id: "f_fix1", status: "open"}]'
+ft_check "finding-thread-github-resolved-without-evidence-stays-open" "no reply" ft_no_reply
+ft_check "finding-thread-github-resolved-without-evidence-stays-open" "no resolve" ft_log_lacks "resolveReviewThread(input"
+
+# A thread a human started, even one quoting the stamp, is not the finding's.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads "$(ft_thread T1 '<!-- finding:f_fix1 --> I think this is wrong.' false '[]' alice User)")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-human-owned-stays-open" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-human-owned-stays-open" "no reply" ft_no_reply
+ft_check "finding-thread-github-human-owned-stays-open" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-human-owned-stays-open" "notice lists the open thread" \
+  ft_notice_has $'**Finding threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): the thread was not started by the review bot. **Next step:**'
+
+# Two open review-bot threads with the same stamp and no single newest one
+# (their first comments share a time): neither is touched, and the notice
+# links each of them.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.')" "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong again.')")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-ambiguous-stays-open" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-ambiguous-stays-open" "no reply" ft_no_reply
+ft_check "finding-thread-github-ambiguous-stays-open" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-ambiguous-stays-open" "notice explains" ft_notice_has "more than one open thread carries this finding"
+ft_check "finding-thread-github-ambiguous-stays-open" "notice links every thread" \
+  ft_notice_has $'**Finding threads left open (2):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): more than one open thread carries this finding, and their history does not show which one is current. **Next step:** resolve the threads the change fixed manually.\n2. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r12): '
+
+# Duplicate finding threads across review runs. Each run posts an open
+# finding again, so one id owns one thread per run; the thread the latest run
+# started is current and the older copies are stale.
+FT_RUN1="2026-11-26T12:21:48Z"
+FT_RUN2="2026-11-26T13:15:09Z"
+FT_RUN3="2026-11-26T14:38:40Z"
+FT_STALE_MARKER="<!-- fullsend:review-stale finding=f_fix1 head=${FT_HEAD_SHA} -->"
+FT_OPEN_REVIEW="$(jq -c '.dispositions = [{id: "f_fix1", status: "open", rationale: "The sum is still wrong.", evidence: "src/add.go:2 still returns a - b"}]' <<< "${BASE_REVIEW}")"
+FT_OPEN_LEDGER='([.findings[] | select(.id == "f_fix1")] | length) == 1 and .dispositions == [{id: "f_fix1", status: "open"}]'
+ft_resolved() { ft_log_has "threadId=$1 -f query=mutation"; }
+ft_not_resolved() { ft_log_lacks "threadId=$1 -f query=mutation"; }
+ft_untouched() { ft_log_lacks "threadId=$1 "; }
+# The current thread of an open finding is re-read, but never replied to or resolved.
+ft_not_mutated() { ft_log_lacks "threadId=$1 -f body=" && ft_log_lacks "threadId=$1 -f query=mutation"; }
+ft_stale_reply_on() { ft_log_has "threadId=$1 -f body=${FT_STALE_MARKER}"; }
+
+# Settled finding: the current thread gets the explanation of the fix and the
+# older copies get a duplicate explanation linking it. All are resolved.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")" \
+  "$(ft_thread T3 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN3}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-settled-duplicates-resolved" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-settled-duplicates-resolved" "current thread explained" \
+  ft_log_has "threadId=T3 -f body=<!-- fullsend:review-resolve finding=f_fix1 head=${FT_HEAD_SHA} -->"
+ft_check "finding-thread-github-settled-duplicates-resolved" "older copy T1 explained" ft_stale_reply_on T1
+ft_check "finding-thread-github-settled-duplicates-resolved" "older copy T2 explained" ft_stale_reply_on T2
+ft_check "finding-thread-github-settled-duplicates-resolved" "duplicate explanation links the current thread" \
+  ft_log_has "older copy of a finding that a newer review thread also carries: https://github.com/test-org/test-repo/pull/99#discussion_r13"
+ft_check "finding-thread-github-settled-duplicates-resolved" "duplicate explanation names the fix" \
+  ft_log_has "A later review found this finding fixed at commit ${FT_HEAD_SHA:0:12}; the newer thread explains why."
+ft_check "finding-thread-github-settled-duplicates-resolved" "T1 resolved" ft_resolved T1
+ft_check "finding-thread-github-settled-duplicates-resolved" "T2 resolved" ft_resolved T2
+ft_check "finding-thread-github-settled-duplicates-resolved" "T3 resolved" ft_resolved T3
+ft_check "finding-thread-github-settled-duplicates-resolved" "notice lists the fixed thread" \
+  ft_notice_has "resolved 1 earlier finding thread(s) this change fixed: [1](https://github.com/test-org/test-repo/pull/99#discussion_r13)."
+ft_check "finding-thread-github-settled-duplicates-resolved" "notice lists the duplicates" \
+  ft_notice_has "**Duplicate finding threads:** resolved 2 older copy(ies) of a finding that a newer thread carries: [1](https://github.com/test-org/test-repo/pull/99#discussion_r11), [2](https://github.com/test-org/test-repo/pull/99#discussion_r12)."
+ft_check "finding-thread-github-settled-duplicates-resolved" "nothing left open" \
+  bash -c '! grep -qF "left open" "$1"' _ "${TMPDIR}/last-thread-notice.txt"
+
+# Open finding carried across runs: the stale prior thread is explained and
+# resolved, and the current thread stays open with no reply.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-open-duplicate-resolved" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-open-duplicate-resolved" "stale thread explained" ft_stale_reply_on T1
+ft_check "finding-thread-github-open-duplicate-resolved" "explanation says the finding is open" \
+  ft_reply_has "The finding is still open. Follow up in the newer thread."
+ft_check "finding-thread-github-open-duplicate-resolved" "explanation links the current thread" \
+  ft_reply_has "newer review thread also carries: https://github.com/test-org/test-repo/pull/99#discussion_r12"
+ft_check "finding-thread-github-open-duplicate-resolved" "explanation carries no finding id in its text" \
+  bash -c '[[ "$(grep -c "f_fix1" "$1")" == 1 ]]' _ "${TMPDIR}/last-thread-reply.txt"
+ft_check "finding-thread-github-open-duplicate-resolved" "stale thread resolved" ft_resolved T1
+ft_check "finding-thread-github-open-duplicate-resolved" "explanation before resolve" \
+  bash -c 'reply=$(grep -n "threadId=T1 -f body=" "$1" | head -1 | cut -d: -f1); resolve=$(grep -n "threadId=T1 -f query=mutation" "$1" | head -1 | cut -d: -f1); [[ -n "${reply}" && -n "${resolve}" && "${reply}" -lt "${resolve}" ]]' _ "${GH_LOG}"
+ft_check "finding-thread-github-open-duplicate-resolved" "current thread not changed" ft_not_mutated T2
+ft_check "finding-thread-github-open-duplicate-resolved" "notice lists the duplicate only" \
+  ft_notice_has "**Duplicate finding threads:** resolved 1 older copy(ies) of a finding that a newer thread carries: [1](https://github.com/test-org/test-repo/pull/99#discussion_r11)."
+ft_check "finding-thread-github-open-duplicate-resolved" "no fixed-thread line" \
+  bash -c '! grep -qF "this change fixed" "$1"' _ "${TMPDIR}/last-thread-notice.txt"
+
+# The finding re-reported at its place this run (the run posts T2): the same
+# outcome, and the id stays on the row.
+ft_github_case "finding-thread-github-reported-duplicate-resolved" \
+  "$(jq -c '.findings = [{severity: "medium", category: "logic-error", file: "src/add.go", line: 2, id: "f_fix1", description: "The sum is still wrong.", remediation: "Return a + b."}]' <<< "${BASE_REVIEW}")" \
+  "${FT_PRIOR}" '[.findings[] | select(.id == "f_fix1")] | length == 1'
+ft_check "finding-thread-github-reported-duplicate-resolved" "stale thread resolved" ft_resolved T1
+ft_check "finding-thread-github-reported-duplicate-resolved" "current thread not changed" ft_not_mutated T2
+
+# A rerun finds its own duplicate explanation and only resolves.
+FT_OWN_STALE_REPLY="$(jq -nc --arg body "${FT_STALE_MARKER}
+**Resolved by the review agent:** earlier run." '[{body: $body, outdated: false, viewerDidAuthor: true, createdAt: "2026-11-26T13:20:00Z", url: "https://github.com/test-org/test-repo/pull/99#discussion_r301", author: {__typename: "Bot", login: "fullsend-ai-review"}}]')"
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false "${FT_OWN_STALE_REPLY}" fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-duplicate-rerun-does-not-repeat-reply" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-duplicate-rerun-does-not-repeat-reply" "no second reply" ft_no_reply
+ft_check "finding-thread-github-duplicate-rerun-does-not-repeat-reply" "stale thread resolved" ft_resolved T1
+ft_check "finding-thread-github-duplicate-rerun-does-not-repeat-reply" "current thread not changed" ft_not_mutated T2
+
+# A settled finding whose current thread an earlier attempt already resolved:
+# the leftover older copy is still a duplicate (its marker is reused, so no
+# second reply), not the finding's thread.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false "${FT_OWN_STALE_REPLY}" fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' true '[]' fullsend-ai-review Bot "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-settled-duplicate-after-current-resolved" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-settled-duplicate-after-current-resolved" "no reply" ft_no_reply
+ft_check "finding-thread-github-settled-duplicate-after-current-resolved" "stale thread resolved" ft_resolved T1
+ft_check "finding-thread-github-settled-duplicate-after-current-resolved" "resolved thread untouched" ft_untouched T2
+
+# Inconclusive history for an open finding (the threads' first comments share
+# a time): nothing is resolved, and each thread is listed with a next step.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-open-duplicate-inconclusive" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-open-duplicate-inconclusive" "no reply" ft_no_reply
+ft_check "finding-thread-github-open-duplicate-inconclusive" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-open-duplicate-inconclusive" "notice links each thread with a next step" \
+  ft_notice_has $'**Finding threads left open (2):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): more than one open thread carries this open finding, and their history does not show which one is current. **Next step:** keep one thread open for the finding and resolve the other copies manually.\n2. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r12): more than one open thread carries this open finding, and their history does not show which one is current. **Next step:** keep one thread open for the finding and resolve the other copies manually.'
+
+# An open finding whose newest thread is already resolved while an older copy
+# is still open: nothing is resolved (the finding keeps an open thread) and
+# the older copy is listed.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' true '[]' fullsend-ai-review Bot "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-open-current-resolved-keeps-open" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-open-current-resolved-keeps-open" "no reply" ft_no_reply
+ft_check "finding-thread-github-open-current-resolved-keeps-open" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-open-current-resolved-keeps-open" "older open thread untouched" ft_untouched T1
+ft_check "finding-thread-github-open-current-resolved-keeps-open" "notice lists the open thread" \
+  ft_notice_has $'**Finding threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): the newest thread of this open finding is already resolved, so this older open copy was left alone. **Next step:**'
+
+# The newest thread of an open finding is open in the listing but resolved
+# when re-read just before its older copy is resolved: the older copy is left
+# open and listed, so the finding keeps an open thread.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")")"
+MOCK_REVIEW_THREAD_NODE_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' true '[]' fullsend-ai-review Bot "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON MOCK_REVIEW_THREAD_NODE_JSON
+ft_github_case "finding-thread-github-open-current-resolved-after-listing" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-open-current-resolved-after-listing" "no reply" ft_no_reply
+ft_check "finding-thread-github-open-current-resolved-after-listing" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-open-current-resolved-after-listing" "older open thread untouched" ft_untouched T1
+ft_check "finding-thread-github-open-current-resolved-after-listing" "notice lists the open thread" \
+  ft_notice_has $'**Finding threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): the newest thread of this open finding is already resolved, so this older open copy was left alone. **Next step:**'
+unset MOCK_REVIEW_THREAD_NODE_JSON
+
+# Two older copies: the newest thread is open when the first copy is handled
+# and resolved by the time the second is. The first copy is resolved, and the
+# second is left open and listed so the finding keeps an open thread.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")" \
+  "$(ft_thread T3 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN3}")")"
+MOCK_REVIEW_THREAD_NODE_AFTER_RESOLVE_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")" \
+  "$(ft_thread T3 '<!-- finding:f_fix1 --> The sum is wrong.' true '[]' fullsend-ai-review Bot "${FT_RUN3}")")"
+export MOCK_REVIEW_THREADS_JSON MOCK_REVIEW_THREAD_NODE_AFTER_RESOLVE_JSON
+ft_github_case "finding-thread-github-open-current-resolved-between-copies" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-open-current-resolved-between-copies" "first older copy resolved" ft_resolved T1
+ft_check "finding-thread-github-open-current-resolved-between-copies" "second older copy untouched" ft_untouched T2
+ft_check "finding-thread-github-open-current-resolved-between-copies" "current thread not changed" ft_not_mutated T3
+ft_check "finding-thread-github-open-current-resolved-between-copies" "notice lists the copy left open" \
+  ft_notice_has $'**Finding threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r12): the newest thread of this open finding is already resolved, so this older open copy was left alone. **Next step:**'
+unset MOCK_REVIEW_THREAD_NODE_AFTER_RESOLVE_JSON
+
+# The newest thread of an open finding cannot be re-read just before its older
+# copy is resolved: it is not confirmed open, so the older copy is left open
+# and listed with a notice that does not claim a newer thread carries the
+# finding.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON MOCK_REVIEW_THREAD_NODE_FAIL=1
+ft_github_case "finding-thread-github-open-current-unreadable" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-open-current-unreadable" "no reply" ft_no_reply
+ft_check "finding-thread-github-open-current-unreadable" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-open-current-unreadable" "older open thread untouched" ft_untouched T1
+ft_check "finding-thread-github-open-current-unreadable" "notice asks to confirm the newest thread is open" \
+  ft_notice_has $'**Finding threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): the newest thread of this open finding could not be re-read, so this older open copy was left alone. **Next step:** confirm the newest thread is open before resolving this copy;'
+unset MOCK_REVIEW_THREAD_NODE_FAIL
+
+# A missing first-comment time is inconclusive too.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-open-duplicate-missing-time" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-open-duplicate-missing-time" "no reply" ft_no_reply
+ft_check "finding-thread-github-open-duplicate-missing-time" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-open-duplicate-missing-time" "notice explains" ft_notice_has "more than one open thread carries this open finding"
+
+# An open finding with a single thread needs nothing: no reply, no notice.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-open-single-thread-untouched" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-open-single-thread-untouched" "no reply" ft_no_reply
+ft_check "finding-thread-github-open-single-thread-untouched" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-open-single-thread-untouched" "no notice" ft_no_notice
+
+# A person replied in the stale copy: it stays open and is listed.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false "${FT_HUMAN_REPLY}" fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-stale-human-reply-stays-open" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-stale-human-reply-stays-open" "no reply" ft_no_reply
+ft_check "finding-thread-github-stale-human-reply-stays-open" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-stale-human-reply-stays-open" "notice lists the stale thread" \
+  ft_notice_has $'**Finding threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): someone other than the review bot commented in this older copy of a finding thread. **Next step:**'
+
+# A per-thread API failure is reported and does not fail the run.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON MOCK_RESOLVE_THREAD_FAIL=1
+ft_github_case "finding-thread-github-stale-resolve-failure-reported" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-stale-resolve-failure-reported" "explanation posted" ft_stale_reply_on T1
+ft_check "finding-thread-github-stale-resolve-failure-reported" "notice explains with the reason" \
+  ft_notice_has "1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): the explanation was posted in this older copy of a finding thread, but it could not be resolved. **Reason:** \`FORBIDDEN: Resource not accessible by integration\`. **Next step:** resolve it manually."
+ft_check "finding-thread-github-stale-resolve-failure-reported" "log links the thread with the reason" \
+  ft_stdout_has "finding-thread-github-stale-resolve-failure-reported" \
+  "::warning::Could not resolve finding review thread https://github.com/test-org/test-repo/pull/99#discussion_r11: FORBIDDEN: Resource not accessible by integration — left open"
+
+# Other GraphQL errors, transport failures and credentials in the error.
+export MOCK_RESOLVE_THREAD_FAIL=graphql
+ft_github_case "finding-thread-github-resolve-graphql-error-reason" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-resolve-graphql-error-reason" "notice gives the GraphQL error" \
+  ft_notice_has "could not be resolved. **Reason:** \`NOT_FOUND: Could not resolve to a node with the 'global' id\`. **Next step:** resolve it manually."
+ft_check "finding-thread-github-resolve-graphql-error-reason" "log gives the GraphQL error" \
+  ft_stdout_has "finding-thread-github-resolve-graphql-error-reason" "discussion_r11: NOT_FOUND: Could not resolve to a node"
+export MOCK_RESOLVE_THREAD_FAIL=transport
+ft_github_case "finding-thread-github-resolve-transport-reason" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-resolve-transport-reason" "notice gives the transport error" \
+  ft_notice_has "could not be resolved. **Reason:** \`Post \"https://api.github.com/graphql\": dial tcp: lookup api.github.com: no such host\`. **Next step:**"
+export MOCK_RESOLVE_THREAD_FAIL=secret
+ft_github_case "finding-thread-github-resolve-reason-redacted" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-resolve-reason-redacted" "notice keeps the useful part" \
+  ft_notice_has "**Reason:** \`HTTP 401: Bad credentials Authorization: Bearer [REDACTED] token [REDACTED] x-access-token:[REDACTED]@github.com [REDACTED] see https://alice:[REDACTED]@example.com/x\`."
+for ft_secret in "ghs_000000" "abc.def.ghi" "fake-token" "opaque-password"; do
+  ft_check "finding-thread-github-resolve-reason-redacted" "no ${ft_secret} in the notice" \
+    bash -c '! grep -qF -- "$1" "$2"' _ "${ft_secret}" "${TMPDIR}/last-thread-notice.txt"
+  # post-review masks its own token first; that line is the only expected copy.
+  ft_check "finding-thread-github-resolve-reason-redacted" "no ${ft_secret} in the log" \
+    bash -c '! grep -v "^::add-mask::" "$2" | grep -qF -- "$1"' _ "${ft_secret}" "${TMPDIR}/stdout-finding-thread-github-resolve-reason-redacted.log"
+done
+# The keyword boundary must be portable (no GNU-only \b): a keyword that starts
+# the reason or follows punctuation is still redacted.
+export MOCK_RESOLVE_THREAD_FAIL=secret-start
+ft_github_case "finding-thread-github-resolve-reason-redacted-start" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-resolve-reason-redacted-start" "keyword at the start is redacted" \
+  ft_notice_has "**Reason:** \`Bearer [REDACTED]\`."
+ft_check "finding-thread-github-resolve-reason-redacted-start" "no x.y.z in the notice" \
+  bash -c '! grep -qF -- "x.y.z" "$1"' _ "${TMPDIR}/last-thread-notice.txt"
+export MOCK_RESOLVE_THREAD_FAIL=secret-punct
+ft_github_case "finding-thread-github-resolve-reason-redacted-punct" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-resolve-reason-redacted-punct" "keywords after punctuation are redacted" \
+  ft_notice_has "**Reason:** \`(Bearer [REDACTED] (token [REDACTED])\`."
+for ft_secret in "x.y.z" "abcdefghij0123456789klm"; do
+  ft_check "finding-thread-github-resolve-reason-redacted-punct" "no ${ft_secret} in the notice" \
+    bash -c '! grep -qF -- "$1" "$2"' _ "${ft_secret}" "${TMPDIR}/last-thread-notice.txt"
+done
+unset MOCK_RESOLVE_THREAD_FAIL
+
+# One thread's failed resolve leaves it open without stopping the others.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")" \
+  "$(ft_thread T3 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN3}")")"
+export MOCK_REVIEW_THREADS_JSON MOCK_RESOLVE_THREAD_FAIL=1 MOCK_RESOLVE_THREAD_FAIL_ID=T1
+ft_github_case "finding-thread-github-resolve-failure-continues" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-resolve-failure-continues" "T2 resolved" ft_resolved T2
+ft_check "finding-thread-github-resolve-failure-continues" "T3 resolved" ft_resolved T3
+ft_check "finding-thread-github-resolve-failure-continues" "notice lists the others as resolved" \
+  ft_notice_has "**Duplicate finding threads:** resolved 1 older copy(ies) of a finding that a newer thread carries: [1](https://github.com/test-org/test-repo/pull/99#discussion_r12)."
+ft_check "finding-thread-github-resolve-failure-continues" "notice lists the failed thread with its reason" \
+  ft_notice_has $'**Finding threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): the explanation was posted in this older copy of a finding thread, but it could not be resolved. **Reason:** `FORBIDDEN: Resource not accessible by integration`. **Next step:** resolve it manually.'
+unset MOCK_RESOLVE_THREAD_FAIL MOCK_RESOLVE_THREAD_FAIL_ID
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON
+export MOCK_THREAD_REPLY_FAIL=1
+ft_github_case "finding-thread-github-stale-reply-failure-reported" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-stale-reply-failure-reported" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-stale-reply-failure-reported" "notice explains" \
+  ft_notice_has "the explanation could not be posted in this older copy of a finding thread, so it was left open"
+unset MOCK_THREAD_REPLY_FAIL
+export MOCK_REVIEW_THREAD_NODE_FAIL=1
+ft_github_case "finding-thread-github-stale-refetch-failure-reported" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-stale-refetch-failure-reported" "no reply" ft_no_reply
+ft_check "finding-thread-github-stale-refetch-failure-reported" "notice explains" \
+  ft_notice_has "the newest thread of this open finding could not be re-read, so this older open copy was left alone"
+unset MOCK_REVIEW_THREAD_NODE_FAIL
+export MOCK_REVIEW_THREADS_FAIL=1
+ft_github_case "finding-thread-github-open-fetch-failure-listed" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-open-fetch-failure-listed" "no reply" ft_no_reply
+ft_check "finding-thread-github-open-fetch-failure-listed" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-open-fetch-failure-listed" "notice lists the open finding with a next step" \
+  ft_notice_has $'**Finding threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99): the review threads could not be read, so older copies of this open finding could not be checked. **Next step:**'
+unset MOCK_REVIEW_THREADS_FAIL
+
+# An incomplete listing (more pages than were read) hides possible older
+# copies of an open finding: nothing is resolved, and the finding is listed.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  | jq -c '.data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage = true')"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-open-incomplete-listing-listed" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-open-incomplete-listing-listed" "no reply" ft_no_reply
+ft_check "finding-thread-github-open-incomplete-listing-listed" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-open-incomplete-listing-listed" "notice lists the open finding with a next step" \
+  ft_notice_has $'**Finding threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99): the review threads could not be read completely, so older copies of this open finding could not be checked. **Next step:**'
+
+# The PR head moved after the review: the stale copy stays open.
+MOCK_REVIEW_THREADS_JSON="$(FT_HEAD=1111111111111111111111111111111111111111 ft_threads \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-stale-changed-head-stays-open" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-github-stale-changed-head-stays-open" "no reply" ft_no_reply
+ft_check "finding-thread-github-stale-changed-head-stays-open" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-stale-changed-head-stays-open" "notice explains" \
+  ft_notice_has "this older copy of a finding thread was left open because the PR head moved after this review"
+
+# A resolved historical thread with the same stamp does not make the open one
+# ambiguous.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads "$(ft_thread T1 '<!-- finding:f_fix1 --> Old.' true)" "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.')")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-ignores-resolved-duplicate" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-ignores-resolved-duplicate" "open thread resolved" ft_log_has "resolveReviewThread(input"
+
+# The PR head moved after the review: the thread stays open.
+MOCK_REVIEW_THREADS_JSON="$(FT_HEAD=1111111111111111111111111111111111111111 ft_threads "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.')")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-changed-head-stays-open" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-changed-head-stays-open" "no reply" ft_no_reply
+ft_check "finding-thread-github-changed-head-stays-open" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-changed-head-stays-open" "notice explains" ft_notice_has "the PR head moved after this review"
+
+# A human comment in the thread may still need an answer.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false "${FT_HUMAN_REPLY}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-human-reply-stays-open" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-human-reply-stays-open" "no reply" ft_no_reply
+ft_check "finding-thread-github-human-reply-stays-open" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-human-reply-stays-open" "notice explains" \
+  ft_notice_has "someone other than the review bot commented in the thread. **Next step:** answer the comment"
+
+# Already resolved: nothing to do and nothing to report.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' true)")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-already-resolved" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-already-resolved" "no reply" ft_no_reply
+ft_check "finding-thread-github-already-resolved" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-already-resolved" "no notice" ft_no_notice
+
+# A rerun finds its own explanation and only resolves.
+FT_OWN_REPLY="$(jq -nc --arg body "<!-- fullsend:review-resolve finding=f_fix1 head=${FT_HEAD_SHA} -->
+**Resolved by the review agent:** earlier run." '[{body: $body, outdated: false, viewerDidAuthor: true, url: "https://github.com/test-org/test-repo/pull/99#discussion_r300", author: {__typename: "Bot", login: "fullsend-ai-review"}}]')"
+MOCK_REVIEW_THREADS_JSON="$(ft_threads "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false "${FT_OWN_REPLY}")")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-rerun-does-not-repeat-reply" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-rerun-does-not-repeat-reply" "no second reply" ft_no_reply
+ft_check "finding-thread-github-rerun-does-not-repeat-reply" "thread resolved" ft_log_has "resolveReviewThread(input"
+
+# The re-read just before acting wins: a thread a concurrent run resolved
+# meanwhile is left alone.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.')")"
+MOCK_REVIEW_THREAD_NODE_JSON="$(ft_threads "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' true)")"
+export MOCK_REVIEW_THREADS_JSON MOCK_REVIEW_THREAD_NODE_JSON
+ft_github_case "finding-thread-github-refetch-sees-concurrent-resolve" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-refetch-sees-concurrent-resolve" "no reply" ft_no_reply
+ft_check "finding-thread-github-refetch-sees-concurrent-resolve" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-refetch-sees-concurrent-resolve" "no notice" ft_no_notice
+
+# A human reply that arrived between the first read and the re-read.
+MOCK_REVIEW_THREAD_NODE_JSON="$(ft_threads "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false "${FT_HUMAN_REPLY}")")"
+export MOCK_REVIEW_THREAD_NODE_JSON
+ft_github_case "finding-thread-github-refetch-sees-new-human-reply" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-refetch-sees-new-human-reply" "no reply" ft_no_reply
+ft_check "finding-thread-github-refetch-sees-new-human-reply" "notice explains" ft_notice_has "someone other than the review bot commented in the thread"
+unset MOCK_REVIEW_THREAD_NODE_JSON
+
+# Per-thread API failures never fail the review run.
+export MOCK_THREAD_REPLY_FAIL=1
+ft_github_case "finding-thread-github-reply-failure-leaves-open" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-reply-failure-leaves-open" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-reply-failure-leaves-open" "notice explains" \
+  ft_notice_has "the explanation could not be posted, so the thread was left open"
+unset MOCK_THREAD_REPLY_FAIL
+
+export MOCK_RESOLVE_THREAD_FAIL=1
+ft_github_case "finding-thread-github-resolve-failure-reported" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-resolve-failure-reported" "reply posted" ft_log_has "addPullRequestReviewThreadReply"
+ft_check "finding-thread-github-resolve-failure-reported" "notice explains" \
+  ft_notice_has "the explanation was posted, but the thread could not be resolved"
+unset MOCK_RESOLVE_THREAD_FAIL
+
+# viewerCanResolve is unreliable for bot tokens: a false value alone does not
+# stop the reply and resolve; the mutation response decides.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' | jq -c '.viewerCanResolve = false')")"
+export MOCK_REVIEW_THREADS_JSON
+ft_github_case "finding-thread-github-viewer-cannot-resolve-still-resolves" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-viewer-cannot-resolve-still-resolves" "reply posted" ft_log_has "addPullRequestReviewThreadReply"
+ft_check "finding-thread-github-viewer-cannot-resolve-still-resolves" "thread resolved" ft_log_has "resolveReviewThread(input"
+ft_check "finding-thread-github-viewer-cannot-resolve-still-resolves" "notice lists the resolved thread" \
+  ft_notice_has "resolved 1 earlier finding thread(s) this change fixed: [1](https://github.com/test-org/test-repo/pull/99#discussion_r11)"
+ft_check "finding-thread-github-viewer-cannot-resolve-still-resolves" "no not-resolvable notice" \
+  bash -c '! grep -qF "cannot resolve this thread" "$1"' _ "${TMPDIR}/last-thread-notice.txt"
+
+export MOCK_RESOLVE_THREAD_FAIL=1
+ft_github_case "finding-thread-github-viewer-cannot-resolve-failure-reported" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-viewer-cannot-resolve-failure-reported" "reply posted" ft_log_has "addPullRequestReviewThreadReply"
+ft_check "finding-thread-github-viewer-cannot-resolve-failure-reported" "resolve attempted" ft_log_has "resolveReviewThread(input"
+ft_check "finding-thread-github-viewer-cannot-resolve-failure-reported" "notice links the thread with a next step" \
+  ft_notice_has $'**Finding threads left open (1):**\n1. [Thread](https://github.com/test-org/test-repo/pull/99#discussion_r11): the explanation was posted, but the thread could not be resolved. **Reason:** `FORBIDDEN: Resource not accessible by integration`. **Next step:** resolve it manually.'
+unset MOCK_RESOLVE_THREAD_FAIL
+MOCK_REVIEW_THREADS_JSON="$(ft_threads "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.')")"
+export MOCK_REVIEW_THREADS_JSON
+
+export MOCK_REVIEW_THREAD_NODE_FAIL=1
+ft_github_case "finding-thread-github-refetch-failure-leaves-open" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-refetch-failure-leaves-open" "no reply" ft_no_reply
+ft_check "finding-thread-github-refetch-failure-leaves-open" "notice explains" ft_notice_has "the review threads could not be read"
+unset MOCK_REVIEW_THREAD_NODE_FAIL
+
+export MOCK_REVIEW_THREADS_FAIL=1
+ft_github_case "finding-thread-github-fetch-failure-leaves-open" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-github-fetch-failure-leaves-open" "no reply" ft_no_reply
+ft_check "finding-thread-github-fetch-failure-leaves-open" "notice explains" ft_notice_has "the review threads could not be read. **Next step:**"
+ft_check "finding-thread-github-fetch-failure-leaves-open" "notice links the PR" ft_notice_has "[Thread](https://github.com/test-org/test-repo/pull/99)"
+unset MOCK_REVIEW_THREADS_FAIL
+
+# Threads close only after the review is published: a failed publication fails
+# the run and leaves every thread untouched, with no notice posted, so the
+# published ledger and the threads never disagree.
+MOCK_REVIEW_THREADS_JSON="$(ft_threads "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.')")"
+export MOCK_REVIEW_THREADS_JSON MOCK_POST_REVIEW_FAIL=1
+ft_post_fail_exit=0
+(
+  ft_run_dir="${TMPDIR}/run-finding-thread-github-post-failure"
+  mkdir -p "${ft_run_dir}/iteration-1/output"
+  printf '%s' "${FT_REVIEW}" > "${ft_run_dir}/iteration-1/output/agent-result.json"
+  printf '%s' "${FT_PRIOR}" > "${ft_run_dir}/prior.json"
+  : > "${GH_LOG}"
+  rm -f "${TMPDIR}/last-thread-reply.txt" "${TMPDIR}/last-thread-notice.txt"
+  cd "${ft_run_dir}"
+  export PATH="${MOCK_BIN}:${PATH}"
+  export REVIEW_TOKEN="fake-token" PR_NUMBER="99" REPO_FULL_NAME="test-org/test-repo"
+  export PR_URL="https://github.com/test-org/test-repo/pull/99" FULLSEND_FORGE="github"
+  export REVIEW_FINDING_SEVERITY_THRESHOLD="low" PRIOR_REVIEW_FILE="${ft_run_dir}/prior.json"
+  bash "${POST_SCRIPT}"
+) > "${TMPDIR}/stdout-finding-thread-github-post-failure.log" 2>&1 || ft_post_fail_exit=$?
+ft_check "finding-thread-github-post-failure" "run fails" test "${ft_post_fail_exit}" -ne 0
+ft_check "finding-thread-github-post-failure" "review publication attempted" ft_log_has "fullsend post-review"
+ft_check "finding-thread-github-post-failure" "no reply" ft_no_reply
+ft_check "finding-thread-github-post-failure" "no resolve" ft_log_lacks "resolveReviewThread(input"
+ft_check "finding-thread-github-post-failure" "no notice" ft_no_notice
+unset MOCK_POST_REVIEW_FAIL
+
+# No ledger projection (a dimension failed): the closure is not recorded, so
+# the thread is not touched.
+ft_github_case "finding-thread-github-no-projection-no-action" \
+  "$(jq -c '.findings = [{severity:"info",category:"sub-agent-failure",file:"N/A",description:"The correctness sub-agent did not return findings: timeout"}]' <<< "${FT_REVIEW}")" \
+  "${FT_PRIOR}" ""
+ft_check "finding-thread-github-no-projection-no-action" "no reply" ft_no_reply
+ft_check "finding-thread-github-no-projection-no-action" "no resolve" ft_log_lacks "resolveReviewThread(input"
+unset MOCK_REVIEW_THREADS_JSON
+
+# Review thread pages above the 128 KiB single-argument limit (issue #2321).
+# One run reads both pages three times: outdated-thread resolution, the prior
+# blockers' comment links and finding-thread reconciliation. Each must merge
+# the pages without passing them through argv (E2BIG). Pages are served from
+# files and built inside jq, so the test never puts them in argv either.
+# ft_big_thread_page PAGE HAS_NEXT CURSOR NODE... — the given thread nodes plus
+# 100 filler review-bot threads with long bodies.
+ft_big_thread_page() {
+  local page="$1" next="$2" cursor="$3"
+  shift 3
+  printf '%s\n' "$@" | jq -sc --arg head "${FT_HEAD_SHA}" --argjson page "${page}" --argjson next "${next}" --arg cursor "${cursor}" '
+    {data: {repository: {pullRequest: {headRefOid: $head, reviewThreads: {
+      pageInfo: {hasNextPage: $next, endCursor: (if $cursor == "" then null else $cursor end)},
+      nodes: (. + [range(1; 101) | ($page * 1000 + .) as $n | {
+        id: ("TB" + ($n | tostring)), isResolved: false, isOutdated: false, viewerCanResolve: true,
+        path: "src/big.go", line: 1, originalLine: 1, resolvedBy: null,
+        comments: {pageInfo: {hasNextPage: false}, nodes: [{
+          body: ("x" * 2000), outdated: false, viewerDidAuthor: true, createdAt: "2026-11-26T12:00:00Z",
+          url: ("https://github.com/test-org/test-repo/pull/99#discussion_r" + ($n | tostring)),
+          author: {__typename: "Bot", login: "fullsend-ai-review"}}]}}])}}}}}'
+}
+# An outdated thread holding only the review bot's outdated comment.
+ft_outdated_thread() {
+  ft_thread "$1" 'Old nit.' | jq -c '.isOutdated = true | .line = null | .comments.nodes[].outdated = true'
+}
+ft_page_over_128k() { [[ "$(wc -c < "$1")" -gt 131072 ]]; }
+FT_BIG_DIR="${TMPDIR}/big-review-threads"
+mkdir -p "${FT_BIG_DIR}"
+ft_big_thread_page 1 true 2 \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_outdated_thread T81)" > "${FT_BIG_DIR}/page-1.json"
+ft_big_thread_page 2 false "" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")" \
+  "$(ft_thread T77 '<!-- finding:f_link2 --> The product is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}" | jq -c '.line = 5 | .originalLine = 5')" \
+  "$(ft_outdated_thread T82)" > "${FT_BIG_DIR}/page-2.json"
+export MOCK_REVIEW_THREADS_PAGES_DIR="${FT_BIG_DIR}"
+FT_BIG_PRIOR='{"version":2,"action":"request-changes","findings":[{"severity":"medium","category":"logic-error","file":"src/add.go","line":2,"id":"f_fix1"},{"severity":"medium","category":"logic-error","file":"src/add.go","line":5,"id":"f_link2"}]}'
+FT_BIG_REVIEW="$(jq -c '.dispositions = [
+  {id: "f_fix1", status: "open", rationale: "The sum is still wrong.", evidence: "src/add.go:2 still returns a - b"},
+  {id: "f_link2", status: "open", rationale: "The product is still wrong.", evidence: "src/add.go:5 still returns a + b"}]' <<< "${BASE_REVIEW}")"
+FT_BIG_CASE="finding-thread-github-large-thread-pages"
+ft_github_case "${FT_BIG_CASE}" "${FT_BIG_REVIEW}" "${FT_BIG_PRIOR}" \
+  '([.dispositions[] | select(.status == "open") | .id] | sort) == ["f_fix1", "f_link2"]'
+ft_check "${FT_BIG_CASE}" "page 1 is above 128 KiB" ft_page_over_128k "${FT_BIG_DIR}/page-1.json"
+ft_check "${FT_BIG_CASE}" "page 2 is above 128 KiB" ft_page_over_128k "${FT_BIG_DIR}/page-2.json"
+ft_check "${FT_BIG_CASE}" "both pages requested" ft_log_has "-f cursor=2"
+ft_check "${FT_BIG_CASE}" "no argument-list error" \
+  bash -c '! grep -qF "Argument list too long" "$1"' _ "${TMPDIR}/stdout-${FT_BIG_CASE}.log"
+ft_check "${FT_BIG_CASE}" "no page-merge warning" \
+  bash -c '! grep -qF "Failed to merge review thread pages" "$1"' _ "${TMPDIR}/stdout-${FT_BIG_CASE}.log"
+# forge_resolve_outdated_review_threads: the outdated thread on each page.
+ft_check "${FT_BIG_CASE}" "outdated thread on page 1 resolved" ft_resolved T81
+ft_check "${FT_BIG_CASE}" "outdated thread on page 2 resolved" ft_resolved T82
+ft_check "${FT_BIG_CASE}" "outdated threads counted" ft_stdout_has "${FT_BIG_CASE}" "Resolved 2 outdated review-agent thread(s)"
+# forge_get_finding_comment_links: a blocker whose comment is on page 2.
+assert_last_result "${FT_BIG_CASE}" \
+  '(.body | contains("[original inline comment](https://github.com/test-org/test-repo/pull/99#discussion_r11)")) and (.body | contains("[original inline comment](https://github.com/test-org/test-repo/pull/99#discussion_r177)"))'
+# forge_fetch_finding_threads: the open finding's copies on both pages.
+ft_check "${FT_BIG_CASE}" "threads read" \
+  bash -c '! grep -qF "Could not read review threads" "$1"' _ "${TMPDIR}/stdout-${FT_BIG_CASE}.log"
+ft_check "${FT_BIG_CASE}" "no open-fetch-failed entry" \
+  bash -c '! grep -qF "could not be read" "$1"' _ "${TMPDIR}/last-thread-notice.txt"
+ft_check "${FT_BIG_CASE}" "older copy on page 1 explained" ft_stale_reply_on T1
+ft_check "${FT_BIG_CASE}" "older copy on page 1 resolved" ft_resolved T1
+ft_check "${FT_BIG_CASE}" "current thread on page 2 not changed" ft_not_mutated T2
+ft_check "${FT_BIG_CASE}" "notice lists the duplicate" \
+  ft_notice_has "**Duplicate finding threads:** resolved 1 older copy(ies) of a finding that a newer thread carries: [1](https://github.com/test-org/test-repo/pull/99#discussion_r11)."
+unset MOCK_REVIEW_THREADS_PAGES_DIR
+
+# GitLab: merge-request discussions. The review bot is the review-token user.
+export MOCK_GITLAB_REVIEW_ACTOR="review-bot"
+ft_discussion() {
+  # $1 discussion id, $2 first note body, $3 resolved, $4 extra notes (JSON array), $5 first note author,
+  # $6 first note time, $7 first note id
+  jq -nc --arg id "$1" --arg body "$2" --argjson resolved "${3:-false}" --argjson extra "${4:-[]}" --arg author "${5:-review-bot}" \
+    --arg created "${6:-2026-11-26T12:00:00.000Z}" --argjson nid "${7:-11}" '
+    {id: $id, individual_note: false,
+     notes: ([{id: $nid, body: $body, system: false, resolvable: true, resolved: $resolved, created_at: $created, author: {username: $author}}] + $extra)}'
+}
+ft_gitlab_case() {
+  rm -f "${TMPDIR}/last-thread-reply.txt" "${TMPDIR}/last-thread-notice.txt"
+  : > "${GH_LOG}"
+  run_gitlab_disposition_case "$@"
+}
+
+MOCK_GITLAB_DISCUSSIONS_JSON="[$(ft_discussion D1 '<!-- finding:f_fix1 --> The sum is wrong.')]"
+export MOCK_GITLAB_DISCUSSIONS_JSON
+ft_gitlab_case "finding-thread-gitlab-resolves-exact-thread" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-gitlab-resolves-exact-thread" "reply posted" ft_log_has "curl POST https://gitlab.com/api/v4/projects/test-org%2Ftest-repo/merge_requests/99/discussions/D1/notes"
+ft_check "finding-thread-gitlab-resolves-exact-thread" "thread resolved" ft_log_has "curl PUT https://gitlab.com/api/v4/projects/test-org%2Ftest-repo/merge_requests/99/discussions/D1"
+ft_check "finding-thread-gitlab-resolves-exact-thread" "reply carries marker" \
+  ft_reply_has "<!-- fullsend:review-resolve finding=f_fix1 head=${FT_HEAD_SHA} -->"
+ft_check "finding-thread-gitlab-resolves-exact-thread" "notice lists the resolved thread" \
+  ft_notice_has "resolved 1 earlier finding thread(s) this change fixed: [1](https://gitlab.com/test-org/test-repo/-/merge_requests/99#note_11)"
+
+# GitLab runs a slash-command line in a note as a quick action, so model text
+# must not leave one at the start of a line, in either field.
+ft_reply_line_absent() { ! grep -qE -- "$1" "${TMPDIR}/last-thread-reply.txt" 2>/dev/null; }
+ft_gitlab_case "finding-thread-gitlab-reply-neutralizes-quick-actions-rationale" \
+  "$(jq -c '.dispositions[0].rationale = "Fixed.\n/close\n  /label ~urgent\r/assign @eve"' <<< "${FT_REVIEW}")" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-gitlab-reply-neutralizes-quick-actions-rationale" "reply posted" ft_log_has "curl POST https://gitlab.com/api/v4/projects/test-org%2Ftest-repo/merge_requests/99/discussions/D1/notes"
+ft_check "finding-thread-gitlab-reply-neutralizes-quick-actions-rationale" "no line starts with a slash" ft_reply_line_absent '^[[:space:]]*/'
+ft_check "finding-thread-gitlab-reply-neutralizes-quick-actions-rationale" "text kept" ft_reply_has '\/close'
+ft_check "finding-thread-gitlab-reply-neutralizes-quick-actions-rationale" "marker line intact" \
+  ft_reply_has "<!-- fullsend:review-resolve finding=f_fix1 head=${FT_HEAD_SHA} -->"
+ft_gitlab_case "finding-thread-gitlab-reply-neutralizes-quick-actions-evidence" \
+  "$(jq -c '.dispositions[0].evidence = "src/add.go\n/close\n\t/unlabel"' <<< "${FT_REVIEW}")" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-gitlab-reply-neutralizes-quick-actions-evidence" "reply posted" ft_log_has "curl POST https://gitlab.com/api/v4/projects/test-org%2Ftest-repo/merge_requests/99/discussions/D1/notes"
+ft_check "finding-thread-gitlab-reply-neutralizes-quick-actions-evidence" "no line starts with a slash" ft_reply_line_absent '^[[:space:]]*/'
+ft_check "finding-thread-gitlab-reply-neutralizes-quick-actions-evidence" "text kept" ft_reply_has '\/close'
+
+# Duplicate discussions of an open finding: the older copy is explained and
+# resolved; the newer one stays open.
+MOCK_GITLAB_DISCUSSIONS_JSON="[$(ft_discussion D1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' review-bot 2026-11-26T12:21:48.120Z 11),$(ft_discussion D2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' review-bot 2026-11-26T13:15:09.450Z 21)]"
+export MOCK_GITLAB_DISCUSSIONS_JSON
+ft_gitlab_case "finding-thread-gitlab-open-duplicate-resolved" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-gitlab-open-duplicate-resolved" "stale discussion explained" \
+  ft_log_has "curl POST https://gitlab.com/api/v4/projects/test-org%2Ftest-repo/merge_requests/99/discussions/D1/notes"
+ft_check "finding-thread-gitlab-open-duplicate-resolved" "reply carries the stale marker" ft_reply_has "${FT_STALE_MARKER}"
+ft_check "finding-thread-gitlab-open-duplicate-resolved" "reply links the current discussion" \
+  ft_reply_has "https://gitlab.com/test-org/test-repo/-/merge_requests/99#note_21"
+ft_check "finding-thread-gitlab-open-duplicate-resolved" "stale discussion resolved" \
+  ft_log_has "curl PUT https://gitlab.com/api/v4/projects/test-org%2Ftest-repo/merge_requests/99/discussions/D1"
+ft_check "finding-thread-gitlab-open-duplicate-resolved" "current discussion untouched" ft_log_lacks "curl PUT https://gitlab.com/api/v4/projects/test-org%2Ftest-repo/merge_requests/99/discussions/D2"
+ft_check "finding-thread-gitlab-open-duplicate-resolved" "notice lists the duplicate" \
+  ft_notice_has "resolved 1 older copy(ies) of a finding that a newer thread carries: [1](https://gitlab.com/test-org/test-repo/-/merge_requests/99#note_11)."
+
+# The same discussions with one time: inconclusive, nothing resolved.
+MOCK_GITLAB_DISCUSSIONS_JSON="[$(ft_discussion D1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' review-bot 2026-11-26T12:21:48.120Z 11),$(ft_discussion D2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' review-bot 2026-11-26T12:21:48.120Z 21)]"
+export MOCK_GITLAB_DISCUSSIONS_JSON
+ft_gitlab_case "finding-thread-gitlab-open-duplicate-inconclusive" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "finding-thread-gitlab-open-duplicate-inconclusive" "no reply" ft_no_reply
+ft_check "finding-thread-gitlab-open-duplicate-inconclusive" "no resolve" ft_log_lacks "curl PUT"
+ft_check "finding-thread-gitlab-open-duplicate-inconclusive" "notice links both discussions" \
+  ft_notice_has $'#note_11): more than one open thread carries this open finding'
+ft_check "finding-thread-gitlab-open-duplicate-inconclusive" "notice links the second discussion" \
+  ft_notice_has $'2. [Thread](https://gitlab.com/test-org/test-repo/-/merge_requests/99#note_21): '
+
+MOCK_GITLAB_DISCUSSIONS_JSON="[$(ft_discussion D1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[{"id":12,"body":"Please also cover zero.","system":false,"resolvable":true,"resolved":false,"author":{"username":"alice"}}]')]"
+export MOCK_GITLAB_DISCUSSIONS_JSON
+ft_gitlab_case "finding-thread-gitlab-human-reply-stays-open" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-gitlab-human-reply-stays-open" "no reply" ft_no_reply
+ft_check "finding-thread-gitlab-human-reply-stays-open" "no resolve" ft_log_lacks "curl PUT"
+ft_check "finding-thread-gitlab-human-reply-stays-open" "notice explains" \
+  ft_notice_has "1. [Thread](https://gitlab.com/test-org/test-repo/-/merge_requests/99#note_11): someone other than the review bot commented in the thread."
+
+MOCK_GITLAB_DISCUSSIONS_JSON="[$(ft_discussion D1 '<!-- finding:f_fix1 --> I disagree.' false '[]' alice)]"
+export MOCK_GITLAB_DISCUSSIONS_JSON
+ft_gitlab_case "finding-thread-gitlab-human-owned-stays-open" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-gitlab-human-owned-stays-open" "no resolve" ft_log_lacks "curl PUT"
+ft_check "finding-thread-gitlab-human-owned-stays-open" "notice explains" ft_notice_has "the thread was not started by the review bot"
+
+MOCK_GITLAB_DISCUSSIONS_JSON="[$(ft_discussion D1 '<!-- finding:f_fix1 --> The sum is wrong.')]"
+export MOCK_GITLAB_DISCUSSIONS_JSON
+export MOCK_MR_SHA="2222222222222222222222222222222222222222"
+ft_gitlab_case "finding-thread-gitlab-changed-head-stays-open" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-gitlab-changed-head-stays-open" "no reply" ft_no_reply
+ft_check "finding-thread-gitlab-changed-head-stays-open" "no resolve" ft_log_lacks "curl PUT"
+ft_check "finding-thread-gitlab-changed-head-stays-open" "notice explains" ft_notice_has "the PR head moved after this review"
+unset MOCK_MR_SHA
+
+MOCK_GITLAB_DISCUSSIONS_JSON="[$(ft_discussion D1 '<!-- finding:f_fix1 --> The sum is wrong.' true)]"
+export MOCK_GITLAB_DISCUSSIONS_JSON
+ft_gitlab_case "finding-thread-gitlab-already-resolved" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-gitlab-already-resolved" "no reply" ft_no_reply
+ft_check "finding-thread-gitlab-already-resolved" "no resolve" ft_log_lacks "curl PUT"
+
+MOCK_GITLAB_DISCUSSIONS_JSON="[$(ft_discussion D1 '<!-- finding:f_fix1 --> The sum is wrong.')]"
+export MOCK_GITLAB_DISCUSSIONS_JSON MOCK_GITLAB_REPLY_FAIL=1
+ft_gitlab_case "finding-thread-gitlab-reply-failure-leaves-open" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-gitlab-reply-failure-leaves-open" "no resolve" ft_log_lacks "curl PUT"
+ft_check "finding-thread-gitlab-reply-failure-leaves-open" "notice explains" \
+  ft_notice_has "the explanation could not be posted, so the thread was left open"
+unset MOCK_GITLAB_REPLY_FAIL
+
+export MOCK_GITLAB_RESOLVE_FAIL=1
+ft_gitlab_case "finding-thread-gitlab-resolve-failure-reported" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-gitlab-resolve-failure-reported" "notice explains" \
+  ft_notice_has "the explanation was posted, but the thread could not be resolved"
+unset MOCK_GITLAB_RESOLVE_FAIL
+
+export MOCK_GITLAB_DISCUSSIONS_FAIL=1
+ft_gitlab_case "finding-thread-gitlab-fetch-failure-leaves-open" "${FT_REVIEW}" "${FT_PRIOR}" "${FT_RESOLVED_LEDGER}"
+ft_check "finding-thread-gitlab-fetch-failure-leaves-open" "no reply" ft_no_reply
+ft_check "finding-thread-gitlab-fetch-failure-leaves-open" "notice explains" ft_notice_has "the review threads could not be read"
+unset MOCK_GITLAB_DISCUSSIONS_FAIL MOCK_GITLAB_DISCUSSIONS_JSON
+
+# Discussion pages above the 128 KiB single-argument limit (issue #2321):
+# forge_fetch_finding_threads must merge them without passing them through
+# argv. A full first page (100 discussions) makes it read page 2.
+# ft_big_discussion_page PAGE FILLER_COUNT DISCUSSION... — the given
+# discussions plus FILLER_COUNT review-bot discussions with long bodies,
+# built inside jq so the payload never goes through argv.
+ft_big_discussion_page() {
+  local page="$1" count="$2"
+  shift 2
+  printf '%s\n' "$@" | jq -sc --argjson page "${page}" --argjson count "${count}" '
+    . + [range(1; $count + 1) | ($page * 1000 + .) as $n | {
+      id: ("DB" + ($n | tostring)), individual_note: false,
+      notes: [{id: $n, body: ("x" * 2000), system: false, resolvable: true, resolved: false,
+               created_at: "2026-11-26T12:00:00.000Z", author: {username: "review-bot"}}]}]'
+}
+FT_BIG_GL_DIR="${TMPDIR}/big-gitlab-discussions"
+mkdir -p "${FT_BIG_GL_DIR}"
+ft_big_discussion_page 1 99 \
+  "$(ft_discussion D1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' review-bot 2026-11-26T12:21:48.120Z 11)" \
+  > "${FT_BIG_GL_DIR}/page-1.json"
+# 99 discussions: a short last page.
+ft_big_discussion_page 2 98 \
+  "$(ft_discussion D2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' review-bot 2026-11-26T13:15:09.450Z 21)" \
+  > "${FT_BIG_GL_DIR}/page-2.json"
+export MOCK_GITLAB_DISCUSSIONS_PAGES_DIR="${FT_BIG_GL_DIR}"
+FT_BIG_GL_CASE="finding-thread-gitlab-large-discussion-pages"
+ft_gitlab_case "${FT_BIG_GL_CASE}" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "${FT_BIG_GL_CASE}" "page 1 is above 128 KiB" ft_page_over_128k "${FT_BIG_GL_DIR}/page-1.json"
+ft_check "${FT_BIG_GL_CASE}" "page 2 is above 128 KiB" ft_page_over_128k "${FT_BIG_GL_DIR}/page-2.json"
+ft_check "${FT_BIG_GL_CASE}" "both pages requested" ft_log_has "discussions?per_page=100&page=2"
+ft_check "${FT_BIG_GL_CASE}" "no argument-list error" \
+  bash -c '! grep -qF "Argument list too long" "$1"' _ "${TMPDIR}/stdout-${FT_BIG_GL_CASE}.log"
+ft_check "${FT_BIG_GL_CASE}" "threads read" \
+  bash -c '! grep -qF "Could not read review threads" "$1"' _ "${TMPDIR}/stdout-${FT_BIG_GL_CASE}.log"
+ft_check "${FT_BIG_GL_CASE}" "no open-fetch-failed entry" \
+  bash -c '! grep -qF "could not be read" "$1"' _ "${TMPDIR}/last-thread-notice.txt"
+ft_check "${FT_BIG_GL_CASE}" "older copy on page 1 explained" ft_reply_has "${FT_STALE_MARKER}"
+ft_check "${FT_BIG_GL_CASE}" "older copy on page 1 resolved" \
+  ft_log_has "curl PUT https://gitlab.com/api/v4/projects/test-org%2Ftest-repo/merge_requests/99/discussions/D1"
+ft_check "${FT_BIG_GL_CASE}" "current discussion on page 2 untouched" \
+  ft_log_lacks "curl PUT https://gitlab.com/api/v4/projects/test-org%2Ftest-repo/merge_requests/99/discussions/D2"
+ft_check "${FT_BIG_GL_CASE}" "notice lists the duplicate" \
+  ft_notice_has "resolved 1 older copy(ies) of a finding that a newer thread carries: [1](https://gitlab.com/test-org/test-repo/-/merge_requests/99#note_11)."
+unset MOCK_GITLAB_DISCUSSIONS_PAGES_DIR
 
 # --- Summary ---
 

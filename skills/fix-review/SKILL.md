@@ -61,7 +61,19 @@ echo "FIX_CONFLICT_UPDATE_STRATEGY=${FIX_CONFLICT_UPDATE_STRATEGY:-merge}"
   - On GitLab (`FULLSEND_FORGE=gitlab`): if `TRIGGER_SOURCE` ends in `_bot` or starts with `service_account_` → trigger type is `"bot"`
   - Otherwise → trigger type is `"human"`
 - `HUMAN_INSTRUCTION` — the human's instruction text (only when
-  trigger type is `"human"`)
+  trigger type is `"human"`). It can span many lines. Read it with the
+  command below, never with a line-oriented filter such as
+  `env | grep`, which shows only its first line:
+
+  ```bash
+  if test -f /sandbox/workspace/human-instruction.txt; then
+    cat /sandbox/workspace/human-instruction.txt
+  else
+    printf '%s\n' "${HUMAN_INSTRUCTION:-}"
+  fi
+  ```
+
+  The file, when present, holds the whole instruction.
 - `FIX_ITERATION` — which iteration of the review→fix loop this is
 - `FIX_CONFLICT_UPDATE_STRATEGY` — `merge` (default) or `rebase` (agents/fix.md)
 
@@ -106,9 +118,18 @@ Read the entire review carefully. Identify: (1) the reviewer's overall concern, 
 
 **Step 2c — Build your action list:**
 
-For each finding, record: `finding`, `path`, `description`, `related_findings`. Ignore `<details>` blocks (prior iterations). Inline PR comments are not used; humans direct fixes via `/fs-fix`.
+For each finding, record: `finding`, `path`, `description`, `related_findings`. Ignore `<details>` blocks (prior iterations). Other inline PR comments are not used; humans direct fixes via `/fs-fix`.
 
-**If trigger type is `"human"`:** Use `HUMAN_INSTRUCTION` as primary directive. If empty or vague, also follow step 2a.
+**Step 2d — Read the finding threads (GitHub, any trigger):**
+
+If `/sandbox/workspace/finding-threads.json` exists, read every thread in
+it, human replies included, as described in the `finding-ids` skill.
+Match each thread to a finding in your action list by its stable
+`finding_id`, never by display number. A thread with no matching
+review-body finding still needs an action. Record the `finding_id` on
+that action. Do not fetch review threads yourself.
+
+**If trigger type is `"human"`:** Use the whole `HUMAN_INSTRUCTION` read in step 1 as primary directive. If empty or vague, also follow step 2a.
 
 ### 3. Discover repo conventions
 

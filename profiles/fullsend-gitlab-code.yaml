@@ -1,6 +1,15 @@
 ---
-# Endpoints mirror fullsend-gitlab-ro.yaml — keep both in sync.
-# Differs only in binaries (adds git, pre-commit for repo operations).
+# Endpoints mirror fullsend-gitlab-ro.yaml except for the git fetch rules:
+# POST /**/*.git/git-upload-pack, which git smart HTTP needs for
+# clone/fetch (e.g. deepening a shallow clone), and the POST denies that
+# go with it. Do not copy them into fullsend-gitlab-ro.yaml. OpenShell does
+# not allow `access:` and `rules:` on the same endpoint, so the read-only
+# preset (GET, HEAD, OPTIONS on **) is spelled out. Push
+# (git-receive-pack) and LFS uploads match no allow rule. The API and the
+# web UI share the host, so POST is also denied under /api/, under any
+# /-/ web route, and on any segment still percent-encoded after
+# OpenShell's path normalization; no valid git path has either.
+# Binaries also differ (adds git, pre-commit for repo operations).
 id: fullsend-gitlab-code
 display_name: Fullsend GitLab (code agents)
 description: Read-only GitLab API and Git operations for code and fix agents
@@ -14,16 +23,32 @@ endpoints:
   - host: gitlab.com
     port: 443
     protocol: rest
-    access: read-only
     enforcement: enforce
     allow_encoded_slash: true
+    rules:
+      - allow: { method: GET, path: "**" }
+      - allow: { method: HEAD, path: "**" }
+      - allow: { method: OPTIONS, path: "**" }
+      - allow: { method: POST, path: "/**/*.git/git-upload-pack" }
+    deny_rules:
+      - { method: POST, path: "/api/**" }
+      - { method: POST, path: "/**/-/**" }
+      - { method: POST, path: "/**/*%*/**" }
   # Red Hat internal GitLab — supported deployment target for enrolled repos
   - host: gitlab.cee.redhat.com
     port: 443
     protocol: rest
-    access: read-only
     enforcement: enforce
     allow_encoded_slash: true
+    rules:
+      - allow: { method: GET, path: "**" }
+      - allow: { method: HEAD, path: "**" }
+      - allow: { method: OPTIONS, path: "**" }
+      - allow: { method: POST, path: "/**/*.git/git-upload-pack" }
+    deny_rules:
+      - { method: POST, path: "/api/**" }
+      - { method: POST, path: "/**/-/**" }
+      - { method: POST, path: "/**/*%*/**" }
 binaries:
   - "**/curl"
   - "**/git"

@@ -360,6 +360,9 @@ GITHUB_CODE_OPS_SH_LOADED=1
 #   PUSH_TOKEN     — GitHub App installation token (GH_TOKEN as fallback)
 #   GIT_BOT_EMAIL  — the App bot's noreply address; only a commit it
 #                    authored keeps an existing Authored-by trailer
+#   FORGE_PUSHED_SHA_FILE — optional; after a successful push, receives the
+#                    commit origin/BRANCH was published at, which can differ
+#                    from HEAD when the local branch could not be moved
 # origin must carry push credentials (forge_set_push_remote) for the final
 # fetch.
 
@@ -545,6 +548,11 @@ _signed_push_repo_id() {
   echo "${id}"
 }
 
+# _forge_record_pushed SHA — writes SHA to FORGE_PUSHED_SHA_FILE when set.
+_forge_record_pushed() {
+  [ -z "${FORGE_PUSHED_SHA_FILE:-}" ] || printf '%s\n' "$1" > "${FORGE_PUSHED_SHA_FILE}"
+}
+
 # _signed_push_update_ref BRANCH BEFORE AFTER FORCE — moves refs/heads/BRANCH
 # from BEFORE (all zeros: create) to AFTER. updateRefs applies it only while
 # the ref is still at BEFORE, the compare-and-swap --force-with-lease needs,
@@ -593,10 +601,12 @@ forge_push_branch() {
         echo "error: no remote-tracking ref origin/${branch} to lease on; refusing the non-fast-forward update" >&2
         return 1
       }
-      git push --force-with-lease="refs/heads/${branch}:${lease}" -u origin -- "${branch}"
+      git push --force-with-lease="refs/heads/${branch}:${lease}" -u origin -- "${branch}" || return
+      _forge_record_pushed "$(git rev-parse "refs/heads/${branch}")"
       return
     fi
-    git push "$@" -u origin -- "${branch}"
+    git push "$@" -u origin -- "${branch}" || return
+    _forge_record_pushed "$(git rev-parse "refs/heads/${branch}")"
     return
   fi
   _SIGNED_PUSH_DIR="$(mktemp -d)"
@@ -645,6 +655,7 @@ _forge_push_branch() {
   else
     _signed_push_update_ref "${branch}" "${remote_sha:-${_SIGNED_PUSH_ZERO}}" "${tip}" false || return 1
   fi
+  _forge_record_pushed "${tip}"
 
   # The push is complete once the ref moved; failing to move the local
   # branch is a warning, not a failed push.
@@ -1750,6 +1761,18 @@ esac
 # END bundled: lib/code-ops.lib.sh
 
 # ---------------------------------------------------------------------------
+# Clear staged issue images
+# ---------------------------------------------------------------------------
+# This script replaces pre-code.sh for Jira work items, but on a GitHub target
+# the harness overlay still copies the image slots under
+# ${RUNNER_TEMP}/fullsend-code-images into the sandbox. A runner that reuses
+# its host could hold an earlier GitHub issue run's manifest and images there;
+# Jira work items have none, so remove them.
+if [[ "${FULLSEND_FORGE}" == "github" && -n "${RUNNER_TEMP:-}" ]]; then
+  rm -rf "${RUNNER_TEMP}/fullsend-code-images"
+fi
+
+# ---------------------------------------------------------------------------
 # Existing human-PR and child-issue checks, unless bypassed
 # ---------------------------------------------------------------------------
 # Mirrors pre-code.src.sh for Jira-sourced runs:
@@ -1798,11 +1821,9 @@ if (( _jira_creds_set )); then
 # jira-triage-ops.lib.sh — Jira Cloud tracker operations for triage scripts.
 #
 # Bundled into pre-triage.sh and post-triage.sh via triage-ops.lib.sh.
-# Labels, transitions, and cross-project issue creation use curl against
-# the Jira Cloud REST API v3. Comment posting shells out to
-# `fullsend issues post-comment --tracker jira`, which handles Jira's
-# markdown-to-ADF conversion and marker-based find-and-update semantics
-# that raw REST calls would otherwise have to reimplement.
+# Label reads and transitions use curl against the Jira Cloud REST API v3.
+# Issue creation, comments, label and component changes go through the
+# fullsend CLI (triage-ops.lib.sh).
 #
 # Jira Cloud only (v1): the issue host must match *.atlassian.net. Jira
 # Server/Data Center is not supported.
@@ -1841,7 +1862,7 @@ if (( _jira_creds_set )); then
 # gateway from tracker.jira in --fullsend-dir. jira_auth_fullsend passes
 # the same token and email to it, or the client credentials, so one set of
 # credentials covers both the raw REST calls in this file and the
-# `fullsend` shell-outs below.
+# `fullsend` shell-outs in triage-ops.lib.sh.
 #
 # Optional env vars:
 #   JIRA_DUPLICATE_TRANSITION   — transition name for the "duplicate" action
@@ -1896,6 +1917,18 @@ JIRA_TRIAGE_OPS_SH_LOADED=1
 
 [[ -n "${JIRA_AUTH_SH_LOADED:-}" ]] && return 0
 JIRA_AUTH_SH_LOADED=1
+
+# Emit a GitHub Actions masking command for a secret. Defined here rather
+# than in a caller's library so every bundle that sources Jira auth can mask
+# a minted token, whatever the agent. Percent signs, CR and LF are escaped
+# because an unescaped line break would end the workflow command.
+_jira_auth_gha_mask() {
+  local value="$1"
+  value="${value//%/%25}"
+  value="${value//$'\r'/%0D}"
+  value="${value//$'\n'/%0A}"
+  printf '::add-mask::%s\n' "${value}"
+}
 
 # Selected mode: "token", "client", or "none". Empty until jira_auth_select.
 JIRA_AUTH_MODE=""
@@ -2053,24 +2086,29 @@ _jira_auth_mint_now() {
   token="$(printf '%s' "${body}" | jq -r '.access_token // empty' 2>/dev/null)" || token=""
   expires_in="$(printf '%s' "${body}" | jq -r '.expires_in // empty' 2>/dev/null)" || expires_in=""
   # Atlassian access tokens are JWTs. Anything outside this charset could
-  # break or inject into the ::add-mask:: line, so it is refused unprinted.
+  # break or inject into the workflow command, so it is refused unprinted.
   if [[ ! "${token}" =~ ^[A-Za-z0-9._~+/=-]+$ ]]; then
     echo "ERROR: Jira OAuth token response has no usable access_token" >&2
     return 1
   fi
-  # In the script's own shell the mask goes to stdout. In a subshell, such
-  # as a command substitution, stdout may be captured, so it goes to the
-  # main shell's current stdout through /proc when that is a pipe or a
-  # terminal (the runner log), else to stderr. A file or /dev/null there
-  # means the caller redirected stdout around the call.
-  local main_out="/proc/$$/fd/1"
-  if (( BASH_SUBSHELL == 0 )); then
-    printf '::add-mask::%s\n' "${token}"
-  elif [[ -w "${main_out}" ]] && [[ -p "${main_out}" || -c "${main_out}" ]] \
-    && ! [[ "${main_out}" -ef /dev/null ]]; then
-    printf '::add-mask::%s\n' "${token}" >> "${main_out}"
-  else
-    printf '::add-mask::%s\n' "${token}" >&2
+  # ::add-mask:: is a GitHub Actions workflow command. On any other runner
+  # the line is ordinary log output and would print the token, so the mask
+  # is emitted only when GITHUB_ACTIONS is "true".
+  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    # In the script's own shell the mask goes to stdout. In a subshell, such
+    # as a command substitution, stdout may be captured, so it goes to the
+    # main shell's current stdout through /proc when that is a pipe or a
+    # terminal (the runner log), else to stderr. A file or /dev/null there
+    # means the caller redirected stdout around the call.
+    local main_out="/proc/$$/fd/1"
+    if (( BASH_SUBSHELL == 0 )); then
+      _jira_auth_gha_mask "${token}"
+    elif [[ -w "${main_out}" ]] && [[ -p "${main_out}" || -c "${main_out}" ]] \
+      && ! [[ "${main_out}" -ef /dev/null ]]; then
+      _jira_auth_gha_mask "${token}" >> "${main_out}"
+    else
+      _jira_auth_gha_mask "${token}" >&2
+    fi
   fi
   [[ "${expires_in}" =~ ^[0-9]+$ ]] || expires_in=3600
   _JIRA_AUTH_ACCESS_TOKEN="${token}"
@@ -2271,31 +2309,13 @@ tracker_parse_issue_url() {
   fi
   JIRA_BASE_URL="${parsed_base_url}"
   ISSUE_NUMBER=$(echo "${ISSUE_URL}" | sed -E 's|.*/browse/||')
+  # shellcheck disable=SC2034 # REPO consumed by triage-ops.lib.sh
   REPO="${ISSUE_NUMBER%-*}"
+  # shellcheck disable=SC2034 # JIRA_ISSUE_NUM consumed by triage-ops.lib.sh
   JIRA_ISSUE_NUM="${ISSUE_NUMBER##*-}"
 }
 
 # --- Labels ---
-
-tracker_add_label() {
-  local label="$1"
-  if ! _jira_api PUT "/issue/${ISSUE_NUMBER}" \
-    --data "$(jq -cn --arg l "${label}" '{update:{labels:[{add:$l}]}}')" > /dev/null; then
-    echo "ERROR: failed to add label '${label}' to issue ${ISSUE_NUMBER} via PUT /issue/${ISSUE_NUMBER}" >&2
-    return 1
-  fi
-}
-
-tracker_remove_label() {
-  local label="$1"
-  # Jira treats removing an absent label as a no-op, so an error here is a
-  # real write failure. Fail the step instead of reporting success.
-  if ! _jira_api PUT "/issue/${ISSUE_NUMBER}" \
-    --data "$(jq -cn --arg l "${label}" '{update:{labels:[{remove:$l}]}}')" > /dev/null; then
-    echo "ERROR: failed to remove label '${label}' from issue ${ISSUE_NUMBER} via PUT /issue/${ISSUE_NUMBER}" >&2
-    return 1
-  fi
-}
 
 tracker_strip_labels() {
   local labels=("$@")
@@ -2351,116 +2371,6 @@ tracker_list_issue_labels() {
   printf '%s' "${issue}" | jq -r '.fields.labels[]'
 }
 
-# Jira has no per-project label registry like GitHub/GitLab — any string is
-# a valid label with no creation step. As the closest analog to "labels the
-# maintainers already established" (which the "will not auto-create" guard
-# in post-triage.src.sh relies on), this lists labels already used anywhere
-# in the Jira site via the global label-suggestion endpoint.
-tracker_list_repo_labels() {
-  local start_at=0 max_pages=50
-  for _ in $(seq 1 "${max_pages}"); do
-    local batch
-    batch=$(_jira_api GET "/label?startAt=${start_at}&maxResults=200" 2>/dev/null) || break
-    local count
-    count=$(echo "${batch}" | jq '.values | length') || break
-    [[ "${count}" -eq 0 ]] && break
-    echo "${batch}" | jq -r '.values[]'
-    if [[ "$(echo "${batch}" | jq -r '.isLast')" == "true" ]]; then
-      break
-    fi
-    start_at=$((start_at + count))
-  done
-}
-
-# Jira has no label-creation step (see tracker_list_repo_labels) — adding an
-# unused label to an issue works without registering it first.
-tracker_create_label() {
-  :
-}
-
-# Alias used by labels.lib.sh (forge_ensure_label delegates to forge_create_label).
-forge_create_label() {
-  tracker_create_label "$@"
-}
-
-# --- Components ---
-
-# Set components on a Jira issue. Accepts a JSON array of component objects
-# (e.g., [{"name":"backend"},{"name":"frontend"}]) and replaces the issue's
-# component list with that set.
-tracker_set_components() {
-  local components_json="$1"
-  if ! _jira_api PUT "/issue/${ISSUE_NUMBER}" \
-    --data "$(jq -cn --argjson c "${components_json}" '{fields:{components:$c}}')" > /dev/null; then
-    echo "ERROR: failed to set components on issue ${ISSUE_NUMBER} via PUT /issue/${ISSUE_NUMBER}" >&2
-    return 1
-  fi
-}
-
-# Get current components on a Jira issue. Returns a JSON array of component
-# name strings (e.g., ["backend","frontend"]).
-tracker_get_components() {
-  local response
-  response=$(_jira_api GET "/issue/${ISSUE_NUMBER}?fields=components" 2>/dev/null) || {
-    echo "ERROR: failed to get components for issue ${ISSUE_NUMBER}" >&2
-    return 1
-  }
-  echo "${response}" | jq -r '[(.fields.components // [])[].name]'
-}
-
-# --- Comments ---
-
-tracker_post_comment() {
-  local body="$1"
-  _jira_require_vars || return 1
-  # `fullsend issues post-comment` always does marker-based find-and-update;
-  # there is no "always create new" mode. Each triage run gets a new comment,
-  # matching tracker_post_comment's always-new contract on GitHub/GitLab.
-  # The marker is scoped to the CI run (GITHUB_RUN_ID survives a workflow
-  # re-run, CI_PIPELINE_ID a GitLab job retry), so a retried run edits its
-  # own earlier comment instead of posting a duplicate.
-  local marker stamp
-  local run_id="${GITHUB_RUN_ID:-${CI_PIPELINE_ID:-}}"
-  if [[ "${run_id}" =~ ^[0-9]+$ ]]; then
-    marker="<!-- fullsend:triage-run-${run_id} -->"
-  else
-    # No CI run ID: a marker unique to this invocation guarantees no prior
-    # comment matches it.
-    stamp=$(date +%s%N)
-    # BSD date without %N support leaves the literal "N" in place, which would
-    # make the marker identical for every invocation within the same second and
-    # break the always-create-new contract. Fall back to a random suffix.
-    if [[ "${stamp}" == *N* ]]; then
-      stamp="$(date +%s)${RANDOM}${RANDOM}"
-    fi
-    marker="<!-- fullsend:triage-${stamp} -->"
-  fi
-  _jira_post_comment "${body}" "${marker}"
-}
-
-tracker_post_sticky_comment() {
-  local body="$1"
-  local marker="$2"
-  _jira_require_vars || return 1
-  _jira_post_comment "${body}" "${marker}"
-}
-
-# Post or update the comment carrying <marker> through the fullsend CLI,
-# which takes the Jira site and API gateway from tracker.jira in
-# FULLSEND_DIR's config.yaml and the credentials from its environment.
-_jira_post_comment() {
-  local body="$1"
-  local marker="$2"
-  if [[ -z "${FULLSEND_DIR:-}" ]]; then
-    echo "ERROR: FULLSEND_DIR is not set; the fullsend CLI needs it for the tracker.jira settings" >&2
-    return 1
-  fi
-  printf '%s' "${body}" | jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
-    issues post-comment --tracker jira --fullsend-dir "${FULLSEND_DIR}" \
-    --project "${REPO}" --number "${JIRA_ISSUE_NUM}" \
-    --marker "${marker}" --result -
-}
-
 # --- Issues ---
 
 tracker_close_issue() {
@@ -2501,111 +2411,11 @@ tracker_close_issue() {
     return 1
   fi
 }
-
-_text_to_adf() {
-  # Convert plain text to Atlassian Document Format (ADF) JSON.
-  # Splits on blank lines into separate paragraphs; within a paragraph,
-  # single newlines become hardBreak nodes.
-  local text="$1"
-  jq -cn --arg text "${text}" '
-    # Split into paragraphs on blank lines (two or more consecutive newlines).
-    ($text | split("\n\n")) as $paragraphs |
-    {
-      type: "doc",
-      version: 1,
-      content: [
-        $paragraphs[] |
-        select(length > 0) |
-        # Split each paragraph on single newlines and interleave hardBreak nodes.
-        (split("\n") | map(select(length > 0))) as $lines |
-        select(($lines | length) > 0) |
-        {
-          type: "paragraph",
-          content: (
-            reduce $lines[] as $line (
-              {idx: 0, nodes: []};
-              if .idx > 0 then
-                .nodes += [{type: "hardBreak"}, {type: "text", text: $line}]
-              else
-                .nodes += [{type: "text", text: $line}]
-              end | .idx += 1
-            ) | .nodes
-          )
-        }
-      ]
-    }
-  '
-}
-
-tracker_create_issue() {
-  local target_repo="$1"
-  local title="$2"
-  local body="$3"
-  local issue_type="${JIRA_CREATE_ISSUE_TYPE:-Task}"
-  # Jira Cloud REST v3 requires the description as Atlassian Document
-  # Format, not plain text/markdown. Multi-line bodies are split into
-  # ADF paragraphs (on blank lines) with hardBreak nodes for single
-  # newlines within a paragraph.
-  local description_adf
-  description_adf=$(_text_to_adf "${body}")
-  local response
-  response=$(_jira_api_with_status POST "/issue" \
-    --data "$(jq -cn --arg proj "${target_repo}" --arg title "${title}" \
-      --arg itype "${issue_type}" --argjson desc "${description_adf}" \
-      '{fields:{project:{key:$proj},summary:$title,description:$desc,issuetype:{name:$itype}}}')") || {
-    echo "Jira API error: failed to create issue in ${target_repo}" >&2
-    return 1
-  }
-  local key
-  key=$(echo "${response}" | jq -r '.key // empty' 2>/dev/null)
-  if [[ -z "${key}" ]]; then
-    echo "ERROR: Jira create-issue response for ${target_repo} contained no issue key" >&2
-    return 1
-  fi
-  echo "${JIRA_BASE_URL}/browse/${key}"
-}
-
-# Apply ready-for-triage to a newly created issue so Jira dispatch can
-# pick it up. Failures are non-fatal for the caller.
-#
-# target_project must be the same already-allowlisted project key (checked
-# via is_target_allowed) that created_url's issue was created in. Unlike
-# GitHub/GitLab, the issue key used to address the label PUT (not just a
-# REPO global) has to be derived from created_url, so this validates the
-# URL against the same anchored pattern tracker_validate_issue_url uses and
-# then rebuilds the issue key from target_project plus only the numeric
-# suffix of created_url — rather than trusting the project name parsed out
-# of created_url — before mutating.
-tracker_dispatch_triage() {
-  local created_url="$1"
-  local target_project="$2"
-  local saved_number="${ISSUE_NUMBER}"
-  if [[ ! "${created_url}" =~ ^https://[a-zA-Z0-9.-]+/browse/[A-Z][A-Z0-9]*-[0-9]+$ ]]; then
-    echo "ERROR: created_url does not match expected Jira pattern: $(_gha_sanitize "${created_url}")" >&2
-    return 1
-  fi
-  local parsed_key="${created_url##*/browse/}"
-  if [[ -n "${target_project}" ]]; then
-    # Rebuild the issue key from the already-allowlisted target project
-    # plus only the numeric suffix from created_url, rather than trusting
-    # the project name parsed out of created_url.
-    ISSUE_NUMBER="${target_project}-${parsed_key##*-}"
-  else
-    ISSUE_NUMBER="${parsed_key}"
-  fi
-  local rc=0
-  if ! tracker_add_label "ready-for-triage"; then
-    echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
-    rc=1
-  fi
-  ISSUE_NUMBER="${saved_number}"
-  return "${rc}"
-}
 # END bundled: lib/jira-triage-ops.lib.sh
   (( _jira_load_xtrace )) && set -x
   unset _jira_load_xtrace
   JIRA_CREDS_OK=1
-  # Globals tracker_post_sticky_comment reads.
+  # Project and issue number for the skip comment.
   # shellcheck disable=SC2034
   REPO="${PROJECT_KEY}"
   # shellcheck disable=SC2034
@@ -2624,8 +2434,10 @@ _jira_first_line_token() {
   printf '%s' "${first_line}" | tr -d '\r' | awk -v n="$2" '{print $n}'
 }
 
-# _jira_post_skip_comment BODY — post or update the sticky skip comment.
-# Never fails: a skip must stay a skip when the Jira write fails.
+# _jira_post_skip_comment BODY — post the skip comment through
+# `fullsend issues post-comment`, which takes the Jira site and API gateway
+# from tracker.jira in FULLSEND_DIR's config.yaml. Never fails: a skip must
+# stay a skip when the Jira write fails.
 _jira_post_skip_comment() {
   if [[ "${JIRA_CREDS_OK}" -ne 1 ]]; then
     echo "No Jira credentials set — not commenting on ${ISSUE_KEY}"
@@ -2634,7 +2446,13 @@ _jira_post_skip_comment() {
   local skip_xtrace=0
   [[ $- == *x* ]] && skip_xtrace=1
   set +x
-  if ! tracker_post_sticky_comment "$1" "${SKIP_COMMENT_MARKER}" > /dev/null; then
+  if [[ -z "${FULLSEND_DIR:-}" ]]; then
+    echo "ERROR: FULLSEND_DIR is not set; the fullsend CLI needs it for the tracker.jira settings" >&2
+    echo "::warning::Failed to post the skip comment on Jira issue ${ISSUE_KEY} — skipping the run anyway"
+  elif ! printf '%s' "$1" | jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
+      issues post-comment --tracker jira --fullsend-dir "${FULLSEND_DIR}" \
+      --project "${REPO}" --number "${JIRA_ISSUE_NUM}" \
+      --marker "${SKIP_COMMENT_MARKER}" --result - > /dev/null; then
     echo "::warning::Failed to post the skip comment on Jira issue ${ISSUE_KEY} — skipping the run anyway"
   fi
   (( skip_xtrace )) && set -x

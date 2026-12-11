@@ -3,7 +3,7 @@ name: retro-analysis-github
 description: >
   GitHub-specific CLI recipes for the retro-analysis skill. Use gh CLI
   to trace workflow runs, read logs, download artifacts, and search for
-  duplicate issues on GitHub.
+  duplicate issues and in-flight work on GitHub.
 ---
 
 # Retro Analysis — GitHub CLI Recipes
@@ -71,6 +71,11 @@ gh run view <RUN_ID> --repo "$DISPATCH_REPO" --log 2>&1 \
 
 ## Duplicate search
 
+Share the request, candidate, text and time budgets from `retro-in-flight`
+with the PR/document reads below. Use cached responses when their query
+scope covers the finding; stop and report unread results instead of
+paginating or restarting the budget for another proposal.
+
 Run both passes for every proposal — fix-keyed and root-cause-keyed (see the
 retro-analysis skill's "Before proposing" section).
 
@@ -121,9 +126,10 @@ gh api graphql -f query='
   --jq '.data.repository.issue'
 # When duplicateOf is null (duplicate recorded only in prose), fall back to the
 # candidate's own body and comments for a "duplicate of #X" reference:
-gh issue view <candidate-number> --repo <candidate-repo> \
-  --json number,title,state,stateReason,body,comments \
-  --jq '{number, title, state, stateReason, body, comments: [.comments[].body]}'
+gh api 'repos/<candidate-repo>/issues/<candidate-number>' \
+  --jq '{number, title, state, state_reason, body}'
+gh api 'repos/<candidate-repo>/issues/<candidate-number>/comments?per_page=30' \
+  --jq '.[] | {body}'
 # Then fetch the referenced canonical directly (follow further links if it is
 # itself a duplicate). Note its repo: the canonical may live in another layer.
 
@@ -139,4 +145,74 @@ fully-qualified `owner/repo#N` form whenever it is not in the proposal's
 `target_repo` — a bare `#N` renders as a link to `target_repo` and would point
 at the wrong issue. Same-repo candidates may stay as the bare integer.
 
-Use multiple searches with different keyword combinations if the first returns no results — the same idea can be filed under different titles.
+Use different keyword combinations within the remaining budget if the first
+returns no results — the same idea can be filed under different titles.
+
+## In-flight PRs and architectural documents
+
+Use these recipes selectively for the shared `retro-in-flight` preflight,
+not as an unconditional loop for every finding. Substitute URL-encoded
+keywords, paths and UTC cutoffs derived from the configured windows. Search
+only the explicit reachable layer repos; cache each response. Project list
+results to metadata, and limit candidate text to 8 KiB before reading it.
+One page is a sample: report truncation, including a search whose
+`total_count` exceeds the returned items. No `--paginate`.
+
+```bash
+# Recent activity, not merely recently created PRs; one page per repo.
+gh api 'repos/<layer-repo>/pulls?state=open&sort=updated&direction=desc&per_page=30' \
+  --jq '.[] | {number, title, url: .html_url, updated_at, draft, head: .head.ref, base: .base.ref}'
+
+# Keyword search where the activity list does not settle coverage.
+gh api 'search/issues?q=<keywords>+repo:<layer-repo>+is:pr+is:open&sort=updated&order=desc&per_page=30' \
+  --jq '{total_count, items: [.items[] | {number, title, url: .html_url, updated_at}]}'
+
+# Recently merged work. The details endpoint below provides merged_at.
+gh api 'search/issues?q=<keywords>+repo:<layer-repo>+is:pr+is:merged+merged:>=<window-cutoff>&sort=updated&order=desc&per_page=30' \
+  --jq '{total_count, items: [.items[] | {number, title, url: .html_url}]}'
+
+# Selected candidate: this endpoint exposes author_association (gh pr --json does not).
+gh api 'repos/<candidate-repo>/pulls/<number>' \
+  --jq '{number, title, state, updated_at, merged_at, draft, author_association, url: .html_url, body, head: {ref: .head.ref, repo: .head.repo.full_name}, base: .base.ref}'
+
+# Inspect relevant implementation; a filename match alone is insufficient.
+gh api 'repos/<candidate-repo>/pulls/<number>/files?per_page=30' \
+  --jq '.[] | {filename, status, patch}'
+```
+
+Read explicit stack, closing-issue and ADR links in the selected candidate's
+body first. If needed, use one page of
+`repos/<candidate-repo>/issues/<number>/comments?per_page=30` for a stack link.
+Follow at most one hop and only into the same three allowed repositories;
+linked candidates and extra requests consume the shared budget. Retrieve
+linked issues using `repos/<candidate-repo>/issues/<number>` for current
+state, timestamps and body. Do not treat a search hit's `updated_at` as
+`merged_at`, or author association as proof of semantic coverage.
+
+For architecture, use the repository's actual default branch (from cached
+repo metadata or one `repos/<layer-repo>` request), not an assumed `main`.
+Resolve it once to its commit SHA and reuse that revision for document reads:
+
+```bash
+gh api 'repos/<layer-repo>/branches/<encoded-default-branch>' --jq '.commit.sha'
+
+# One configured path at a time, only while the shared budget permits.
+gh api 'repos/<layer-repo>/commits?sha=<default-branch-sha>&path=<encoded-doc-path>&since=<window-cutoff>&per_page=30' \
+  --jq '.[] | {sha, url: .html_url, date: .commit.committer.date, message: .commit.message}'
+
+# Select a relevant commit and find document paths; cached PR files can save this read.
+gh api 'repos/<layer-repo>/commits/<sha>?per_page=30' \
+  --jq '.files[] | {filename, status}'
+
+# Read selected decision/problem text from the default branch, not a fork.
+gh api -H 'Accept: application/vnd.github.raw+json' \
+  'repos/<layer-repo>/contents/<encoded-file-path>?ref=<default-branch-sha>' \
+  | head -c 8192
+```
+
+Also inspect older documents explicitly linked by active implementation;
+the recent-commit scan alone cannot find all governing decisions. Record
+missing paths, inaccessible refs and text truncation. Use the applicability,
+accepted-status and active-implementation tests in `retro-in-flight`.
+Cite documents as `https://github.com/<layer-repo>/blob/<default-branch-sha>/<file-path>`
+with the full 40-character commit SHA, not a moving branch URL.

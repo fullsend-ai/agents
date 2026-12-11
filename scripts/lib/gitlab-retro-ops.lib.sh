@@ -41,7 +41,7 @@ _gitlab_api() {
 
 # --- URL handling ---
 
-forge_validate_originating_url() {
+_forge_validate_originating_url() {
   if [[ ! "${ORIGINATING_URL}" =~ ^https://[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+){2,}/-/(issues|merge_requests)/[0-9]+$ ]]; then
     echo "ERROR: ORIGINATING_URL does not match expected GitLab pattern: $(_gha_sanitize "${ORIGINATING_URL}")" >&2
     return 1
@@ -50,14 +50,17 @@ forge_validate_originating_url() {
   host=$(echo "${ORIGINATING_URL}" | sed -E 's#^https://([^/:]+)/.*#\1#')
   _validate_gitlab_host "${host}" || return 1
 }
+forge_validate_originating_url() {
+  _forge_validate_originating_url
+}
 
-forge_parse_originating_url() {
+_forge_parse_originating_url() {
   # Extract host, project path, resource type, and number from URL.
   # e.g., https://gitlab.com/group/subgroup/project/-/issues/42
   # e.g., https://gitlab.com/group/project/-/merge_requests/10
   # shellcheck disable=SC2034 # GITLAB_HOST consumed by _gitlab_api and callers
   GITLAB_HOST=$(echo "${ORIGINATING_URL}" | sed -E 's#^https://([^/:]+)/.*#\1#')
-  # shellcheck disable=SC2034 # ORIGINATING_REPO consumed by callers and is_target_allowed
+  # shellcheck disable=SC2034 # ORIGINATING_REPO consumed by callers after function returns
   ORIGINATING_REPO=$(echo "${ORIGINATING_URL}" | sed -E 's#^https://[^/]+/(.+)/-/(issues|merge_requests)/[0-9]+$#\1#')
   # shellcheck disable=SC2034 # ORIGINATING_NUMBER consumed by callers after function returns
   ORIGINATING_NUMBER=$(basename "${ORIGINATING_URL}")
@@ -70,76 +73,43 @@ forge_parse_originating_url() {
     ORIGINATING_RESOURCE="issues"
   fi
 }
+forge_parse_originating_url() {
+  _forge_parse_originating_url
+}
 
 # --- Token handling ---
 
-forge_mask_token() {
+_forge_mask_token() {
   # ::add-mask:: is GHA-only; on non-GHA runners the echo would leak the token.
-  if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
-    echo "::add-mask::${GITLAB_TOKEN}"
+  if [[ -n "${GITHUB_ACTIONS:-}" && -n "${GITLAB_TOKEN:-}" ]]; then
+    _gha_mask "${GITLAB_TOKEN}"
   fi
 }
-
-forge_require_token() {
-  : "${GITLAB_TOKEN:?GITLAB_TOKEN is required}"
+forge_mask_token() {
+  _forge_mask_token
 }
 
-# --- Config workspace ---
-
-forge_get_config_workspace() {
-  echo "${CI_PROJECT_DIR:-/tmp}"
+_forge_require_token() {
+  : "${GITLAB_TOKEN:?GITLAB_TOKEN is required}"
+}
+forge_require_token() {
+  _forge_require_token
 }
 
 # --- Comment limits ---
 
-forge_get_comment_max_len() {
+_forge_get_comment_max_len() {
   echo "1000000"
 }
-
-# --- Labels ---
-
-forge_create_label() {
-  local repo="$1" name="$2" description="$3" color="$4"
-  local repo_encoded
-  repo_encoded=$(printf '%s' "${repo}" | jq -sRr @uri)
-  _gitlab_api POST "/projects/${repo_encoded}/labels" \
-    --data-urlencode "name=${name}" \
-    --data-urlencode "description=${description}" \
-    --data-urlencode "color=#${color}" > /dev/null 2>/dev/null || true
-}
-
-# --- Issues ---
-
-forge_create_issue() {
-  local repo="$1" title="$2" body="$3" label="$4"
-  local repo_encoded body_file
-  repo_encoded=$(printf '%s' "${repo}" | jq -sRr @uri)
-  body_file=$(mktemp)
-  printf '%s' "${body}" > "${body_file}"
-  local response
-  response=$(_gitlab_api POST "/projects/${repo_encoded}/issues" \
-    --data-urlencode "title=${title}" \
-    --data-urlencode "description@${body_file}" \
-    --data-urlencode "labels=${label}" 2>&1) || {
-    rm -f "${body_file}"
-    echo "GitLab API error: issue creation failed in ${repo}: $(_gha_sanitize "${response}")"
-    return 1
-  }
-  rm -f "${body_file}"
-  local url
-  url=$(echo "${response}" | jq -r '.web_url')
-  if [[ -z "${url}" || "${url}" == "null" ]]; then
-    echo "GitLab API error: unexpected response from issue creation in ${repo}"
-    return 1
-  fi
-  echo "${url}"
+forge_get_comment_max_len() {
+  _forge_get_comment_max_len
 }
 
 # --- Comments ---
 
 # Requires ORIGINATING_RESOURCE (set by forge_parse_originating_url) to
 # resolve the correct GitLab notes endpoint (merge_requests vs issues).
-forge_post_comment() {
+_forge_post_comment() {
   : "${ORIGINATING_RESOURCE:?forge_parse_originating_url must be called before forge_post_comment}"
   local repo="$1" number="$2" body="$3"
   local repo_encoded body_file rc=0
@@ -150,4 +120,7 @@ forge_post_comment() {
     --data-urlencode "body@${body_file}" 2>&1 || rc=$?
   rm -f "${body_file}"
   return "${rc}"
+}
+forge_post_comment() {
+  _forge_post_comment "$@"
 }

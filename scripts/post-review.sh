@@ -170,6 +170,81 @@ forge_get_pr_files() {
   [[ -n "${files}" ]] && printf '%s\n' "${files}"
 }
 
+# Succeed only when this run was dispatched by a push to the PR head: a
+# pull_request or pull_request_target "synchronize" event, the trigger
+# fullsend's unchanged-diff dedup also gates on. A /fs-review comment, a
+# label, opened or ready events, and an unreadable payload all fail.
+forge_is_push_trigger() {
+  case "${GITHUB_EVENT_NAME:-}" in
+    pull_request|pull_request_target) ;;
+    *) return 1 ;;
+  esac
+  [[ -n "${GITHUB_EVENT_PATH:-}" && -r "${GITHUB_EVENT_PATH}" ]] || return 1
+  [[ "$(jq -r '.action // empty' "${GITHUB_EVENT_PATH}" 2>/dev/null)" == "synchronize" ]]
+}
+
+forge_get_pr_head_sha() {
+  GH_TOKEN="${REVIEW_TOKEN}" gh pr view "${PR_NUMBER}" \
+    --repo "${REPO}" --json headRefOid --jq '.headRefOid' 2>/dev/null
+}
+
+# Print the PR head SHA the dispatching event carried (the commit this run was
+# dispatched for), which can differ from the live head after a newer push.
+forge_get_event_head_sha() {
+  [[ -n "${GITHUB_EVENT_PATH:-}" && -r "${GITHUB_EVENT_PATH}" ]] || return 1
+  jq -er '.pull_request.head.sha // empty' "${GITHUB_EVENT_PATH}" 2>/dev/null
+}
+
+# Print the id of the review bot's latest formal review when it is still an
+# APPROVED review posted on commit $1. Fails when the latest bot review is
+# anything else (dismissed, a comment, or posted on another commit) or the
+# reviews cannot be read. The bot logins match the trusted reviewers of
+# forge_get_human_dismissals.
+forge_get_active_approval_id() {
+  local sha="$1" org app_set response
+  org="${REPO%%/*}"
+  app_set="${FULLSEND_APP_SET:-}"
+  response="$(GH_TOKEN="${REVIEW_TOKEN}" gh api --paginate --slurp \
+    "repos/${REPO}/pulls/${PR_NUMBER}/reviews" 2>/dev/null)" || return 1
+  jq -er --arg sha "${sha}" --arg org "${org}" --arg app_set "${app_set}" '
+    [ $org + "-review[bot]", "fullsend-ai-review[bot]",
+      (if $app_set == "" then empty else $app_set + "-review[bot]" end) ] as $bots
+    | [ (add // [])[] | (.user.login // "") as $login
+        | select($bots | index($login) != null)
+        | select(.state != "PENDING") ]
+    | sort_by(.submitted_at) | last
+    | select(.state == "APPROVED" and .commit_id == $sha) | .id
+  ' <<< "${response}" 2>/dev/null
+}
+
+# Dismiss review $1 so a skipped re-review does not leave the bot's approval
+# standing on content nobody reviewed. The normal review path dismisses stale
+# approvals when it posts a new review; a skip posts nothing.
+forge_dismiss_review() {
+  GH_TOKEN="${REVIEW_TOKEN}" gh api -X PUT \
+    "repos/${REPO}/pulls/${PR_NUMBER}/reviews/$1/dismissals" \
+    -f message="Dismissed: a push re-review was skipped, so this approval no longer covers the PR head. Comment /fs-review to review the new head." \
+    > /dev/null 2>&1
+}
+
+# Print the paths (a rename's old path included) that commit $1 changes
+# relative to its merge base with the PR's base branch, as one sorted,
+# deduplicated JSON array so a path containing a newline stays one element
+# and two sets compare equal only when they hold exactly the same paths. Fails
+# when the comparison cannot be read or may be truncated: the compare
+# endpoint lists at most 300 files, so a partial set is never returned.
+forge_get_changed_paths_at() {
+  local sha="$1" base response
+  base="$(GH_TOKEN="${REVIEW_TOKEN}" gh pr view "${PR_NUMBER}" \
+    --repo "${REPO}" --json baseRefOid --jq '.baseRefOid' 2>/dev/null)" || return 1
+  [[ "${base}" =~ ^[0-9a-f]{40,64}$ ]] || return 1
+  response="$(GH_TOKEN="${REVIEW_TOKEN}" gh api \
+    "repos/${REPO}/compare/${base}...${sha}" 2>/dev/null)" || return 1
+  jq -e '(.files | type == "array") and (.files | length) < 300' \
+    <<< "${response}" > /dev/null 2>&1 || return 1
+  jq -c '[.files[] | .filename, (.previous_filename // empty)] | unique' <<< "${response}"
+}
+
 # --- PR mutations ---
 
 forge_post_review() {
@@ -273,7 +348,8 @@ forge_get_finding_comment_links() {
       echo '{}'
       return 0
     }
-    nodes_json=$(jq -c --argjson page "${page_nodes}" '. + $page' <<< "${nodes_json}" 2>/dev/null) || {
+    # Merge through stdin, not argv (128 KiB single-argument limit).
+    nodes_json=$(printf '%s\n%s\n' "${nodes_json}" "${page_nodes}" | jq -cs 'add' 2>/dev/null) || {
       echo "::warning::Failed to merge review thread pages — blocking finding links unavailable" >&2
       echo '{}'
       return 0
@@ -311,19 +387,19 @@ forge_get_finding_comment_links() {
 #
 # A thread is eligible when all of the following hold:
 #   - still unresolved
-#   - the viewer can resolve it
 #   - the thread is outdated (the diff position no longer exists)
 #   - every fetched comment is outdated and authored by the viewer
 #     (human / other-bot comments are left alone, even if outdated)
 #   - there is at least one comment
 #   - comment pagination is complete — an incomplete page might hide a
 #     human comment, so skip rather than guess
+# viewerCanResolve is not consulted: it is an unreliable proxy for bot
+# tokens, so the resolve mutation's response decides instead.
 _select_outdated_review_thread_ids() {
   jq -r '
     .[]
     | select(.id != null)
     | select(.isResolved == false)
-    | select(.viewerCanResolve == true)
     | select(.isOutdated == true)
     | select((.comments.pageInfo.hasNextPage // false) == false)
     | select((.comments.nodes // [] | length) > 0)
@@ -338,9 +414,9 @@ _select_outdated_review_thread_ids() {
 # fetch or mutation failures log a warning and return success so they
 # cannot block posting the new review.
 forge_resolve_outdated_review_threads() {
-  local owner name query mutation
+  local owner name query
   local cursor has_next page response page_nodes nodes_json ids
-  local id resolved failed
+  local id url reason resolved failed
   local -a gh_args
 
   owner="${REPO%%/*}"
@@ -361,10 +437,10 @@ forge_resolve_outdated_review_threads() {
             id
             isResolved
             isOutdated
-            viewerCanResolve
             comments(first: 100) {
               pageInfo { hasNextPage }
               nodes {
+                url
                 outdated
                 viewerDidAuthor
               }
@@ -372,12 +448,6 @@ forge_resolve_outdated_review_threads() {
           }
         }
       }
-    }
-  }'
-
-  mutation='mutation($threadId: ID!) {
-    resolveReviewThread(input: {threadId: $threadId}) {
-      thread { isResolved }
     }
   }'
 
@@ -411,7 +481,8 @@ forge_resolve_outdated_review_threads() {
       echo "::warning::Failed to parse review threads — skipping outdated-thread resolution"
       return 0
     }
-    nodes_json=$(jq -c --argjson page "${page_nodes}" '. + $page' <<< "${nodes_json}" 2>/dev/null) || {
+    # Merge through stdin, not argv (128 KiB single-argument limit).
+    nodes_json=$(printf '%s\n%s\n' "${nodes_json}" "${page_nodes}" | jq -cs 'add' 2>/dev/null) || {
       echo "::warning::Failed to merge review thread pages — skipping outdated-thread resolution"
       return 0
     }
@@ -431,13 +502,17 @@ forge_resolve_outdated_review_threads() {
 
   while IFS= read -r id; do
     [[ -z "${id}" ]] && continue
-    if GH_TOKEN="${REVIEW_TOKEN}" gh api graphql \
-      -f threadId="${id}" \
-      -f query="${mutation}" >/dev/null 2>&1; then
+    if reason="$(forge_resolve_finding_thread "${id}")"; then
       resolved=$((resolved + 1))
     else
       failed=$((failed + 1))
-      echo "::warning::Failed to resolve review thread $(_gha_sanitize "${id}")"
+      url=$(jq -r --arg id "${id}" 'first(.[] | select(.id == $id) | .comments.nodes[0].url // empty) // ""' \
+        <<< "${nodes_json}" 2>/dev/null) || url=""
+      echo "::warning::Failed to resolve review thread $(_gha_sanitize "${url:-${id}}")${reason:+: $(_gha_sanitize "${reason}")}"
+      # Keep the failure so the caller can list it in the PR notice.
+      OUTDATED_THREAD_FAILURES="$(jq -c --arg url "${url}" --arg reason "${reason}" \
+        '. + [{url: $url, reason: $reason}]' <<< "${OUTDATED_THREAD_FAILURES:-[]}" 2>/dev/null)" \
+        || OUTDATED_THREAD_FAILURES='[]'
     fi
   done <<< "${ids}"
 
@@ -448,6 +523,203 @@ forge_resolve_outdated_review_threads() {
     echo "::warning::Failed to resolve ${failed} outdated review thread(s)"
   fi
   return 0
+}
+
+# --- Finding threads ---
+#
+# Normalized thread shape shared with gitlab-review-ops.lib.sh and read by
+# forge_reconcile_finding_threads in review-ops.lib.sh:
+#   {id, url, resolved, can_resolve, comments_complete, created_at,
+#    comments: [{body, review_bot, own}]}
+# can_resolve is GitLab-only (whether the discussion is resolvable at all).
+# GitHub threads omit it: viewerCanResolve is an unreliable proxy for bot
+# tokens, so the resolve mutation's response decides instead.
+# review_bot: written by a trusted review-bot login (a Bot account), the same
+# logins post-review trusts for stamps. own: written by this token's own Bot
+# account, so a person's PAT never makes their replies count as the bot's.
+# created_at: when the thread's first comment was posted (ISO 8601, UTC), so
+# the review run that started each thread can be told apart.
+
+_FINDING_THREAD_FIELDS='id isResolved
+  comments(first: 100) {
+    pageInfo { hasNextPage }
+    nodes { url body createdAt viewerDidAuthor author { __typename login } }
+  }'
+
+# Run a jq program with norm (raw GraphQL thread -> normalized thread) in
+# scope. $1 is the program; any further arguments go to jq.
+_github_finding_thread_jq() {
+  local program="$1"
+  shift
+  jq -c --arg org "${REPO%%/*}" --arg app_set "${FULLSEND_APP_SET:-}" "$@" '
+    ([ ($org + "-review"), ($org + "-review[bot]"),
+       "fullsend-ai-review", "fullsend-ai-review[bot]",
+       (if $app_set == "" then empty else ($app_set + "-review"), ($app_set + "-review[bot]") end)
+     ] | map(ascii_downcase)) as $trusted
+    | def norm:
+        if type != "object" or (.id | type) != "string" then null else
+        {
+          id,
+          url: ((.comments.nodes // [])[0].url // ""),
+          created_at: ((.comments.nodes // [])[0].createdAt // ""),
+          resolved: (.isResolved == true),
+          comments_complete: ((.comments.pageInfo.hasNextPage // false) == false),
+          comments: [ (.comments.nodes // [])[] | select(type == "object")
+                      | (.author.__typename // "") as $type
+                      | {
+                          body: (.body // ""),
+                          review_bot: ($type == "Bot" and (((.author.login // "") | ascii_downcase) as $a | ($trusted | index($a)) != null)),
+                          own: (.viewerDidAuthor == true and $type == "Bot")
+                        } ]
+        } end;
+    '"${program}"
+}
+
+# Print {complete, head_sha, threads} for every review thread on the PR.
+# Fails when a page cannot be read; a page cap or missing cursor reports
+# complete: false instead.
+forge_fetch_finding_threads() {
+  local owner name query cursor has_next page response nodes_json head complete
+  local -a gh_args
+
+  owner="${REPO%%/*}"
+  name="${REPO##*/}"
+  cursor=""
+  has_next="true"
+  page=0
+  nodes_json="[]"
+  head=""
+  complete=true
+
+  query='query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+    repository(owner: $owner, name: $name) {
+      pullRequest(number: $number) {
+        headRefOid
+        reviewThreads(first: 100, after: $cursor) {
+          pageInfo { hasNextPage endCursor }
+          nodes { '"${_FINDING_THREAD_FIELDS}"' }
+        }
+      }
+    }
+  }'
+
+  while [[ "${has_next}" == "true" ]]; do
+    page=$((page + 1))
+    if [[ "${page}" -gt 20 ]]; then
+      complete=false
+      break
+    fi
+    gh_args=(api graphql -f owner="${owner}" -f name="${name}" -F number="${PR_NUMBER}" -f query="${query}")
+    if [[ -n "${cursor}" ]]; then
+      gh_args+=(-f cursor="${cursor}")
+    fi
+    response=$(GH_TOKEN="${REVIEW_TOKEN}" gh "${gh_args[@]}" 2>/dev/null) || return 1
+    jq -e '(.errors | type == "array" and length > 0) | not' <<< "${response}" >/dev/null 2>&1 || return 1
+    jq -e '.data.repository.pullRequest.reviewThreads.nodes | type == "array"' <<< "${response}" >/dev/null 2>&1 || return 1
+    # Merge through stdin, not argv (128 KiB single-argument limit).
+    nodes_json=$({ printf '%s\n' "${nodes_json}"
+      jq -c '.data.repository.pullRequest.reviewThreads.nodes' <<< "${response}"; } | jq -cs 'add') || return 1
+    head=$(jq -r '.data.repository.pullRequest.headRefOid // empty' <<< "${response}")
+    has_next=$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage // false' <<< "${response}")
+    cursor=$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.endCursor // empty' <<< "${response}")
+    if [[ "${has_next}" == "true" && -z "${cursor}" ]]; then
+      complete=false
+      break
+    fi
+  done
+
+  _github_finding_thread_jq \
+    '{complete: $complete, head_sha: $head, threads: [ .[] | norm | select(. != null) ]}' \
+    --arg head "${head}" --argjson complete "${complete}" <<< "${nodes_json}"
+}
+
+# Print {head_sha, thread} for one thread, re-read just before acting on it.
+# thread is null when the thread no longer exists. Fails when it cannot be read.
+forge_fetch_finding_thread() {
+  local thread_id="$1" query response
+  query='query($threadId: ID!) {
+    node(id: $threadId) {
+      ... on PullRequestReviewThread {
+        pullRequest { headRefOid }
+        '"${_FINDING_THREAD_FIELDS}"'
+      }
+    }
+  }'
+  response=$(GH_TOKEN="${REVIEW_TOKEN}" gh api graphql -f threadId="${thread_id}" -f query="${query}" 2>/dev/null) || return 1
+  jq -e '(.errors | type == "array" and length > 0) | not' <<< "${response}" >/dev/null 2>&1 || return 1
+  _github_finding_thread_jq \
+    '.data.node as $n | {head_sha: ($n.pullRequest.headRefOid // ""), thread: ($n | norm)}' \
+    <<< "${response}"
+}
+
+forge_reply_finding_thread() {
+  local thread_id="$1" body="$2" response
+  response=$(GH_TOKEN="${REVIEW_TOKEN}" gh api graphql \
+    -f threadId="${thread_id}" \
+    -f body="${body}" \
+    -f query='mutation($threadId: ID!, $body: String!) {
+      addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $threadId, body: $body}) {
+        comment { id }
+      }
+    }' 2>/dev/null) || return 1
+  jq -e '(.errors | type == "array" and length > 0) | not' <<< "${response}" >/dev/null 2>&1
+}
+
+# Print a one-line, credential-free reason for a failed gh api graphql call.
+# gh exits non-zero on GraphQL errors and still prints the response, so its
+# errors ("TYPE: message", such as FORBIDDEN) come first; otherwise what gh
+# printed on stderr (an HTTP status or transport error). Prints nothing when
+# neither has any detail. $1 the response (stdout), $2 stderr.
+_github_graphql_failure_reason() {
+  local reason
+  reason="$(jq -r '[.errors[]? | select(type == "object" and (.message // "") != "")
+      | (if (.type | type) == "string" and .type != "" then .type + ": " else "" end)
+        + (.message | tostring)] | join("; ")' <<< "$1" 2>/dev/null)" || reason=""
+  [[ -n "${reason}" ]] || reason="$2"
+  # Control characters become spaces rather than being deleted: deleting one
+  # could join the halves of a token the redaction below would then miss.
+  reason="$(printf '%s' "${reason}" | LC_ALL=C tr '\000-\037\177' ' ' \
+    | sed -E -e 's/[[:space:]]+/ /g' -e 's/^ //' -e 's/ $//' -e 's/^gh: //' \
+      -e 's/-----BEGIN [A-Za-z ]*PRIVATE KEY( BLOCK)?-----.*/[REDACTED PRIVATE KEY]/I' \
+      -e 's/gh[pousr]_[A-Za-z0-9_]{20,}/[REDACTED]/g' \
+      -e 's/github_pat_[A-Za-z0-9_]+/[REDACTED]/g' \
+      -e 's/glpat-[A-Za-z0-9_-]{20,}/[REDACTED]/g' \
+      -e 's/(x-access-token|oauth2):[^@[:space:]]+/\1:[REDACTED]/g' \
+      -e 's|(://[^/:@[:space:]]+):[^@[:space:]/]+@|\1:[REDACTED]@|g' \
+      -e 's/(^|[^A-Za-z0-9_])(Bearer|Basic)[[:space:]]+[^[:space:]]+/\1\2 [REDACTED]/gI' \
+      -e 's/(^|[^A-Za-z0-9_])(token)[[:space:]]+[A-Za-z0-9._-]{20,}/\1\2 [REDACTED]/gI')"
+  if [[ -n "${REVIEW_TOKEN:-}" ]]; then
+    reason="${reason//"${REVIEW_TOKEN}"/[REDACTED]}"
+  fi
+  if [[ -n "${GH_TOKEN:-}" ]]; then
+    reason="${reason//"${GH_TOKEN}"/[REDACTED]}"
+  fi
+  if [[ "${#reason}" -gt 300 ]]; then
+    reason="${reason:0:300}..."
+  fi
+  printf '%s' "${reason}"
+}
+
+# Resolve a review thread. The mutation response decides the outcome: on
+# failure, prints the reason (see _github_graphql_failure_reason) and fails.
+forge_resolve_finding_thread() {
+  local thread_id="$1" response="" err_file err=""
+  err_file="$(mktemp)" || return 1
+  if response=$(GH_TOKEN="${REVIEW_TOKEN}" gh api graphql \
+      -f threadId="${thread_id}" \
+      -f query='mutation($threadId: ID!) {
+        resolveReviewThread(input: {threadId: $threadId}) {
+          thread { isResolved }
+        }
+      }' 2>"${err_file}") \
+      && jq -e '(.errors | type == "array" and length > 0) | not' <<< "${response}" >/dev/null 2>&1; then
+    rm -f "${err_file}"
+    return 0
+  fi
+  err="$(cat "${err_file}")"
+  rm -f "${err_file}"
+  _github_graphql_failure_reason "${response}" "${err}"
+  return 1
 }
 
 # --- Human dismissals ---
@@ -704,6 +976,13 @@ forge_get_pr_files() {
   echo "${response}" | jq -r '.changes[]?.new_path // empty' | sort -u
 }
 
+# GitLab dispatch reviews an MR when it opens and on /fs-review notes, not
+# on pushes, so no run is push-triggered and the clean-approval re-review
+# skip in pre-review.sh never applies.
+forge_is_push_trigger() {
+  return 1
+}
+
 # --- PR mutations ---
 
 forge_post_review() {
@@ -755,6 +1034,107 @@ forge_get_finding_comment_links() {
 # issue's scope. No-op so post-review can call this unconditionally.
 forge_resolve_outdated_review_threads() {
   return 0
+}
+
+# --- Finding threads ---
+#
+# Merge-request discussions in the normalized thread shape that
+# forge_reconcile_finding_threads (review-ops.lib.sh) reads; see
+# github-review-ops.lib.sh for the field list. The review bot is the
+# authenticated review-token user, as for human dismissals. System notes are
+# not comments. GitLab returns every note of a discussion, so a thread's
+# comments are always complete.
+
+_GITLAB_FINDING_THREAD_NORM='
+  def norm:
+    if type != "object" or (.id | type) != "string" then null else
+    ([ (.notes // [])[] | select(type == "object" and (.system // false) == false) ]) as $notes
+    | {
+        id,
+        url: (if ($notes[0].id | type) == "number" then $pr_url + "#note_" + ($notes[0].id | tostring) else $pr_url end),
+        created_at: ($notes[0].created_at // ""),
+        resolved: ($notes[0].resolved == true),
+        can_resolve: ($notes[0].resolvable == true),
+        comments_complete: true,
+        comments: [ $notes[]
+                    | ((.author.username // "") | ascii_downcase) as $a
+                    | {body: (.body // ""), review_bot: ($a == $actor), own: ($a == $actor)} ]
+      } end;
+'
+
+_gitlab_review_actor() {
+  _gitlab_api GET "/user" 2>/dev/null | jq -r '.username // empty' 2>/dev/null
+}
+
+_gitlab_mr_head_sha() {
+  _gitlab_api GET "/projects/${REPO_ENCODED}/merge_requests/${PR_NUMBER}" 2>/dev/null \
+    | jq -r '.sha // empty' 2>/dev/null
+}
+
+forge_fetch_finding_threads() {
+  local actor head page batch count all complete
+  actor="$(_gitlab_review_actor)" || return 1
+  [[ -n "${actor}" ]] || return 1
+  head="$(_gitlab_mr_head_sha)" || return 1
+  all='[]'
+  complete=false
+  page=1
+  while [[ "${page}" -le 20 ]]; do
+    batch=$(_gitlab_api GET "/projects/${REPO_ENCODED}/merge_requests/${PR_NUMBER}/discussions?per_page=100&page=${page}" 2>/dev/null) || return 1
+    jq -e 'type == "array"' <<< "${batch}" >/dev/null 2>&1 || return 1
+    # Merge through stdin, not argv (128 KiB single-argument limit).
+    all=$(printf '%s\n%s\n' "${all}" "${batch}" | jq -cs 'add') || return 1
+    count=$(jq 'length' <<< "${batch}")
+    if [[ "${count}" -lt 100 ]]; then
+      complete=true
+      break
+    fi
+    page=$((page + 1))
+  done
+  jq -c --arg pr_url "${PR_URL}" --arg actor "${actor,,}" --arg head "${head}" --argjson complete "${complete}" \
+    "${_GITLAB_FINDING_THREAD_NORM}"'{complete: $complete, head_sha: $head, threads: [ .[] | norm | select(. != null) ]}' \
+    <<< "${all}"
+}
+
+forge_fetch_finding_thread() {
+  local thread_id="$1" actor head response
+  actor="$(_gitlab_review_actor)" || return 1
+  [[ -n "${actor}" ]] || return 1
+  head="$(_gitlab_mr_head_sha)" || return 1
+  if ! response=$(_gitlab_api GET "/projects/${REPO_ENCODED}/merge_requests/${PR_NUMBER}/discussions/${thread_id}" 2>&1); then
+    # A discussion deleted since the first read is gone, not unreadable.
+    if [[ "${response}" == *"error: 404"* ]]; then
+      jq -nc --arg head "${head}" '{head_sha: $head, thread: null}'
+      return 0
+    fi
+    return 1
+  fi
+  jq -c --arg pr_url "${PR_URL}" --arg actor "${actor,,}" --arg head "${head}" \
+    "${_GITLAB_FINDING_THREAD_NORM}"'{head_sha: $head, thread: norm}' <<< "${response}"
+}
+
+forge_reply_finding_thread() {
+  local thread_id="$1" body="$2" line safe=""
+  # GitLab runs a quick action (/close, /label, ...) from any note line that
+  # starts with "/", with the posting token's permissions. The body carries
+  # model text derived from untrusted PR content and keeps its newlines, so a
+  # leading backslash on such a line stops it parsing as a command while the
+  # text still renders as written.
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    if [[ "${line}" =~ ^[[:space:]]*/ ]]; then
+      line="\\${line}"
+    fi
+    safe+="${line}"$'\n'
+  done <<< "${body}"
+  body="${safe%$'\n'}"
+  _gitlab_api POST "/projects/${REPO_ENCODED}/merge_requests/${PR_NUMBER}/discussions/${thread_id}/notes" \
+    --data-urlencode "body=${body}" > /dev/null 2>&1
+}
+
+forge_resolve_finding_thread() {
+  local thread_id="$1"
+  _gitlab_api PUT "/projects/${REPO_ENCODED}/merge_requests/${PR_NUMBER}/discussions/${thread_id}" \
+    --data-urlencode "resolved=true" > /dev/null 2>&1
 }
 
 # --- Labels ---
@@ -920,12 +1300,338 @@ forge_get_human_dismissals() {
     ]
   ' <<< "${response}" 2>/dev/null || echo '[]'
 }
+
+# Classify one finding id against normalized threads (see the forge libs).
+# Input: {complete, head_sha, threads}. Args: $id, $head (the commit this
+# review evaluated), $marker (the reply idempotency marker for the current
+# thread), $stale_marker (the same for an older duplicate). Output:
+# {status, thread_id, url, replied, stale: [{status, thread_id, url, replied}]}
+# plus threads: [{thread_id, url}] when status is "ambiguous". Only "ready"
+# may be acted on, for the current thread and for each stale entry alike.
+#
+# The finding's threads are the ones whose first comment is a review-bot
+# comment carrying exactly this id's stamp and no other. A stamp in a human
+# reply never makes a thread the finding's thread.
+#
+# Each review run posts an open finding again, so one id can own several
+# threads, one per run. The current thread is the one the latest run started:
+# the single owned thread (resolved or not) whose first comment is strictly
+# newer than every other owned thread's. Every other unresolved owned thread
+# is an older copy and is listed in stale. When there is more than one open
+# thread and no single newest one (a missing or unreadable time, or a tie),
+# nothing is current or stale: the status is "ambiguous" and every open
+# thread is listed so a person can decide.
+_FINDING_THREAD_CLASSIFY='
+  def stamps: [ scan("<!--[[:space:]]+finding:(f_[A-Za-z0-9]+)[[:space:]]+-->") | .[0] ] | unique;
+  # [seconds, fraction] of the first comment time (ISO 8601, UTC), or null.
+  def started_at:
+    (.created_at // "") as $s
+    | if ($s | type) == "string" and ($s | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"))
+      then [ ($s | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601),
+             ($s | (capture("\\.(?<f>[0-9]+)Z$").f // "0") | ("0." + .) | tonumber) ]
+      else null end;
+  def thread_status($live):
+    if (.comments_complete | not) then "incomplete"
+    elif $head == "" or ($live | ascii_downcase) != ($head | ascii_downcase) then "changed-head"
+    elif any(.comments[]; (.review_bot or .own) | not) then "other-comment"
+    elif .can_resolve == false then "not-resolvable"
+    else "ready"
+    end;
+  def verdict($status; $t; $m):
+    {
+      status: $status,
+      thread_id: ($t.id // null),
+      url: ($t.url // ""),
+      replied: ($t != null and any($t.comments[]?; .own and (.body | contains($m))))
+    };
+  (.head_sha // "") as $live
+  | [ (.threads // [])[] | select(any(.comments[]?; .body | stamps | index($id) != null)) ] as $cand
+  | [ $cand[] | select((.comments[0].review_bot // false) and ((.comments[0].body // "") | stamps) == [$id]) ] as $owned
+  | [ $owned[] | select(.resolved | not) ] as $open
+  | ([ $owned[] | started_at ]) as $times
+  | (if ($times | length) > 0 and all($times[]; . != null)
+        and ([ $times[] | select(. == ($times | max)) ] | length) == 1
+     then first($owned[] | select(started_at == ($times | max)))
+     else null end) as $latest
+  | if (.complete | not) then verdict("incomplete"; (if ($owned | length) == 1 then $owned[0] else null end); $marker) + {stale: []}
+    elif ($cand | length) == 0 then verdict("missing"; null; $marker) + {stale: []}
+    elif ($owned | length) == 0 then verdict("human-owned"; $cand[0]; $marker) + {stale: []}
+    elif ($open | length) == 0 then verdict("already-resolved"; $owned[0]; $marker) + {stale: []}
+    elif ($open | length) > 1 and $latest == null then
+      verdict("ambiguous"; $open[0]; $marker)
+      + {stale: [], threads: [ $open[] | {thread_id: .id, url: (.url // "")} ]}
+    else (if $latest != null then $latest else $open[0] end) as $t
+      | verdict((if $t.resolved then "already-resolved" else ($t | thread_status($live)) end); $t; $marker)
+      + {stale: [ $open[] | select(.id != $t.id) | . as $s | verdict(($s | thread_status($live)); $s; $stale_marker) ]}
+    end
+'
+
+# Settle one finding thread: re-read it, post the explanation once, resolve.
+#
+# $1 id, $2 thread id, $3 head, $4 the reply marker this thread is checked
+# for, $5 the explanation body (led by that marker).
+#
+# The thread is re-read just before acting and left open when the PR head
+# moved, anyone but the review bot commented in it (a person, or another bot
+# such as the fix agent), it cannot be read completely, or the forge marks it
+# not resolvable. The reply and resolve mutations are attempted and their
+# responses decide the outcome. The explanation is posted first, and only
+# when the thread has none with this marker yet, so a rerun at the same head
+# never posts it twice; when it cannot be posted the thread stays open. A
+# thread a concurrent run already resolved counts as done.
+#
+# Prints the outcome: resolved, already-resolved, fetch-failed, reply-failed,
+# resolve-failed, or the re-read status that kept it open. resolve-failed is
+# followed by a tab and the forge's sanitized reason when it gave one.
+_finding_thread_settle() {
+  local id="$1" thread_id="$2" head="$3" marker="$4" body="$5" fresh verdict status url reason
+
+  if ! fresh="$(forge_fetch_finding_thread "${thread_id}")" \
+      || ! jq -e 'type == "object" and has("thread")' <<< "${fresh}" >/dev/null 2>&1; then
+    echo "::warning::Could not re-read a finding review thread — left open" >&2
+    echo "fetch-failed"
+    return 0
+  fi
+  verdict="$(jq -c --arg id "${id}" --arg head "${head}" --arg marker "${marker}" --arg stale_marker "${marker}" \
+    '{complete: true, head_sha: .head_sha, threads: ([.thread] | map(select(. != null)))} | '"${_FINDING_THREAD_CLASSIFY}" \
+    <<< "${fresh}")"
+  status="$(jq -r '.status' <<< "${verdict}")"
+  if [[ "${status}" != "ready" ]]; then
+    echo "${status}"
+    return 0
+  fi
+  url="$(jq -r '.thread.url // ""' <<< "${fresh}")"
+
+  if [[ "$(jq -r '.replied' <<< "${verdict}")" != "true" ]]; then
+    if ! forge_reply_finding_thread "${thread_id}" "${body}"; then
+      if fresh="$(forge_fetch_finding_thread "${thread_id}")" \
+          && jq -e '.thread.resolved == true' <<< "${fresh}" >/dev/null 2>&1; then
+        echo "already-resolved"
+      else
+        echo "::warning::Could not post the explanation in a finding review thread — left open" >&2
+        echo "reply-failed"
+      fi
+      return 0
+    fi
+  fi
+
+  if reason="$(forge_resolve_finding_thread "${thread_id}")"; then
+    echo "resolved"
+  elif fresh="$(forge_fetch_finding_thread "${thread_id}")" \
+      && jq -e '.thread.resolved == true' <<< "${fresh}" >/dev/null 2>&1; then
+    echo "resolved"
+  else
+    echo "::warning::Could not resolve finding review thread $(_gha_sanitize "${url:-${PR_URL}}")${reason:+: $(_gha_sanitize "${reason}")} — left open" >&2
+    printf 'resolve-failed\t%s\n' "${reason//$'\t'/ }"
+  fi
+}
+
+# Resolve the review threads of prior findings this review settled, and the
+# older duplicate threads of prior findings it carries.
+#
+# $1 — JSON array of {id, rationale, evidence}: prior ids whose effective
+#      ledger status is resolved_by_change (rationale and evidence given, and
+#      the id not reported again).
+# $2 — the head SHA the review evaluated.
+# $3 — JSON array of prior ids this review keeps open (effective status open
+#      or reclassified). Optional; defaults to none.
+#
+# A settled id's current thread (see _FINDING_THREAD_CLASSIFY) gets the
+# explanation of the fix and is resolved. For settled and open ids alike,
+# each older duplicate the current thread supersedes gets an explanation
+# that links the current thread, then is resolved; an open id's current
+# thread stays open. Every thread goes through _finding_thread_settle.
+# When an open id's newest thread is already resolved, its older open copies
+# are left alone (status open-current-resolved) so the finding keeps an open
+# thread. The same holds when the newest thread was open in the listing but
+# is resolved or gone when re-read just before each older copy is resolved
+# (status open-current-resolved; the copies not yet handled are left open),
+# or cannot be re-read (status
+# open-current-unreadable: the newest thread is not confirmed open).
+# When the threads' history does not single out a current thread, nothing is
+# resolved and each open thread is listed (status ambiguous for a settled
+# id, ambiguous-open for an open one). An open id whose threads cannot be
+# read completely, or not at all, is listed too (open-incomplete and
+# open-fetch-failed): duplicate copies could not be ruled out. An open id
+# with one readable thread is not listed: nothing about it needs a person.
+#
+# Prints a JSON array of {id, status, url}, plus reason when a resolve failed
+# and the forge said why. A duplicate's status is superseded once resolved, or
+# stale-<outcome> when it stays open. Forge errors are reported per thread and
+# never fail the caller.
+forge_reconcile_finding_threads() {
+  local settled="$1" head="$2" still_open="${3:-[]}"
+  local entries listing item id rationale evidence marker stale_marker verdict status url thread_id body
+
+  entries='[]'
+  # $2 is a status, optionally followed by a tab and the failure reason.
+  _finding_thread_entry() {
+    local entry_status="${2%%$'\t'*}" entry_reason=""
+    if [[ "$2" == *$'\t'* ]]; then
+      entry_reason="${2#*$'\t'}"
+    fi
+    entries=$(jq -c --arg id "$1" --arg status "${entry_status}" --arg url "${3:-}" --arg reason "${entry_reason}" \
+      --arg pr_url "${PR_URL}" '
+      . + [{id: $id, status: $status, url: (if $url == "" then $pr_url else $url end)}
+           + (if $reason == "" then {} else {reason: $reason} end)]' <<< "${entries}")
+  }
+  # List every open thread of an id whose current thread is unclear.
+  _finding_thread_ambiguous() {
+    local thread_url
+    while IFS= read -r thread_url; do
+      _finding_thread_entry "$1" "$2" "${thread_url}"
+    done < <(jq -r '.threads[]?.url' <<< "$3")
+  }
+  # Resolve the older duplicates of an id's current thread. $1 id, $2 the
+  # classifier verdict, $3 kind (settled or open).
+  _finding_thread_supersede() {
+    local sid="$1" sverdict="$2" kind="$3" stale current_url stale_id stale_url stale_body outcome
+    local current_id current_fresh keep_status=""
+    current_url="$(jq -r '.url' <<< "${sverdict}")"
+    # An open finding's current thread must still be open right before each
+    # of its older copies is resolved: the listing is a snapshot, and another
+    # run or a person can resolve or delete the current thread while earlier
+    # copies are being handled. Resolving a copy after that would leave the
+    # finding with no open thread. So the current thread is re-read before
+    # every older copy, not once for all of them. When it cannot be confirmed
+    # open, that copy and the ones after it are left alone and listed.
+    current_id="$(jq -r '.thread_id // empty' <<< "${sverdict}")"
+    while IFS= read -r stale; do
+      [[ -z "${stale}" ]] && continue
+      stale_id="$(jq -r '.thread_id // empty' <<< "${stale}")"
+      stale_url="$(jq -r '.url' <<< "${stale}")"
+      if [[ "${kind}" == "open" && -n "${current_id}" && -z "${keep_status}" ]]; then
+        if ! current_fresh="$(forge_fetch_finding_thread "${current_id}")" \
+            || ! jq -e 'type == "object" and has("thread")' <<< "${current_fresh}" >/dev/null 2>&1; then
+          echo "::warning::Could not re-read a finding review thread — older copies left open" >&2
+          keep_status="open-current-unreadable"
+        elif ! jq -e '.thread != null and .thread.resolved != true' <<< "${current_fresh}" >/dev/null 2>&1; then
+          keep_status="open-current-resolved"
+        fi
+      fi
+      if [[ -n "${keep_status}" ]]; then
+        _finding_thread_entry "${sid}" "${keep_status}" "${stale_url}"
+        continue
+      fi
+      outcome="$(jq -r '.status' <<< "${stale}")"
+      if [[ "${outcome}" == "ready" && -n "${stale_id}" ]]; then
+        stale_body="$(jq -rn --arg marker "${stale_marker}" --arg current "${current_url}" \
+          --arg sha "${head:0:12}" --arg kind "${kind}" '
+          $marker + "\n"
+          + "**Resolved by the review agent:** this is an older copy of a finding that a newer review thread also carries"
+          + (if $current == "" then "." else ": " + $current end) + "\n\n"
+          + (if $kind == "settled"
+             then "A later review found this finding fixed at commit " + $sha + "; the newer thread explains why.\n\n"
+             else "The finding is still open. Follow up in the newer thread.\n\n" end)
+          + "_Resolving this duplicate. Unresolve it if you disagree._"')"
+        outcome="$(_finding_thread_settle "${sid}" "${stale_id}" "${head}" "${stale_marker}" "${stale_body}")"
+      fi
+      if [[ "${outcome}" == "resolved" ]]; then
+        _finding_thread_entry "${sid}" "superseded" "${stale_url}"
+      else
+        _finding_thread_entry "${sid}" "stale-${outcome}" "${stale_url}"
+      fi
+    done < <(jq -c '.stale[]?' <<< "${sverdict}")
+  }
+
+  if ! listing="$(forge_fetch_finding_threads)" \
+      || ! jq -e 'type == "object" and (.threads | type) == "array"' <<< "${listing}" >/dev/null 2>&1; then
+    echo "::warning::Could not read review threads — finding threads left open" >&2
+    listing=""
+  fi
+
+  while IFS= read -r item; do
+    [[ -z "${item}" ]] && continue
+    id="$(jq -r '.id' <<< "${item}")"
+    rationale="$(jq -r '.rationale' <<< "${item}")"
+    evidence="$(jq -r '.evidence' <<< "${item}")"
+    if [[ -z "${listing}" ]]; then
+      _finding_thread_entry "${id}" "fetch-failed"
+      continue
+    fi
+    marker="<!-- fullsend:review-resolve finding=${id} head=${head} -->"
+    stale_marker="<!-- fullsend:review-stale finding=${id} head=${head} -->"
+
+    verdict="$(jq -c --arg id "${id}" --arg head "${head}" --arg marker "${marker}" --arg stale_marker "${stale_marker}" \
+      "${_FINDING_THREAD_CLASSIFY}" <<< "${listing}")"
+    status="$(jq -r '.status' <<< "${verdict}")"
+    url="$(jq -r '.url' <<< "${verdict}")"
+    thread_id="$(jq -r '.thread_id // empty' <<< "${verdict}")"
+    if [[ "${status}" == "ambiguous" ]]; then
+      _finding_thread_ambiguous "${id}" "ambiguous" "${verdict}"
+      continue
+    fi
+    _finding_thread_supersede "${id}" "${verdict}" "settled"
+    if [[ "${status}" != "ready" ]]; then
+      _finding_thread_entry "${id}" "${status}" "${url}"
+      continue
+    fi
+
+    body="$(jq -rn --arg marker "${marker}" --arg id "${id}" --arg sha "${head:0:12}" \
+      --arg rationale "${rationale}" --arg evidence "${evidence}" '
+      # Untrusted model text: no HTML comments (a stamp or marker could be
+      # forged), no finding ids, bounded length.
+      # Text-removing steps run first and the "<!--" escape last, so
+      # removing an id cannot join its neighbours into a new "<!--".
+      def clean:
+        gsub("\r\n?"; "\n")
+        | gsub("\\b" + $id + "\\b"; "") | gsub("\\bf_[0-9a-f]{16}\\b"; "")
+        | gsub("<!--"; "&lt;!--")
+        | .[0:1500];
+      $marker + "\n"
+      + "**Resolved by the review agent:** a later review found this finding fixed at commit " + $sha + ".\n\n"
+      + "**Why:** " + ($rationale | clean) + "\n\n"
+      + "**Evidence:** " + ($evidence | clean) + "\n\n"
+      + "_Resolving this thread. Unresolve it if you disagree._"')"
+    _finding_thread_entry "${id}" "$(_finding_thread_settle "${id}" "${thread_id}" "${head}" "${marker}" "${body}")" "${url}"
+  done < <(jq -c '.[]?' <<< "${settled}")
+
+  local open_url open_status
+  while IFS= read -r id; do
+    [[ -z "${id}" ]] && continue
+    if [[ -z "${listing}" ]]; then
+      _finding_thread_entry "${id}" "open-fetch-failed"
+      continue
+    fi
+    marker="<!-- fullsend:review-resolve finding=${id} head=${head} -->"
+    stale_marker="<!-- fullsend:review-stale finding=${id} head=${head} -->"
+    verdict="$(jq -c --arg id "${id}" --arg head "${head}" --arg marker "${marker}" --arg stale_marker "${stale_marker}" \
+      "${_FINDING_THREAD_CLASSIFY}" <<< "${listing}")"
+    open_status="$(jq -r '.status' <<< "${verdict}")"
+    if [[ "${open_status}" == "ambiguous" ]]; then
+      _finding_thread_ambiguous "${id}" "ambiguous-open" "${verdict}"
+      continue
+    fi
+    # The listing is incomplete, so older copies of this open finding cannot
+    # be ruled out: nothing is resolved, and the finding is listed.
+    if jq -e '.complete | not' <<< "${listing}" >/dev/null 2>&1; then
+      _finding_thread_entry "${id}" "open-incomplete" "$(jq -r '.url' <<< "${verdict}")"
+      continue
+    fi
+    # The newest thread is already resolved while older copies are still
+    # open: resolving them would close the finding's last open thread, so
+    # leave them all open and list them.
+    if [[ "${open_status}" == "already-resolved" ]] \
+        && jq -e '(.stale | length) > 0' <<< "${verdict}" >/dev/null 2>&1; then
+      while IFS= read -r open_url; do
+        _finding_thread_entry "${id}" "open-current-resolved" "${open_url}"
+      done < <(jq -r '.stale[]?.url' <<< "${verdict}")
+      continue
+    fi
+    _finding_thread_supersede "${id}" "${verdict}" "open"
+  done < <(jq -r '.[]? | select(type == "string")' <<< "${still_open}")
+
+  printf '%s\n' "${entries}"
+}
 # END bundled: lib/review-ops.lib.sh
 
 forge_validate_pr_url
 forge_parse_pr_url
 
-echo "::add-mask::${REVIEW_TOKEN}"
+# ::add-mask:: is GHA-specific; skip elsewhere to avoid printing the token
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+  echo "::add-mask::${REVIEW_TOKEN}"
+fi
 
 # Temp file cleanup: accumulate files to remove on exit so later traps
 # don't overwrite earlier ones.
@@ -965,7 +1671,10 @@ fi
 # Resolve still-open GitHub review threads whose only comments are
 # outdated inline comments authored by the review agent. A later push
 # marks those threads isOutdated; leaving them unresolved keeps them
-# in the PR's unresolved-review state. Best-effort (GitLab no-op).
+# in the PR's unresolved-review state. Best-effort (GitLab no-op). A thread
+# that cannot be resolved is kept in OUTDATED_THREAD_FAILURES ({url, reason})
+# and listed in the PR notice once the review is published.
+OUTDATED_THREAD_FAILURES='[]'
 forge_resolve_outdated_review_threads
 
 # Find the agent result — prefer the validated iteration when set.
@@ -1483,6 +2192,23 @@ case "${REVIEW_FINDING_SEVERITY_THRESHOLD}" in
        forge_post_review -
      exit 1 ;;
 esac
+
+# ---------------------------------------------------------------------------
+# REVIEW_CLOSE_ON_REJECT — whether the reject verdict closes the PR.
+# Default "true" (historic behavior). "false" leaves the PR open: the
+# rejected label and the sticky prior-reject ledger hold still apply,
+# but a human decides the fate of the PR. Fail closed on any other
+# value. Unset-only default: an explicitly empty value fails validation,
+# consistent with the documented fail-closed behavior.
+# ---------------------------------------------------------------------------
+CLOSE_ON_REJECT="${REVIEW_CLOSE_ON_REJECT-true}"
+if [[ ! "${CLOSE_ON_REJECT}" =~ ^(true|false)$ ]]; then
+  SAFE_CLOSE_ON_REJECT=$(printf '%s' "${CLOSE_ON_REJECT}" | tr -dc '[:print:]')
+  SAFE_CLOSE_ON_REJECT="${SAFE_CLOSE_ON_REJECT//::/}"
+  SAFE_CLOSE_ON_REJECT="${SAFE_CLOSE_ON_REJECT//%/%25}"
+  echo "::error::REVIEW_CLOSE_ON_REJECT='${SAFE_CLOSE_ON_REJECT}' is invalid (expected true|false)"
+  exit 1
+fi
 
 severity_rank() {
   case "$1" in
@@ -2578,6 +3304,30 @@ LEAKED_FINDING_IDS="$(jq -r --argjson known "${KNOWN_FINDING_IDS}" '
 if [[ -n "${LEAKED_FINDING_IDS}" ]]; then
   echo "::warning::Removed finding id(s) ${LEAKED_FINDING_IDS} from the posted review text; ids stay in the ledger only"
 fi
+
+# Work out the review threads of prior findings this review settled: an open
+# prior id whose effective status is resolved_by_change (rationale and
+# evidence given, and no current finding carries the id). open and
+# reclassified ids keep their threads open. Only when the projection is
+# written, so the ledger records the closure the thread reply explains.
+# The threads are NOT touched here: they are reconciled only after
+# forge_post_review succeeds (see below), so a failed or stale-head
+# publication never leaves threads closed while the published ledger
+# still lists the findings as open. The prior ids this review keeps open
+# (open or reclassified) are collected too: each review run posts an open
+# finding again, so their older duplicate threads are reconciled as well.
+FINDING_THREADS_SETTLED='[]'
+FINDING_THREADS_OPEN='[]'
+if [[ -n "${PRIOR_FINDINGS_PROJECTION}" ]]; then
+  FINDING_THREADS_SETTLED="$(jq -c --argjson effective "${LEDGER_EFFECTIVE}" '
+    (.dispositions // []) as $given
+    | [ $effective[] | select(.status == "resolved_by_change") | .id as $id
+        | ($given | map(select(type == "object" and .id == $id)) | last) as $d
+        | {id: $id, rationale: ($d.rationale // ""), evidence: ($d.evidence // "")} ]
+  ' "${RESULT_FILE}")"
+  FINDING_THREADS_OPEN="$(jq -c '[ .[] | select(.status | IN("open", "reclassified")) | .id ]' <<< "${LEDGER_EFFECTIVE}")"
+fi
+
 TMP_RESULT="$(mktemp)"
 CLEANUP_FILES+=("${TMP_RESULT}")
 jq --arg marker "${PROJECTION_MARKER}" --argjson known_ids "${KNOWN_FINDING_IDS}" '
@@ -2675,6 +3425,103 @@ elif [ "${POST_REVIEW_EXIT}" -ne 0 ]; then
 fi
 
 # ---------------------------------------------------------------------------
+# Finding threads: resolve the threads of prior findings this review settled,
+# only now that the review carrying the matching ledger is published. A
+# failed or stale-head publication exits above, so it never leaves threads
+# closed while the published ledger still lists those findings as open; a
+# rerun settles them against that ledger. forge_reconcile_finding_threads
+# re-reads each thread, posts an explanation, then resolves it. When one
+# finding owns several open threads (each review run posts an open finding
+# again), the thread the latest run started is the current one: the older
+# copies are explained and resolved as superseded, and an open finding's
+# current thread stays open. When the threads' history does not single out
+# the current one, none is resolved. It leaves open human-owned matches,
+# those unclear duplicates, changed-head threads, and threads anyone else
+# commented in. Those are listed, each with a link and a next step and
+# without ids, in a separate comment. Forge errors never fail the review.
+# ---------------------------------------------------------------------------
+if jq -e 'length > 0' <<< "${FINDING_THREADS_SETTLED}" >/dev/null 2>&1 \
+    || jq -e 'length > 0' <<< "${FINDING_THREADS_OPEN}" >/dev/null 2>&1; then
+  FINDING_THREAD_ENTRIES="$(forge_reconcile_finding_threads "${FINDING_THREADS_SETTLED}" "$(jq -r '.head_sha // empty' "${RESULT_FILE}")" "${FINDING_THREADS_OPEN}")" \
+    || FINDING_THREAD_ENTRIES='[]'
+  jq -e 'type == "array"' <<< "${FINDING_THREAD_ENTRIES}" >/dev/null 2>&1 || FINDING_THREAD_ENTRIES='[]'
+  FINDING_THREADS_LOG="$(jq -r 'group_by(.status) | map("\(.[0].status) (\(length))") | join(", ")' <<< "${FINDING_THREAD_ENTRIES}")"
+  if [[ -n "${FINDING_THREADS_LOG}" ]]; then
+    echo "Finding threads of prior findings: ${FINDING_THREADS_LOG}"
+  fi
+  FINDING_THREADS_NOTICE="$(jq -r '
+    def what:
+      {
+        "fetch-failed": ["the review threads could not be read", "resolve the thread manually if the change fixed the finding"],
+        "incomplete": ["the thread could not be read completely", "check the thread and resolve it manually if the change fixed the finding"],
+        "human-owned": ["the thread was not started by the review bot", "resolve it manually if the change fixed the finding"],
+        "ambiguous": ["more than one open thread carries this finding, and their history does not show which one is current", "resolve the threads the change fixed manually"],
+        "ambiguous-open": ["more than one open thread carries this open finding, and their history does not show which one is current", "keep one thread open for the finding and resolve the other copies manually"],
+        "open-current-resolved": ["the newest thread of this open finding is already resolved, so this older open copy was left alone", "reopen the newest thread, or keep this one open and resolve the other copies manually"],
+        "open-current-unreadable": ["the newest thread of this open finding could not be re-read, so this older open copy was left alone", "confirm the newest thread is open before resolving this copy; if it is resolved, reopen it or keep this one open"],
+        "open-fetch-failed": ["the review threads could not be read, so older copies of this open finding could not be checked", "look for older copies of this finding, keep one thread open and resolve the other copies manually"],
+        "open-incomplete": ["the review threads could not be read completely, so older copies of this open finding could not be checked", "look for older copies of this finding, keep one thread open and resolve the other copies manually"],
+        "changed-head": ["the PR head moved after this review", "confirm the latest commit keeps the fix, then resolve the thread manually"],
+        "other-comment": ["someone other than the review bot commented in the thread", "answer the comment, then resolve the thread when settled"],
+        "not-resolvable": ["the review bot cannot resolve this thread", "resolve it manually"],
+        "reply-failed": ["the explanation could not be posted, so the thread was left open", "resolve it manually"],
+        "resolve-failed": ["the explanation was posted, but the thread could not be resolved", "resolve it manually"],
+        "stale-fetch-failed": ["this older copy of a finding thread could not be re-read", "resolve it manually; a newer thread carries the same finding"],
+        "stale-incomplete": ["this older copy of a finding thread could not be read completely", "check it, then resolve it manually; a newer thread carries the same finding"],
+        "stale-changed-head": ["this older copy of a finding thread was left open because the PR head moved after this review", "resolve it manually; a newer thread carries the same finding"],
+        "stale-other-comment": ["someone other than the review bot commented in this older copy of a finding thread", "answer the comment, then resolve the thread; a newer thread carries the same finding"],
+        "stale-not-resolvable": ["the review bot cannot resolve this older copy of a finding thread", "resolve it manually; a newer thread carries the same finding"],
+        "stale-reply-failed": ["the explanation could not be posted in this older copy of a finding thread, so it was left open", "resolve it manually; a newer thread carries the same finding"],
+        "stale-resolve-failed": ["the explanation was posted in this older copy of a finding thread, but it could not be resolved", "resolve it manually"]
+      }[.status];
+    ([ .[] | select(.status == "resolved") ]) as $done
+    | ([ .[] | select(.status == "superseded") ]) as $superseded
+    | ([ .[] | select(what != null) ]) as $open
+    | [ (if ($done | length) > 0 then
+           "**Finding threads:** resolved \($done | length) earlier finding thread(s) this change fixed: "
+           + ([ $done | to_entries[] | "[\(.key + 1)](\(.value.url))" ] | join(", ")) + "."
+         else empty end),
+        (if ($superseded | length) > 0 then
+           "**Duplicate finding threads:** resolved \($superseded | length) older copy(ies) of a finding that a newer thread carries: "
+           + ([ $superseded | to_entries[] | "[\(.key + 1)](\(.value.url))" ] | join(", ")) + "."
+         else empty end),
+        (if ($open | length) > 0 then
+           "**Finding threads left open (\($open | length)):**\n"
+           + ([ $open | to_entries[] | (.value | what) as $w
+                # A code span keeps the forge error text from rendering as Markdown or HTML.
+                | ((.value.reason // "") | gsub("`"; "\u0027")) as $reason
+                | "\(.key + 1). [Thread](\(.value.url)): \($w[0])."
+                  + (if $reason == "" then "" else " **Reason:** `\($reason)`." end)
+                  + " **Next step:** \($w[1])." ] | join("\n"))
+         else empty end) ]
+    | join("\n\n")
+  ' <<< "${FINDING_THREAD_ENTRIES}")"
+fi
+
+# Outdated threads the sweep above could not resolve. The finding threads
+# notice does not cover them, so list each one here with its link, the
+# sanitized reason and the manual next step.
+jq -e 'type == "array"' <<< "${OUTDATED_THREAD_FAILURES}" >/dev/null 2>&1 || OUTDATED_THREAD_FAILURES='[]'
+OUTDATED_THREADS_NOTICE="$(jq -r --arg pr_url "${PR_URL}" '
+  if length == 0 then empty else
+    "**Outdated review threads left open (\(length)):**\n"
+    + ([ to_entries[]
+         # A code span keeps the forge error text from rendering as Markdown or HTML.
+         | ((.value.reason // "") | gsub("`"; "\u0027")) as $reason
+         | "\(.key + 1). [Thread](\(if (.value.url // "") == "" then $pr_url else .value.url end)): the review bot could not resolve this outdated thread."
+           + (if $reason == "" then "" else " **Reason:** `\($reason)`." end)
+           + " **Next step:** resolve it manually." ] | join("\n"))
+  end
+' <<< "${OUTDATED_THREAD_FAILURES}")"
+if [[ -n "${OUTDATED_THREADS_NOTICE}" ]]; then
+  FINDING_THREADS_NOTICE="${FINDING_THREADS_NOTICE:+${FINDING_THREADS_NOTICE}$'\n\n'}${OUTDATED_THREADS_NOTICE}"
+fi
+if [[ -n "${FINDING_THREADS_NOTICE:-}" ]]; then
+  forge_post_comment "${FINDING_THREADS_NOTICE}" \
+    || echo "::warning::Failed to post the finding thread notice"
+fi
+
+# ---------------------------------------------------------------------------
 # Outcome labels: apply labels based on the review action.
 # Labels are created if missing, matching the needs-human pattern in
 # post-fix.sh.
@@ -2737,9 +3584,15 @@ elif [ "${OUTCOME_LABEL}" = "requires-manual-review" ]; then
   forge_create_label "requires-manual-review" "Review requires human judgment" "FBCA04"
   forge_add_label_edit "requires-manual-review"
 elif [ "${OUTCOME_LABEL}" = "rejected" ]; then
-  echo "Reject disposition — closing PR and applying label"
+  if [ "${CLOSE_ON_REJECT}" = "true" ]; then
+    echo "Reject disposition — closing PR and applying label"
+  else
+    echo "Reject disposition — leaving PR open (REVIEW_CLOSE_ON_REJECT=false)"
+  fi
   forge_create_label "rejected" "Approach rejected by review agent" "B60205"
-  forge_close_pr "Closed by review agent: approach rejected."
+  if [ "${CLOSE_ON_REJECT}" = "true" ]; then
+    forge_close_pr "Closed by review agent: approach rejected."
+  fi
   forge_add_label_edit "rejected"
 elif [ "${ACTION}" = "request-changes" ]; then
   echo "Request-changes disposition — no outcome label (fix agent triggers on event)"

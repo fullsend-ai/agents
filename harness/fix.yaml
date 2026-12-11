@@ -18,7 +18,7 @@ model: opus
 # effort is unset (internal/runtime/pi_run.go piDefaultThinking). Revisit
 # when the model: above moves to a generation with a different default.
 effort: high
-image: ghcr.io/fullsend-ai/fullsend-code@sha256:775239892a0a00575d70dd816cd84756b88f2bf919105edf9241ecf665e359d4
+image: ghcr.io/fullsend-ai/fullsend-code@sha256:e07459c35db3fca76eb88a07371623d17d4a9371089bf8da8ffa7f706af2819c
 policy: policies/base.yaml
 providers:
   - vertex-ai
@@ -82,9 +82,6 @@ host_files:
   - src: env/gcp-vertex.env
     dest: /sandbox/workspace/.env.d/gcp-vertex.env
     expand: true
-  - src: env/ssl-cainfo.env
-    dest: /sandbox/workspace/.env.d/ssl-cainfo.env
-    expand: true
   - src: ${GOOGLE_APPLICATION_CREDENTIALS}
     dest: /tmp/.gcp-credentials.json
     optional: true
@@ -100,6 +97,7 @@ skills:
   - skills/fix-ci-inspection
   - skills/fix-verification
   - skills/fix-result-contract
+  - skills/finding-ids
 
 env:
   runner:
@@ -151,6 +149,23 @@ overlays:
       - src: env/github/fix.env
         dest: /sandbox/workspace/.env.d/forge-fix.env
         expand: true
+      # Open review-bot finding threads with their stable f_... ids, links
+      # and full comment context (issue #2187; skills/finding-ids). Written
+      # by pre-fix (forge_write_finding_threads_manifest) and read back by
+      # post-fix. The src is ${VAR}-expanded because fullsend refuses a
+      # literal absolute path in a harness loaded from a URL or used as a
+      # `base:`. Without RUNNER_TEMP no file exists and the slot is skipped.
+      - src: ${RUNNER_TEMP}/fullsend-fix-finding-threads.json
+        dest: /sandbox/workspace/finding-threads.json
+        optional: true
+      # The whole /fs-fix instruction (issue #2264). Written by pre-fix for
+      # a human trigger with an instruction; skills/fix-review reads it
+      # because a line-oriented read of the HUMAN_INSTRUCTION env var (such
+      # as `env | grep`) shows only the first line. Without RUNNER_TEMP or
+      # an instruction no file exists and the slot is skipped.
+      - src: ${RUNNER_TEMP}/fullsend-fix-human-instruction.txt
+        dest: /sandbox/workspace/human-instruction.txt
+        optional: true
     env:
       runner:
         PR_NUMBER: "${PR_NUMBER}"

@@ -3,7 +3,7 @@ name: retro-analysis-gitlab
 description: >
   GitLab-specific CLI recipes for the retro-analysis skill. Use curl
   against the GitLab REST API to trace pipelines, read job logs,
-  download artifacts, and search for duplicate issues on GitLab.
+  download artifacts, and search for duplicate issues and in-flight work on GitLab.
 ---
 
 # Retro Analysis — GitLab CLI Recipes
@@ -107,6 +107,11 @@ curl --fail --silent --show-error \
 
 ## Duplicate search
 
+Share the request, candidate, text and time budgets from `retro-in-flight`
+with the MR/document reads below. Search reachable, explicitly identified
+layer projects only; a GitHub repository name does not establish a GitLab
+mirror. Record unavailable layers instead of widening the search.
+
 Run both passes for every proposal — fix-keyed and root-cause-keyed (see the
 retro-analysis skill's "Before proposing" section). The fix-keyed pass searches
 the proposal's `target_repo`; the root-cause pass must also search the other
@@ -167,10 +172,82 @@ curl --fail --silent --show-error \
   | jq '{iid: .iid, title: .title, state: .state, description: .description, closed_as_duplicate_of: ._links.closed_as_duplicate_of}'
 curl --fail --silent --show-error \
   -K /tmp/gitlab-api.curlrc \
-  "https://<GITLAB_HOST>/api/v4/projects/<TARGET_ENCODED>/issues/<candidate-iid>/notes?per_page=50" \
+  "https://<GITLAB_HOST>/api/v4/projects/<TARGET_ENCODED>/issues/<candidate-iid>/notes?per_page=30" \
   | jq '.[] | {body: .body}'
 # Then fetch the referenced canonical directly (follow further links if it is
 # itself a duplicate). Note its project: the canonical may live in another layer.
 ```
 
-Use multiple searches with different keyword combinations if the first returns no results — the same idea can be filed under different titles.
+Use different keyword combinations within the remaining budget if the first
+returns no results — the same idea can be filed under different titles.
+
+## In-flight MRs and architectural documents
+
+Use the request-value and token-file setup above for one `retro-in-flight`
+preflight. Paste literal validated host/project values, URL-encode query
+values and cache responses. Limit candidate text to 8 KiB and lists to one
+page; report unread pages/text and unavailable cross-forge links as gaps.
+
+```bash
+# Open work ordered by recent activity.
+curl --fail --silent --show-error --connect-timeout 10 --max-time 30 \
+  -K /tmp/gitlab-api.curlrc \
+  "https://<GITLAB_HOST>/api/v4/projects/<layer-project-encoded>/merge_requests?state=opened&scope=all&order_by=updated_at&sort=desc&per_page=30" \
+  | jq '.[] | {iid, title, web_url, updated_at, draft, source_branch, target_branch}'
+
+# Selected MR: prose alone does not establish coverage.
+curl --fail --silent --show-error --connect-timeout 10 --max-time 30 \
+  -K /tmp/gitlab-api.curlrc \
+  "https://<GITLAB_HOST>/api/v4/projects/<candidate-project-encoded>/merge_requests/<iid>" \
+  | jq '{iid, title, state, web_url, updated_at, merged_at, draft, description, source_project_id, target_project_id}'
+
+# Inspect relevant implementation; missing/overflowed diffs are a read gap.
+curl --fail --silent --show-error --connect-timeout 10 --max-time 30 \
+  -K /tmp/gitlab-api.curlrc \
+  "https://<GITLAB_HOST>/api/v4/projects/<candidate-project-encoded>/merge_requests/<iid>/diffs?per_page=30" \
+  | jq '.[] | {old_path, new_path, diff, collapsed, too_large}'
+```
+
+For a keyword search, add `&search=<keywords>` to the list request. To find
+recent merged work, use `state=merged` and inspect `merged_at` against the
+document window; `updated_at` is not the merge time.
+
+Follow explicit stack/issue/document links in the MR description first.
+If needed, read one page from
+`/projects/<candidate-project-encoded>/merge_requests/<iid>/notes?per_page=30`.
+Follow at most one linked hop within the same allowed projects. Each linked
+candidate and read consumes the shared budget. Fetch linked issue state and
+activity via `/projects/<candidate-project-encoded>/issues/<iid>`.
+
+Get the actual `default_branch` from cached project metadata or one project
+request. Resolve it once to a commit SHA. For each configured path that fits
+the remaining budget:
+
+```bash
+curl --fail --silent --show-error --connect-timeout 10 --max-time 30 \
+  -K /tmp/gitlab-api.curlrc \
+  "https://<GITLAB_HOST>/api/v4/projects/<layer-project-encoded>/repository/branches/<encoded-default-branch>" \
+  | jq -r '.commit.id'
+
+curl --fail --silent --show-error --connect-timeout 10 --max-time 30 \
+  -K /tmp/gitlab-api.curlrc \
+  "https://<GITLAB_HOST>/api/v4/projects/<layer-project-encoded>/repository/commits?ref_name=<default-branch-sha>&path=<encoded-doc-path>&since=<window-cutoff>&per_page=30" \
+  | jq '.[] | {id, title, committed_date, web_url}'
+
+# Find the relevant document in a selected commit, or reuse cached MR diffs.
+curl --fail --silent --show-error --connect-timeout 10 --max-time 30 \
+  -K /tmp/gitlab-api.curlrc \
+  "https://<GITLAB_HOST>/api/v4/projects/<layer-project-encoded>/repository/commits/<sha>/diff?per_page=30" \
+  | jq '.[] | {old_path, new_path}'
+
+curl --fail --silent --show-error --connect-timeout 10 --max-time 30 \
+  -K /tmp/gitlab-api.curlrc \
+  "https://<GITLAB_HOST>/api/v4/projects/<layer-project-encoded>/repository/files/<encoded-file-path>/raw?ref=<default-branch-sha>" \
+  | head -c 8192
+```
+
+Also follow active implementation links to older ADRs. Apply `retro-in-flight`
+decision-status and freshness rules; recent document activity alone does not
+justify suppression. Cite documents as
+`https://<GITLAB_HOST>/<layer-project>/-/blob/<default-branch-sha>/<file-path>`
+with the full 40-character SHA. Scrub the token file as described in Request values.

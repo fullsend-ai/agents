@@ -31,7 +31,7 @@ output points here instead of restating the rules.
   "trigger_source": "bot",
   "iteration": 1,
   "actions": [
-    {"type": "fix", "finding": "Missing input validation", "path": "src/input.sh", "description": "Reject empty input before processing"},
+    {"type": "fix", "finding": "Missing input validation", "finding_id": "f_3fa94c2e17b05d68", "disposition": "fixed", "path": "src/input.sh", "description": "Reject empty input before processing"},
     {"type": "disagree", "finding": "Rename the public command", "path": "src/cli.sh", "reason": "The existing name is part of the documented public interface"}
   ],
   "decision_points": [{"description": "Preserve the public command name", "alternatives": ["Rename the command", "Keep the documented name"], "rationale": "Renaming would break existing callers"}],
@@ -59,6 +59,14 @@ that gather these). `trigger_source` is `"bot"`/`"human"`. Action types:
 `trigger_source`, `actions` (≥1), `summary`, `tests_passed`,
 `files_changed`.
 
+An action on a stamped review finding also carries `finding_id` (the
+exact `f_...` id) and `disposition`: `fixed` (type `fix`), `declined`
+(type `disagree`), or `needs_human` (either type). The two fields always
+appear together, and each id gets one action. Omit both for standalone
+human instructions and CI fixes. The post-script posts the action's
+`description` (fixed) or `reason` (declined) as a reply in the finding's
+thread, so write it for that reader. See the `finding-ids` skill.
+
 ## Propose PR/MR metadata
 
 Optional `pr_title` and `pr_body` let the post-script replace the PR/MR
@@ -80,6 +88,18 @@ accurate. The post-script leaves an omitted field unchanged.
   in your text. Do not add closing references to other issues. Close
   every code fence and HTML comment you open: a body that could hide the
   appended sections is not applied.
+- `pr_body` and the repo's PR template: if the repo has a pull request
+  template (for example `.github/pull_request_template.md` or a template
+  directory), read it in full, HTML comments included, before writing the
+  replacement. Keep its visible section structure and follow its comment
+  guidance, as the code agent did (code-implementation step 10d): fill
+  each section per the guidance, include a commented-out optional section
+  only when it applies, and never copy the comment markers. When several
+  templates exist, keep the one matching the existing description's
+  structure. Do not drop sections or guidance the current description
+  followed. Pipeline rules win over the template: no closing reference
+  (even for a `Fixes #N` line), no `### Post-script verification`
+  section, and no secrets.
 - Each proposed field needs the SHA-256 of the exact current value you
   based it on: `pr_title_base_sha256` or `pr_body_base_sha256`. Hash
   the value as returned by the forge, with no trailing newline added. If
