@@ -20,7 +20,7 @@
 # are allowed. The tier1 file carries risk-tier1.sh's ten signal keys with
 # domain-valid values or UNKNOWN. The tier2 file carries the seven
 # canonical git-history dimensions as the agent's unrounded per-file
-# averages, or the single line ALL_FILES_NEW=true. The tier3 file carries
+# averages (the script rounds each half-up before banding), or the single line ALL_FILES_NEW=true. The tier3 file carries
 # the six linked-issue dimensions as agent-assigned integer sub-scores
 # (1-5). The sample file carries path=lines_changed lines.
 #
@@ -60,8 +60,9 @@
 #     AUTHOR_IS_BOT             true=1 false=2
 #     AUTHOR_IS_FIRST_TIME      false=1 true=4
 #
-#   Tier 2 - git-history measurements; bands apply to the transmitted
-#   unrounded value (no pre-rounding). The Tier 2 composite is the average
+#   Tier 2 - git-history measurements; each transmitted per-file average
+#   is rounded half-up to the nearest integer, then banded, as the skill
+#   did before extraction (#2372). The Tier 2 composite is the average
 #   of the banded sub-scores. ALL_FILES_NEW=true alone is the all-new-files
 #   baseline: Tier 2 composite 2:
 #     recent_commit_frequency_30d  [0,2)=1 [2,6)=2 [6,11)=3 [11,21)=4 [21,inf)=5
@@ -1015,8 +1016,8 @@ compute_tier1_banding() {
 # ---------------------------------------------------------------------------
 
 # Churn: half-open intervals [0,2)→1, [2,6)→2, [6,11)→3, [11,21)→4, [21,∞)→5.
-# Bands apply to the transmitted unrounded value with no pre-rounding (design §7).
-# Uses awk for floating-point comparison so decimals like 1.9 / 5.9 are handled precisely.
+# The band functions take any non-negative number; band_tier2_dimension
+# rounds the transmitted average half-up before calling them (#2372).
 band_recent_commit_frequency_30d() {
   local val="$1"
   if awk -v v="$val" 'BEGIN { exit !(v < 2) }'; then echo 1
@@ -1050,8 +1051,6 @@ band_fix_revert_commits_90d() {
 }
 
 # Code age: [0,7)→1, [7,31)→2, [31,91)→3, [91,181)→4, [181,∞)→5
-# Half-open bounds band a fractional per-file average by its whole days, so
-# 6.5 stays in band 1 and 30.5 in band 2 (SKILL.md: "<7 days" is lowest).
 band_code_age_days() {
   local val="$1"
   if awk -v v="$val" 'BEGIN { exit !(v < 7) }'; then echo 1
@@ -1096,9 +1095,13 @@ band_sentiment_commits_90d() {
 }
 
 # Dispatch: band a single Tier 2 dimension value and store in TIER2_BANDED.
+# The value is a per-file average; it is rounded half-up to the nearest
+# integer before banding, as the skill's prose did before the arithmetic
+# moved into this script (#2372). The emitted signal keeps the raw value.
 band_tier2_dimension() {
   local key="$1"
-  local val="$2"
+  local val
+  val=$(round_half_up "$2")
   local score=""
   case "$key" in
     recent_commit_frequency_30d) score=$(band_recent_commit_frequency_30d "$val") ;;
