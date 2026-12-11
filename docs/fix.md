@@ -201,6 +201,31 @@ instructions. A failed reply or resolve is reported there and never fails the
 run. If the reply fails, the thread is not resolved. GitLab merge requests are
 not changed yet.
 
+A finding with a `fixed` or `declined` disposition that no review thread has
+ever carried (for example, a file-level finding that was never posted inline)
+is listed under **Finding threads** as reported in the summary only. It is not
+listed as needing attention.
+
+### Review findings without a thread
+
+Not every review finding gets an inline thread, so on GitHub the fix agent's
+work list is the review itself, not the thread list:
+
+1. **Pre-script.** `pre-fix.sh` reads the newest PR comment from the review bot
+   that carries the `<!-- fullsend:review-agent -->` marker. It decodes the
+   `fullsend:review-findings-v2` record in that comment's current section and
+   writes each finding that no disposition closed. Each entry has its id,
+   severity, category, file, and line. The file is
+   `${RUNNER_TEMP}/fullsend-fix-review-findings.json`, mounted in the sandbox as
+   `/sandbox/workspace/review-findings.json`. When the comment or record cannot
+   be read, no file is written and the agent works from the review body.
+2. **Agent.** The agent gives every listed finding one action with its
+   `finding_id` and a disposition, whether or not the finding has a thread.
+3. **Post-script.** On a bot-triggered run, `process-fix-result.py` compares
+   the list with the result's actions. Under **Unaddressed review findings** it
+   lists each finding with no action, with a next step. A human `/fs-fix`
+   instruction can narrow the scope, so human-triggered runs are not checked.
+
 ### Signed-off-by trailers
 
 Same behaviour as the [code agent](code.md#signed-off-by-trailers): a trailer
@@ -316,6 +341,7 @@ updates the remote PR branch.
 | Input | Source | How it gets there |
 |-------|--------|-------------------|
 | Review body | Latest `CHANGES_REQUESTED` review from the review bot | Pre-fetched on the runner before the sandbox starts, injected as `review-body.txt` |
+| Review findings (GitHub) | Open findings in the review bot's latest review comment, with their stable ids | Written by `pre-fix.sh`, injected as `review-findings.json` (see [Review findings without a thread](#review-findings-without-a-thread)) |
 | PR diff | Forge-specific skill (GitHub: `gh pr diff`, GitLab: MR changes API) | Agent calls this to understand what code changed |
 | Project CI | Forge-specific skill (GitHub: `gh pr checks` / `gh run view`, GitLab: MR pipelines API) | Agent inspects project jobs, excluding Fullsend dispatch |
 | Repository checkout | Full repo at PR HEAD | Checked out on the runner, mounted into the sandbox |

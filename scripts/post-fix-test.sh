@@ -8492,9 +8492,11 @@ rm -rf "${PRM_TMPDIR}"
 # ---------------------------------------------------------------------------
 FT_TMPDIR="$(mktemp -d)"
 
-# run_finding_threads_postfix <name> <live-head: local|other> <manifest: seen|unseen>
+# run_finding_threads_postfix <name> <live-head: local|other> <manifest: seen|unseen> [trigger]
+# Pre-fix's review-findings manifest also lists f_bbb, which the result has no
+# action for (issue #2424).
 run_finding_threads_postfix() {
-  local test_name="$1" live_head="$2" manifest="$3"
+  local test_name="$1" live_head="$2" manifest="$3" trigger="${4:-test-org-review[bot]}"
   local run_dir="${FT_TMPDIR}/${test_name}"
   local mock_bin="${run_dir}/bin" head
   mkdir -p "${mock_bin}" "${run_dir}/repo" "${run_dir}/runner-temp" "${run_dir}/validated-output"
@@ -8523,6 +8525,10 @@ run_finding_threads_postfix() {
     jq -n '{complete: true, threads: [{finding_id: "f_aaa", comments: [
       {id: 1, body: "Bug.\n<!-- finding:f_aaa -->"}]}]}'
   fi > "${run_dir}/runner-temp/fullsend-fix-finding-threads.json"
+  jq -n '{findings: [
+    {id: "f_aaa", severity: "medium", category: "edge-case", file: "src/a.sh", line: 3},
+    {id: "f_bbb", severity: "low", category: "missing-test", file: "src/b.sh", line: null}]}' \
+    > "${run_dir}/runner-temp/fullsend-fix-review-findings.json"
   jq -n '{pr_number: 99, trigger_source: "bot", summary: "Fixed it.", tests_passed: true, files_changed: [],
     actions: [{type: "fix", finding: "Null input", finding_id: "f_aaa", disposition: "fixed",
                description: "Rejected null input."}]}' > "${run_dir}/validated-output/agent-result.json"
@@ -8554,7 +8560,7 @@ MOCKEOF
     export PUSH_TOKEN="fake-token"
     export REPO_FULL_NAME="test-org/test-repo"
     export PR_NUMBER="99"
-    export TRIGGER_SOURCE="test-org-review[bot]"
+    export TRIGGER_SOURCE="${trigger}"
     export REPO_DIR="repo"
     export FULLSEND_FORGE="github"
     export RUNNER_TEMP="${run_dir}/runner-temp"
@@ -8588,6 +8594,20 @@ if run_finding_threads_postfix "finding-threads-fixed-resolved" local seen; then
     ft_fail "${name}" "stamped thread not resolved"
   elif ! grep -qF '`f_aaa` (fixed): replied and resolved' "${FT_RUN_DIR}/comment.log" 2>/dev/null; then
     ft_fail "${name}" "PR summary missing the thread outcome"
+  elif ! grep -qF '**Unaddressed review findings (1):**' "${FT_RUN_DIR}/comment.log" \
+    || ! grep -qF '1. `f_bbb` (`low`, `missing-test`, `src/b.sh`)' "${FT_RUN_DIR}/comment.log"; then
+    ft_fail "${name}" "PR summary missing the review finding the result left without an action"
+  else
+    echo "PASS: ${name}"
+  fi
+fi
+
+if run_finding_threads_postfix "review-findings-human-trigger-not-checked" local seen alice; then
+  name="review-findings-human-trigger-not-checked"
+  if ! grep -qF '`f_aaa` (fixed)' "${FT_RUN_DIR}/comment.log" 2>/dev/null; then
+    ft_fail "${name}" "PR summary missing"
+  elif grep -qF 'Unaddressed review findings' "${FT_RUN_DIR}/comment.log"; then
+    ft_fail "${name}" "a human-triggered run must not list unaddressed review findings"
   else
     echo "PASS: ${name}"
   fi

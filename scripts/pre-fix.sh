@@ -23,9 +23,10 @@
 #   FIX_CONFLICT_UPDATE_STRATEGY
 #                      — merge (default) or rebase; how to publish a
 #                        forge-reported merge conflict the agent reconciled
-#   RUNNER_TEMP        — GitHub: directory the finding-thread manifest and
-#                        the human instruction file are written to (mounted
-#                        into the sandbox by the harness)
+#   RUNNER_TEMP        — GitHub: directory the finding-thread manifest, the
+#                        review-findings manifest and the human instruction
+#                        file are written to (mounted into the sandbox by
+#                        the harness)
 #   FULLSEND_APP_SET   — GitHub: app-set prefix whose -review bot is also
 #                        trusted as a finding-thread author
 set -euo pipefail
@@ -752,6 +753,71 @@ forge_write_finding_threads_manifest() {
   fi
   return 0
 }
+
+# --- Review findings ---
+
+# review_findings_manifest_path — where pre-fix writes the open findings of
+# the latest review and post-fix reads them back (issue #2424).
+# harness/fix.yaml mounts the same path into the sandbox as
+# /sandbox/workspace/review-findings.json. Fails when RUNNER_TEMP is unset.
+review_findings_manifest_path() {
+  [[ -n "${RUNNER_TEMP:-}" ]] || return 1
+  printf '%s/fullsend-fix-review-findings.json\n' "${RUNNER_TEMP}"
+}
+
+# _review_findings_from_comments — reads the PR's issue comments (gh api
+# --paginate --slurp output) on stdin and prints the open findings of the
+# latest review. The review is the newest comment a trusted review bot
+# posted with the <!-- fullsend:review-agent --> marker; its current section
+# (before the sticky history) must hold exactly one review-findings-v2
+# marker. A finding is open unless a disposition closed it. Fails when no
+# such review or marker exists, or the marker does not decode.
+_review_findings_from_comments() {
+  jq -c --arg org "${REPO_FULL_NAME%%/*}" --arg app_set "${FULLSEND_APP_SET:-}" '
+    ([ ($org + "-review[bot]"), "fullsend-ai-review[bot]",
+       (if $app_set == "" then empty else ($app_set + "-review[bot]") end)
+     ] | map(ascii_downcase)) as $trusted
+    | [ .[]? | arrays | .[] | objects
+        | select((.user.type // "") == "Bot"
+            and (((.user.login // "") | ascii_downcase) as $l | ($trusted | index($l)) != null)
+            and ((.body // "") | contains("<!-- fullsend:review-agent -->"))) ]
+    | last // error("no review comment")
+    | [ .body | split("<!-- sticky:history-start -->")[0] | gsub("\r"; "") | split("\n")[]
+        | select(test("^<!-- fullsend:review-findings-v2:[A-Za-z0-9+/=]+ -->$")) ]
+    | if length == 1 then .[0] else error("expected one review-findings-v2 marker") end
+    | ltrimstr("<!-- fullsend:review-findings-v2:") | rtrimstr(" -->") | @base64d | fromjson
+    | if (.findings | type) == "array" then . else error("no findings") end
+    | ([ .dispositions[]? | objects
+         | select(.status == "resolved_by_change" or .status == "dismissed_by_human") | .id ]) as $closed
+    | {
+        findings: [ .findings[] | objects
+          | select((.id | type) == "string" and (.id | test("^f_[A-Za-z0-9]+$")))
+          | select(.id as $id | ($closed | index($id)) == null)
+          | {id, severity, category, file, line}
+            + (if (.actionable | type) == "boolean" then {actionable} else {} end) ]
+      }
+  '
+}
+
+# forge_write_review_findings_manifest PATH — write the open findings of the
+# latest review, each with its stable f_... id, to PATH for the fix agent
+# (issue #2424). Best-effort: when the review comment cannot be read or holds
+# no valid findings marker, no file is written and the run continues.
+forge_write_review_findings_manifest() {
+  local out="$1" tmp
+  tmp="$(mktemp "${out}.XXXXXX")" || return 0
+  if GH_TOKEN="${PUSH_TOKEN:-${GH_TOKEN:-}}" gh api --paginate --slurp \
+      "repos/${REPO_FULL_NAME}/issues/${PR_NUMBER}/comments" 2>/dev/null \
+      | _review_findings_from_comments > "${tmp}" 2>/dev/null \
+    && jq -e '(.findings | type) == "array"' "${tmp}" >/dev/null 2>&1 \
+    && mv -f "${tmp}" "${out}"; then
+    echo "Wrote review-findings manifest: $(jq '.findings | length' "${out}") open finding(s)"
+  else
+    rm -f "${tmp}"
+    gha_echo warning "Could not read the review findings — no review-findings manifest written"
+  fi
+  return 0
+}
 # END bundled: lib/github-fix-ops.lib.sh
     ;;
   gitlab)
@@ -1365,6 +1431,21 @@ if [ "${FULLSEND_FORGE}" = "github" ]; then
     forge_write_finding_threads_manifest "${FINDING_THREADS_MANIFEST}"
   else
     echo "RUNNER_TEMP is not set — no finding-thread manifest written"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Review-findings manifest (GitHub, issue #2424)
+#
+# Hand the fix agent every open finding of the latest review with its stable
+# f_... id, including findings that have no inline thread. It is the agent's
+# work list; post-fix reads it back to list findings the result left without
+# an action. A stale file from an earlier run is removed first.
+# ---------------------------------------------------------------------------
+if [ "${FULLSEND_FORGE}" = "github" ]; then
+  if REVIEW_FINDINGS_MANIFEST="$(review_findings_manifest_path)"; then
+    rm -f "${REVIEW_FINDINGS_MANIFEST}"
+    forge_write_review_findings_manifest "${REVIEW_FINDINGS_MANIFEST}"
   fi
 fi
 

@@ -56,6 +56,13 @@ if [[ "${1:-} ${2:-}" == "api graphql" ]]; then
   [[ -f "${DATA}/graphql-${page}.json" ]] && cat "${DATA}/graphql-${page}.json"
   exit 0
 fi
+# `gh api --paginate --slurp .../issues/N/comments` (review findings): prints
+# ${DATA}/comments.json; exits 1 when ${DATA}/comments.fail exists.
+if [[ "${1:-}" == "api" && "${*: -1}" == */comments ]]; then
+  [[ -f "${DATA}/comments.fail" ]] && exit 1
+  [[ -f "${DATA}/comments.json" ]] && cat "${DATA}/comments.json"
+  exit 0
+fi
 field=""
 filter="."
 while [[ $# -gt 0 ]]; do
@@ -722,6 +729,83 @@ run_pre_fix "gitlab-no-finding-thread-manifest" 0 "${GL_ENV[@]}" RUNNER_TEMP="${
 [[ -e "${MANIFEST}" ]] && fail "GitLab runs must not write a finding-thread manifest"
 finish
 
+# --- Review-findings manifest (GitHub, issue #2424) ---
+
+FINDINGS_MANIFEST="${RUNNER_TEMP_DIR}/fullsend-fix-review-findings.json"
+
+# findings_marker JSON — the review-findings-v2 marker line for JSON.
+findings_marker() {
+  printf '<!-- fullsend:review-findings-v2:%s -->' "$(printf '%s' "$1" | base64 | tr -d '\n')"
+}
+
+# review_comment LOGIN TYPE BODY — one issue comment as the REST API returns it.
+review_comment() {
+  jq -n --arg login "$1" --arg type "$2" --arg body "$3" '{user: {login: $login, type: $type}, body: $body}'
+}
+
+current_findings='{"version":2,"action":"request-changes","findings":[
+  {"severity":"low","category":"missing-test","file":"src/home.tsx","id":"f_threadless"},
+  {"severity":"low","category":"pattern-inconsistency","file":"src/host.tsx","line":678,"id":"f_threaded","actionable":true},
+  {"severity":"medium","category":"logic-error","file":"src/old.ts","line":3,"id":"f_resolved"},
+  {"severity":"low","category":"naming-convention","file":null,"id":"f_dismissed"}],
+  "dispositions":[{"id":"f_resolved","status":"resolved_by_change"},{"id":"f_dismissed","status":"dismissed_by_human"},
+  {"id":"f_threaded","status":"open"}]}'
+older_findings='{"version":2,"findings":[{"severity":"high","category":"logic-error","file":"a.sh","id":"f_old"}]}'
+sticky_body="$(findings_marker "${current_findings}")"$'\r\n\n## Review\nTwo findings.\n<!-- fullsend:review-agent -->\n<!-- sticky:history-start -->\n'"$(findings_marker "${older_findings}")"
+older_review="$(review_comment test-org-review[bot] Bot "$(findings_marker "${older_findings}")"$'\n<!-- fullsend:review-agent -->')"
+current_review="$(review_comment test-org-review[bot] Bot "${sticky_body}")"
+forged_review="$(review_comment alice User "$(findings_marker "${older_findings}")"$'\n<!-- fullsend:review-agent -->')"
+
+reset_data
+jq -n --argjson a "${older_review}" --argjson b "${current_review}" --argjson c "${forged_review}" \
+  '[[$a], [$b, $c]]' > "${DATA}/comments.json"
+echo stale > "${FINDINGS_MANIFEST}"
+run_pre_fix "github-review-findings-manifest" 0 RUNNER_TEMP="${RUNNER_TEMP_DIR}"
+expect_out "Wrote review-findings manifest: 2 open finding(s)"
+expect_log "${GH_LOG}" "repos/test-org/test-repo/issues/42/comments"
+jq -e '.findings == [
+    {"id": "f_threadless", "severity": "low", "category": "missing-test", "file": "src/home.tsx", "line": null},
+    {"id": "f_threaded", "severity": "low", "category": "pattern-inconsistency", "file": "src/host.tsx", "line": 678,
+     "actionable": true}]' "${FINDINGS_MANIFEST}" >/dev/null \
+  || fail "manifest should list the open findings of the newest review only: $(cat "${FINDINGS_MANIFEST}")"
+finish
+
+reset_data
+jq -n --argjson a "${current_review}" --argjson b "$(review_comment fullsend-ai-review[bot] Bot 'No marker here. <!-- fullsend:review-agent -->')" \
+  '[[$a, $b]]' > "${DATA}/comments.json"
+echo stale > "${FINDINGS_MANIFEST}"
+run_pre_fix "github-review-findings-no-marker" 0 RUNNER_TEMP="${RUNNER_TEMP_DIR}"
+expect_out "no review-findings manifest written"
+[[ -e "${FINDINGS_MANIFEST}" ]] && fail "a review without a findings marker must not leave a manifest"
+finish
+
+reset_data
+jq -n --argjson c "${forged_review}" '[[$c]]' > "${DATA}/comments.json"
+run_pre_fix "github-review-findings-untrusted-author" 0 RUNNER_TEMP="${RUNNER_TEMP_DIR}"
+[[ -e "${FINDINGS_MANIFEST}" ]] && fail "a findings marker from a non-review-bot author must be ignored"
+finish
+
+reset_data
+jq -n --argjson a "$(review_comment acme-review[bot] Bot "${sticky_body}")" '[[$a]]' > "${DATA}/comments.json"
+run_pre_fix "github-review-findings-app-set" 0 RUNNER_TEMP="${RUNNER_TEMP_DIR}" FULLSEND_APP_SET=acme
+expect_out "Wrote review-findings manifest: 2 open finding(s)"
+finish
+
+reset_data
+touch "${DATA}/comments.fail"
+echo stale > "${FINDINGS_MANIFEST}"
+run_pre_fix "github-review-findings-fetch-failure" 0 RUNNER_TEMP="${RUNNER_TEMP_DIR}"
+expect_out "no review-findings manifest written"
+[[ -e "${FINDINGS_MANIFEST}" ]] && fail "a failed fetch must not leave a manifest"
+finish
+
+reset_data
+rm -f "${FINDINGS_MANIFEST}"
+jq -n --argjson b "${current_review}" '[[$b]]' > "${DATA}/comments.json"
+run_pre_fix "gitlab-no-review-findings-manifest" 0 "${GL_ENV[@]}" RUNNER_TEMP="${RUNNER_TEMP_DIR}"
+[[ -e "${FINDINGS_MANIFEST}" ]] && fail "GitLab runs must not write a review-findings manifest"
+finish
+
 # --- Human instruction file (GitHub, issue #2264) ---
 
 INSTRUCTION_FILE="${RUNNER_TEMP_DIR}/fullsend-fix-human-instruction.txt"
@@ -772,6 +856,12 @@ grep -qxF '      - src: ${RUNNER_TEMP}/fullsend-fix-finding-threads.json' "${FIX
   || fail "harness/fix.yaml must mount the manifest from RUNNER_TEMP"
 grep -qxF '        dest: /sandbox/workspace/finding-threads.json' "${FIX_HARNESS}" \
   || fail "harness/fix.yaml must mount the manifest at /sandbox/workspace/finding-threads.json"
+grep -qxF '      - src: ${RUNNER_TEMP}/fullsend-fix-review-findings.json' "${FIX_HARNESS}" \
+  || fail "harness/fix.yaml must mount the review-findings manifest from RUNNER_TEMP"
+grep -qxF '        dest: /sandbox/workspace/review-findings.json' "${FIX_HARNESS}" \
+  || fail "harness/fix.yaml must mount the review-findings manifest at /sandbox/workspace/review-findings.json"
+grep -qF '/sandbox/workspace/review-findings.json' "${SCRIPT_DIR}/../skills/fix-review/SKILL.md" \
+  || fail "skills/fix-review/SKILL.md must name the review-findings manifest"
 grep -qxF '      - src: ${RUNNER_TEMP}/fullsend-fix-human-instruction.txt' "${FIX_HARNESS}" \
   || fail "harness/fix.yaml must mount the human instruction file from RUNNER_TEMP"
 grep -qxF '        dest: /sandbox/workspace/human-instruction.txt' "${FIX_HARNESS}" \

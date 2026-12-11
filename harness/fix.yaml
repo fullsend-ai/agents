@@ -158,6 +158,15 @@ overlays:
       - src: ${RUNNER_TEMP}/fullsend-fix-finding-threads.json
         dest: /sandbox/workspace/finding-threads.json
         optional: true
+      # Every open finding of the latest review with its stable f_... id,
+      # threadless findings included (issue #2424; skills/finding-ids).
+      # Written by pre-fix (forge_write_review_findings_manifest) and read
+      # back by post-fix to list findings the result left without an action.
+      # Without RUNNER_TEMP or a readable review no file exists and the slot
+      # is skipped.
+      - src: ${RUNNER_TEMP}/fullsend-fix-review-findings.json
+        dest: /sandbox/workspace/review-findings.json
+        optional: true
       # The whole /fs-fix instruction (issue #2264). Written by pre-fix for
       # a human trigger with an instruction; skills/fix-review reads it
       # because a line-oriented read of the HUMAN_INSTRUCTION env var (such
