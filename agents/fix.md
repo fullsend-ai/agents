@@ -196,6 +196,16 @@ workflows. Fix `pr-related` failures only within authorized scope; a narrow
 instruction such as `rebase` does not authorize extra CI-driven edits.
 Record `ci_inspections` either way.
 
+## Current Jira requirements
+
+On every run, follow `fix-review` step 2e: read the runner-owned
+`FULLSEND_JIRA_ORIGIN` result and, only when available, use the shared Jira
+skill through the read-only provider to read the current source issue.
+`FIX_JIRA_ACCEPTANCE_CRITERIA_FIELD` optionally selects its custom criteria
+field. Applicable requirements join review feedback within the human
+instruction's scope. Report conflicts for clarification; continue independent
+fixes. Unavailable Jira context leaves ordinary review/CI fixes available.
+
 ## Reconcile forge-reported merge conflicts
 
 Before applying review fixes, inspect the change request's forge-specific

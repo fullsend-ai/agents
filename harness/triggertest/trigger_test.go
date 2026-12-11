@@ -1162,3 +1162,105 @@ func hasTrigger(t *testing.T, harnessFile string) bool {
 	}
 	return strings.TrimSpace(h.Trigger) != ""
 }
+
+// The fix event is forge-sourced. Provider selection must not depend on a
+// Jira-source overlay, and no optional metadata may become a required env ref.
+func TestFixJiraProviderContract(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "fix.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type env struct{ Runner, Sandbox map[string]string }
+	type hostFile struct {
+		Src, Dest string
+		Expand    bool
+	}
+	var h struct {
+		Providers, Skills []string
+		Env               env
+		HostFiles         []hostFile `yaml:"host_files"`
+		Overlays          []struct{ Env env }
+	}
+	if err := yaml.Unmarshal(data, &h); err != nil {
+		t.Fatal(err)
+	}
+	contains := func(items []string, want string) bool {
+		for _, item := range items {
+			if item == want {
+				return true
+			}
+		}
+		return false
+	}
+	if !contains(h.Providers, "jira") || !contains(h.Skills, "skills/jira-forge") {
+		t.Fatal("forge-sourced fixes must declare the runtime-gated Jira provider and shared skill")
+	}
+	if field, ok := h.Env.Sandbox["FIX_JIRA_ACCEPTANCE_CRITERIA_FIELD"]; !ok || field != "" {
+		t.Fatal("custom acceptance criteria must be optional sandbox input")
+	}
+	if _, ok := h.Env.Runner["FIX_JIRA_ACCEPTANCE_CRITERIA_FIELD"]; ok {
+		t.Fatal("runner must not fetch Jira acceptance criteria")
+	}
+	checkEnv := func(e env) {
+		for _, vars := range []map[string]string{e.Runner, e.Sandbox} {
+			for key, value := range vars {
+				if strings.HasPrefix(key, "FULLSEND_JIRA_") || strings.HasPrefix(key, "JIRA_") || strings.Contains(value, "${JIRA_") || strings.Contains(value, "${FULLSEND_JIRA_") {
+					t.Errorf("%s must come from the runtime/provider or optional host file, not required harness expansion", key)
+				}
+			}
+		}
+	}
+	checkEnv(h.Env)
+	for _, overlay := range h.Overlays {
+		checkEnv(overlay.Env)
+	}
+	found := false
+	for _, file := range h.HostFiles {
+		if strings.Contains(file.Dest, "jira-context") {
+			t.Fatal("fix must not consume a host-side Jira snapshot")
+		}
+		if file.Src != "env/jira/fix.env" {
+			continue
+		}
+		found = true
+		if !file.Expand || file.Dest != "/sandbox/workspace/.env.d/jira-fix.env" {
+			t.Fatal("optional Jira metadata must be expanded into sandbox .env.d")
+		}
+		template, err := os.ReadFile(filepath.Join("..", "..", file.Src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name string
+			vars map[string]string
+		}{
+			{"unavailable", nil},
+			{"bearer", map[string]string{"JIRA_BASE_URL": "https://test.atlassian.net", "JIRA_API_URL": "https://api.atlassian.com/ex/jira/test-site"}},
+			{"basic", map[string]string{"JIRA_BASE_URL": "https://test.atlassian.net", "JIRA_USER_EMAIL": "fixture@example.com"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				expanded := os.Expand(string(template), func(key string) string { return tc.vars[key] })
+				for _, line := range strings.Split(expanded, "\n") {
+					if !strings.HasPrefix(line, "export ") {
+						continue
+					}
+					key, value, ok := strings.Cut(strings.TrimPrefix(line, "export "), "=")
+					if !ok {
+						t.Fatalf("bad env line %q", line)
+					}
+					switch key {
+					case "JIRA_BASE_URL", "JIRA_API_URL", "JIRA_USER_EMAIL":
+						if value != `"`+tc.vars[key]+`"` {
+							t.Errorf("%s = %s", key, value)
+						}
+					default:
+						t.Errorf("unexpected metadata export %s", key)
+					}
+				}
+			})
+		}
+	}
+	if !found {
+		t.Fatal("missing optional Jira metadata host file")
+	}
+}

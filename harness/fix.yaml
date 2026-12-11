@@ -25,6 +25,9 @@ providers:
   - package-registries
   - gitleaks
   - openai
+  # Requires fullsend-ai/fullsend#10162: the runtime removes Jira when
+  # the live origin is unavailable; the event remains forge-sourced.
+  - jira
 
 role: coder
 slug: fullsend-ai-coder
@@ -87,11 +90,15 @@ host_files:
     optional: true
   - src: ${REVIEW_BODY_FILE}
     dest: /sandbox/workspace/review-body.txt
+  - src: env/jira/fix.env
+    dest: /sandbox/workspace/.env.d/jira-fix.env
+    expand: true
   - src: ${GCP_OIDC_TOKEN_FILE}
     dest: /sandbox/workspace/.gcp-oidc-token
     optional: true
 
 skills:
+  - skills/jira-forge
   - skills/fix-review
   - skills/fix-history-rewrite
   - skills/fix-ci-inspection
@@ -115,6 +122,10 @@ env:
     # forge reports a real conflict. Override via base: composition.
     FIX_CONFLICT_UPDATE_STRATEGY: "merge"
   sandbox:
+    FIX_JIRA_ACCEPTANCE_CRITERIA_FIELD: ""
+    # Set per command from FULLSEND_JIRA_ORIGIN by fix-review step 2e.
+    # The forge event URL continues to identify the PR/MR.
+    ISSUE_URL: ""
     MAX_RETRIES: "1"
     TIMEOUT_SECONDS: "1500"
     STRATEGY_ESCALATION_THRESHOLD: "3"

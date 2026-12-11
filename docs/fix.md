@@ -6,7 +6,9 @@ Review-feedback specialist that reads review comments on open PRs, implements ta
 
 ## Setup
 
-No additional setup is required beyond the standard fullsend configuration.
+No additional setup is required beyond the standard fullsend configuration
+for review fixes. Reading [current Jira context](#current-jira-context)
+requires the Jira connection configuration and credentials described below.
 
 ## How it helps
 
@@ -22,7 +24,7 @@ The fix agent runs automatically when the [review agent](review.md) submits a
 
 It can also be triggered manually with the `/fs-fix` command.
 
-The harness also declares a CEL `trigger:` for fullsend's harness dispatch, on GitHub and GitLab only: `/fs-fix` from a human on a same-repo PR/MR, or a "changes requested" review from a `*-review[bot]` reviewer on a same-repo PR that is bot-authored or labeled `fullsend-fix` and is not labeled `fullsend-no-fix`. It has no Jira path. Dispatch does not evaluate it for the built-in fix agent yet, so the routing above is what runs today.
+The harness also declares a CEL `trigger:` for fullsend's harness dispatch, on GitHub and GitLab only: `/fs-fix` from a human on a same-repo PR/MR, or a "changes requested" review from a `*-review[bot]` reviewer on a same-repo PR that is bot-authored or labeled `fullsend-fix` and is not labeled `fullsend-no-fix`. Jira issues do not trigger the fix agent directly. Dispatch does not evaluate it for the built-in fix agent yet, so the routing above is what runs today.
 
 ## Commands
 
@@ -55,6 +57,80 @@ command. The text gives you direct control over what to fix:
 further automatic fix runs. Manual `/fs-fix` commands still work.
 Remove the label or use `/fs-fix` to re-engage.
 
+## Current Jira context
+
+For a Jira-originated PR/MR, the fix agent reads the current issue through
+Fullsend's built-in read-only `jira` provider and shared `jira-forge` skill.
+No special wording in `/fs-fix` is needed. Applicable requirements join
+review feedback; narrow human instructions still limit scope, and conflicts
+are reported for clarification. Jira issues do not trigger fixes directly.
+
+### Platform dependency and rollout
+
+This harness requires [fullsend-ai/fullsend#10162](https://github.com/fullsend-ai/fullsend/pull/10162)
+(current integration baseline: `5061918cdb2357dd7a28d335f1f6660a418f36d6`).
+Keep the companion PR draft until that platform change merges. Test both
+pinned commits together, then deploy a Fullsend release or immutable commit
+containing #10162 before selecting this updated agents revision. Configure
+both the managed workflow revision and the CLI version; updating the agents
+revision alone does not provide the runtime credential gate. Older platform
+versions are not supported by this provider-enabled harness.
+
+Use the standard Jira connection and static-token or OAuth credentials
+configured for Fullsend; no custom runner-secret aliases are needed. See
+[Fullsend's Jira integration guide](https://github.com/fullsend-ai/fullsend/blob/main/docs/guides/user/jira-integration.md).
+The platform checks the live PR/MR description, same-repository identity and
+configured tenant before enabling the provider. It supports legacy
+`tracker.jira` and canonical `connections.jira` configuration. The editable
+origin marker is not authenticated provenance; the companion relies on the
+platform's access decision and does not establish stronger provenance.
+
+### Origin and credentials
+
+The runner sets reserved `FULLSEND_JIRA_ORIGIN` JSON inside the sandbox.
+Only `status: "available"` with Jira identity enables the agent's read; the
+agent checks the fetched issue key against that identity. Missing, malformed
+or unavailable results skip Jira reads and leave ordinary review/CI fixes
+available. This fallback does not make an older platform safe to deploy with
+the new provider declaration. Older PRs without a marker are not backfilled.
+The companion does not parse PR/MR bodies or stage a Jira snapshot.
+
+The provider gives the sandbox an opaque placeholder; the proxy holds the
+real credential. The shared Jira skill handles Basic/Bearer authentication
+and refreshed OAuth placeholders. Optional API/base URL and email metadata
+arrive through `env/jira/fix.env`, so unavailable Jira does not require
+missing environment variables. The run remains GitHub/GitLab-sourced for
+status routing. The platform applies the stricter forge/Jira progress and
+artifact settings when Jira access is enabled.
+
+Jira HTTP failures and partial comment reads are reported while independent
+fixes continue. With the current #10162 baseline, required Jira metadata
+discovery and initial OAuth mint failures can still stop startup before the
+agent runs; the companion's read-error fallback cannot handle those failures.
+
+### Acceptance criteria and history
+
+To read a separate Acceptance Criteria field, verify its ID and issue-type
+applicability, then override the non-secret sandbox setting in a custom
+harness inheriting through `base:` (see [custom harness configuration](code.md#how-to-configure)):
+
+```yaml
+env:
+  sandbox:
+    FIX_JIRA_ACCEPTANCE_CRITERIA_FIELD: "customfield_10718"
+```
+
+The field ID above is an example, not a portable default. The default is
+empty. The agent requests a configured `customfield_N` alongside the current
+description and paginated comments; it reports unset, malformed, absent or
+inaccessible fields separately. A null value cannot distinguish an empty
+field from an inaccessible one. Text and rich-text JSON are retained.
+
+This supplies current content, not a historical diff. The agent reports
+differences from the implementation and states that it cannot verify what
+changed since PR creation. Historical comparison remains follow-up work for
+AISDLC-835.
+
 ## Control labels
 
 | Label | Meaning |
@@ -73,9 +149,15 @@ See [Customizing with AGENTS.md](https://fullsend.sh/docs/guides/user/customizin
 
 | Variable | Default | Effect |
 |----------|---------|--------|
+| `FIX_JIRA_ACCEPTANCE_CRITERIA_FIELD` | empty | Sandbox Jira custom field ID (`customfield_N`); configure through a base-derived harness after verifying the field for the project. See [Current Jira context](#current-jira-context). |
 | `FULLSEND_FORGE` | `github` | Selects the forge platform (`github` or `gitlab`). Set automatically by the harness forge overlays (`overlays:` entries guarded by `runtime.forge`). |
 | `GITHUB_SIGNED_COMMITS` | `false` | `true` publishes the branch through the GitHub Git Data API so GitHub signs the commits (see [Signed commits](code.md#signed-commits)); anything else keeps `git push`. Set in the GitHub overlay (`runtime.forge == "github"`) of `harness/fix.yaml`; override via `base:` composition. |
 | `FIX_CONFLICT_UPDATE_STRATEGY` | `merge` | How the fix agent updates a PR/MR when the forge reports a **real** merge conflict: `merge` (default; creates a merge commit and preserves history) or `rebase` (replays the PR onto the target; the post-script force-pushes with `--force-with-lease`). Blocked/behind/unknown mergeability is never treated as a conflict. Override via `base:` composition. |
+
+### Skill: `jira-forge`
+
+Shared read-only Jira API recipes, authentication and pagination. The fix
+procedure selects the originating issue from the platform's origin result.
 
 ### Skill: `fix-review`
 

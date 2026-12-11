@@ -43,6 +43,9 @@ mkdir -p "${MOCK_BIN}" "${DATA}" "${HOME_DIR}"
 # ${DATA}/<field>.fail exists.
 printf '#!/usr/bin/env bash\nLOG=%q\nDATA=%q\n' "${GH_LOG}" "${DATA}" > "${MOCK_BIN}/gh"
 cat >> "${MOCK_BIN}/gh" <<'MOCKEOF'
+for name in FULLSEND_JIRA_TOKEN FULLSEND_JIRA_EMAIL FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET JIRA_TOKEN JIRA_USER_EMAIL JIRA_API_TOKEN JIRA_API_EMAIL JIRA_API_CLIENT_ID JIRA_API_CLIENT_SECRET; do
+  if [[ -v "${name}" ]]; then echo "JIRA-CREDENTIAL-LEAK" >> "${LOG}"; exit 88; fi
+done
 echo "gh $*" >> "${LOG}"
 # `gh api graphql` (review threads): page N+1 is ${DATA}/graphql-<N+1>.json,
 # chosen by the cursor argument (page 1 has none); exits 1 when
@@ -80,6 +83,9 @@ MOCKEOF
 # ${DATA}/mr.fail exists.
 printf '#!/usr/bin/env bash\nLOG=%q\nDATA=%q\n' "${CURL_LOG}" "${DATA}" > "${MOCK_BIN}/curl"
 cat >> "${MOCK_BIN}/curl" <<'MOCKEOF'
+for name in FULLSEND_JIRA_TOKEN FULLSEND_JIRA_EMAIL FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET JIRA_TOKEN JIRA_USER_EMAIL JIRA_API_TOKEN JIRA_API_EMAIL JIRA_API_CLIENT_ID JIRA_API_CLIENT_SECRET; do
+  if [[ -v "${name}" ]]; then echo "JIRA-CREDENTIAL-LEAK" >> "${LOG}"; exit 88; fi
+done
 echo "curl $*" >> "${LOG}"
 [[ -f "${DATA}/mr.fail" ]] && exit 22
 [[ -f "${DATA}/mr.json" ]] && cat "${DATA}/mr.json"
@@ -781,6 +787,22 @@ grep -qF '/sandbox/workspace/human-instruction.txt' "${SCRIPT_DIR}/../skills/fix
 grep -qxF '  - skills/finding-ids' "${FIX_HARNESS}" || fail "harness/fix.yaml must load skills/finding-ids"
 grep -qxF '  - skills/finding-ids' "${SCRIPT_DIR}/../harness/review.yaml" || fail "harness/review.yaml must load skills/finding-ids"
 finish
+
+# The pre-script no longer fetches Jira. Both forge readers run without
+# inherited Jira credentials, while normal input validation still succeeds.
+for forge in github gitlab; do
+  reset_data
+  jira_env=(FULLSEND_JIRA_TOKEN=jira-fixture-token FULLSEND_JIRA_EMAIL=fixture@example.com
+    FULLSEND_JIRA_CLIENT_ID=jira-fixture-client FULLSEND_JIRA_CLIENT_SECRET=jira-fixture-secret
+    JIRA_TOKEN=jira-fixture-alias JIRA_USER_EMAIL=alias@example.com
+    JIRA_API_TOKEN=jira-api-fixture JIRA_API_EMAIL=api@example.com
+    JIRA_API_CLIENT_ID=jira-api-client JIRA_API_CLIENT_SECRET=jira-api-secret)
+  [[ "${forge}" != gitlab ]] || jira_env+=("${GL_ENV[@]}")
+  run_pre_fix "${forge}-jira-credentials-isolated" 0 "${jira_env[@]}"
+  expect_no_log "${GH_LOG}" "JIRA-CREDENTIAL-LEAK"
+  expect_no_log "${CURL_LOG}" "JIRA-CREDENTIAL-LEAK"
+  finish
+done
 
 # --- Summary ---
 
