@@ -97,9 +97,19 @@ inline thread:
 ```
 
 This list is your work list, and the review body describes each
-finding. The list and the body come from the same review, so match a
-listed finding to its review-body finding by file, line, and category.
-`file: null` means a PR-level finding. Give every listed finding one
+finding. The list carries no finding text, so match a listed finding to
+its review-body finding by file, line, and category. `file: null` means
+a PR-level finding. Those three fields do not always identify one
+finding: when two findings share all three, each carries
+`indistinguishable_from` with the other ids, for example
+`{"id": "f_aaa", ..., "indistinguishable_from": ["f_bbb"]}`. Never pick
+which review-body finding belongs to which id by position or wording.
+Treat the whole group as one: if a single outcome fits every finding in
+it (all fixed, or all declined for the same reason), give each id that
+disposition and name every concern in the `description` or `reason`.
+Otherwise give each id `needs_human` and say in the `description` or
+`reason` that the findings could not be told apart, so no id gets
+another finding's outcome. Give every listed finding one
 action carrying its `id` as `finding_id`, with a disposition from the
 table below, whether or not it has a thread. On a bot-triggered run the
 post-script lists every listed finding that has no action as unaddressed

@@ -796,6 +796,14 @@ _review_findings_from_comments() {
           | {id, severity, category, file, line}
             + (if (.actionable | type) == "boolean" then {actionable} else {} end) ]
       }
+    # The record carries no finding text, so file, line, and category are the
+    # only join to the review body. Name the other findings a finding cannot
+    # be told apart from by those fields, so the agent never guesses between
+    # them (the finding-ids skill says what to do instead).
+    | .findings |= (. as $all
+        | map(. as $f
+            | [ $all[] | select(.id != $f.id and .file == $f.file and .line == $f.line and .category == $f.category) | .id ] as $same
+            | if ($same | length) > 0 then . + {indistinguishable_from: $same} else . end))
   '
 }
 

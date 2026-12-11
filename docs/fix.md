@@ -218,7 +218,11 @@ work list is the review itself, not the thread list:
    severity, category, file, and line. The file is
    `${RUNNER_TEMP}/fullsend-fix-review-findings.json`, mounted in the sandbox as
    `/sandbox/workspace/review-findings.json`. When the comment or record cannot
-   be read, no file is written and the agent works from the review body.
+   be read, no file is written and the agent works from the review body. The
+   record holds no finding text, so file, line, and category are the only join
+   to the review body. A finding that shares all three with another one lists
+   that finding's id under `indistinguishable_from`, and the agent gives the
+   group one shared outcome or `needs_human` instead of guessing.
 2. **Agent.** The agent gives every listed finding one action with its
    `finding_id` and a disposition, whether or not the finding has a thread.
 3. **Post-script.** On a bot-triggered run, `process-fix-result.py` compares

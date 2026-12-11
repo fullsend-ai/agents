@@ -770,6 +770,24 @@ jq -e '.findings == [
   || fail "manifest should list the open findings of the newest review only: $(cat "${FINDINGS_MANIFEST}")"
 finish
 
+# Two threadless findings that share file, line, and category cannot be told
+# apart by those fields; each manifest entry must name the other.
+twin_findings='{"version":2,"action":"request-changes","findings":[
+  {"severity":"medium","category":"missing-test","file":"src/home.tsx","id":"f_twinA"},
+  {"severity":"medium","category":"missing-test","file":"src/home.tsx","id":"f_twinB"},
+  {"severity":"medium","category":"missing-test","file":"src/home.tsx","line":7,"id":"f_otherLine"},
+  {"severity":"medium","category":"logic-error","file":"src/home.tsx","id":"f_otherCategory"}]}'
+twin_review="$(review_comment test-org-review[bot] Bot "$(findings_marker "${twin_findings}")"$'\n<!-- fullsend:review-agent -->')"
+reset_data
+jq -n --argjson a "${twin_review}" '[[$a]]' > "${DATA}/comments.json"
+run_pre_fix "github-review-findings-indistinguishable" 0 RUNNER_TEMP="${RUNNER_TEMP_DIR}"
+expect_out "Wrote review-findings manifest: 4 open finding(s)"
+jq -e '(.findings | map({(.id): (.indistinguishable_from // null)}) | add)
+    == {"f_twinA": ["f_twinB"], "f_twinB": ["f_twinA"], "f_otherLine": null, "f_otherCategory": null}' \
+    "${FINDINGS_MANIFEST}" >/dev/null \
+  || fail "findings sharing file, line, and category must name each other: $(cat "${FINDINGS_MANIFEST}")"
+finish
+
 reset_data
 jq -n --argjson a "${current_review}" --argjson b "$(review_comment fullsend-ai-review[bot] Bot 'No marker here. <!-- fullsend:review-agent -->')" \
   '[[$a, $b]]' > "${DATA}/comments.json"
