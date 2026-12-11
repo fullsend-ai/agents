@@ -461,11 +461,16 @@ leaves room for the lists and footers. The stored state keeps every cause
 non-ASCII escaped, under Jira's 32768-character property limit, it drops
 evidence and then cuts cause text, and fails the
 run, before any label or comment changes, if the names alone do not fit.
+When the "Other open candidates" evidence is what does not fit, the error
+says so, so the log names that entry rather than the cause names.
 The schema caps the lists (10 open causes, 25 ruled out), so a longer list
-fails validation and the agent is asked again. It does not limit the
-text: the post-script cuts a cause name to 200 characters and its evidence to
-300 when it stores them (the "Other open candidates" entry's evidence, which
-names the causes past the ninth, is kept whole), and drops an entry with an empty or blank name with a
+fails validation and the agent is asked again. The one text it also caps is
+the "Other open candidates" entry's evidence, which names the causes past
+the ninth and is kept whole when the state is stored (maxLength 4000, in
+`agents/triage.md` too), so a longer entry fails validation and the agent
+is asked to merge those names into fewer, broader causes. Other text it
+does not limit: the post-script cuts a cause name to 200 characters and its evidence to
+300 when it stores them, and drops an entry with an empty or blank name with a
 warning, rather than failing the run.
 
 A re-run starts from the newest state in a comment the triage account wrote
