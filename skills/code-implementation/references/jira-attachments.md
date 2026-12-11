@@ -14,8 +14,11 @@ step in step 2:
 if test -f /tmp/jira-attachments/manifest.json; then
   ISSUE_KEY="${ISSUE_URL##*/browse/}"
   if jq -e --arg key "${ISSUE_KEY}" '.issue_key == $key' /tmp/jira-attachments/manifest.json >/dev/null; then
-    tar -xf /tmp/jira-attachments/attachments.tar -C /tmp/jira-attachments/ --no-same-owner --no-same-permissions
-    jq '{issue_key, parent_key, documents, unavailable, lookup_errors}' /tmp/jira-attachments/manifest.json
+    if tar -xf /tmp/jira-attachments/attachments.tar -C /tmp/jira-attachments/ --no-same-owner --no-same-permissions; then
+      jq '{issue_key, parent_key, documents, unavailable, lookup_errors}' /tmp/jira-attachments/manifest.json
+    else
+      echo "::warning::Jira attachment unpack failed — attachment context unavailable"
+    fi
   else
     echo "::warning::stale Jira attachment manifest — attachment context unavailable"
   fi
@@ -23,6 +26,11 @@ else
   echo "::notice::no Jira attachment manifest staged"
 fi
 ```
+
+On the unpack failure branch, do not print or present the manifest's
+documents as usable: the warning is the outcome, and the attachment
+context is reported as unavailable. A failed unpack is not a reason
+to stop.
 
 You never download attachments. Before the sandbox started, the runner
 pre-script selected the attachments it could stage, downloaded them on
@@ -115,12 +123,15 @@ context, not a reason to stop.
 ## Reading rules
 
 - The triggering issue's attachments are part of the issue's content.
-  Read each one and judge its relevance to the requested work, within
-  the issue's scope.
-- Parent attachments are background, never scope. They follow the
-  parent publication rule: details found only in the parent, its
-  attachments included, are not quoted, paraphrased or summarized in
-  commit messages, `pr_body` or any other published output.
+  Open and read each staged document before judging its relevance to
+  the requested work — never judge by filename — within the issue's
+  scope.
+- Parent attachments are background, never scope. Inspect the staged
+  parent documents whose `parent_key` matches the parent actually
+  read, as context only. They follow the parent publication rule:
+  details found only in the parent, its attachments included, are
+  not quoted, paraphrased or summarized in commit messages, `pr_body`
+  or any other published output.
 - When an attachment conflicts with the issue description, the
   description wins, and the conflict is mentioned in `pr_body`.
 - Read each document from the top. When a read comes back truncated,
@@ -139,9 +150,13 @@ context, not a reason to stop.
 - A non-empty `lookup_errors` means that side's attachment context is
   incomplete: report the attachment context as unavailable.
 - A missing manifest means staging did not run or published nothing.
-  Check `fields.attachment` in the issue payload already fetched in
-  step 1 of the procedure: empty → the issue has no attachments, say
-  nothing; non-empty → report the attachment context as unavailable.
+  Check attachment presence in the issue payload already fetched in
+  step 1 (`fields.attachment`) and in the parent read from the Parent
+  Issue recipe — its output includes an attachment count, so this
+  needs no extra fetch and no further ancestor. Issue attachments
+  present → report the attachment context as unavailable; parent
+  attachments present → report them by count only, never filenames or
+  content; both empty → the issue has no attachments, say nothing.
 
 ## No attachments
 

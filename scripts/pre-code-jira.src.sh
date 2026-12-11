@@ -26,8 +26,9 @@
 #   FULLSEND_JIRA_CLIENT_ID, FULLSEND_JIRA_CLIENT_SECRET
 #                      — service-account OAuth 2.0 client credentials,
 #                         instead of JIRA_TOKEN (needs JIRA_API_URL)
-#   RUNNER_TEMP        — required for Jira attachment staging; holds
-#                         fullsend-code-jira-attachments/{manifest.json,attachments.tar}
+#   RUNNER_TEMP        — required for Jira attachment staging; holds per-job
+#                         manifest.json and attachments.tar under fullsend-code-jira-attachments/
+#   GITHUB_RUN_ID or CI_JOB_ID — required to identify this job for attachment staging
 #   GH_TOKEN / GITLAB_TOKEN — target forge token for the existing-PR check;
 #                         the check is skipped when unset
 #   COMMENT_BODY       — trigger comment; when unset, read from the dispatch

@@ -27,8 +27,9 @@
 #   FULLSEND_JIRA_CLIENT_ID, FULLSEND_JIRA_CLIENT_SECRET
 #                      — service-account OAuth 2.0 client credentials,
 #                         instead of JIRA_TOKEN (needs JIRA_API_URL)
-#   RUNNER_TEMP        — required for Jira attachment staging; holds
-#                         fullsend-code-jira-attachments/{manifest.json,attachments.tar}
+#   RUNNER_TEMP        — required for Jira attachment staging; holds per-job
+#                         manifest.json and attachments.tar under fullsend-code-jira-attachments/
+#   GITHUB_RUN_ID or CI_JOB_ID — required to identify this job for attachment staging
 #   GH_TOKEN / GITLAB_TOKEN — target forge token for the existing-PR check;
 #                         the check is skipped when unset
 #   COMMENT_BODY       — trigger comment; when unset, read from the dispatch
@@ -120,8 +121,19 @@ _jira_code_attachment_warning() {
   printf '::warning::Could not stage Jira attachments (%s)\n' "$1"
 }
 
+# GitLab jobs can share RUNNER_TEMP. Keep this job-specific path in step
+# with harness/code.yaml, and never use a shared fallback without a job ID.
+_jira_code_attachments_dir() {
+  [[ -n "${RUNNER_TEMP:-}" ]] || return 1
+  [[ -n "${GITHUB_RUN_ID:-}${CI_JOB_ID:-}" ]] || return 1
+  printf '%s/fullsend-code-jira-attachments/run-%s-%s-%s-%s\n' "${RUNNER_TEMP}" \
+    "${GITHUB_RUN_ID:-}" "${GITHUB_RUN_ATTEMPT:-}" "${GITHUB_JOB:-}" "${CI_JOB_ID:-}"
+}
+
 code_clear_jira_attachments() {
-  if [[ -n "${RUNNER_TEMP:-}" ]] && ! rm -rf -- "${RUNNER_TEMP}/fullsend-code-jira-attachments" >/dev/null 2>&1; then
+  local dir
+  dir=$(_jira_code_attachments_dir) || return 0
+  if ! rm -rf -- "${dir}" >/dev/null 2>&1; then
     _jira_code_attachment_warning cleanup
     return 1
   fi
@@ -169,27 +181,23 @@ _jira_code_api() {
   _jira_require_vars || return 1
   local api_base
   api_base=$(_jira_api_base) || return 1
+  local args=(
+    --fail --silent --show-error
+    --connect-timeout 10 --max-time 30
+    --header "Content-Type: application/json"
+    --request "${method}"
+    "${api_base}/rest/api/3${endpoint}"
+    "$@"
+  )
 
   if [[ -n "${_jira_code_pinned_token}" ]]; then
-    curl --oauth2-bearer "${_jira_code_pinned_token}" \
-      --fail --silent --show-error \
-      --connect-timeout 10 --max-time 30 \
-      --header "Content-Type: application/json" \
-      --request "${method}" \
-      "${api_base}/rest/api/3${endpoint}" \
-      "$@"
-    return
+    curl --oauth2-bearer "${_jira_code_pinned_token}" "${args[@]}"
+  else
+    jira_auth_curl "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" "${args[@]}"
   fi
-  jira_auth_curl "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
-    --fail --silent --show-error \
-    --connect-timeout 10 --max-time 30 \
-    --header "Content-Type: application/json" \
-    --request "${method}" \
-    "${api_base}/rest/api/3${endpoint}" \
-    "$@"
 }
 
-# Print the actual byte count, preserving the timeout and filesize exit codes.
+# Print the actual byte count, preserving the deadline and filesize exit codes.
 # Older curl versions only enforce --max-filesize with a known Content-Length.
 # Bound the stream as well, keeping at most one byte beyond the cap.
 _jira_code_download_attachment() {
@@ -235,7 +243,7 @@ _jira_code_stage_cleanup() {
 # No raw curl, jq or filesystem diagnostics reach the log.
 _jira_code_stage_attachments() (
   set +x
-  local issue_key="$1" dir="${RUNNER_TEMP}/fullsend-code-jira-attachments"
+  local issue_key="$1" dir="$2"
   local phase=setup work=""
   trap '_jira_code_stage_cleanup' EXIT
 
@@ -262,8 +270,8 @@ _jira_code_stage_attachments() (
     (( remaining > 0 )) || return "${_JIRA_CODE_CURL_TIMED_OUT}"
     command curl -q --proto '=https' --location --max-redirs 0 "$@" \
       --max-time "$((remaining < 30 ? remaining : 30))" || curl_status=$?
-    # A request's own timeout isn't the end of the staging budget.
-    if (( curl_status == _JIRA_CODE_CURL_TIMED_OUT && remaining > 30 )); then
+    # A connect or request timeout may leave time for later downloads.
+    if (( curl_status == _JIRA_CODE_CURL_TIMED_OUT && SECONDS < deadline )); then
       return 1
     fi
     return "${curl_status}"
@@ -389,10 +397,7 @@ _jira_code_stage_attachments() (
           fi
         else
           case "$?" in
-            "${_JIRA_CODE_CURL_TIMED_OUT}")
-              deadline="${SECONDS}"
-              reason="time limit"
-              ;;
+            "${_JIRA_CODE_CURL_TIMED_OUT}") reason="time limit" ;;
             "${_JIRA_CODE_CURL_FILESIZE_EXCEEDED}") reason="${cap_reason}" ;;
             *) reason="download failed" ;;
           esac
@@ -426,6 +431,7 @@ _jira_code_stage_attachments() (
 
   # Fail closed on a stale output directory that could not be cleared.
   phase=publish
+  mkdir -p -- "${dir%/*}" || return 1
   mkdir -m 700 -- "${dir}" || return 1
   if ! mv -- "${work}/attachments.tar" "${work}/manifest.json" "${dir}/"; then
     rm -rf -- "${dir}"
@@ -434,10 +440,11 @@ _jira_code_stage_attachments() (
 )
 
 code_stage_jira_attachments() {
-  if [[ -z "${RUNNER_TEMP:-}" ]]; then
-    echo "::warning::RUNNER_TEMP is not set — no Jira attachments staged for the code agent"
+  local dir
+  if ! dir=$(_jira_code_attachments_dir); then
+    echo "::warning::RUNNER_TEMP or the CI job identifier is not set — no Jira attachments staged for the code agent"
   else
-    _jira_code_stage_attachments "$1" 2>/dev/null || true
+    _jira_code_stage_attachments "$1" "${dir}" 2>/dev/null || true
   fi
 }
 # END bundled: lib/jira-code-attachments.lib.sh

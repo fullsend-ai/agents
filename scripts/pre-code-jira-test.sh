@@ -59,6 +59,21 @@ exit 0
 GHEOF
   chmod +x "${mock_bin}/gh"
 
+  # Fail only the requested staging cleanup, including when tests run as root.
+  if [[ -n "${MOCK_ATTACHMENT_CLEANUP_BLOCK_DIR:-}" ]]; then
+    cat > "${mock_bin}/rm" <<'RMEOF'
+#!/usr/bin/env bash
+for arg in "$@"; do
+  if [[ "${arg%/}" == "${MOCK_ATTACHMENT_CLEANUP_BLOCK_DIR}" ]]; then
+    echo 'raw-cleanup-stderr-fake-jira-token' >&2
+    exit 1
+  fi
+done
+exec /bin/rm "$@"
+RMEOF
+    chmod +x "${mock_bin}/rm"
+  fi
+
   # Mock curl: Jira search, issue metadata and attachment downloads; GitLab MRs.
   cat > "${mock_bin}/curl" <<'CURLEOF'
 #!/usr/bin/env bash
@@ -92,7 +107,7 @@ curl_size_exceeded=63   # CURLE_FILESIZE_EXCEEDED
 attachment_response() {
   case "$1" in
     */issue/*)
-      [[ ! -e "${RUNNER_TEMP}/fullsend-code-jira-attachments/stale" ]] || return "${curl_http_error}"
+      [[ ! -e "${MOCK_ATTACHMENT_STAGE_DIR}/stale" ]] || return "${curl_http_error}"
       local key="${1%%\?*}"
       jq -ce --arg key "${key##*/}" '.[$key]' "${MOCK_ATTACHMENT_FIXTURE}" || return "${curl_http_error}"
       ;;
@@ -101,9 +116,10 @@ attachment_response() {
       id="${id%%\?*}"
       attachment="$(jq -ce --arg id "${id}" \
         '[.[].fields.attachment | arrays | .[] | select(.id == $id)][0]' "${MOCK_ATTACHMENT_FIXTURE}")" || return "${curl_http_error}"
-      if jq -e '.mock == "fail"' <<< "${attachment}" > /dev/null; then
-        return "${curl_http_error}"
-      fi
+      case "$(jq -r '.mock // empty' <<< "${attachment}")" in
+        fail) return "${curl_http_error}" ;;
+        timeout) return "${curl_timed_out}" ;;
+      esac
       pem_variant="$(jq -r '.mock_pem_header // empty' <<< "${attachment}")"
       if [[ -n "${pem_variant}" ]]; then
         # Build the fake header at runtime so secret scanners don't flag the fixture.
@@ -289,7 +305,7 @@ if [[ "$(uname -s)" == Linux ]]; then
 fi
 echo "installer jira=${JIRA_TOKEN:-unset} email=${JIRA_USER_EMAIL:-unset} fullsend=${FULLSEND_JIRA_TOKEN:-unset} fullsend-email=${FULLSEND_JIRA_EMAIL:-unset} proc-leak=${leak} client-id=${FULLSEND_JIRA_CLIENT_ID:-unset} client-secret=${FULLSEND_JIRA_CLIENT_SECRET:+set}" >> "${TOOL_CALLS}"
 if [[ "${MOCK_ATTACHMENT_ORDER:-}" == 1 ]]; then
-  stage="${RUNNER_TEMP}/fullsend-code-jira-attachments"
+  stage="${MOCK_ATTACHMENT_STAGE_DIR}"
   [[ -s "${stage}/manifest.json" && -s "${stage}/attachments.tar" ]] || exit 1
   echo "installer sees staged attachments" >> "${TOOL_CALLS}"
 fi
@@ -950,7 +966,11 @@ fi
 # --- Jira document attachment staging ---
 
 ATTACHMENT_TEMP="${TMPDIR}/attachment-runner-temp"
-ATTACHMENT_DIR="${ATTACHMENT_TEMP}/fullsend-code-jira-attachments"
+ATTACHMENT_ROOT="${ATTACHMENT_TEMP}/fullsend-code-jira-attachments"
+ATTACHMENT_RUN_ID=1001
+ATTACHMENT_RUN_ATTEMPT=1
+ATTACHMENT_JOB=code
+ATTACHMENT_DIR="${ATTACHMENT_ROOT}/run-${ATTACHMENT_RUN_ID}-${ATTACHMENT_RUN_ATTEMPT}-${ATTACHMENT_JOB}-"
 ATTACHMENT_MANIFEST="${ATTACHMENT_DIR}/manifest.json"
 ATTACHMENT_ARCHIVE="${ATTACHMENT_DIR}/attachments.tar"
 ATTACHMENT_FIXTURE_DIR="${SCRIPT_DIR}/test-fixtures/jira-code-attachments"
@@ -983,6 +1003,11 @@ run_attachment_case() {
     fixture="${TMPDIR}/attachment-count-limit.json"
   fi
   run_script "${runner_temp}
+GITHUB_RUN_ID=${ATTACHMENT_RUN_ID}
+GITHUB_RUN_ATTEMPT=${ATTACHMENT_RUN_ATTEMPT}
+GITHUB_JOB=${ATTACHMENT_JOB}
+CI_JOB_ID=
+MOCK_ATTACHMENT_STAGE_DIR=${ATTACHMENT_DIR}
 MOCK_ATTACHMENT_FIXTURE=${fixture}
 ${extra}"
 }
@@ -1162,15 +1187,20 @@ attachment_check count-limit-manifest attachment_manifest_matches '
 '
 attachment_check count-limit-downloads attachment_requests attachment '/attachment/content/201?redirect=false'
 
-reset_attachment_stage
-run_attachment_case download-failure
-attachment_check download-failure-exit test "${RUN_EXIT}" -eq 0
-attachment_check download-failure-keeps-other-file attachment_members issue/notes.md
-attachment_check download-failure-manifest attachment_manifest_matches '
-  (.documents | map(.filename)) == ["notes.md"] and .lookup_errors == [] and .unavailable == [
-    {source: "issue", key: "PROJ-42", filename: "broken.md", reason: "download failed"}
-  ]
-'
+for scenario in download-failure connect-timeout; do
+  reset_attachment_stage
+  # Below curl's 30s request cap, but with ample time left after an immediate timeout.
+  run_attachment_case "${scenario}" 'JIRA_CODE_ATTACHMENTS_DEADLINE_SECONDS=25'
+  attachment_check "${scenario}-exit" test "${RUN_EXIT}" -eq 0
+  attachment_check "${scenario}-keeps-other-file" attachment_members issue/notes.md
+  attachment_check "${scenario}-manifest" attachment_manifest_matches '
+    (.documents | map(.filename)) == ["notes.md"] and .lookup_errors == [] and .unavailable == [
+      {source: "issue", key: "PROJ-42", filename: "broken.md", reason: "download failed"}
+    ]
+  '
+  attachment_check "${scenario}-downloads" attachment_requests attachment \
+    '/attachment/content/82?redirect=false' '/attachment/content/81?redirect=false'
+done
 
 reset_attachment_stage
 run_attachment_case private-key
@@ -1300,13 +1330,15 @@ ${auth_env}"
       "${CURL_ARGV_LOG}"
     attachment_check oauth-echo-token-not-logged test \
       "$(grep -acF -e "${expected_token}" -e 'bootstrap-access-token' "${TMPDIR}/stdout.log")" = 0
-    # The final credential scan may reject publication entirely. A published
-    # handoff must contain neither the echoing document nor the token.
-    if [[ -e "${ATTACHMENT_MANIFEST}" || -e "${ATTACHMENT_ARCHIVE}" ]]; then
-      attachment_check oauth-echo-manifest attachment_manifest_matches '.documents == []'
-      attachment_check oauth-echo-no-archive-members attachment_members
-      attachment_check oauth-echo-token-not-staged attachment_artifacts_exclude "${expected_token}"
-    fi
+    attachment_check oauth-echo-manifest attachment_manifest_matches '
+      (.documents | map(.path)) == ["issue/notes.md"] and .lookup_errors == [] and .unavailable == [
+        {source: "issue", key: "PROJ-42", filename: "echo.md", reason: "contains Jira credential"}
+      ]
+    '
+    attachment_check oauth-echo-keeps-clean-sibling attachment_members issue/notes.md
+    attachment_check oauth-echo-clean-sibling-content attachment_content issue/notes.md $'clean notes\n'
+    attachment_check oauth-echo-token-not-staged attachment_artifacts_exclude "${expected_token}"
+    attachment_check oauth-echo-bootstrap-token-not-staged attachment_artifacts_exclude 'bootstrap-access-token'
   fi
 done
 
@@ -1325,28 +1357,61 @@ attachment_check empty-no-download attachment_requests attachment
 attachment_check stale-file-removed test ! -e "${ATTACHMENT_DIR}/stale"
 attachment_check runner-temp-sibling-kept test -f "${ATTACHMENT_TEMP}/keep"
 
-reset_attachment_stage
-if [[ "${EUID}" -eq 0 ]]; then
-  echo 'SKIP: attachments-cleanup-failure (root can remove files from non-writable directories)'
-else
-  blocked_dir="${ATTACHMENT_DIR}/blocked"
-  mkdir -p "${blocked_dir}"
-  touch "${blocked_dir}/raw-cleanup-stderr-fake-jira-token"
-  chmod u-w "${blocked_dir}"
-  run_attachment_case one
-  if [[ -d "${blocked_dir}" ]]; then
-    chmod u+w "${blocked_dir}"
-  fi
-  attachment_check cleanup-failure-exit test "${RUN_EXIT}" -eq 0
-  attachment_check cleanup-failure-blocker-retained test -f "${blocked_dir}/raw-cleanup-stderr-fake-jira-token"
-  attachment_check cleanup-failure-no-manifest test ! -e "${ATTACHMENT_MANIFEST}"
-  attachment_check cleanup-failure-no-archive test ! -e "${ATTACHMENT_ARCHIVE}"
-  attachment_check cleanup-failure-no-attachment-requests attachment_requests 'issue|attachment'
-  attachment_check cleanup-failure-phase grep -Fxq \
-    '::warning::Could not stage Jira attachments (cleanup)' "${TMPDIR}/stdout.log"
-  attachment_check cleanup-failure-no-token-or-raw-stderr test \
-    "$(grep -acF -e 'fake-jira-token' -e 'raw-cleanup-stderr' "${TMPDIR}/stdout.log")" = 0
+# GitHub job A and GitLab job B share RUNNER_TEMP. Each removes only its
+# own stale files, and B can stage and skip without changing A's files.
+CI_ATTACHMENT_JOB_ID=7001
+CI_ATTACHMENT_DIR="${ATTACHMENT_ROOT}/run----${CI_ATTACHMENT_JOB_ID}"
+ci_attachment_env="GITHUB_RUN_ID=
+GITHUB_RUN_ATTEMPT=
+GITHUB_JOB=
+CI_JOB_ID=${CI_ATTACHMENT_JOB_ID}
+MOCK_ATTACHMENT_STAGE_DIR=${CI_ATTACHMENT_DIR}"
+seed_stale_attachments
+mkdir -p "${CI_ATTACHMENT_DIR}"
+touch "${CI_ATTACHMENT_DIR}/stale"
+run_attachment_case one
+attachment_check shared-temp-job-a-exit test "${RUN_EXIT}" -eq 0
+attachment_check shared-temp-job-a-manifest attachment_manifest_matches \
+  '(.documents | map(.path)) == ["issue/notes.md"]'
+attachment_check shared-temp-job-a-archive attachment_members issue/notes.md
+attachment_check shared-temp-job-a-stale-removed test ! -e "${ATTACHMENT_DIR}/stale"
+attachment_check shared-temp-job-a-keeps-job-b test -f "${CI_ATTACHMENT_DIR}/stale"
+if [[ -d "${ATTACHMENT_DIR}" ]]; then
+  touch "${ATTACHMENT_DIR}/keep"
+  cp -R "${ATTACHMENT_DIR}" "${TMPDIR}/job-a.expected"
 fi
+run_attachment_case empty "${ci_attachment_env}"
+attachment_check shared-temp-job-b-exit test "${RUN_EXIT}" -eq 0
+attachment_check shared-temp-job-b-manifest jq -e \
+  '.documents == [] and .lookup_errors == []' "${CI_ATTACHMENT_DIR}/manifest.json"
+attachment_check shared-temp-job-b-archive test -s "${CI_ATTACHMENT_DIR}/attachments.tar"
+attachment_check shared-temp-job-b-stale-removed test ! -e "${CI_ATTACHMENT_DIR}/stale"
+attachment_check shared-temp-job-b-keeps-job-a diff -r "${TMPDIR}/job-a.expected" "${ATTACHMENT_DIR}"
+
+run_attachment_case one "${ci_attachment_env}
+MOCK_GH_PRS=${HUMAN_PR_URL_BODY}"
+attachment_check shared-temp-job-b-skip-exit test "${RUN_EXIT}" -eq 0
+attachment_check shared-temp-job-b-skipped grep -qx 'skipped=true' "${PRESCRIPT_OUT}"
+attachment_check shared-temp-job-b-skip-clears-own-dir test ! -e "${CI_ATTACHMENT_DIR}"
+attachment_check shared-temp-job-b-skip-keeps-job-a diff -r "${TMPDIR}/job-a.expected" "${ATTACHMENT_DIR}"
+
+reset_attachment_stage
+mkdir -p "${ATTACHMENT_DIR}" "${CI_ATTACHMENT_DIR}"
+touch "${ATTACHMENT_DIR}/blocked"
+printf 'other job manifest\n' > "${CI_ATTACHMENT_DIR}/manifest.json"
+printf 'other job archive\n' > "${CI_ATTACHMENT_DIR}/attachments.tar"
+cp -R "${CI_ATTACHMENT_DIR}" "${TMPDIR}/cleanup-other-job.expected"
+MOCK_ATTACHMENT_CLEANUP_BLOCK_DIR="${ATTACHMENT_DIR}" run_attachment_case one
+attachment_check cleanup-failure-exit test "${RUN_EXIT}" -eq 0
+attachment_check cleanup-failure-blocker-retained test -f "${ATTACHMENT_DIR}/blocked"
+attachment_check cleanup-failure-no-manifest test ! -e "${ATTACHMENT_MANIFEST}"
+attachment_check cleanup-failure-no-archive test ! -e "${ATTACHMENT_ARCHIVE}"
+attachment_check cleanup-failure-no-attachment-requests attachment_requests 'issue|attachment'
+attachment_check cleanup-failure-keeps-other-job diff -r "${TMPDIR}/cleanup-other-job.expected" "${CI_ATTACHMENT_DIR}"
+attachment_check cleanup-failure-phase grep -Fxq \
+  '::warning::Could not stage Jira attachments (cleanup)' "${TMPDIR}/stdout.log"
+attachment_check cleanup-failure-no-token-or-raw-stderr test \
+  "$(grep -acF -e 'fake-jira-token' -e 'raw-cleanup-stderr' "${TMPDIR}/stdout.log")" = 0
 
 for skip in existing-pr child-issue; do
   seed_stale_attachments
@@ -1376,6 +1441,15 @@ attachment_check unset-temp-exit test "${RUN_EXIT}" -eq 0
 attachment_check unset-temp-warning grep -qiE 'warning.*RUNNER_TEMP' "${TMPDIR}/stdout.log"
 attachment_check unset-temp-not-staged test ! -e "${ATTACHMENT_DIR}"
 attachment_check unset-temp-no-attachment-requests attachment_requests 'issue|attachment'
+
+reset_attachment_stage
+run_attachment_case one 'GITHUB_RUN_ID=
+CI_JOB_ID='
+attachment_check no-job-id-exit test "${RUN_EXIT}" -eq 0
+attachment_check no-job-id-warning grep -q '^::warning::' "${TMPDIR}/stdout.log"
+attachment_check no-job-id-not-staged test -z \
+  "$(find "${ATTACHMENT_TEMP}" \( -name manifest.json -o -name attachments.tar \) -print)"
+attachment_check no-job-id-no-attachment-requests attachment_requests 'issue|attachment'
 
 # --- Summary ---
 

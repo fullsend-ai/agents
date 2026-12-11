@@ -353,7 +353,8 @@ vars. Key differences from single-forge setup:
     unavailable context. Parent-only details stay out of commits and the
     PR description.
   - It stages the work item's document attachments, and its immediate
-    parent's, on the runner and delivers them to the sandbox; see
+    parent's, on the runner in a per-CI-job directory and delivers
+    them to the sandbox; see
     [Jira document attachments](#jira-document-attachments).
   - The overlay composes with the target-forge overlay (GitHub or GitLab)
     via merge-all-matching.
@@ -583,14 +584,29 @@ pre-script (`scripts/pre-code-jira.sh`, using
 `scripts/lib/jira-code-attachments.lib.sh`) selects the work item's
 attachments and its immediate parent's (`fields.parent`, one hop, no
 further ancestors) and writes them, before repository-controlled tool
-installation, under `${RUNNER_TEMP}/fullsend-code-jira-attachments/` as
-a `manifest.json` and an `attachments.tar`. The Jira overlay in
+installation, into a staging directory scoped to the CI job:
+`${RUNNER_TEMP}/fullsend-code-jira-attachments/run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}-${CI_JOB_ID}/`,
+as a `manifest.json` and an `attachments.tar`. The Jira overlay in
 `harness/code.yaml` copies both into the sandbox at
 `/tmp/jira-attachments/` through two optional `host_files` entries.
-Staging requires `RUNNER_TEMP`: GitHub Actions sets it and the GitLab
-job script defaults it to `/tmp`. When the run has no Jira
-credentials, `RUNNER_TEMP` is unset, or staging fails, nothing is
-staged and the run proceeds.
+Staging needs `RUNNER_TEMP` and at least one job identifier
+(`GITHUB_RUN_ID` or `CI_JOB_ID`): GitHub Actions sets them and the
+GitLab job script defaults `RUNNER_TEMP` to `/tmp`. A local run must
+export `RUNNER_TEMP` and a job identifier such as `GITHUB_RUN_ID`
+itself. When the run has no Jira credentials, either variable is
+unset, or staging fails, nothing is staged. Attachment problems never
+fail the run, but a missing or failed handoff is reported as
+unavailable context whenever the work item or its parent carries
+attachments.
+
+The per-job directory isolates CI jobs that share a temp root: another
+job never mounts this job's directory, and each job's stale directory
+is removed before it stages. That isolation is hygiene, not a security
+guarantee — if the per-job cleanup fails, staging stops and publishes
+nothing for that job, but the cleanup cannot remove files the job
+could not delete. The manifest identity check (`issue_key` must equal
+the current work item) is the defense in depth that decides whether
+staged files are usable.
 
 Selection picks `.md`, `.txt`, `.yaml` and `.yml` attachments
 (case-insensitive) whose bytes pass a text check with no NUL bytes; the
@@ -600,7 +616,9 @@ older copies are only counted as skipped — a front-matter timestamp
 rule from an earlier design was replaced because the producing
 workflows attach no such field. Caps: 10 MiB per file, 25 MiB total per
 run (issue files count before parent files), at most 200 attachments
-considered per issue, and a 120-second staging deadline. A document
+considered per issue, and a 120-second staging deadline. The deadline
+stops further downloads; packing the already-downloaded files into the
+archive may finish after it. A document
 whose content matches a private key or a Jira credential is never
 staged.
 
@@ -614,16 +632,23 @@ recorded as a lookup error and the run continues.
 The agent reads the staged files per
 `skills/code-implementation/references/jira-attachments.md`, never
 downloading anything. The work item's own attachments are part of its
-content: the agent reads each and judges its relevance, within the
-issue's scope. Parent attachments are context only — never scope — and
+content: the agent opens and reads each staged document before
+judging its relevance — never judging by filename — within the issue's
+scope. Parent attachments are context only — never scope — and
 follow the parent publication rule: parent-only details stay out of
 commits, the PR description and other published output. When an
 attachment conflicts with the issue description, the description wins
 and the PR description mentions the conflict. Unavailable issue
 attachments are named in the PR description (or the no-PR notice);
-unavailable parent attachments are only counted. An issue with no
-attachments changes nothing: staging still writes an empty manifest,
-and the agent proceeds exactly as before.
+unavailable parent attachments are only counted. If the unpack
+itself fails, the staged documents are not presented as usable and
+the attachment context is reported as unavailable. When the handoff
+is missing, the agent checks attachment presence in the
+already-fetched issue payload and in the parent read's attachment
+count: present issue attachments are reported as unavailable context,
+present parent attachments only by count — never filenames or
+content. An issue with no attachments changes nothing: staging still
+writes an empty manifest, and the agent proceeds exactly as before.
 
 ## Custom network policy
 
