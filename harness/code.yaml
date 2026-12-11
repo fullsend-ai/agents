@@ -217,7 +217,8 @@ overlays:
   - when: 'has(event.source) && event.source.system == "jira"'
     providers:
       - jira
-    # Parent Issue recipe for code-implementation's Jira parent read.
+    # Parent Issue and Attachments recipes for code-implementation's Jira
+    # parent and document-attachment reads.
     skills:
       - skills/jira-forge
     pre_script: scripts/pre-code-jira.sh

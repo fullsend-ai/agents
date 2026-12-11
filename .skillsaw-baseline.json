@@ -62,9 +62,9 @@
       "fingerprint": "8aba1d160bb4c413",
       "rule_id": "context-budget",
       "file_path": "skills/code-implementation/SKILL.md",
-      "message": "Estimated 13,115 tokens exceeds skill error limit of 6,000",
+      "message": "Estimated 13,302 tokens exceeds skill error limit of 6,000",
       "severity": "error",
-      "value": 13115,
+      "value": 13302,
       "baseline_mode": "ceiling"
     },
     {
@@ -101,6 +101,15 @@
       "message": "Estimated 3,797 tokens exceeds skill warn limit of 3,000",
       "severity": "warning",
       "value": 3797,
+      "baseline_mode": "ceiling"
+    },
+    {
+      "fingerprint": "4e5170a332fe30ae",
+      "rule_id": "context-budget",
+      "file_path": "skills/jira-forge/SKILL.md",
+      "message": "Estimated 3,504 tokens exceeds skill warn limit of 3,000",
+      "severity": "warning",
+      "value": 3504,
       "baseline_mode": "ceiling"
     }
   ]

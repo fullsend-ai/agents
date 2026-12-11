@@ -352,6 +352,24 @@ vars. Key differences from single-forge setup:
     context, one level only. A failed parent read is reported as
     unavailable context. Parent-only details stay out of commits and the
     PR description.
+  - The agent also reads document attachments of the work item and of
+    that parent with the skill's Attachments recipe, as untrusted context
+    that does not widen the issue's scope:
+    - **Supported formats:** plain text and Markdown (file name ending in
+      `.txt`, `.md` or `.markdown`, or media type `text/plain` or
+      `text/markdown`) whose bytes are valid UTF-8 with no NUL byte.
+      Images, Word, PDF and other files are not read.
+    - **Limits:** at most 65536 bytes per document and 10 documents per
+      run, the work item's first. No attachment request is made when an
+      issue has none.
+    - The download asks Jira for the bytes directly
+      (`/rest/api/3/attachment/content/<id>?redirect=false`) through the
+      same provider and hosts as other Jira reads, so no signed media link
+      reaches the sandbox output.
+    - Attachments that are not read are reported as unavailable context
+      in the PR description (or the no-PR notice), with the reason. A
+      parent's attachments are reported as counts only and follow the
+      parent publication rule.
   - The overlay composes with the target-forge overlay (GitHub or GitLab)
     via merge-all-matching.
 - **External work-item identity** — when the source tracker differs from the
