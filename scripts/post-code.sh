@@ -579,8 +579,17 @@ build_post_failure_comment() {
   local detail="$4"
   local repo_full_name="$5"
   local retry_command="$6"
+  # Optional: name this label instead of retry_command, where a label is how
+  # to ask for the agent (Jira, fullsend ADR 0096).
+  local retry_label="${7:-}"
 
   local label env_note sanitized_detail run_url detail_block indented_detail
+  local retry_hint="Retry with \`${retry_command}\` if appropriate."
+  local logs_hint="Please check the workflow logs for full details and retry with \`${retry_command}\` if appropriate."
+  if [ -n "${retry_label}" ]; then
+    retry_hint="If appropriate, retry by adding the \`${retry_label}\` label again, removing it first if it is still on the issue."
+    logs_hint="Please check the workflow logs for full details. ${retry_hint}"
+  fi
 
   label="$(post_failure_category_label "${category}")"
   env_note="$(post_failure_security_note "${category}")"
@@ -620,7 +629,7 @@ This is not a successful no-op: staged or untracked files were present when the 
 
 ${env_note}**Workflow run:** ${run_url}
 ${detail_block}
-Retry with \`${retry_command}\` if appropriate.
+${retry_hint}
 EOF
     return 0
   fi
@@ -632,7 +641,7 @@ The ${agent_kind} agent completed, but the post-${agent_kind} script failed befo
 
 ${env_note}**Workflow run:** ${run_url}
 ${detail_block}
-Please check the workflow logs for full details and retry with \`${retry_command}\` if appropriate.
+${logs_hint}
 EOF
 }
 
@@ -777,13 +786,18 @@ report_post_failure_to_issue() {
 
   local category="${POST_FAILURE_CATEGORY:-post-script-error}"
   local detail="${POST_FAILURE_DETAIL:-Post-code script failed before push or PR creation completed.}"
-  local body
+  local body retry_label=""
+  # An external work item's comment can only reach Jira (see below), where
+  # a label is how to ask for the code agent (fullsend ADR 0096).
+  if [ "${EXTERNAL_WORK_ITEM:-false}" = "true" ]; then
+    retry_label="ready-to-code"
+  fi
   # REPO_FULL_NAME is required by post-code.src.sh setup.
   # Reporting must not replace the original failure, even if rendering fails.
   # shellcheck disable=SC2153
   if ! body="$(build_post_failure_comment \
     "code" "${exit_code}" "${category}" "${detail}" \
-    "${REPO_FULL_NAME}" "/fs-code")"; then
+    "${REPO_FULL_NAME}" "/fs-code" "${retry_label}")"; then
     gha_echo warning "Could not build the post-code failure comment; see workflow logs"
     return 0
   fi
@@ -4040,6 +4054,7 @@ scan_public_text() (
 post_noop_comment() {
   local reason="$1"
   local issue_ref
+  local retry_hint="Retry with \`/fs-code\` if appropriate."
 
   if [ "${EXTERNAL_WORK_ITEM}" = "true" ]; then
     gha_echo notice "No PR created for ${WORK_ITEM_KEY}: ${reason}"
@@ -4047,6 +4062,8 @@ post_noop_comment() {
       return 0
     fi
     issue_ref="${WORK_ITEM_KEY}"
+    # On Jira a label is how to ask for the code agent (fullsend ADR 0096).
+    retry_hint="If appropriate, retry by adding the \`ready-to-code\` label again, removing it first if it is still on the issue."
   else
     issue_ref="issue #$(_sanitize_workflow_value "${ISSUE_NUMBER}")"
     _post_failure_ensure_token
@@ -4094,7 +4111,7 @@ ${detail_block}
 
 **Workflow run:** ${run_url}
 
-Retry with \`/fs-code\` if appropriate."
+${retry_hint}"
 
   if [ "${EXTERNAL_WORK_ITEM}" = "true" ]; then
     if ! post_jira_code_comment "${JIRA_OUTCOME_MARKER}" "${body}"; then

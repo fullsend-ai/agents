@@ -1309,12 +1309,14 @@ tracker_post_comment() {
   tracker_post_marked_comment "${body}" "${marker}"
 }
 
-# triage_find_skip_label — print the first skip label on the issue (#2076).
+# triage_find_skip_labels — print each skip label on the issue (#2076), one
+# per line in issue order.
 # A skip label keeps an issue with a planning process: the built-in
 # skip-triage, plus each label in the comma-separated TRIAGE_SKIP_LABELS.
 # Returns 0 when the issue carries one, 1 when it carries none, and 2 when
 # its labels cannot be read. Call after tracker_parse_issue_url.
-triage_find_skip_label() {
+triage_find_skip_labels() {
+  local found=1
   local issue_labels
   issue_labels=$(tracker_list_issue_labels) || return 2
 
@@ -1331,11 +1333,20 @@ triage_find_skip_label() {
     for label in "${skip_labels[@]}"; do
       if [[ -n "${current}" && "${current}" == "${label}" ]]; then
         printf '%s\n' "${current}"
-        return 0
+        found=0
+        break
       fi
     done
   done <<< "${issue_labels}"
-  return 1
+  return "${found}"
+}
+
+# triage_find_skip_label — print the first skip label on the issue, with
+# the return codes of triage_find_skip_labels.
+triage_find_skip_label() {
+  local labels
+  labels="$(triage_find_skip_labels)" || return "$?"
+  printf '%s\n' "${labels%%$'\n'*}"
 }
 # END bundled: lib/triage-ops.lib.sh
 # shellcheck source=lib/labels.lib.sh
@@ -1956,9 +1967,16 @@ ${FAILED_CREATES}"
     fi
 
     if [[ -n "${FAILED_DISPATCHES}" ]]; then
+      DISPATCH_RETRY_HINT="run \`/fs-triage\` manually on these issues"
+      # On Jira a label is how to ask for triage (fullsend ADR 0096). A failed
+      # dispatch may still have added the label, and the poller ignores
+      # fullsend's own label changes, so a person removes it first.
+      if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+        DISPATCH_RETRY_HINT="add the \`ready-for-triage\` label to these issues; if an issue already has it, remove it first"
+      fi
       COMMENT="${COMMENT}
 
-**Triage dispatch failed** (run \`/fs-triage\` manually on these issues):
+**Triage dispatch failed** (${DISPATCH_RETRY_HINT}):
 ${FAILED_DISPATCHES}"
     fi
 
@@ -2211,7 +2229,12 @@ fi
 # --- Append action-hints footer (sufficient only) ---
 
 if [[ "${ACTION}" == "sufficient" ]]; then
-  if [[ "${DEFERRED_LABEL}" == "ready-to-code" ]]; then
+  if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+    # On Jira a label is how to ask for the code agent (fullsend ADR 0096),
+    # and the poller ignores fullsend's own label changes, so a
+    # ready-to-code that triage added starts nothing.
+    NEXT_STEPS='- Add the `ready-to-code` label to have the code agent open a pull request for this issue. If the issue already has the label, remove it and add it again.'
+  elif [[ "${DEFERRED_LABEL}" == "ready-to-code" ]]; then
     NEXT_STEPS='- The `ready-to-code` label was applied and a code agent was dispatched. No command is needed.
 - Use `/fs-code <your instruction>` only if you want to start over with different instructions. This can cancel the current code run.'
   else

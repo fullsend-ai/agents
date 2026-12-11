@@ -1481,6 +1481,13 @@ run_test "unconfigured-label-bug-gets-ready-to-code" \
   "${AUTO_CODE_BUG_FIXTURE}" \
   "fullsend-label-add test-org/test-repo#42 [ready-to-code]"
 
+# With three skip labels the notice still names the first only.
+printf '%s\n' "needs-design" "on-hold" "skip-triage" > "${MOCK_ISSUE_LABELS_FILE}"
+run_test_stdout_with_env "three-skip-labels-bug-logs-first" \
+  "${AUTO_CODE_BUG_FIXTURE}" \
+  "Issue carries skip label 'needs-design' — not promoting to ready-to-code" \
+  "TRIAGE_SKIP_LABELS=needs-design,on-hold"
+
 # Labels that cannot be read withhold promotion.
 touch "${MOCK_ISSUE_LABELS_FAIL}"
 run_test "skip-label-read-failure-gets-triaged" \
@@ -1654,7 +1661,7 @@ else
     echo "FAIL: ${DISPATCH_FAIL_NAME} — expected 2 dispatch attempts, got ${DISPATCH_COUNT}"
     DISPATCH_FAIL_FAILURES=$((DISPATCH_FAIL_FAILURES + 1))
   fi
-  if ! grep -qF "Triage dispatch failed" "${GH_LOG}"; then
+  if ! grep -qF '**Triage dispatch failed** (run `/fs-triage` manually on these issues):' "${GH_LOG}"; then
     echo "FAIL: ${DISPATCH_FAIL_NAME} — dispatch failure not disclosed in comment"
     DISPATCH_FAIL_FAILURES=$((DISPATCH_FAIL_FAILURES + 1))
   fi
@@ -2197,6 +2204,14 @@ run_gitlab_test "gitlab-sufficient-applies-labels" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
   "fullsend-label-add test-group/test-project#42 [ready-to-code]"
 
+# GitLab keeps both "Next steps" footers; only Jira asks for the label.
+run_gitlab_test "gitlab-promoted-footer-keeps-dispatch-note" \
+  '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
+  'The `ready-to-code` label was applied and a code agent was dispatched'
+run_gitlab_test "gitlab-triaged-footer-keeps-fs-code" \
+  '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Add dark mode","severity":"medium","category":"feature","problem":"No dark mode","root_cause_hypothesis":"Not implemented","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Add theme toggle","proposed_test_case":"test_dark_mode"},"comment":"## Triage Summary\n\nThis is a feature."}' \
+  '`/fs-code` — agent creates a PR'
+
 # The CLI sees the triaged project as its source repository, not the
 # config repository the job runs in.
 : > "${FULLSEND_ENV_LOG}"
@@ -2304,6 +2319,14 @@ run_gitlab_test "gitlab-split-dispatches-triage" \
 run_gitlab_test_stdout "gitlab-split-dispatch-logged" \
   '{"action":"split","reasoning":"bundles two concerns","sub_issues":[{"title":"Fix A","body":"a"},{"title":"Fix B","body":"b"}],"comment":"Splitting."}' \
   "Dispatching triage for sub-issue:"
+
+# GitLab split: a failed triage dispatch keeps the /fs-triage hint; only
+# Jira asks for the label.
+echo "1" > "${TMPDIR}/mock-dispatch-fail-remaining"
+run_gitlab_test "gitlab-split-dispatch-failure-keeps-fs-triage" \
+  '{"action":"split","reasoning":"bundles two concerns","sub_issues":[{"title":"Fix A","body":"a"},{"title":"Fix B","body":"b"}],"comment":"Splitting."}' \
+  '**Triage dispatch failed** (run `/fs-triage` manually on these issues):'
+rm -f "${TMPDIR}/mock-dispatch-fail-remaining"
 
 MOCK_CLI_TRANSITION_FAIL=1 run_gitlab_test "gitlab-close-issue-api-error-fails" \
   '{"action":"duplicate","reasoning":"same as #10","duplicate_of":10,"comment":"This appears to be a duplicate of #10."}' \
@@ -2563,6 +2586,21 @@ run_jira_test_stdout "jira-split-dispatch-logged" \
   '{"action":"split","reasoning":"bundles two independent features","sub_issues":[{"title":"Feature A","body":"Do A"},{"title":"Feature B","body":"Do B"}],"comment":"Splitting into two sub-issues."}' \
   "Dispatching triage for sub-issue:"
 
+# Jira split: a failed triage dispatch asks for the ready-for-triage label,
+# since on Jira a label is how to ask for triage (fullsend ADR 0096).
+echo "2" > "${TMPDIR}/mock-dispatch-fail-remaining"
+run_jira_test "jira-split-dispatch-failure-asks-for-label" \
+  '{"action":"split","reasoning":"bundles two independent features","sub_issues":[{"title":"Feature A","body":"Do A"},{"title":"Feature B","body":"Do B"}],"comment":"Splitting into two sub-issues."}' \
+  '**Triage dispatch failed** (add the `ready-for-triage` label to these issues; if an issue already has it, remove it first):'
+rm -f "${TMPDIR}/mock-dispatch-fail-remaining"
+if grep -qF -- "/fs-triage" "${GH_LOG}"; then
+  echo "FAIL: jira-split-dispatch-failure-omits-fs-triage — /fs-triage found in Jira comment"
+  cat "${GH_LOG}"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: jira-split-dispatch-failure-omits-fs-triage"
+fi
+
 # Jira split: a multi-paragraph sub-issue body reaches the CLI unchanged on
 # stdin (the CLI converts the Markdown to ADF), with the Jira issue type.
 jira_multiline_run_dir="${TMPDIR}/run-jira-split-multiline-body"
@@ -2746,6 +2784,31 @@ fi
 run_jira_test "jira-sufficient-feature-gets-triaged" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Add dark mode","severity":"medium","category":"feature","problem":"No dark mode","root_cause_hypothesis":"Not implemented","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Add theme toggle","proposed_test_case":"test_dark_mode"},"comment":"## Triage Summary\n\nThis is a feature."}' \
   'fullsend-label-add TESTPROJ#42 [triaged]'
+
+# Jira: the sufficient footer asks for the ready-to-code label instead of
+# /fs-code, also when triage promoted the issue, because the poller ignores
+# the label triage adds (fullsend ADR 0096).
+JIRA_NEXT_STEP='- Add the `ready-to-code` label to have the code agent open a pull request for this issue. If the issue already has the label, remove it and add it again.'
+# check_jira_footer NAME LABEL — the last Jira run applied LABEL, and its
+# comment names no /fs-code and claims no dispatch.
+check_jira_footer() {
+  if ! grep -qF -- "fullsend-label-add TESTPROJ#42 [$2]" "${GH_LOG}" \
+     || grep -qF -- "/fs-code" "${GH_LOG}" || grep -qF -- "was dispatched" "${GH_LOG}"; then
+    echo "FAIL: $1 — expected the $2 label, and no /fs-code or dispatch claim"
+    cat "${GH_LOG}"
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "PASS: $1"
+  fi
+}
+run_jira_test "jira-promoted-footer-asks-for-label" \
+  '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
+  "${JIRA_NEXT_STEP}"
+check_jira_footer "jira-promoted-footer-omits-fs-code" "ready-to-code"
+run_jira_test "jira-triaged-footer-asks-for-label" \
+  '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Add dark mode","severity":"medium","category":"feature","problem":"No dark mode","root_cause_hypothesis":"Not implemented","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Add theme toggle","proposed_test_case":"test_dark_mode"},"comment":"## Triage Summary\n\nThis is a feature."}' \
+  "${JIRA_NEXT_STEP}"
+check_jira_footer "jira-triaged-footer-omits-fs-code" "triaged"
 
 # Jira in-progress action posts a sticky comment via fullsend.
 run_jira_test "jira-in-progress-posts-sticky-comment" \
