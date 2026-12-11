@@ -978,10 +978,26 @@ func TestCodeStartedByLabelOverlay(t *testing.T) {
 			want: true,
 		},
 		{
+			name:    "differently named label added to a Jira issue",
+			fixture: "jira-fs-triage-comment.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				setLabel(ev, "agent-code", "added")
+			},
+			want: true,
+		},
+		{
 			name:    "ready-to-code label removed from a Jira issue",
 			fixture: "jira-fs-triage-comment.json",
 			edit: func(t *testing.T, ev map[string]any) {
 				setLabel(ev, "ready-to-code", "removed")
+			},
+			want: false,
+		},
+		{
+			name:    "label change without a label on a Jira issue",
+			fixture: "jira-fs-triage-comment.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				ev["transition"] = map[string]any{"kind": "label_changed"}
 			},
 			want: false,
 		},
