@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # shellcheck shell=bash
 # Stage Jira documents before repository-controlled tools run. Relies on
-# _jira_api from jira-triage-ops.lib.sh when credentials are available.
+# jira-auth.lib.sh and jira-triage-ops.lib.sh (jira_auth_curl, jira_auth_mint,
+# _jira_require_vars, _jira_api_base) when credentials are available.
 
 # curl exit codes for a timed-out transfer and an exceeded filesize.
 readonly _JIRA_CODE_CURL_TIMED_OUT=28
@@ -47,21 +48,54 @@ _jira_code_attachment_candidates() {
   ' "$1"
 }
 
+# Same URL and request flags as _jira_api from jira-triage-ops.lib.sh, but
+# inside _jira_code_stage_attachments: client-credentials mode sends the
+# pinned bearer token directly (see below), so no staging request can
+# trigger a token refresh, while token mode keeps jira_auth_curl.
+_jira_code_api() {
+  local method="$1"
+  shift
+  local endpoint="$1"
+  shift
+
+  _jira_require_vars || return 1
+  local api_base
+  api_base=$(_jira_api_base) || return 1
+
+  if [[ -n "${_jira_code_pinned_token}" ]]; then
+    curl --oauth2-bearer "${_jira_code_pinned_token}" \
+      --fail --silent --show-error \
+      --connect-timeout 10 --max-time 30 \
+      --header "Content-Type: application/json" \
+      --request "${method}" \
+      "${api_base}/rest/api/3${endpoint}" \
+      "$@"
+    return
+  fi
+  jira_auth_curl "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
+    --fail --silent --show-error \
+    --connect-timeout 10 --max-time 30 \
+    --header "Content-Type: application/json" \
+    --request "${method}" \
+    "${api_base}/rest/api/3${endpoint}" \
+    "$@"
+}
+
 # Print the actual byte count, preserving the timeout and filesize exit codes.
 # Older curl versions only enforce --max-filesize with a known Content-Length.
 # Bound the stream as well, keeping at most one byte beyond the cap.
 _jira_code_download_attachment() {
   local id="$1" file="$2" limit="$3" size
-  local status=(0 0)
-  _jira_api GET "/attachment/content/${id}?redirect=false" --max-filesize "$((limit > 0 ? limit : 1))" |
-    head -c "$((limit + 1))" > "${file}" || status=("${PIPESTATUS[@]}")
-  [[ "${status[1]}" -eq 0 ]] || return 1
+  local pipe_status=(0 0)
+  _jira_code_api GET "/attachment/content/${id}?redirect=false" --max-filesize "$((limit > 0 ? limit : 1))" |
+    head -c "$((limit + 1))" > "${file}" || pipe_status=("${PIPESTATUS[@]}")
+  [[ "${pipe_status[1]}" -eq 0 ]] || return 1
   size="$(wc -c < "${file}")" || return 1
   # head reaching the bound can close the pipe before curl exits successfully.
-  if (( size > limit || status[0] == _JIRA_CODE_CURL_FILESIZE_EXCEEDED )); then
+  if (( size > limit || pipe_status[0] == _JIRA_CODE_CURL_FILESIZE_EXCEEDED )); then
     return "${_JIRA_CODE_CURL_FILESIZE_EXCEEDED}"
   fi
-  [[ "${status[0]}" -eq 0 ]] || return "${status[0]}"
+  [[ "${pipe_status[0]}" -eq 0 ]] || return "${pipe_status[0]}"
   printf '%d\n' "$((size))"
 }
 
@@ -74,10 +108,19 @@ _jira_code_contains_private_key() {
 _jira_code_contains_credential() {
   local secret
   env LC_ALL=C grep -aFq -f <(
-    for secret in "${JIRA_TOKEN:-}" "${_JIRA_AUTH_CLIENT_SECRET:-}" "${preflight_token}"; do
+    for secret in "${JIRA_TOKEN:-}" "${_jira_code_pinned_token}" "${_JIRA_AUTH_CLIENT_SECRET:-}" "${preflight_token}"; do
       [[ -z "${secret}" ]] || printf '%s\n' "${secret}"
     done
   ) -- "$@"
+}
+
+# EXIT trap of _jira_code_stage_attachments, where `work` and `phase` are the
+# staging subshell's locals: remove the scratch directory and report the
+# phase that failed on a non-zero exit.
+_jira_code_stage_cleanup() {
+  local rc=$?
+  [[ -z "${work}" ]] || rm -rf -- "${work}"
+  if (( rc != 0 )); then _jira_code_attachment_warning "${phase}"; fi
 }
 
 # Keep scratch files and tracing changes private to the staging operation.
@@ -85,10 +128,8 @@ _jira_code_contains_credential() {
 _jira_code_stage_attachments() (
   set +x
   local issue_key="$1" dir="${RUNNER_TEMP}/fullsend-code-jira-attachments"
-  local phase=setup work="" rc
-  trap 'rc=$?
-    [[ -z "${work}" ]] || rm -rf -- "${work}"
-    if (( rc != 0 )); then _jira_code_attachment_warning "${phase}"; fi' EXIT
+  local phase=setup work=""
+  trap '_jira_code_stage_cleanup' EXIT
 
   local max_file="${JIRA_CODE_ATTACHMENTS_MAX_FILE_BYTES:-10485760}"
   local max_total="${JIRA_CODE_ATTACHMENTS_MAX_TOTAL_BYTES:-26214400}"
@@ -109,27 +150,33 @@ _jira_code_stage_attachments() (
   # Ignore runner curl config (-q must be first). A redirect fails without
   # making a second request. Keep the usual 30s request cap within the budget.
   curl() {
-    local remaining=$((deadline - SECONDS)) status=0
+    local remaining=$((deadline - SECONDS)) curl_status=0
     (( remaining > 0 )) || return "${_JIRA_CODE_CURL_TIMED_OUT}"
     command curl -q --proto '=https' --location --max-redirs 0 "$@" \
-      --max-time "$((remaining < 30 ? remaining : 30))" || status=$?
+      --max-time "$((remaining < 30 ? remaining : 30))" || curl_status=$?
     # A request's own timeout isn't the end of the staging budget.
-    if (( status == _JIRA_CODE_CURL_TIMED_OUT && remaining > 30 )); then
+    if (( curl_status == _JIRA_CODE_CURL_TIMED_OUT && remaining > 30 )); then
       return 1
     fi
-    return "${status}"
+    return "${curl_status}"
   }
 
   phase=lookup
   local preflight_token="${_JIRA_AUTH_ACCESS_TOKEN:-}"
+  # Client-credentials mode pins the bearer token for the whole staging run:
+  # _jira_code_api sends it directly, so jira_auth_curl cannot refresh the
+  # token in a pipeline mid-staging and leave the credential scan checking
+  # the wrong one. The token modes leave it empty and use jira_auth_curl.
+  local _jira_code_pinned_token=""
   if [[ "${JIRA_AUTH_MODE}" == client ]]; then
-    # Pin the token in this subshell so jira_auth_curl cannot refresh it in a
-    # pipeline and leave the credential scan checking the wrong token.
-    local GITHUB_ACTIONS=false
-    jira_auth_mint || return 1
-    JIRA_AUTH_MODE=token
-    JIRA_TOKEN="${_JIRA_AUTH_ACCESS_TOKEN}"
-    JIRA_USER_EMAIL=""
+    # Mint inside the staging subshell so it holds a usable token even when
+    # the source-time mint failed. Suppress the GitHub Actions mask
+    # registration for this mint only (by scoping GITHUB_ACTIONS=false to
+    # the call, restored on return): the subshell's stdout is prescript
+    # output or captured files, not the runner's workflow-command stream,
+    # and a ::add-mask:: line there would print the raw token.
+    GITHUB_ACTIONS=false jira_auth_mint || return 1
+    _jira_code_pinned_token="${_JIRA_AUTH_ACCESS_TOKEN}"
   fi
 
   # Read both lists before starting downloads so known parent documents can
@@ -145,7 +192,7 @@ _jira_code_stage_attachments() (
       fields=attachment
     fi
 
-    if _jira_api GET "/issue/${key}?fields=${fields}" > "${response}" &&
+    if _jira_code_api GET "/issue/${key}?fields=${fields}" > "${response}" &&
        jq -se 'length == 1 and (.[0].fields | type == "object")' "${response}" > /dev/null; then
       if [[ "${source}" == issue ]] && ! parent="$(jq -er '
         .fields.parent
@@ -256,7 +303,7 @@ _jira_code_stage_attachments() (
   # Archive only explicit, regular files from our private tree. No directory
   # entries or host-specific AppleDouble files, even with BSD tar on macOS.
   # An empty member list intentionally produces a zero-member archive.
-  TAR_OPTIONS= COPYFILE_DISABLE=1 tar -cf "${work}/attachments.tar" -C "${work}/files" -T "${members}" || return 1
+  TAR_OPTIONS='' COPYFILE_DISABLE=1 tar -cf "${work}/attachments.tar" -C "${work}/files" -T "${members}" || return 1
 
   # Metadata can also echo credentials or contain a PEM header in a filename.
   phase=credential-check
