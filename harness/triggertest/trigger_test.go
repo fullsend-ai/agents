@@ -938,6 +938,113 @@ func TestCodeTrigger(t *testing.T) {
 	})
 }
 
+// TestCodeStartedByLabelOverlay checks the code overlay that tells the agent
+// a label added on Jira started the run. fullsend removes that label as the
+// run starts (fullsend ADR 0096), under the same three conditions.
+func TestCodeStartedByLabelOverlay(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "code.yaml"))
+	if err != nil {
+		t.Fatalf("reading code.yaml: %v", err)
+	}
+	var h struct {
+		Overlays []struct {
+			When string `yaml:"when"`
+			Env  struct {
+				Sandbox map[string]string `yaml:"sandbox"`
+			} `yaml:"env"`
+		} `yaml:"overlays"`
+	}
+	if err := yaml.Unmarshal(data, &h); err != nil {
+		t.Fatalf("parsing code.yaml: %v", err)
+	}
+	when := ""
+	for _, o := range h.Overlays {
+		if o.Env.Sandbox["CODE_STARTED_BY_LABEL"] == "true" {
+			when = o.When
+		}
+	}
+	if when == "" {
+		t.Fatal("code.yaml has no overlay that sets CODE_STARTED_BY_LABEL")
+	}
+	prg := compileTrigger(t, when)
+	dir := fixturesDir(t)
+	cases := []triggerCase{
+		{
+			name:    "ready-to-code label added to a Jira issue",
+			fixture: "jira-fs-triage-comment.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				setLabel(ev, "ready-to-code", "added")
+			},
+			want: true,
+		},
+		{
+			name:    "differently named label added to a Jira issue",
+			fixture: "jira-fs-triage-comment.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				setLabel(ev, "agent-code", "added")
+			},
+			want: true,
+		},
+		{
+			name:    "ready-to-code label removed from a Jira issue",
+			fixture: "jira-fs-triage-comment.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				setLabel(ev, "ready-to-code", "removed")
+			},
+			want: false,
+		},
+		{
+			name:    "label change without a label on a Jira issue",
+			fixture: "jira-fs-triage-comment.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				ev["transition"] = map[string]any{"kind": "label_changed"}
+			},
+			want: false,
+		},
+		{
+			name:    "/fs-code comment on a Jira issue",
+			fixture: "jira-fs-triage-comment.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				setCommand(t, ev, "/fs-code")
+			},
+			want: false,
+		},
+		{name: "ready-to-code label added to a GitHub issue", fixture: "ready-to-code-labeled.json", want: false},
+		{
+			name:    "ready-to-code label added to a GitLab issue",
+			fixture: "ready-to-code-labeled.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				sub(t, ev, "source")["system"] = "gitlab"
+			},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := loadFixture(t, dir, tc.fixture)
+			if tc.edit != nil {
+				tc.edit(t, ev)
+			}
+			out, _, err := prg.Eval(map[string]any{"event": ev})
+			if err != nil {
+				t.Fatalf("evaluating overlay: %v", err)
+			}
+			if got, _ := out.Value().(bool); got != tc.want {
+				t.Errorf("overlay = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	// Runs without a normalized event resolve overlays against an empty
+	// event, where the agent keeps its label check.
+	out, _, err := prg.Eval(map[string]any{"event": map[string]any{}})
+	if err != nil {
+		t.Fatalf("evaluating overlay on an empty event: %v", err)
+	}
+	if got, _ := out.Value().(bool); got {
+		t.Error("overlay matches an empty event")
+	}
+}
+
 func TestFixTrigger(t *testing.T) {
 	runTriggerCases(t, "fix.yaml", []triggerCase{
 		{name: "/fs-fix comment on a PR", fixture: "fs-fix-comment.json", want: true},
