@@ -208,6 +208,16 @@ contains_suspicious_unicode() {
   return 1
 }
 
+# Accept legacy outputs that still include the documented H2 section.
+# Stop at the next H1/H2 so sections such as Related remain in the body.
+legacy_acceptance_section() {
+  awk -v mode="$1" '
+    tolower($0) ~ /^ ? ? ?##[[:blank:]]+acceptance criteria[[:space:]]*$/ { ac = 1; next }
+    /^ ? ? ?#{1,2}[[:blank:]]/ { ac = 0 }
+    (mode == "extract" && ac) || (mode == "strip" && !ac) { print }
+  '
+}
+
 # Escape Slack mrkdwn metacharacters in link labels.
 sanitize_slack_mrkdwn() {
   local val="$1"
@@ -324,6 +334,20 @@ JIRA_DEDUP_FAILURES=0
 CREATE_FAILURES=0
 JIRA_LABEL_FAILURES=0
 JIRA_LABEL_FAILURE_KEYS=()  # issue keys whose label PUT failed
+JIRA_FIELD_WARNINGS=()
+
+warn_jira_field() {
+  local message="$1: $2 ($3)"
+  echo "    WARNING: Jira custom field skipped: ${message}"
+  JIRA_FIELD_WARNINGS+=("${message}")
+}
+
+write_jira_field() {
+  local key="$1" field="$2" value="$3"
+  if ! tracker_put_custom_field "${key}" "${field}" "${value}"; then
+    warn_jira_field "${key}" "${field}" "PUT failed"
+  fi
+}
 
 # ============================================================
 # Process comment topics (existing issues)
@@ -494,19 +518,26 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
   BODY=$(jq -r ".new_issues[${i}].body" "${RESULT_FILE}")
   CONFIDENCE=$(jq -r ".new_issues[${i}].confidence" "${RESULT_FILE}")
   LABELS=$(jq -r ".new_issues[${i}].labels // [\"meeting-notes\"] | join(\",\")" "${RESULT_FILE}")
+  AC=$(jq -r ".new_issues[${i}].acceptance_criteria // empty" "${RESULT_FILE}")
+  AC_FIELD=""
+  ACTIVITY_FIELD=""
+  if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+    AC_FIELD="${SCRIBE_JIRA_ACCEPTANCE_FIELD}"
+    ACTIVITY_FIELD="${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}"
+  fi
 
   # Content gates run before any gate that prints the title, and reject
   # without echoing it.
   # Gate: sensitive content (deterministic PII/secret patterns)
   # Labels are model-produced free text (Jira creates them on the fly), so
   # they pass the same gates as the title and body.
-  if contains_sensitive "${TITLE}" || contains_sensitive "${BODY}" || contains_sensitive "${LABELS}"; then
+  if contains_sensitive "${TITLE}" || contains_sensitive "${BODY}" || contains_sensitive "${LABELS}" || contains_sensitive "${AC}"; then
     gate_reject_content "$((i + 1))" "${NEW_COUNT}" "sensitive content"
     continue
   fi
 
   # Gate: suspicious Unicode (prompt injection defense)
-  if contains_suspicious_unicode "${TITLE}" || contains_suspicious_unicode "${BODY}" || contains_suspicious_unicode "${LABELS}"; then
+  if contains_suspicious_unicode "${TITLE}" || contains_suspicious_unicode "${BODY}" || contains_suspicious_unicode "${LABELS}" || contains_suspicious_unicode "${AC}"; then
     gate_reject_content "$((i + 1))" "${NEW_COUNT}" "suspicious Unicode (potential prompt injection)"
     continue
   fi
@@ -521,7 +552,31 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
     continue
   fi
 
-  # Gate: lengths
+  if [[ -n "${AC_FIELD}" && ! "${AC}" =~ [^[:space:]] ]]; then
+    AC=$(legacy_acceptance_section extract <<< "${BODY}")
+  fi
+  if [[ ${#AC} -gt ${MAX_BODY_LEN} ]]; then
+    gate_reject "${TITLE}" "acceptance criteria length exceeds max ${MAX_BODY_LEN}"
+    continue
+  fi
+  if [[ "${BODY}" == *'```'* || "${AC}" == *'```'* ]]; then
+    gate_reject "${TITLE}" "issue body contains code block (unexpected in meeting summary)"
+    continue
+  fi
+
+  if [[ -n "${AC_FIELD}" ]]; then
+    BODY=$(legacy_acceptance_section strip <<< "${BODY}")
+  elif [[ "${AC}" =~ [^[:space:]] ]]; then
+    BODY=$(legacy_acceptance_section strip <<< "${BODY}")
+    AC_SECTION=$'## Acceptance criteria\n'"${AC}"$'\n\n'
+    if [[ "${BODY}" == *$'\n## Related\n'* ]]; then
+      BODY="${BODY%%$'\n## Related\n'*}"$'\n'"${AC_SECTION}"$'## Related\n'"${BODY#*$'\n## Related\n'}"
+    else
+      BODY+=$'\n\n'"${AC_SECTION%$'\n\n'}"
+    fi
+  fi
+
+  # Gate: lengths (description includes the criteria on the disabled path).
   TITLE_LEN=${#TITLE}
   BODY_LEN=${#BODY}
   if [[ ${TITLE_LEN} -gt ${MAX_TITLE_LEN} ]]; then
@@ -530,12 +585,6 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
   fi
   if [[ ${BODY_LEN} -gt ${MAX_BODY_LEN} ]]; then
     gate_reject "${TITLE}" "body length ${BODY_LEN} exceeds max ${MAX_BODY_LEN}"
-    continue
-  fi
-
-  # Gate: code blocks in issue bodies
-  if echo "${BODY}" | grep -q '```'; then
-    gate_reject "${TITLE}" "issue body contains code block (unexpected in meeting summary)"
     continue
   fi
 
@@ -552,11 +601,29 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
 '
   FULL_BODY="${BANNER}${BODY}"
 
+  AC_VALUE=""
+  if [[ -n "${AC_FIELD}" && "${AC}" =~ [^[:space:]] ]]; then
+    AC_VALUE=$(printf '%s' "${AC}" | tracker_acceptance_value)
+  fi
+  ACTIVITY_VALUE=""
+  if [[ -n "${ACTIVITY_FIELD}" ]] && jq -e ".new_issues[${i}] | has(\"activity_type\")" "${RESULT_FILE}" >/dev/null; then
+    # A sentinel preserves trailing newlines, which must not match an option.
+    ACTIVITY=$(jq -rj "(.new_issues[${i}].activity_type // \"\") + \".\"" "${RESULT_FILE}")
+    ACTIVITY="${ACTIVITY%.}"
+    if ACTIVITY_ID=$(tracker_activity_option_id "${ACTIVITY}"); then
+      ACTIVITY_VALUE=$(jq -cn --arg id "${ACTIVITY_ID}" '{id: $id}')
+    else
+      warn_jira_field "proposal $((i + 1))" "${ACTIVITY_FIELD}" "empty or unmatched Activity Type"
+    fi
+  fi
+
   if [[ "${DRY_RUN}" == "true" ]]; then
     echo "    [DRY RUN] Would create issue: ${SAFE_TITLE}"
     DISPLAY_LABELS=$(forge_normalize_labels "${LABELS}")
     echo "    [DRY RUN] Labels: $(_gha_sanitize "${DISPLAY_LABELS}")"
     echo "    [DRY RUN] Body length: ${BODY_LEN} chars"
+    [[ -z "${AC_VALUE}" ]] || echo "    [DRY RUN] Would set Acceptance Criteria (${AC_FIELD})"
+    [[ -z "${ACTIVITY_VALUE}" ]] || echo "    [DRY RUN] Would set Activity Type (${ACTIVITY_FIELD}, option ${ACTIVITY_ID})"
     NEW_ISSUE_URLS+=("")
   else
     # Jira rerun protection: skip if an issue with the same summary exists.
@@ -588,6 +655,12 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
       JIRA_LABEL_FAILURES=$((JIRA_LABEL_FAILURES + 1))
       # Extract issue key from URL (e.g. PROJ-100 from .../browse/PROJ-100)
       JIRA_LABEL_FAILURE_KEYS+=("${ISSUE_URL##*/}")
+    fi
+    if [[ -n "${AC_VALUE}" ]]; then
+      write_jira_field "${ISSUE_URL##*/}" "${AC_FIELD}" "${AC_VALUE}"
+    fi
+    if [[ -n "${ACTIVITY_VALUE}" ]]; then
+      write_jira_field "${ISSUE_URL##*/}" "${ACTIVITY_FIELD}" "${ACTIVITY_VALUE}"
     fi
   fi
 done
@@ -730,6 +803,11 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     echo "> :warning: **${JIRA_LABEL_FAILURES}** issue(s) created without labels (label PUT failed): ${JIRA_LABEL_FAILURE_KEYS[*]}"
     echo ""
   fi
+  if [[ ${#JIRA_FIELD_WARNINGS[@]} -gt 0 ]]; then
+    echo "**Jira custom field warnings:**"
+    printf -- '- %s\n' "${JIRA_FIELD_WARNINGS[@]}"
+    echo ""
+  fi
 
   if [[ "${REJECTED}" -gt 0 ]]; then
     echo "> **${REJECTED}** topic(s) rejected by the security gate."
@@ -792,6 +870,9 @@ if [[ -n "${SLACK_WEBHOOK}" ]]; then
     if [[ "${JIRA_LABEL_FAILURES}" -gt 0 ]]; then
       SLACK_TEXT+="\n• :warning: Label failures: *${JIRA_LABEL_FAILURES}* (${JIRA_LABEL_FAILURE_KEYS[*]})"
     fi
+    for _warning in "${JIRA_FIELD_WARNINGS[@]}"; do
+      SLACK_TEXT+="\n• :warning: Jira custom field: ${_warning}"
+    done
 
     if [[ ${#COMMENT_TOPICS[@]} -gt 0 ]]; then
       SLACK_TEXT+="\n\n*Comments:*"

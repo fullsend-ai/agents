@@ -767,6 +767,8 @@ case "${FULLSEND_TRACKER}" in
 #   SCRIBE_JIRA_ISSUE_TYPE — issue type name for created issues (default: "Task")
 #   SCRIBE_JIRA_LABELS     — comma-separated allowlist of labels that scribe may
 #                            apply to Jira issues (default: "meeting-notes")
+#   SCRIBE_JIRA_ACCEPTANCE_FIELD / SCRIBE_JIRA_ACTIVITY_TYPE_FIELD
+#                          — opt-in Jira customfield_NNNNN IDs for issue creation
 #   SCRIBE_JIRA_MAX_PAGES  — maximum pages fetched per paginated Jira read
 #                            (default: 50)
 
@@ -1112,6 +1114,9 @@ if [[ ! "${SCRIBE_JIRA_PROJECT}" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
 fi
 SCRIBE_JIRA_ISSUE_TYPE="${SCRIBE_JIRA_ISSUE_TYPE:-Task}"
 SCRIBE_JIRA_LABELS="${SCRIBE_JIRA_LABELS:-meeting-notes}"
+SCRIBE_JIRA_ACCEPTANCE_FIELD="${SCRIBE_JIRA_ACCEPTANCE_FIELD:-}"
+SCRIBE_JIRA_ACTIVITY_TYPE_FIELD="${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD:-}"
+SCRIBE_JIRA_ACTIVITY_OPTIONS='[]'
 
 # Maximum pages fetched per paginated Jira read (100 issues per JQL page).
 SCRIBE_JIRA_MAX_PAGES="${SCRIBE_JIRA_MAX_PAGES:-50}"
@@ -1354,11 +1359,40 @@ _scribe_jira_add_labels() {
   _scribe_jira_api_with_status PUT "/issue/${key}" --data "${ops}" > /dev/null
 }
 
+# Resolve an exact label against cached project/type metadata. Never use a
+# disabled or ambiguous option, or the explicit fallback "Uncategorized".
+tracker_activity_option_id() {
+  local label="$1"
+  jq -er --arg label "${label}" '
+    select(($label | test("\\S")) and ($label | ascii_downcase) != "uncategorized") |
+    [.[] | select(.value == $label and .disabled != true)] |
+    select(length == 1) | .[0].id | strings | select(test("^[0-9]+$"))
+  ' <<< "${SCRIBE_JIRA_ACTIVITY_OPTIONS}"
+}
+
+# Take the validated key from the CLI response (see forge_create_issue).
+# Reuse the label REST helper but do not log Jira's response body: it can
+# echo issue content. The caller reports the field, issue and failure stage.
+tracker_put_custom_field() {
+  local key="$1" field="$2" value="$3"
+  [[ "${key}" =~ ^${SCRIBE_JIRA_PROJECT}-[0-9]+$ ]] || return 1
+  jq -c --arg field "${field}" '{fields: {($field): .}}' <<< "${value}" |
+    _scribe_jira_api_with_status PUT "/issue/${key}" --data-binary @- >/dev/null 2>&1
+}
+
+# Jira Cloud v3 textarea fields require ADF rather than the v2 string.
+tracker_acceptance_value() {
+  jq -Rsc 'gsub("\\r\\n?"; "\n") | split("\n") |
+    {type: "doc", version: 1, content: map(
+      {type: "paragraph", content: (if length > 0 then [{type: "text", text: .}] else [] end)}
+    )}'
+}
+
 # Fetch every item of a paginated createmeta endpoint (startAt paging) and
 # print them as one JSON array. Fails if a page cannot be read or the page
 # cap is hit before the last page, so callers never validate on partial data.
 _scribe_jira_createmeta_all() {
-  local endpoint="$1" start=0 page resp count total last
+  local endpoint="$1" option_field="${2:-}" start=0 page resp count total last
   local items_file
   items_file=$(mktemp)
   printf '[]' > "${items_file}"
@@ -1366,9 +1400,11 @@ _scribe_jira_createmeta_all() {
     resp=$(_scribe_jira_api GET "${endpoint}?maxResults=200&startAt=${start}") || { rm -f "${items_file}"; return 1; }
     count=$(printf '%s' "${resp}" | jq -r '(.issueTypes // .values // .fields // []) | length') || { rm -f "${items_file}"; return 1; }
     # Merge page items via stdin/file to avoid --argjson argument-size limits
-    # on projects with large allowedValues lists. Strip allowedValues to
-    # reduce accumulated size since it is not needed for validation.
-    if printf '%s' "${resp}" | jq -c '(.issueTypes // .values // .fields // []) | map(del(.allowedValues))' \
+    # on projects with large allowedValues lists. Keep options only for the
+    # configured Activity Type field.
+    if printf '%s' "${resp}" | jq -c --arg field "${option_field}" '
+      (.issueTypes // .values // .fields // []) |
+      map(if $field != "" and (.fieldId // .key) == $field then . else del(.allowedValues) end)' \
       | jq -sc '.[0] + .[1]' "${items_file}" - > "${items_file}.tmp" \
       && mv "${items_file}.tmp" "${items_file}"; then
       :
@@ -1400,6 +1436,17 @@ _scribe_jira_createmeta_all() {
 # before any create call when the project needs extra fields.
 tracker_validate_create() {
   local types type_id meta missing
+  local field
+  for field in "${SCRIBE_JIRA_ACCEPTANCE_FIELD}" "${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}"; do
+    if [[ -n "${field}" && ! "${field}" =~ ^customfield_[0-9]+$ ]]; then
+      echo "ERROR: Scribe Jira custom fields must use customfield_NNNNN IDs" >&2
+      return 1
+    fi
+  done
+  if [[ -n "${SCRIBE_JIRA_ACCEPTANCE_FIELD}" && "${SCRIBE_JIRA_ACCEPTANCE_FIELD}" == "${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}" ]]; then
+    echo "ERROR: Acceptance Criteria and Activity Type must use different Jira custom fields" >&2
+    return 1
+  fi
   # Preflight: verify that the fullsend CLI ships `issues create`.
   # The config-backed form (--tracker jira --fullsend-dir) was introduced in
   # fullsend#9078 and may not be present in older binaries. Failing here surfaces the problem on
@@ -1419,10 +1466,15 @@ tracker_validate_create() {
     echo "ERROR: issue type '$(_gha_sanitize "${SCRIBE_JIRA_ISSUE_TYPE}")' is not available in Jira project ${SCRIBE_JIRA_PROJECT}" >&2
     return 1
   fi
-  meta=$(_scribe_jira_createmeta_all "/issue/createmeta/${SCRIBE_JIRA_PROJECT}/issuetypes/${type_id}") || {
+  meta=$(_scribe_jira_createmeta_all "/issue/createmeta/${SCRIBE_JIRA_PROJECT}/issuetypes/${type_id}" "${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}") || {
     echo "ERROR: cannot read create fields for issue type '$(_gha_sanitize "${SCRIBE_JIRA_ISSUE_TYPE}")' in Jira project ${SCRIBE_JIRA_PROJECT}" >&2
     return 1
   }
+  if [[ -n "${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}" ]]; then
+    SCRIBE_JIRA_ACTIVITY_OPTIONS=$(printf '%s' "${meta}" | jq -c --arg field "${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}" '
+      [.[] | select((.fieldId // .key) == $field and .schema.type == "option") |
+       .allowedValues | arrays | .[] | objects]')
+  fi
   missing=$(printf '%s' "${meta}" | jq -r '
     [.[]
       | select(.required == true and (.hasDefaultValue // false) == false)
@@ -1529,7 +1581,8 @@ forge_create_issue() {
       label_failed=true
     fi
   fi
-  if [[ -n "${url}" ]]; then
+  # Custom field writes use this URL's key; use the validated create key.
+  if [[ -n "${url}" && -z "${SCRIBE_JIRA_ACCEPTANCE_FIELD}${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}" ]]; then
     echo "${url}"
   else
     echo "${JIRA_BASE_URL}/browse/${key}"
