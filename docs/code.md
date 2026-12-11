@@ -52,6 +52,7 @@ See [Customizing with AGENTS.md](https://fullsend.sh/docs/guides/user/customizin
 |----------|-------------|---------|--------------|
 | `CODE_JIRA_STARTED_TRANSITION` | Named Jira transition after Jira preflight accepts the run, before sandbox creation; configure through a derived harness's `env.runner`. See [Jira workflow transitions](#jira-workflow-transitions). | `"off"` (disabled) | Exact Jira transition name, or `"off"` |
 | `CODE_JIRA_PR_READY_TRANSITION` | Named Jira transition to execute after the post-script confirms an open, non-draft PR/MR; configure through a derived harness's `env.runner`. See [Jira workflow transitions](#jira-workflow-transitions). | `"off"` (disabled) | Exact Jira transition name, or `"off"` |
+| `CODE_JIRA_PARENT_CONTEXT_MAX_HOPS` | How many Jira parent levels the agent reads for context on Jira-sourced runs, counting the immediate parent as level 1. Set at the top level of `env.sandbox`; override via `base:` composition. See [Jira parent context](#jira-parent-context). Sandbox only. | `"1"` | Positive integer; anything else falls back to `1` |
 | `CODE_ALLOWED_TARGET_BRANCHES` | Restricts which branches the code agent can target when pushing. The post-code script reads it from the runner when present and validates the agent's chosen target branch before pushing. It is never injected into the sandbox. | Repo default branch (auto-detected via forge API; falls back to `main`) | Comma-separated branch names (e.g. `main,develop`) or `*` for any branch |
 | `FULLSEND_FORGE` | Forge platform. Set automatically by the harness overlay `env` section (matched via `when: 'runtime.forge == "<platform>"'`). | (set by harness) | `"github"`, `"gitlab"` |
 | `FULLSEND_TRACKER` | Source tracker for the work item (matches triage convention). When set to `"jira"`, the code agent reads the Jira work item directly via provider-backed Jira API access (fullsend's builtin `jira` provider handles credential injection at the network layer). Set by the Jira-source overlay in `harness/code.yaml`. | (unset — forge-native) | `"jira"` |
@@ -348,10 +349,9 @@ vars. Key differences from single-forge setup:
     `env/jira/code.env` host file, so an unset value is empty instead of
     failing the run.
   - It loads the `jira-forge` skill. The agent uses its Parent Issue
-    recipe to read the work item's immediate parent (`fields.parent`) as
-    context, one level only. A failed parent read is reported as
-    unavailable context. Parent-only details stay out of commits and the
-    PR description.
+    recipe to read the work item's ancestors (`fields.parent`) as
+    context, up to `CODE_JIRA_PARENT_CONTEXT_MAX_HOPS` levels (default 1,
+    the immediate parent only). See [Jira parent context](#jira-parent-context).
   - The overlay composes with the target-forge overlay (GitHub or GitLab)
     via merge-all-matching.
 - **External work-item identity** — when the source tracker differs from the
@@ -454,6 +454,42 @@ vars. Key differences from single-forge setup:
   set automatically by the runner. Validation fails closed when
   `CI_SERVER_HOST` is not set. The GitLab profile in
   `profiles/fullsend-gitlab-code.yaml` must also be updated.
+
+## Jira parent context
+
+On a Jira-sourced run, the agent reads the work item's ancestors as
+context before planning the change. It follows only Jira's standard
+`fields.parent` relationship (a sub-task's parent, or the epic a story,
+task or bug belongs to), in any project, for a Story, Task, Bug or Epic
+alike.
+
+- **Depth:** `CODE_JIRA_PARENT_CONTEXT_MAX_HOPS` sets how many levels it
+  reads. The immediate parent is level 1, its parent level 2, and so on.
+  The default `1` reads only the immediate parent. There is no unlimited
+  setting.
+- **Fallback:** a missing, empty, zero, negative or non-numeric value
+  (anything but a positive integer such as `2`) falls back to `1`.
+- **Stopping:** the agent stops at the configured level, when the chain
+  ends, when a parent repeats an issue already read, or when a lookup or
+  fetch fails.
+- **Failures:** a failed read is reported in the PR description (or the
+  no-PR reason) as unavailable context, never as an issue without a
+  parent. The run continues.
+- **Scope:** ancestor content is untrusted context. It does not widen the
+  work the triggering issue asks for, and details found only in an
+  ancestor stay out of commit messages, the PR description and published
+  comments.
+
+To read the parent and grandparent, override the value in a custom code
+harness (see [How to configure](#how-to-configure)):
+
+```yaml
+# .fullsend/code.yaml
+base: https://raw.githubusercontent.com/fullsend-ai/agents/<SHA>/harness/code.yaml#sha256=<sha256sum>
+env:
+  sandbox:
+    CODE_JIRA_PARENT_CONTEXT_MAX_HOPS: "2"
+```
 
 ## Jira workflow transitions
 

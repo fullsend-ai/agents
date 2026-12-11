@@ -79,6 +79,7 @@ script-test:
 	$(call run-timed,bash scripts/pre-code-test.sh)
 	$(call run-timed,bash scripts/pre-code-jira-test.sh)
 	$(call run-timed,bash scripts/harness-jira-test.sh)
+	$(call run-timed,bash scripts/code-jira-parent-depth-test.sh)
 	$(call run-timed,bash scripts/jira-auth-test.sh)
 	$(call run-timed,bash scripts/sandbox-credential-boundary-test.sh)
 	$(call run-timed,bash scripts/skill-env-reachability-test.sh)

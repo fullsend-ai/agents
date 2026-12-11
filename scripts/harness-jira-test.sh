@@ -279,14 +279,46 @@ else
   assert_fail "code-jira-forge-skill" "skills/jira-forge not in the code Jira overlay"
 fi
 
-# code-implementation reads only the immediate Jira parent (#1954).
-CODE_SKILL="${REPO_ROOT}/skills/code-implementation/SKILL.md"
-if grep -qF '**Parent Issue**' "${CODE_SKILL}" \
-  && grep -qF 'Do not fetch' "${CODE_SKILL}" \
-  && grep -qF '(`next_parent`)' "${CODE_SKILL}"; then
-  assert_pass "code-skill-jira-parent-one-level"
+# Jira parent depth (#2226): a top-level sandbox literal defaulting to 1, so
+# a base: harness overrides it; never a runner variable. The traversal itself
+# is simulated in code-jira-parent-depth-test.sh.
+code_parent_hops="$(yq -r '.env.sandbox.CODE_JIRA_PARENT_CONTEXT_MAX_HOPS // ""' "${CODE_HARNESS}")"
+if [[ "${code_parent_hops}" == "1" ]]; then
+  assert_pass "code-parent-hops-default-1"
 else
-  assert_fail "code-skill-jira-parent-one-level" "code-implementation lacks the one-level Jira parent read"
+  assert_fail "code-parent-hops-default-1" "env.sandbox.CODE_JIRA_PARENT_CONTEXT_MAX_HOPS is '${code_parent_hops}', want '1'"
+fi
+code_runner_keys="$(yq -r '.env.runner // {} | keys | .[]' "${CODE_HARNESS}")"
+if grep -qxF CODE_JIRA_PARENT_CONTEXT_MAX_HOPS <<< "${code_runner_keys}"; then
+  assert_fail "code-parent-hops-sandbox-only" "CODE_JIRA_PARENT_CONTEXT_MAX_HOPS is in env.runner"
+else
+  assert_pass "code-parent-hops-sandbox-only"
+fi
+
+# code-implementation walks Jira parents up to the configured depth and
+# names every stop condition.
+CODE_SKILL="${REPO_ROOT}/skills/code-implementation/SKILL.md"
+missing=""
+for phrase in '**Parent Issue**' 'CODE_JIRA_PARENT_CONTEXT_MAX_HOPS' \
+  'The immediate parent is level 1' 'the chain repeats' \
+  'If this ancestor is level `MAX_HOPS`, stop' '**failed lookup or fetch**' \
+  'is not a missing parent' 'ancestor context was unavailable' \
+  'Do not quote, paraphrase or summarize details found only in an ancestor'; do
+  grep -qF -- "${phrase}" "${CODE_SKILL}" || missing="${missing} [${phrase}]"
+done
+if [[ -z "${missing}" ]]; then
+  assert_pass "code-skill-jira-parent-depth"
+else
+  assert_fail "code-skill-jira-parent-depth" "code-implementation lacks:${missing}"
+fi
+
+CODE_DOC="${REPO_ROOT}/docs/code.md"
+if grep -qF '| `CODE_JIRA_PARENT_CONTEXT_MAX_HOPS` |' "${CODE_DOC}" \
+  && grep -qF '## Jira parent context' "${CODE_DOC}" \
+  && grep -qF 'CODE_JIRA_PARENT_CONTEXT_MAX_HOPS: "2"' "${CODE_DOC}"; then
+  assert_pass "code-doc-jira-parent-depth"
+else
+  assert_fail "code-doc-jira-parent-depth" "docs/code.md lacks the variable row, section or custom-harness example"
 fi
 
 # ---------------------------------------------------------------------------
