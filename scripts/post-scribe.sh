@@ -1409,7 +1409,9 @@ _scribe_jira_filter_labels() {
     def valid_label:
       test("^[A-Za-z0-9._:/-]{1,64}$") and (contains("::") | not);
     def parse_allowlist:
-      $allowlist | split(",") | map(gsub("^\\s+|\\s+$"; "") | select(valid_label));
+      $allowlist | split(",") | map(gsub("^\\s+|\\s+$"; "") | select(valid_label)) |
+      map(if . == "meeting-notes" or . == "fs:scribe:meeting-notes"
+          then ["meeting-notes", "fs:scribe:meeting-notes"] else [.] end) | add // [];
     (parse_allowlist) as $allowed |
     [$labels[]
       | select(valid_label)
@@ -1601,7 +1603,7 @@ forge_create_issue() {
   # edit screen differs, the PUT will fail and the issue is created without
   # labels — surfaced in the step summary and Slack output below.
   local label_failed=false
-  if [[ "${SCRIBE_JIRA_LABELS_AVAILABLE:-true}" == "true" ]] && [[ -n "${labels}" ]]; then
+  if [[ "${SCRIBE_JIRA_LABELS_AVAILABLE:-true}" == "true" ]] && [[ -n "${labels}" || -n "${4:-}" ]]; then
     if ! _scribe_jira_add_labels "${key}" "${labels}" "${4:-}"; then
       echo "WARNING: forge_create_issue: failed to add labels to ${key} (issue created without labels)" >&2
       label_failed=true

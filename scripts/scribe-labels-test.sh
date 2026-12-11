@@ -78,6 +78,53 @@ actual=$(
 expect_labels 'jira/custom allowlist trims operator tokens and rejects padded proposals' 'team:platform,area/api,team-a,team-b' "${actual}"
 
 actual=$(
+  export JIRA_BASE_URL="https://example.atlassian.net" JIRA_TOKEN="test-token"
+  export SCRIBE_JIRA_PROJECT="PROJ" SCRIBE_JIRA_LABELS="fs:scribe:meeting-notes,area/api"
+  # shellcheck source=lib/jira-scribe-ops.lib.sh
+  source "${SCRIPT_DIR}/lib/jira-scribe-ops.lib.sh"
+  forge_normalize_labels '[]' meeting-notes
+)
+expect_labels 'jira/canonical allowlist spelling permits legacy provenance' 'meeting-notes' "${actual}"
+
+actual=$(
+  export JIRA_BASE_URL="https://example.atlassian.net" JIRA_TOKEN="test-token"
+  export SCRIBE_JIRA_PROJECT="PROJ" SCRIBE_JIRA_LABELS="meeting-notes,area/api"
+  # shellcheck source=lib/jira-scribe-ops.lib.sh
+  source "${SCRIPT_DIR}/lib/jira-scribe-ops.lib.sh"
+  forge_normalize_labels '[]' fs:scribe:meeting-notes
+)
+expect_labels 'jira/legacy allowlist spelling permits canonical provenance' 'fs:scribe:meeting-notes' "${actual}"
+
+actual=$(
+  export JIRA_BASE_URL="https://example.atlassian.net" JIRA_TOKEN="test-token"
+  export SCRIBE_JIRA_PROJECT="PROJ" SCRIBE_JIRA_LABELS="team:platform,area/api"
+  # shellcheck source=lib/jira-scribe-ops.lib.sh
+  source "${SCRIPT_DIR}/lib/jira-scribe-ops.lib.sh"
+  forge_normalize_labels '[]' meeting-notes
+  forge_normalize_labels '[]' fs:scribe:meeting-notes
+)
+expect_labels 'jira/custom allowlist without either spelling drops provenance' '' "${actual}"
+
+payload_log=$(mktemp)
+(
+  export JIRA_BASE_URL="https://example.atlassian.net" JIRA_TOKEN="test-token"
+  export SCRIBE_JIRA_PROJECT="PROJ" FULLSEND_DIR="/unused" SCRIBE_JIRA_LABELS="meeting-notes,area/api"
+  # shellcheck source=lib/jira-scribe-ops.lib.sh
+  source "${SCRIPT_DIR}/lib/jira-scribe-ops.lib.sh"
+  fullsend() { cat >/dev/null; echo '{"key":"PROJ-1","url":"https://example.atlassian.net/browse/PROJ-1"}'; }
+  jira_auth_fullsend() { local cmd="$1"; shift 3; "${cmd}" "$@"; }
+  _scribe_jira_api_with_status() { printf '%s\n' "$*" >>"${payload_log}"; }
+  printf 'Issue body' | forge_create_issue org/repo Title '' fs:scribe:meeting-notes >/dev/null
+)
+if [[ "$(cat "${payload_log}")" == *'"add": "fs:scribe:meeting-notes"'* ]]; then
+  echo "PASS: jira/provenance label written when proposed labels are empty"
+else
+  echo "FAIL: jira/provenance label written when proposed labels are empty: $(cat "${payload_log}")"
+  FAILURES=$((FAILURES + 1))
+fi
+rm -f "${payload_log}"
+
+actual=$(
   export RETRO_MODE=summary_only RETRO_JIRA_LABELS="ready-for-triage,team:platform,area/api,team::platform, team-a,team-b "
   # shellcheck source=lib/jira-retro-ops.lib.sh
   source "${SCRIPT_DIR}/lib/jira-retro-ops.lib.sh"
