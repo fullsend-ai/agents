@@ -229,9 +229,47 @@ detection, content gates) remains in the post-script. This is not an
 adoption or fork of
 [konflux-ci/scribe4jira](https://github.com/konflux-ci/scribe4jira). It
 keeps all writes host-side with the same content gates as the GitHub and
-GitLab paths. It covers only new issues in one project and issue type, so
-scribe4jira behaviors such as custom field mappings are left out. Maintainers
-can revisit convergence with scribe4jira under #1676.
+GitLab paths. It covers only new issues in one project and issue type. Generic
+custom field mappings remain out of scope (#1676).
+
+#### Opt-in Jira fields
+
+Set either or both in your harness override's `env.runner` block (example field IDs):
+
+```yaml
+env:
+  runner:
+    SCRIBE_JIRA_ACCEPTANCE_FIELD: "customfield_10718"
+    SCRIBE_JIRA_ACTIVITY_TYPE_FIELD: "customfield_10464"
+```
+
+- `SCRIBE_JIRA_ACCEPTANCE_FIELD` targets a Jira textarea field. Scribe routes
+  the separately emitted criteria (or the legacy `## Acceptance criteria`
+  section) to that field as Atlassian Document Format (ADF), leaving them out
+  of the description. The same sensitive-content, suspicious-Unicode and
+  15,000-character gates apply. When unset, or on GitHub/GitLab, criteria stay
+  in the description.
+- `SCRIBE_JIRA_ACTIVITY_TYPE_FIELD` targets a Jira single-select field. Scribe
+  matches the emitted label exactly to an enabled option from the configured
+  project and issue type's create metadata, cached for the run. It considers
+  reactive work first (Incidents & Support, Security & Compliance, Quality /
+  Stability / Reliability), then proactive work (Future Sustainability for
+  CI/tooling/productivity, Product / Portfolio Work for spikes and product
+  work). Associate Wellness & Development is reserved for training/onboarding.
+  Ambiguous work omits the label; a supplied blank, unknown or `Uncategorized`
+  label is skipped with a warning. When unset, no Activity Type is written.
+
+Fields must be editable on the new issue. Each is written independently after
+creation, so Jira rejecting one cannot block the other or fail the run. Field
+warnings appear in logs, the step summary and Slack (when configured). Dry
+runs show the planned field routing without creating or updating issues.
+
+If Jira rejects the Acceptance Criteria write, the created issue has no
+checklist in either the field or the description. Scribe does not restore the
+description, and rerunning skips the existing issue as a duplicate. After
+correcting the field configuration or permissions, recover the checklist from
+the private, validated `agent-result.json` and manually update the issue named
+in the warning.
 
 Meeting-derived content is sensitive. Run Jira-backed scribe in a private
 deployment and keep CI logs and artifacts private, including on dry-runs.

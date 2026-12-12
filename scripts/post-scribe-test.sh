@@ -19,6 +19,7 @@ trap 'rm -rf "${TMPDIR}"' EXIT
 GH_LOG="${TMPDIR}/gh-calls.log"
 CURL_LOG="${TMPDIR}/curl-calls.log"
 FULLSEND_LOG="${TMPDIR}/fullsend-calls.log"
+ISSUE_BODY="${TMPDIR}/issue-body.md"
 MOCK_BIN="${TMPDIR}/bin"
 mkdir -p "${MOCK_BIN}"
 
@@ -39,7 +40,7 @@ if [[ "\$1" == "issues" ]] && [[ "\$2" == "create" ]]; then
     exit 1
   fi
   # Read --body from stdin if present (consume it so pipe doesn't break)
-  cat > /dev/null
+  cat > "${ISSUE_BODY}"
   echo '{"number":100,"key":"PROJ-100","title":"mock title","url":"https://mock.atlassian.net/browse/PROJ-100"}'
   exit 0
 fi
@@ -122,7 +123,7 @@ if [[ "\${URL}" == *"atlassian.net/rest/api/3"* ]]; then
       elif [[ "\${JIRA_MOCK_NO_DESCRIPTION:-}" == "1" ]]; then
         echo '{"fields":[{"fieldId":"summary","required":true,"hasDefaultValue":false},{"fieldId":"labels","required":false,"hasDefaultValue":false}]}'
       else
-        echo '{"fields":[{"fieldId":"summary","required":true,"hasDefaultValue":false},{"fieldId":"description","required":false,"hasDefaultValue":false},{"fieldId":"labels","required":false,"hasDefaultValue":false},{"fieldId":"reporter","required":true,"hasDefaultValue":true}]}'
+        echo '{"fields":[{"fieldId":"summary","required":true,"hasDefaultValue":false},{"fieldId":"description","required":false,"hasDefaultValue":false},{"fieldId":"labels","required":false,"hasDefaultValue":false},{"fieldId":"reporter","required":true,"hasDefaultValue":true},{"fieldId":"customfield_10464","schema":{"type":"option"},"allowedValues":[{"id":"951","value":"Future Sustainability"},{"id":"952","value":"Uncategorized"},{"id":"953","value":"Incidents & Support","disabled":true}]}]}'
       fi
       ;;
     */search/jql)
@@ -151,6 +152,16 @@ if [[ "\${URL}" == *"atlassian.net/rest/api/3"* ]]; then
       fi
       ;;
     */issue/PROJ-*)
+      if [[ " \$* " == *' --data-binary @- '* ]]; then
+        DATA="\$(cat)"
+        printf 'CUSTOM_PUT_DATA=%s\n' "\$(jq -c . <<< "\${DATA}")" >> "${CURL_LOG}"
+        if [[ -n "\${JIRA_MOCK_CUSTOM_FAIL:-}" && "\${DATA}" == *"\"\${JIRA_MOCK_CUSTOM_FAIL}\""* ]]; then
+          printf '{"errors":{"field":"mock rejection; response content must not leak"}}\n400'
+        else
+          printf '\n204'
+        fi
+        exit 0
+      fi
       # Label PUT on a created issue — log the payload for assertion.
       # DATA may be multi-line (jq pretty-prints), so compact it for grep.
       printf 'LABEL_PUT_DATA=%s\n' "\$(printf '%s' "\${DATA}" | tr -d '[:space:]')" >> "${CURL_LOG}"
@@ -229,6 +240,7 @@ export GH_TOKEN="fake-token"
 export SCRIBE_DRY_RUN="true"
 # shellcheck disable=SC2031 # FULLSEND_FORGE exported for subshell test runs
 export FULLSEND_FORGE="github"
+unset SCRIBE_JIRA_ACCEPTANCE_FIELD SCRIBE_JIRA_ACTIVITY_TYPE_FIELD
 
 run_test() {
   local test_name="$1"
@@ -1365,6 +1377,77 @@ else
   FAILURES=$((FAILURES + 1))
 fi
 unset JIRA_MOCK_LABEL_FAIL
+
+assert_fields_test() {
+  local name="$1"
+  shift
+  if "$@"; then
+    echo "PASS: jira/${name}"
+  else
+    echo "FAIL: jira/${name}"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+
+JIRA_FIELDS_ISSUE=$(jq -c '.new_issues[0] += {
+  body: "## Problem\nAdd a dark mode.\n\n## Related\nSource: meeting notes",
+  acceptance_criteria: "- [ ] Dark & light modes work\n- [ ] Selection persists",
+  activity_type: "Future Sustainability"
+}' <<< "${JIRA_NEW_ISSUE}")
+run_test_stdout "jira/custom-fields-disabled" "${JIRA_FIELDS_ISSUE}" "Created:"
+assert_fields_test "disabled-puts-no-custom-fields" test "$(grep -c '^CUSTOM_PUT_DATA=' "${CURL_LOG}")" -eq 0
+assert_fields_test "disabled-keeps-criteria-in-body" grep -qF -- '- [ ] Dark & light modes work' "${ISSUE_BODY}"
+
+export SCRIBE_JIRA_ACCEPTANCE_FIELD=customfield_10718 SCRIBE_JIRA_ACTIVITY_TYPE_FIELD=customfield_10464
+SCRIBE_DRY_RUN=true run_test_stdout "jira/custom-fields-dry-run" "${JIRA_FIELDS_ISSUE}" \
+  "Would set Activity Type (customfield_10464, option 951)"
+assert_fields_test "dry-run-routes-criteria" grep -qF 'Would set Acceptance Criteria (customfield_10718)' "${TMPDIR}/stdout.log"
+assert_no_writes "jira/custom-fields-dry-run-no-writes"
+
+run_test_stdout "jira/custom-fields-enabled" "${JIRA_FIELDS_ISSUE}" "Created:"
+assert_fields_test "enabled-body-omits-ac" test "$(grep -cF -- '- [ ] Dark & light modes work' "${ISSUE_BODY}")" -eq 0
+assert_fields_test "enabled-body-keeps-related" grep -qF '## Related' "${ISSUE_BODY}"
+assert_fields_test "activity-payload-uses-configured-id" grep -qFx 'CUSTOM_PUT_DATA={"fields":{"customfield_10464":{"id":"951"}}}' "${CURL_LOG}"
+assert_fields_test "acceptance-payload-is-adf" grep -qFx 'CUSTOM_PUT_DATA={"fields":{"customfield_10718":{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"- [ ] Dark & light modes work"}]},{"type":"paragraph","content":[{"type":"text","text":"- [ ] Selection persists"}]}]}}}' "${CURL_LOG}"
+
+LEGACY_FIELDS_ISSUE=$(jq -c '.new_issues[0] |= (del(.acceptance_criteria, .activity_type) | .body |= sub("## Related"; "  ## Acceptance Criteria\n- [ ] Legacy checklist\n\n  ## Related"))' <<< "${JIRA_FIELDS_ISSUE}")
+run_test_stdout "jira/legacy-acceptance-section" "${LEGACY_FIELDS_ISSUE}" "Created:"
+assert_fields_test "legacy-criteria-moved" grep -qE '^CUSTOM_PUT_DATA=.*Legacy checklist' "${CURL_LOG}"
+assert_fields_test "legacy-section-stripped" test "$(grep -ci 'Acceptance Criteria' "${ISSUE_BODY}")" -eq 0
+assert_fields_test "legacy-related-section-retained" grep -qF '## Related' "${ISSUE_BODY}"
+assert_fields_test "omitted-activity-no-warning" test "$(grep -c 'WARNING: Jira custom field skipped' "${TMPDIR}/stdout.log")" -eq 0
+
+for label in 'Invented label' '' 'Uncategorized' 'Incidents & Support' $'Future Sustainability\n'; do
+  BAD_ACTIVITY=$(jq -c --arg label "${label}" '.new_issues[0].activity_type = $label' <<< "${JIRA_FIELDS_ISSUE}")
+  run_test_stdout "jira/invalid-activity-${label:-blank}" "${BAD_ACTIVITY}" 'empty or unmatched Activity Type'
+  assert_fields_test "invalid-activity-no-write-${label:-blank}" test "$(grep -c '^CUSTOM_PUT_DATA=' "${CURL_LOG}")" -eq 1
+done
+
+MIXED_AC=$(jq -c '.new_issues[0].acceptance_criteria = "- [ ] Updated checklist"' <<< "${LEGACY_FIELDS_ISSUE}")
+SCRIBE_JIRA_ACCEPTANCE_FIELD='' run_test_stdout "jira/mixed-format-criteria-disabled" "${MIXED_AC}" "Created:"
+assert_fields_test "mixed-format-keeps-updated-criteria" grep -qF -- '- [ ] Updated checklist' "${ISSUE_BODY}"
+assert_fields_test "mixed-format-omits-stale-criteria" test "$(grep -cF 'Legacy checklist' "${ISSUE_BODY}")" -eq 0
+
+MANY_AC_LINES=$(jq -c '.new_issues[0].acceptance_criteria = ("x\n" * 7000)' <<< "${JIRA_FIELDS_ISSUE}")
+run_test_stdout "jira/large-adf-streams-to-jira" "${MANY_AC_LINES}" "Created:"
+assert_fields_test "large-adf-put-attempted" grep -qF 'CUSTOM_PUT_DATA={"fields":{"customfield_10718"' "${CURL_LOG}"
+
+for bad_ac in 'example@example.com' $'invisible\u200b' "$(printf '%15001s' x)"; do
+  BAD_AC=$(jq -c --arg ac "${bad_ac}" '.new_issues[0].acceptance_criteria = $ac' <<< "${JIRA_FIELDS_ISSUE}")
+  run_test_stdout "jira/unsafe-criteria-gate" "${BAD_AC}" 'GATE REJECTED'
+  assert_no_writes "jira/unsafe-criteria-no-writes"
+done
+
+for failed_field in customfield_10718 customfield_10464; do
+  SUMMARY_FILE="${TMPDIR}/summary-${failed_field}.md"
+  GITHUB_STEP_SUMMARY="${SUMMARY_FILE}" SCRIBE_SLACK_WEBHOOK_URL="https://hooks.slack.com/mock" \
+    JIRA_MOCK_CUSTOM_FAIL="${failed_field}" run_test_stdout "jira/nonfatal-${failed_field}" "${JIRA_FIELDS_ISSUE}" "Created:"
+  assert_fields_test "summary-reports-${failed_field}" grep -qF "PROJ-100: ${failed_field} (PUT failed)" "${SUMMARY_FILE}"
+  assert_fields_test "slack-reports-${failed_field}" grep -qE "^SLACK_PAYLOAD=.*PROJ-100: ${failed_field} \(PUT failed\)" "${CURL_LOG}"
+  assert_fields_test "both-writes-attempted-after-${failed_field}-rejection" test "$(grep -c '^CUSTOM_PUT_DATA=' "${CURL_LOG}")" -eq 2
+  assert_fields_test "no-response-leak-${failed_field}" test "$(grep -cF 'response content must not leak' "${TMPDIR}/stdout.log")" -eq 0
+done
+unset SCRIBE_JIRA_ACCEPTANCE_FIELD SCRIBE_JIRA_ACTIVITY_TYPE_FIELD
 
 # Missing fullsend CLI: verify preflight check catches it.
 # Replace the mock fullsend with one that rejects `issues create --help`.

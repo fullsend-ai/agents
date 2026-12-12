@@ -384,6 +384,19 @@ run_test_custom_filename "scribe-omitted-missing-summary-rejected" \
   "${SCRIBE_SCHEMA}" \
   "false"
 
+SCRIBE_ISSUE='{"title":"Add dark mode","summary":"Add a dark theme","body":"## Problem\nA dark theme is missing.","confidence":0.9,"public_safe":true}'
+run_test_custom_filename "scribe-jira-fields-optional" \
+  '{"topics":[],"new_issues":['"${SCRIBE_ISSUE}"'],'"${SCRIBE_STATS}"'}' "agent-result.json" "${SCRIBE_SCHEMA}" "true"
+for field in acceptance_criteria activity_type; do
+  for value in '"sample text"' 123; do
+    ISSUE=$(jq -c --arg key "${field}" --argjson value "${value}" '.[$key] = $value' <<< "${SCRIBE_ISSUE}")
+    EXPECT_VALID=false
+    [[ "${value}" != '"sample text"' ]] || EXPECT_VALID=true
+    run_test_custom_filename "scribe-${field}-${EXPECT_VALID}" \
+      '{"topics":[],"new_issues":['"${ISSUE}"'],'"${SCRIBE_STATS}"'}' "agent-result.json" "${SCRIBE_SCHEMA}" "${EXPECT_VALID}"
+  done
+done
+
 # Helper for custom-filename tests that also assert output content.
 run_test_custom_filename_output() {
   local test_name="$1"

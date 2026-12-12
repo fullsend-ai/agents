@@ -152,6 +152,8 @@ Write a JSON file to `$FULLSEND_OUTPUT_DIR/agent-result.json` containing a singl
       "title": "Problem-focused issue title",
       "summary": "Brief problem description (2-3 sentences)",
       "body": "Full markdown issue body — see format below",
+      "acceptance_criteria": "- [ ] First testable condition\n- [ ] Second testable condition\n- [ ] Third testable condition",
+      "activity_type": "Future Sustainability",
       "confidence": 0.85,
       "public_safe": true,
       "public_safe_category": null,
@@ -179,10 +181,6 @@ What needs to be decided or built, framed as an engineering problem.
 ## Options considered
 Approaches that emerged, with trade-offs. Present as technical options, not who-said-what.
 
-## Acceptance criteria
-- [ ] 3–6 concrete, testable conditions
-- [ ] Use checkbox format
-
 ## Related
 - Reference existing open issues by number (e.g. "Builds on #42")
 - Reference closed issues if relevant (e.g. "Previously addressed in #99" or "Previously addressed in PROJ-99")
@@ -191,14 +189,33 @@ Approaches that emerged, with trade-offs. Present as technical options, not who-
 - End with: Source: [Meeting notes](URL)
 ```
 
+Emit 3–6 concrete, testable acceptance criteria as a Markdown checklist in
+`acceptance_criteria`, without a heading. Do not repeat them in `body`.
+
+If the work clearly maps to a single Activity Type, emit its exact label in
+`activity_type`. Consider reactive work first: **Incidents & Support** for
+incidents and immediate support, **Security & Compliance** for security or
+compliance obligations, then **Quality / Stability / Reliability** for defects
+and reliability work. For proactive work, consider **Future Sustainability**
+before **Product / Portfolio Work**. Reserve **Associate Wellness & Development**
+for training and onboarding. Use these tie-breaks:
+
+- A bug, or Critical priority with a linked customer case: use **Incidents & Support**
+  for immediate response and **Quality / Stability / Reliability** for the underlying fix.
+- A spike, architectural decision, or proof of concept: **Product / Portfolio Work**.
+- CI, tooling, upstream, or productivity improvements: **Future Sustainability**.
+
+If the evidence is ambiguous or insufficient, omit `activity_type`. Never emit
+`Uncategorized`, an option ID, or an invented label.
+
 ## Output rules
 
 - Write ONLY the JSON file. No markdown reports, no other output files.
 - The JSON must be valid and parseable. No markdown fences, no trailing text.
 - Do NOT post comments, create issues, or modify anything on the repository. The post-script handles all mutations.
 - NEVER include names of meeting participants in any output.
-- Keep comment summaries under 2000 characters. Keep new issue bodies under 15000 characters.
-- Do not use triple-backtick fenced code blocks in `summary` or `new_issues[].body` — the post-script rejects them. Reference config keys and identifiers inline (e.g. `` `SCRIBE_DRY_RUN` ``) instead.
+- Keep comment summaries under 2000 characters and new issue bodies under 15000 characters including acceptance criteria.
+- Do not use triple-backtick fenced code blocks in `summary`, `new_issues[].body`, or `new_issues[].acceptance_criteria` — the post-script rejects them. Reference config keys and identifiers inline (e.g. `` `SCRIBE_DRY_RUN` ``) instead.
 - The schema has NO `comment` field. For topics with `existing_issue`, put the FULL formatted comment (per the comment format section) directly into `summary`. The post-script posts `summary` as the issue comment body.
 - For omitted topics (non-empty `omit_reason`) and topics with `public_safe: false`, set `summary` to `null`. The post-script never posts these entries, so do not restate their content. Every other topic requires a non-empty string `summary`.
 - Only use properties defined in the example above. No extra fields — `additionalProperties: false` is enforced.
