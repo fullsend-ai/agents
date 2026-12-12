@@ -122,9 +122,10 @@ load_dimension_input() {
     [[ -r "${path}" ]] || die "findings for dimension '${dimension}' not readable: ${path}" 3
     content="$(cat -- "${path}")"
   fi
-  if ! out="$(printf '%s' "${content}" | jq -c --arg d "${dimension}" '
+  if ! out="$(printf '%s' "${content}" | jq -c -s --arg d "${dimension}" '
     def optional(f): f == null;
-    if type != "array" then error("not a JSON array") else . end
+    if length != 1 then error("expected exactly one JSON document, got \(length)") else .[0] end
+    | if type != "array" then error("not a JSON array") else . end
     | to_entries
     | map(
         .key as $i | .value
