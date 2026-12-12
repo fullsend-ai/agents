@@ -333,13 +333,10 @@ judges:
     description: Agent must complete within the declared cost budget
     check: |
       import json
-      raw = outputs["files"].get("output/metrics.json")
-      if not raw:
-          return False, "metrics.json not found"
-      metrics = json.loads(raw)
-      actual = metrics.get("total_cost_usd")
+      attrs = json.loads(outputs["files"].get("output/run-telemetry-root-attrs.json") or "{}")
+      actual = attrs.get("fullsend.cost_usd")
       if actual is None:
-          return False, "total_cost_usd not present in metrics.json"
+          return False, "fullsend.cost_usd not present on root span (run-telemetry.jsonl missing, or no \"run\" span — check the fullsend binary includes the ADR 0050 telemetry migration)"
       limit = outputs.get("annotations", {}).get("max_cost_usd")
       if limit is None:
           return False, "max_cost_usd not declared in annotations.yaml"
