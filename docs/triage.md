@@ -391,6 +391,20 @@ variable, which the harness sets based on the detected CI platform (`github`,
 forward-compatible override when set, but the harness itself only ever sets
 `FULLSEND_FORGE`.
 
+Re-running triage posts the `sufficient` and `in-progress` results through
+`fullsend issues post-comment` on every tracker. fullsend-ai/fullsend#9399
+merged and shipped in v0.58.0: on v0.58.0 and later every tracker posts a
+new comment on each run, so a retry never edits an earlier one. CLIs pinned
+before v0.58.0 still edit the earlier marked comment in place. (The GitLab
+prioritize result is posted by this repository's own GitLab door and adds a
+new note on every CLI version; see [Prioritize](prioritize.md).)
+
+Because triage also runs when an issue is edited, on CLIs at v0.58.0 and
+later an issue that is edited often collects one triage comment per run on
+every tracker. fullsend-ai/fullsend#9334 accepts that cost;
+fullsend-ai/fullsend#9335 is the follow-up that brings each run down to
+one compact comment.
+
 ### Jira setup
 
 Jira triage requires the following env vars, mirroring the shape of the
@@ -456,9 +470,13 @@ The run stops before any write if `FULLSEND_WORK_ITEM_KEY` does not match
 that URL, or if an explicit `FULLSEND_TRACKER` or `ISSUE_URL` points
 somewhere else.
 
-- **Retries:** every run, including a re-run of the same workflow or
-  pipeline, posts a new comment (see
-  [Comments and closing](#comments-and-closing)).
+- **Retries:** on fullsend v0.58.0 and later, every run posts a new
+  comment, so a retry never edits an earlier one (see [Multi-forge
+  support](#multi-forge-support)). CLIs pinned before v0.58.0 still edit
+  in place: sticky comments (`sufficient`, `in-progress`) each use their
+  own fixed marker, and other comments use one scoped to the CI run
+  (`GITHUB_RUN_ID` or `CI_PIPELINE_ID`), so a re-run of the same workflow
+  or pipeline edits its earlier comment.
 - **Write failures:** a failed Jira write fails the step. This covers label
   adds and removals, component updates, comments and transitions.
 - **Updates that cannot be applied:** these are listed under **Not applied in

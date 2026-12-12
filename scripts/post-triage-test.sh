@@ -3166,8 +3166,10 @@ jira_comment_marker() {
   grep -o -- '--marker <!-- fullsend:[^ ]* -->' "${GH_LOG}"
 }
 
-# Retry marker: re-running the same CI run reuses the run-scoped marker, so
-# it matches no other run's comment.
+# Retry idempotency on CLIs pinned before fullsend v0.58.0: re-running the
+# same CI run reuses the run-scoped marker, so `fullsend issues post-comment`
+# edits the earlier comment instead of posting a duplicate (v0.58.0 and
+# later, fullsend-ai/fullsend#9399, posts a new comment per call).
 (
   export GITHUB_RUN_ID=424242
   unset CI_PIPELINE_ID
