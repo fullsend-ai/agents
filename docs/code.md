@@ -16,9 +16,9 @@ No additional setup is required beyond the standard fullsend configuration.
 
 ## Triggers
 
-The code agent is triggered when the `ready-to-code` label is applied to an issue, or via the `/fs-code` command. On a Jira issue only the label starts it when your fullsend includes [fullsend-ai/fullsend#10095](https://github.com/fullsend-ai/fullsend/pull/10095), which stops comments from starting agents on Jira ([fullsend ADR 0096](https://github.com/fullsend-ai/fullsend/blob/main/docs/ADRs/0096-request-agents-on-jira-by-label-only.md)). To run it again there, add the label again, removing it first if it is still on the issue. GitHub and GitLab issues accept both.
+The code agent is triggered when the `ready-to-code` label is applied to an issue, or via the `/fs-code` command. On a Jira issue only the label starts it, because comments do not start agents on Jira ([fullsend ADR 0096](https://github.com/fullsend-ai/fullsend/blob/main/docs/ADRs/0096-request-agents-on-jira-by-label-only.md)). To run it again there, add the label again, removing it first if it is still on the issue. GitHub and GitLab issues accept both.
 
-The harness also declares a CEL `trigger:` for fullsend's harness dispatch: the `ready-to-code` label added to a work item (by a human or a bot), or `/fs-code` from a human on a work item. Work items can be GitHub issues, GitLab issues or Jira issues, so a Jira poller that dispatches the code agent matches the same label events when a person adds the label. Before matching, the poller drops the events of bot accounts, its own included, so the `ready-to-code` that triage adds when it promotes a Jira issue never matches: to start the code agent there, a person removes that label and adds it back. When your fullsend includes fullsend-ai/fullsend#10095, it also drops Jira comments (ADR 0096), so `/fs-code` never matches on Jira. PR and MR comments do not match. Dispatch does not evaluate it for the built-in code agent on GitHub or GitLab yet, so the routing above is what runs there today.
+The harness also declares a CEL `trigger:` for fullsend's harness dispatch: the `ready-to-code` label added to a work item (by a human or a bot), or `/fs-code` from a human on a work item. Work items can be GitHub issues, GitLab issues or Jira issues, so a Jira poller that dispatches the code agent matches the same label events when a person adds the label. Before matching, the poller drops the events of bot accounts, its own included, so the `ready-to-code` that triage adds when it promotes a Jira issue never matches: to start the code agent there, a person removes that label and adds it back. The poller also drops Jira comments (ADR 0096), so `/fs-code` never matches on Jira. PR and MR comments do not match. Dispatch does not evaluate it for the built-in code agent on GitHub or GitLab yet, so the routing above is what runs there today.
 
 ## Commands
 
@@ -33,8 +33,8 @@ on issues (not PRs). `--force` bypasses the existing-PR check and the
 tracking-issue check (issues that have GitHub sub-issues or GitLab child
 work items).
 
-On Jira issues `--force` bypasses nothing, and `/fs-code` does not work when
-your fullsend includes fullsend-ai/fullsend#10095 (see [Triggers](#triggers)).
+On Jira issues `--force` bypasses nothing, and `/fs-code` does not work (see
+[Triggers](#triggers)).
 When the code agent skips a Jira issue because open pull requests already
 address it, close every pull request its comment lists, then add the
 `ready-to-code` label again, removing it first if it is still on the issue.
