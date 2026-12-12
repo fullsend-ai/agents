@@ -142,9 +142,9 @@ declare -A KNOWN_GAPS=(
   ["github-forge:ISSUE_NUMBER"]="#1664 — forge skill derives ISSUE_NUMBER locally from ISSUE_URL; not in fix/retro/review/prioritize/triage env.sandbox"
   ["gitlab-forge:ISSUE_NUMBER"]="#1664 — forge skill derives ISSUE_NUMBER locally from ISSUE_URL; not in fix/retro/review/prioritize/triage env.sandbox"
   ["issue-labels/gitlab:ISSUE_NUMBER"]="#1664 — label skill derives ISSUE_NUMBER locally from ISSUE_URL; review/triage harnesses do not supply it"
-  # pr-risk-assessment scripts hard-reference the runtime-specific config
-  # dir (CLAUDE_CONFIG_DIR on claude; CODEX_HOME/PI_CODING_AGENT_DIR on
-  # codex/pi). No runtime-neutral skill path exists yet.
+  # pr-risk-assessment invokes risk-score.sh through the runtime-specific
+  # config dir (CLAUDE_CONFIG_DIR on claude; CODEX_HOME/PI_CODING_AGENT_DIR
+  # on codex/pi). No runtime-neutral skill path exists yet.
   ["pr-risk-assessment:CLAUDE_CONFIG_DIR"]="#1672 — runtime-specific config dir; needs runtime-neutral skill path"
   ["pr-risk-assessment:CODEX_HOME"]="#1672 — runtime-specific config dir; needs runtime-neutral skill path"
   ["pr-risk-assessment:PI_CODING_AGENT_DIR"]="#1672 — runtime-specific config dir; needs runtime-neutral skill path"

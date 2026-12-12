@@ -3,10 +3,9 @@
 #
 # Run by the risk-assessment sub-agent inside the review sandbox:
 #   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-score.sh"
-# The invocation shape mirrors risk-tier1.sh's interim CLAUDE_CONFIG_DIR form
-# (on Pi use PI_CODING_AGENT_DIR, on Codex use CODEX_HOME) until the #1672
-# runtime-neutral skills-dir mechanism lands; the script is skill-delivered,
-# so it exists at runtime in consumer repos.
+# (on Pi use PI_CODING_AGENT_DIR, on Codex use CODEX_HOME). The script is
+# skill-delivered, so it exists at runtime in consumer repos. #1672 tracks
+# a runtime-neutral skill path.
 #
 # Interface:
 #   Score mode (at least one tier file required):

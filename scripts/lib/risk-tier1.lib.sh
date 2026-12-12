@@ -1,19 +1,26 @@
 #!/usr/bin/env bash
-# risk-tier1.sh — Compute deterministic Tier 1 metadata signals for PR risk assessment.
+# risk-tier1.lib.sh — Compute deterministic Tier 1 metadata signals for PR risk assessment.
 #
-# Run by the risk-assessment sub-agent inside the sandbox:
-#   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-tier1.sh"
+# Sourced by scripts/pre-review.src.sh, so it is bundled into the built
+# pre-review.sh (a fetched harness resource) and runs on the HOST with
+# credentials, per ADR 0017. The pre-script writes the KEY=VALUE output to
+# ${RUNNER_TEMP:-/tmp}/risk-tier1-signals.env (matching the harness
+# host_files src ${RUNNER_TEMP}/risk-tier1-signals.env — an absolute /tmp
+# src is refused when the harness is URL-sourced), and harness host_files
+# delivers that file into the sandbox as risk-tier1-signals.env for the
+# risk-assessment sub-agent — the sub-agent reads the file instead of
+# calling gh itself.
 #
-# Required env vars: PR_NUMBER, REPO_FULL_NAME, GH_TOKEN
+# Required env vars (gated by the caller): PR_NUMBER, REPO_FULL_NAME, GH_TOKEN
 # Output: KEY=VALUE pairs on stdout, one per line.
-# Exit code: always 0 — individual signal failures fall back to UNKNOWN.
+# Exit status: always 0 — individual signal failures fall back to UNKNOWN.
 #
-# This script is designed to be sourceable for testing. All signal
-# computation lives in named functions; the main flow is guarded by a
-# BASH_SOURCE check so `source risk-tier1.sh` only defines functions.
-
-# -e omitted: individual signal failures fall back to UNKNOWN (see fallback blocks below).
-set -uo pipefail
+# Sourceable for testing: all signal computation lives in named functions
+# and the pattern arrays initialize at source time; nothing executes on
+# source. The caller owns shell options — capture risk_tier1_main's output
+# with a `||`-guarded command substitution so a hard failure (for example
+# a missing PR_NUMBER under the caller's -e) degrades to a warning instead
+# of killing the calling script.
 
 # --- Protected paths (from REVIEW_PROTECTED_PATHS env var, or hardcoded fallback) ---
 if [[ "${REVIEW_PROTECTED_PATHS+set}" != "set" ]]; then
@@ -135,11 +142,13 @@ is_bot_author() {
 # Main flow — orchestrates API calls and signal output
 # ---------------------------------------------------------------------------
 
-main() {
+risk_tier1_main() {
   : "${PR_NUMBER:?PR_NUMBER is required}"
   : "${REPO_FULL_NAME:?REPO_FULL_NAME is required}"
 
   # --- Fetch PR file list ---
+  # Stderr is discarded (SH-009): a failed fetch degrades the file-derived
+  # signals to UNKNOWN below rather than failing the pre-script.
   local PR_FILES_JSON
   PR_FILES_JSON=$(gh api --paginate "repos/${REPO_FULL_NAME}/pulls/${PR_NUMBER}/files?per_page=100" 2>/dev/null \
     | jq -s 'add') || PR_FILES_JSON=""
@@ -179,6 +188,8 @@ main() {
   fi
 
   # --- Author signals ---
+  # Stderr is discarded (SH-009): a failed fetch degrades the author signals
+  # to their UNKNOWN fallbacks below rather than failing the pre-script.
   local PR_META
   PR_META=$(gh api "repos/${REPO_FULL_NAME}/pulls/${PR_NUMBER}" \
     --jq '[.user.login, .author_association] | @tsv' 2>/dev/null) || PR_META=""
@@ -198,7 +209,3 @@ main() {
 
   return 0
 }
-
-if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
-  main
-fi
