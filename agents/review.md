@@ -4,6 +4,8 @@ description: >-
   Code review orchestrator. Triages the change, dispatches specialized
   sub-agents in parallel across the staged review dimensions, synthesizes
   findings, and produces a structured result.
+# Headless run: deny wake-up and scheduling tools that keep the process idle.
+disallowedTools: ScheduleWakeup, CronCreate, CronDelete, CronList, Monitor, RemoteTrigger, PushNotification
 model: opus
 skills:
   - code-review

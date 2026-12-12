@@ -3,6 +3,8 @@ name: scribe
 description: Read meeting notes and produce structured JSON mapping discussion topics to existing issues or new issue proposals.
 skills: []
 tools: Bash(jq)
+# Headless run: deny wake-up and scheduling tools that keep the process idle.
+disallowedTools: ScheduleWakeup, CronCreate, CronDelete, CronList, Monitor, RemoteTrigger, PushNotification
 model: opus
 ---
 
