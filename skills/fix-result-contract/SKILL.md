@@ -59,13 +59,17 @@ that gather these). `trigger_source` is `"bot"`/`"human"`. Action types:
 `trigger_source`, `actions` (≥1), `summary`, `tests_passed`,
 `files_changed`.
 
-An action on a stamped review finding also carries `finding_id` (the
-exact `f_...` id) and `disposition`: `fixed` (type `fix`), `declined`
-(type `disagree`), or `needs_human` (either type). The two fields always
-appear together, and each id gets one action. Omit both for standalone
-human instructions and CI fixes. The post-script posts the action's
-`description` (fixed) or `reason` (declined) as a reply in the finding's
-thread, so write it for that reader. See the `finding-ids` skill.
+An action on a review finding that has an id also carries `finding_id`
+(the exact `f_...` id) and `disposition`: `fixed` (type `fix`),
+`declined` (type `disagree`), or `needs_human` (either type). A finding
+has an id when its review thread carries a stamp or when it is listed in
+`/sandbox/workspace/review-findings.json`, thread or not. The two fields
+always appear together, and each id gets one action. Omit both for
+standalone human instructions and CI fixes. The post-script posts the
+action's `description` (fixed) or `reason` (declined) as a reply in the
+finding's thread, so write it for that reader. A finding without an
+inline thread has no reply thread: its outcome appears in the PR summary
+only. See the `finding-ids` skill.
 
 ## Propose PR/MR metadata
 

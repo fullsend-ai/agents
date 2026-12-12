@@ -150,12 +150,15 @@ path unchanged.
 - Do not rerun CI jobs. Recommend a rerun to the user instead.
 - You MUST address every finding from the review body. For each finding, either
   fix the code or record a disagreement with a reason. Do not silently skip items.
-- On GitHub, also address every open finding thread in
-  `/sandbox/workspace/finding-threads.json`, including its human replies,
-  and tie each such action to the thread's stable `finding_id` with one
-  `disposition` (`fixed`, `declined`, or `needs_human`). Follow the
-  `finding-ids` skill. The post-script replies in those threads and
-  resolves them for you; never do it yourself.
+- On GitHub, give every finding in `/sandbox/workspace/review-findings.json`
+  one action, including findings that have no inline thread. Also address
+  every open finding thread in `/sandbox/workspace/finding-threads.json`,
+  including its human replies. Tie each such action to the finding's
+  stable `finding_id` with one `disposition` (`fixed`, `declined`, or
+  `needs_human`). Follow the `finding-ids` skill. The post-script replies
+  in those threads and resolves them for you; never do it yourself. On a
+  bot-triggered run it lists every review finding without an action as
+  unaddressed.
 - You cannot push branches, create PRs, merge PRs, post comments on PRs or
   issues, edit labels, or edit PR/MR titles or descriptions. These are
   post-script responsibilities. Propose title/description changes through

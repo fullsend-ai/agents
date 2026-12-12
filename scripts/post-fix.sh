@@ -58,8 +58,8 @@
 #                       forge-reported merge conflict the agent reconciled
 #   POST_FAILURE_DETAIL_MAX_LINES
 #                     — max lines of failure detail in issue/PR comments (default: 30)
-#   RUNNER_TEMP       — GitHub: directory holding the finding-thread manifest
-#                       pre-fix wrote for the agent
+#   RUNNER_TEMP       — GitHub: directory holding the finding-thread and
+#                       review-findings manifests pre-fix wrote for the agent
 #   FULLSEND_APP_SET  — GitHub: app-set prefix whose -review bot is also
 #                       trusted as a finding-thread author
 #
@@ -831,6 +831,79 @@ forge_write_finding_threads_manifest() {
   else
     rm -f "${tmp}"
     gha_echo warning "Could not write the finding-thread manifest"
+  fi
+  return 0
+}
+
+# --- Review findings ---
+
+# review_findings_manifest_path — where pre-fix writes the open findings of
+# the latest review and post-fix reads them back (issue #2424).
+# harness/fix.yaml mounts the same path into the sandbox as
+# /sandbox/workspace/review-findings.json. Fails when RUNNER_TEMP is unset.
+review_findings_manifest_path() {
+  [[ -n "${RUNNER_TEMP:-}" ]] || return 1
+  printf '%s/fullsend-fix-review-findings.json\n' "${RUNNER_TEMP}"
+}
+
+# _review_findings_from_comments — reads the PR's issue comments (gh api
+# --paginate --slurp output) on stdin and prints the open findings of the
+# latest review. The review is the newest comment a trusted review bot
+# posted with the <!-- fullsend:review-agent --> marker; its current section
+# (before the sticky history) must hold exactly one review-findings-v2
+# marker. A finding is open unless a disposition closed it. Fails when no
+# such review or marker exists, or the marker does not decode.
+_review_findings_from_comments() {
+  jq -c --arg org "${REPO_FULL_NAME%%/*}" --arg app_set "${FULLSEND_APP_SET:-}" '
+    ([ ($org + "-review[bot]"), "fullsend-ai-review[bot]",
+       (if $app_set == "" then empty else ($app_set + "-review[bot]") end)
+     ] | map(ascii_downcase)) as $trusted
+    | [ .[]? | arrays | .[] | objects
+        | select((.user.type // "") == "Bot"
+            and (((.user.login // "") | ascii_downcase) as $l | ($trusted | index($l)) != null)
+            and ((.body // "") | contains("<!-- fullsend:review-agent -->"))) ]
+    | last // error("no review comment")
+    | [ .body | split("<!-- sticky:history-start -->")[0] | gsub("\r"; "") | split("\n")[]
+        | select(test("^<!-- fullsend:review-findings-v2:[A-Za-z0-9+/=]+ -->$")) ]
+    | if length == 1 then .[0] else error("expected one review-findings-v2 marker") end
+    | ltrimstr("<!-- fullsend:review-findings-v2:") | rtrimstr(" -->") | @base64d | fromjson
+    | if (.findings | type) == "array" then . else error("no findings") end
+    | ([ .dispositions[]? | objects
+         | select(.status == "resolved_by_change" or .status == "dismissed_by_human") | .id ]) as $closed
+    | {
+        findings: [ .findings[] | objects
+          | select((.id | type) == "string" and (.id | test("^f_[A-Za-z0-9]+$")))
+          | select(.id as $id | ($closed | index($id)) == null)
+          | {id, severity, category, file, line}
+            + (if (.actionable | type) == "boolean" then {actionable} else {} end) ]
+      }
+    # The record carries no finding text, so file, line, and category are the
+    # only join to the review body. Name the other findings a finding cannot
+    # be told apart from by those fields, so the agent never guesses between
+    # them (the finding-ids skill says what to do instead).
+    | .findings |= (. as $all
+        | map(. as $f
+            | [ $all[] | select(.id != $f.id and .file == $f.file and .line == $f.line and .category == $f.category) | .id ] as $same
+            | if ($same | length) > 0 then . + {indistinguishable_from: $same} else . end))
+  '
+}
+
+# forge_write_review_findings_manifest PATH — write the open findings of the
+# latest review, each with its stable f_... id, to PATH for the fix agent
+# (issue #2424). Best-effort: when the review comment cannot be read or holds
+# no valid findings marker, no file is written and the run continues.
+forge_write_review_findings_manifest() {
+  local out="$1" tmp
+  tmp="$(mktemp "${out}.XXXXXX")" || return 0
+  if GH_TOKEN="${PUSH_TOKEN:-${GH_TOKEN:-}}" gh api --paginate --slurp \
+      "repos/${REPO_FULL_NAME}/issues/${PR_NUMBER}/comments" 2>/dev/null \
+      | _review_findings_from_comments > "${tmp}" 2>/dev/null \
+    && jq -e '(.findings | type) == "array"' "${tmp}" >/dev/null 2>&1 \
+    && mv -f "${tmp}" "${out}"; then
+    echo "Wrote review-findings manifest: $(jq '.findings | length' "${out}") open finding(s)"
+  else
+    rm -f "${tmp}"
+    gha_echo warning "Could not read the review findings — no review-findings manifest written"
   fi
   return 0
 }
@@ -3886,6 +3959,7 @@ else
   # branch on the unsigned commits.
   FIX_PUBLISHED_HEAD_SHA=""
   FIX_FINDING_THREADS_MANIFEST=""
+  FIX_REVIEW_FINDINGS_MANIFEST=""
   if [ "${FULLSEND_FORGE}" = "github" ]; then
     if [ "${NO_PUSH}" = "true" ]; then
       FIX_PUBLISHED_HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
@@ -3896,6 +3970,12 @@ else
         || gha_echo warning "Could not tell which commit the push published — finding threads are not reconciled"
     fi
     FIX_FINDING_THREADS_MANIFEST="$(finding_threads_manifest_path || true)"
+    # A bot-triggered run must give every open review finding an action
+    # (issue #2424); the processor lists the ones the result left out. A
+    # human /fs-fix instruction may narrow the scope, so it is not checked.
+    if is_bot_user "${TRIGGER_SOURCE}"; then
+      FIX_REVIEW_FINDINGS_MANIFEST="$(review_findings_manifest_path || true)"
+    fi
   fi
 
   echo "Processing agent-result.json: ${RESULT_FILE}"
@@ -3905,6 +3985,7 @@ else
   FIX_PUBLISHED_HEAD_SHA="${FIX_PUBLISHED_HEAD_SHA}" \
   FIX_PRE_PUSH_HEAD_SHA="${FIX_PRE_PUSH_HEAD_SHA:-}" \
   FIX_FINDING_THREADS_MANIFEST="${FIX_FINDING_THREADS_MANIFEST}" \
+  FIX_REVIEW_FINDINGS_MANIFEST="${FIX_REVIEW_FINDINGS_MANIFEST}" \
     python3 "${PROCESS_SCRIPT}" "${RESULT_FILE}" "${REPO_FULL_NAME}" "${PR_NUMBER}" || PROCESS_EXIT=$?
   if [ "${PROCESS_EXIT}" -eq 1 ]; then
     post_fail_to_pr process-output-failed \

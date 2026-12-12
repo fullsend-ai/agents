@@ -22,9 +22,10 @@
 #   FIX_CONFLICT_UPDATE_STRATEGY
 #                      — merge (default) or rebase; how to publish a
 #                        forge-reported merge conflict the agent reconciled
-#   RUNNER_TEMP        — GitHub: directory the finding-thread manifest and
-#                        the human instruction file are written to (mounted
-#                        into the sandbox by the harness)
+#   RUNNER_TEMP        — GitHub: directory the finding-thread manifest, the
+#                        review-findings manifest and the human instruction
+#                        file are written to (mounted into the sandbox by
+#                        the harness)
 #   FULLSEND_APP_SET   — GitHub: app-set prefix whose -review bot is also
 #                        trusted as a finding-thread author
 set -euo pipefail
@@ -184,6 +185,21 @@ if [ "${FULLSEND_FORGE}" = "github" ]; then
     forge_write_finding_threads_manifest "${FINDING_THREADS_MANIFEST}"
   else
     echo "RUNNER_TEMP is not set — no finding-thread manifest written"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Review-findings manifest (GitHub, issue #2424)
+#
+# Hand the fix agent every open finding of the latest review with its stable
+# f_... id, including findings that have no inline thread. It is the agent's
+# work list; post-fix reads it back to list findings the result left without
+# an action. A stale file from an earlier run is removed first.
+# ---------------------------------------------------------------------------
+if [ "${FULLSEND_FORGE}" = "github" ]; then
+  if REVIEW_FINDINGS_MANIFEST="$(review_findings_manifest_path)"; then
+    rm -f "${REVIEW_FINDINGS_MANIFEST}"
+    forge_write_review_findings_manifest "${REVIEW_FINDINGS_MANIFEST}"
   fi
 fi
 

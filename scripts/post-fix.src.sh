@@ -57,8 +57,8 @@
 #                       forge-reported merge conflict the agent reconciled
 #   POST_FAILURE_DETAIL_MAX_LINES
 #                     — max lines of failure detail in issue/PR comments (default: 30)
-#   RUNNER_TEMP       — GitHub: directory holding the finding-thread manifest
-#                       pre-fix wrote for the agent
+#   RUNNER_TEMP       — GitHub: directory holding the finding-thread and
+#                       review-findings manifests pre-fix wrote for the agent
 #   FULLSEND_APP_SET  — GitHub: app-set prefix whose -review bot is also
 #                       trusted as a finding-thread author
 #
@@ -1308,6 +1308,7 @@ else
   # branch on the unsigned commits.
   FIX_PUBLISHED_HEAD_SHA=""
   FIX_FINDING_THREADS_MANIFEST=""
+  FIX_REVIEW_FINDINGS_MANIFEST=""
   if [ "${FULLSEND_FORGE}" = "github" ]; then
     if [ "${NO_PUSH}" = "true" ]; then
       FIX_PUBLISHED_HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
@@ -1318,6 +1319,12 @@ else
         || gha_echo warning "Could not tell which commit the push published — finding threads are not reconciled"
     fi
     FIX_FINDING_THREADS_MANIFEST="$(finding_threads_manifest_path || true)"
+    # A bot-triggered run must give every open review finding an action
+    # (issue #2424); the processor lists the ones the result left out. A
+    # human /fs-fix instruction may narrow the scope, so it is not checked.
+    if is_bot_user "${TRIGGER_SOURCE}"; then
+      FIX_REVIEW_FINDINGS_MANIFEST="$(review_findings_manifest_path || true)"
+    fi
   fi
 
   echo "Processing agent-result.json: ${RESULT_FILE}"
@@ -1327,6 +1334,7 @@ else
   FIX_PUBLISHED_HEAD_SHA="${FIX_PUBLISHED_HEAD_SHA}" \
   FIX_PRE_PUSH_HEAD_SHA="${FIX_PRE_PUSH_HEAD_SHA:-}" \
   FIX_FINDING_THREADS_MANIFEST="${FIX_FINDING_THREADS_MANIFEST}" \
+  FIX_REVIEW_FINDINGS_MANIFEST="${FIX_REVIEW_FINDINGS_MANIFEST}" \
     python3 "${PROCESS_SCRIPT}" "${RESULT_FILE}" "${REPO_FULL_NAME}" "${PR_NUMBER}" || PROCESS_EXIT=$?
   if [ "${PROCESS_EXIT}" -eq 1 ]; then
     post_fail_to_pr process-output-failed \
