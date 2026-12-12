@@ -30,7 +30,7 @@ The invocation examples use Claude's config directory. On Pi, replace
    the context package — when the PR exceeds the per-file cap, select
    the file set with `risk-score.sh --sample` first. Average the
    per-file results per dimension and write the **unrounded** averages
-   to a temporary tier2 file as `DIMENSION=value` lines; if no changed
+   (the script rounds them before banding) to a temporary tier2 file as `DIMENSION=value` lines; if no changed
    file exists in git history, write only `ALL_FILES_NEW=true`; if the
    repository is shallow, omit the tier2 file.
 
@@ -194,10 +194,10 @@ git log --since="90 days ago" --format="%H" -- <file> \
 ```
 
 **Unrounded averages:** for each dimension, average the per-file values
-and write the **unrounded** average into the tier2 input file — the
-script bands the value exactly as transmitted, so pre-rounding can
-change the result at band edges. A fractional average such as 5.5 is
-written as `recent_commit_frequency_30d=5.5`.
+and write the **unrounded** average into the tier2 input file. The
+script rounds it half-up to the nearest integer and then applies the
+band, so do not round it yourself. A fractional average such as 5.5 is
+written as `recent_commit_frequency_30d=5.5` and bands as 6.
 
 **Shallow repository detection:** before running git log commands,
 check `git rev-parse --is-shallow-repository`. If the repo is shallow,
@@ -322,8 +322,8 @@ The examples use Claude's config directory. On Pi, replace
 3. **Measure Tier 2 dimensions and write the tier2 file:** run the
    Tier 2 table's git log commands on the selected files; for each
    dimension, average the per-file results and write the **unrounded**
-   average (e.g. `recent_commit_frequency_30d=8.5`) — the script bands
-   the value exactly as transmitted. Skip files absent from git
+   average (e.g. `recent_commit_frequency_30d=8.5`) — the script rounds
+   it half-up before banding. Skip files absent from git
    history; if no changed file exists in git history, write a tier2
    file containing only `ALL_FILES_NEW=true`. If the repository is
    shallow, omit the tier2 file entirely (see the skip-vs-degraded
