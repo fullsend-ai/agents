@@ -124,20 +124,27 @@ chmod +x "${MOCK_BIN}/gh"
 # "*"), CURL_MOCK_ISSUE_FAIL_PROJECT (URL-encoded) and CURL_MOCK_ISSUE_FAIL
 # (api-error or null-url) make forge creates fail; JIRA_MOCK_LABEL_FAIL and
 # FULLSEND_MOCK_LABEL_FAIL make label additions fail with exit 1.
+# FULLSEND_MOCK_CREATE_ERROR makes a Jira create fail with exit 1 and that
+# text as Jira's reason. `issues find-duplicates` answers per
+# FULLSEND_MOCK_DUP: unset (complete, no match), match, match-incomplete,
+# incomplete (exit 15), fail (exit 1), malformed, or foreign-key; a match
+# carries the --title it was asked for. FULLSEND_MOCK_FIND_DUPLICATES_HELP=
+# missing answers its --help as a CLI without the command does.
 FULLSEND_LOG="${TMPDIR}/fullsend-calls.log"
 FULLSEND_ENV_LOG="${TMPDIR}/fullsend-env.log"
 FULLSEND_STDIN_LOG="${TMPDIR}/fullsend-stdin.log"
 cat > "${MOCK_BIN}/fullsend" <<MOCKEOF
 #!/usr/bin/env bash
 echo "fullsend \$*" >> "${FULLSEND_LOG}"
-echo "token=\${FULLSEND_JIRA_TOKEN-unset} email=\${FULLSEND_JIRA_EMAIL-unset} source-github=\${GITHUB_REPOSITORY-unset} source-gitlab=\${CI_PROJECT_PATH-unset}" >> "${FULLSEND_ENV_LOG}"
-MOCK_TRACKER="" MOCK_PROJECT="" MOCK_NUMBER="" MOCK_LABEL="" MOCK_PREV=""
+echo "token=\${FULLSEND_JIRA_TOKEN-unset} email=\${FULLSEND_JIRA_EMAIL-unset} source-github=\${GITHUB_REPOSITORY-unset} source-gitlab=\${CI_PROJECT_PATH-unset} client-id=\${FULLSEND_JIRA_CLIENT_ID-unset} client-secret-set=\${FULLSEND_JIRA_CLIENT_SECRET:+yes}" >> "${FULLSEND_ENV_LOG}"
+MOCK_TRACKER="" MOCK_PROJECT="" MOCK_NUMBER="" MOCK_LABEL="" MOCK_TITLE="" MOCK_PREV=""
 for mock_arg in "\$@"; do
   case "\${MOCK_PREV}" in
     --tracker) MOCK_TRACKER="\${mock_arg}" ;;
     --project) MOCK_PROJECT="\${mock_arg}" ;;
     --number) MOCK_NUMBER="\${mock_arg}" ;;
     --label) MOCK_LABEL="\${mock_arg}" ;;
+    --title) MOCK_TITLE="\${mock_arg}" ;;
   esac
   MOCK_PREV="\${mock_arg}"
 done
@@ -156,6 +163,42 @@ if [[ "\$1" == "issues" ]] && [[ "\$2" == "add-label" ]]; then
     echo "Error: add label \${MOCK_LABEL}: Custom label field update failed" >&2
     exit 1
   fi
+  exit 0
+fi
+if [[ "\$1" == "issues" ]] && [[ "\$2" == "find-duplicates" ]]; then
+  if [[ "\$3" == "--help" ]]; then
+    if [[ "\${FULLSEND_MOCK_FIND_DUPLICATES_HELP:-}" == "missing" ]]; then
+      # Cobra prints the parent's help for a subcommand it does not know.
+      printf 'Usage:\n  fullsend issues [command]\n\nAvailable Commands:\n  create      Create an issue in a tracker\n'
+      exit 0
+    fi
+    printf 'Usage:\n  fullsend issues find-duplicates [flags]\n\nFlags:\n'
+    echo "  --max-candidates int"
+    echo "  --title string"
+    exit 0
+  fi
+  mock_dup_json() {
+    jq -nc --arg t "\${MOCK_TITLE}" --arg key "\$3" --argjson found "\$1" --argjson complete "\$2" \
+      '{tracker: "jira", project: "PROJ", title: \$t, state: "all", found: \$found, complete: \$complete,
+        candidates_examined: 1,
+        matches: (if \$found then [{number: 7, key: \$key, title: \$t, url: ("https://mock.atlassian.net/browse/" + \$key), state: "open"}] else [] end)}'
+  }
+  case "\${FULLSEND_MOCK_DUP:-}" in
+    match) mock_dup_json true true PROJ-7 ;;
+    match-incomplete) mock_dup_json true false PROJ-7 ;;
+    foreign-key) mock_dup_json true true OTHER-7 ;;
+    incomplete)
+      mock_dup_json false false ""
+      echo "Error: no match among the 100 candidates read in PROJ, but the search was incomplete" >&2
+      exit 15
+      ;;
+    fail)
+      echo "Error: searching issues in PROJ: jira api: 503 Service Unavailable" >&2
+      exit 1
+      ;;
+    malformed) echo '<html>maintenance</html>' ;;
+    *) mock_dup_json false true "" ;;
+  esac
   exit 0
 fi
 if [[ "\$1" == "issues" ]] && [[ "\$2" == "create" ]] && [[ "\${MOCK_TRACKER}" == "github" || "\${MOCK_TRACKER}" == "gitlab" ]]; then
@@ -220,6 +263,10 @@ if [[ "\$1" == "issues" ]] && [[ "\$2" == "create" ]]; then
     echo "ERROR: mocked creation failure for \${FULLSEND_MOCK_FAIL_TITLE}" >&2
     exit 1
   fi
+  if [[ -n "\${FULLSEND_MOCK_CREATE_ERROR:-}" ]]; then
+    echo "Error: creating issue: jira api: 400 \${FULLSEND_MOCK_CREATE_ERROR}" >&2
+    exit 1
+  fi
   # Answer with a key in the requested project, so a test that files into a
   # secondary target exercises the success path instead of failing the
   # ^<project>-[0-9]+$ key check.
@@ -232,7 +279,11 @@ if [[ "\$1" == "issues" ]] && [[ "\$2" == "create" ]]; then
     MOCK_PREV="\${mock_arg}"
   done
   cat >> "${FULLSEND_STDIN_LOG}"
-  echo "{\"number\":100,\"key\":\"\${MOCK_PROJECT:-PROJ}-100\",\"title\":\"mock title\",\"url\":\"https://mock.atlassian.net/browse/\${MOCK_PROJECT:-PROJ}-100\"}"
+  if [[ "\${FULLSEND_MOCK_CREATE_NO_URL:-}" == "1" ]]; then
+    echo "{\"number\":100,\"key\":\"\${MOCK_PROJECT:-PROJ}-100\",\"title\":\"mock title\"}"
+    exit 0
+  fi
+  echo "{\"number\":100,\"key\":\"\${MOCK_PROJECT:-PROJ}-100\",\"title\":\"mock title\",\"url\":\"\${FULLSEND_MOCK_CREATE_SITE:-https://mock.atlassian.net}/browse/\${MOCK_PROJECT:-PROJ}-100\"}"
   exit 0
 fi
 if [[ "\$1" == "issues" ]] && [[ "\$2" == "post-comment" ]]; then
@@ -248,8 +299,10 @@ exit 0
 MOCKEOF
 chmod +x "${MOCK_BIN}/fullsend"
 
-# --- Mock curl (for GitLab and Jira tests) ---
+# --- Mock curl (for GitLab tests) ---
 # CURL_MOCK_COMMENT_FAIL controls how the mock responds to note-posting calls.
+# Jira needs no curl mock: post-retro reaches Jira only through the fullsend
+# CLI, and the Jira tests assert that no Atlassian URL reaches curl.
 CURL_LOG="${TMPDIR}/curl-calls.log"
 cat > "${MOCK_BIN}/curl" <<'MOCKEOF'
 #!/usr/bin/env bash
@@ -262,123 +315,6 @@ for arg in "$@"; do
     URL="${arg}"
   fi
 done
-
-# Jira Cloud tenant info (cloud ID discovery, unauthenticated)
-if [[ "${URL}" == *"/_edge/tenant_info" ]]; then
-  if [[ "${JIRA_MOCK_TENANT_INFO_FAIL:-}" == "1" ]]; then
-    echo "curl: (22) The requested URL returned error: 500" >&2
-    exit 22
-  fi
-  echo '{"cloudId":"11111111-2222-3333-4444-555555555555","url":"https://mock.atlassian.net"}'
-  exit 0
-fi
-
-# Atlassian OAuth token endpoint (client-credentials mode). Every call is
-# already recorded in CURL_LOG, so tests can count exchanges.
-if [[ "${URL}" == "https://auth.atlassian.com/oauth/token" ]]; then
-  # Drain the request body: _jira_auth_mint_now feeds it from `jq | curl
-  # --data @-`, so exiting before jq writes fails jq with a broken pipe and
-  # pipefail reports that as the mint's exit status.
-  cat > /dev/null
-  # Emulate --write-out '\n%{http_code}': _jira_auth_mint_now reads the status
-  # from the last line of the response.
-  if [[ "${JIRA_MOCK_TOKEN_FAIL:-}" == "1" ]]; then
-    printf '%s\n%s' '{"error":"invalid_client"}' '500'
-    exit 0
-  fi
-  printf '%s\n%s' '{"access_token":"mock-access-token","expires_in":3600,"token_type":"Bearer"}' '200'
-  exit 0
-fi
-
-# Jira Cloud REST API
-if [[ "${URL}" == *"/rest/api/3/"* ]]; then
-  case "${URL}" in
-    # Jira validates label updates against the edit screen, not the create
-    # screen, so the edit metadata decides label support.
-    */issue/PROJ-*/editmeta)
-      if [[ "${JIRA_MOCK_NO_EDIT_LABELS:-}" == "1" ]]; then
-        echo '{"fields":{"summary":{"required":true},"description":{"required":false}}}'
-      else
-        echo '{"fields":{"summary":{"required":true},"description":{"required":false},"labels":{"required":false,"schema":{"type":"array"}}}}'
-      fi
-      ;;
-    */issue/createmeta/PROJ/issuetypes\?*)
-      if [[ "${JIRA_MOCK_CREATEMETA_PAGES:-}" == "1" ]]; then
-        META_START=$(printf '%s' "$*" | sed -n 's/.*startAt=\([0-9][0-9]*\).*/\1/p')
-        if [[ "${META_START:-0}" == "0" ]]; then
-          echo '{"issueTypes":[{"id":"10000","name":"Other"}],"total":2,"isLast":false}'
-        else
-          echo '{"issueTypes":[{"id":"10001","name":"Task"}],"total":2,"isLast":true}'
-        fi
-      else
-        echo '{"issueTypes":[{"id":"10001","name":"Task"}]}'
-      fi
-      ;;
-    */issue/createmeta/PROJ/issuetypes/10001\?*)
-      if [[ "${JIRA_MOCK_REQUIRED_FIELD:-}" == "1" ]]; then
-        echo '{"fields":[{"fieldId":"summary","required":true,"hasDefaultValue":false},{"fieldId":"customfield_10050","required":true,"hasDefaultValue":false}]}'
-      elif [[ "${JIRA_MOCK_NO_DESCRIPTION:-}" == "1" ]]; then
-        echo '{"fields":[{"fieldId":"summary","required":true,"hasDefaultValue":false},{"fieldId":"labels","required":false,"hasDefaultValue":false}]}'
-      elif [[ "${JIRA_MOCK_CREATE_NO_LABELS:-}" == "1" ]]; then
-        echo '{"fields":[{"fieldId":"summary","required":true,"hasDefaultValue":false},{"fieldId":"description","required":false,"hasDefaultValue":false}]}'
-      elif [[ "${JIRA_MOCK_REPORTER_REQUIRED:-}" == "1" ]]; then
-        # An account with Modify Reporter permission sees reporter as required
-        # with no default, though Jira still fills it with the caller.
-        echo '{"fields":[{"fieldId":"summary","required":true,"hasDefaultValue":false},{"fieldId":"description","required":false,"hasDefaultValue":false},{"fieldId":"labels","required":false,"hasDefaultValue":false},{"fieldId":"reporter","required":true,"hasDefaultValue":false}]}'
-      else
-        echo '{"fields":[{"fieldId":"summary","required":true,"hasDefaultValue":false},{"fieldId":"description","required":false,"hasDefaultValue":false},{"fieldId":"labels","required":false,"hasDefaultValue":false},{"fieldId":"reporter","required":true,"hasDefaultValue":true}]}'
-      fi
-      ;;
-    */issue/createmeta/OTHER/issuetypes\?*)
-      echo '{"issueTypes":[{"id":"10001","name":"Task"}]}'
-      ;;
-    */issue/createmeta/OTHER/issuetypes/10001\?*)
-      echo '{"fields":[{"fieldId":"summary","required":true,"hasDefaultValue":false},{"fieldId":"description","required":false,"hasDefaultValue":false},{"fieldId":"labels","required":false,"hasDefaultValue":false}]}'
-      ;;
-    */issue/createmeta/PROJ/issuetypes/10000\?*)
-      echo '{"fields":[{"fieldId":"summary","required":true,"hasDefaultValue":false},{"fieldId":"description","required":false,"hasDefaultValue":false},{"fieldId":"labels","required":false,"hasDefaultValue":false}]}'
-      ;;
-    */search/jql)
-      if [[ "${JIRA_MOCK_BAD_SEARCH:-}" == "html" ]]; then
-        echo '<html>maintenance</html>'
-      elif [[ "${JIRA_MOCK_SEARCH_MISSING_TOKEN:-}" == "1" ]]; then
-        echo '{"issues":[],"isLast":false}'
-      elif [[ "${JIRA_MOCK_SEARCH_PAGE_CAP_DUP:-}" == "1" ]]; then
-        echo '{"issues":[{"key":"PROJ-7","fields":{"summary":"Improve error handling in widget service"}}],"nextPageToken":"page-next","isLast":false}'
-      elif [[ "${JIRA_MOCK_SEARCH_PAGE2_DUP:-}" == "1" ]]; then
-        if [[ "$*" == *'page-2'* ]]; then
-          echo '{"issues":[{"key":"PROJ-7","fields":{"summary":"Improve error handling in widget service"}}],"isLast":true}'
-        else
-          echo '{"issues":[],"nextPageToken":"page-2","isLast":false}'
-        fi
-      elif [[ "${JIRA_MOCK_SEARCH_ALWAYS_MORE:-}" == "1" ]]; then
-        echo '{"issues":[],"nextPageToken":"page-next","isLast":false}'
-      elif [[ "${JIRA_MOCK_DUP_PROJECT_ONLY:-}" == "1" ]]; then
-        echo '{"issues":[{"key":"PROJ-7","fields":{"summary":"a to be"}}],"isLast":true}'
-      elif [[ "${JIRA_MOCK_STOPWORD_DUP:-}" == "1" ]]; then
-        echo '{"issues":[{"key":"PROJ-7","fields":{"summary":"Fix this bug"}}],"isLast":true}'
-      elif [[ "${JIRA_MOCK_MULTILINE_DUP:-}" == "1" ]]; then
-        echo '{"issues":[{"key":"PROJ-7","fields":{"summary":"Fix Jira API search"}}],"isLast":true}'
-      elif [[ "${JIRA_MOCK_DUP:-}" == "1" ]]; then
-        echo '{"issues":[{"key":"PROJ-7","fields":{"summary":"Improve error handling in widget service"}}],"isLast":true}'
-      else
-        echo '{"issues":[],"isLast":true}'
-      fi
-      ;;
-    */issue/PROJ-*)
-      if [[ "${JIRA_MOCK_LABEL_FAIL:-}" == "1" ]]; then
-        echo '{"errorMessages":["Custom label field update failed"]}'
-        printf '\n500'
-      else
-        printf '\n204'
-      fi
-      ;;
-    *)
-      exit 22
-      ;;
-  esac
-  exit 0
-fi
 
 # Label creation — succeed silently
 if [[ "${URL}" == *"/labels" ]] && [[ " $* " == *" POST "* || " $* " == *" -X POST "* ]]; then
@@ -959,7 +895,7 @@ FIXTURE_CREATE_FAIL_THEN_OK='{
 
 # Fixture: two proposals with the identical summary in one run. The duplicate
 # search cannot see the issue the first iteration just created, because
-# /search/jql is eventually consistent, so the run-scoped title set is the only
+# Jira's search index is eventually consistent, so the run-scoped title set is the only
 # thing standing between this and two identical Jira issues.
 FIXTURE_SAME_TITLE_TWICE='{
   "summary": "The retro analysis found one improvement opportunity.",
@@ -2499,10 +2435,8 @@ export FULLSEND_FORGE="github"
 export GH_TOKEN="fake-token"
 export ORIGINATING_URL="https://github.com/test-org/test-repo/pull/10"
 export FULLSEND_TRACKER="jira"
-export JIRA_BASE_URL="https://mock.atlassian.net"
 mkdir -p "${TMPDIR}/dot-fullsend"
-# For a Jira tracker the fullsend CLI and the Jira REST routing read their
-# settings from FULLSEND_DIR.
+# For a Jira tracker the fullsend CLI reads its settings from FULLSEND_DIR.
 cat > "${TMPDIR}/dot-fullsend/config.yaml" <<CFGEOF
 tracker:
   jira:
@@ -2519,6 +2453,19 @@ export FULLSEND_JIRA_CLIENT_ID=""
 export FULLSEND_JIRA_CLIENT_SECRET=""
 export RETRO_JIRA_PROJECT="PROJ"
 export RETRO_MODE="all"
+
+# assert_no_jira_rest NAME — the last run made no Jira REST, tenant_info or
+# OAuth token request of its own: every Jira operation goes through the
+# fullsend CLI, which owns the site, gateway and credential handling.
+assert_no_jira_rest() {
+  if grep -qE 'atlassian\.(net|com)' "${CURL_LOG}" 2>/dev/null; then
+    echo "FAIL: $1 — post-retro called Jira directly"
+    grep -E 'atlassian\.(net|com)' "${CURL_LOG}" || true
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "PASS: $1"
+  fi
+}
 
 # 1. Live creates issue in Jira
 run_test_stdout "jira/live-creates-issue" \
@@ -2541,12 +2488,23 @@ else
   echo "PASS: jira/live-create-no-token-arg"
 fi
 
-if grep -qF "token=fake-jira-token email=bot@mock.example" "${FULLSEND_ENV_LOG}" 2>/dev/null \
-  && grep -qF -- '--user bot@mock.example:fake-jira-token' "${CURL_LOG}"; then
+if grep -qF "token=fake-jira-token email=bot@mock.example" "${FULLSEND_ENV_LOG}" 2>/dev/null; then
   echo "PASS: jira/live-basic-auth-with-email"
 else
-  echo "FAIL: jira/live-basic-auth-with-email — expected Basic auth with email"
-  cat "${FULLSEND_ENV_LOG}" "${CURL_LOG}" 2>/dev/null || true
+  echo "FAIL: jira/live-basic-auth-with-email — expected the CLI to get the token and email"
+  cat "${FULLSEND_ENV_LOG}" 2>/dev/null || true
+  FAILURES=$((FAILURES + 1))
+fi
+assert_no_jira_rest "jira/live-no-direct-jira-calls"
+
+# Filing goes through the CLI: the installed CLI is checked once, then the
+# duplicate search, the create and the label run as fullsend issues commands.
+if grep -qF -- "fullsend issues find-duplicates --tracker jira --project PROJ --title Improve error handling in widget service --max-candidates 5000 --fullsend-dir ${FULLSEND_DIR}" "${FULLSEND_LOG}" \
+  && grep -qF -- 'fullsend issues add-label --tracker jira --project PROJ --number 100 --label ready-for-triage' "${FULLSEND_LOG}"; then
+  echo "PASS: jira/live-cli-duplicate-search-and-label"
+else
+  echo "FAIL: jira/live-cli-duplicate-search-and-label — expected find-duplicates and add-label through the CLI"
+  cat "${FULLSEND_LOG}" 2>/dev/null || true
   FAILURES=$((FAILURES + 1))
 fi
 
@@ -2564,18 +2522,42 @@ unset JIRA_USER_EMAIL
 run_test_stdout "jira/live-bearer-auth" \
   "${FIXTURE_ONE_PROPOSAL}" \
   "Created: https://mock.atlassian.net/browse/PROJ-100"
-if grep -qF -- '--oauth2-bearer fake-jira-token' "${CURL_LOG}" \
-  && ! grep -qF -- '--user' "${CURL_LOG}"; then
+if grep -qF "token=fake-jira-token email=unset" "${FULLSEND_ENV_LOG}" \
+  && ! grep -qF -- 'email=bot@' "${FULLSEND_ENV_LOG}"; then
   echo "PASS: jira/live-bearer-auth-no-basic"
 else
-  echo "FAIL: jira/live-bearer-auth-no-basic — expected Bearer auth"
-  cat "${CURL_LOG}" 2>/dev/null || true
+  echo "FAIL: jira/live-bearer-auth-no-basic — expected the CLI to get the token without an email"
+  cat "${FULLSEND_ENV_LOG}" 2>/dev/null || true
   FAILURES=$((FAILURES + 1))
 fi
 export JIRA_USER_EMAIL="bot@mock.example"
 
+# 2b. The Jira connection in FULLSEND_DIR's resolved configuration selects the
+# site, and retro has no separate site setting to compare it with: the issue
+# URL in the output is the one the CLI returned, whatever site that names.
+export FULLSEND_MOCK_CREATE_SITE="https://configured.atlassian.net"
+run_test_stdout "jira/created-url-is-cli-url" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "Created: https://configured.atlassian.net/browse/PROJ-100"
+unset FULLSEND_MOCK_CREATE_SITE
+
+# 2c. A create response without an issue URL is refused rather than rebuilt
+# from a configured site, and the proposal is reported as not filed.
+export FULLSEND_MOCK_CREATE_NO_URL="1"
+run_test_stdout "jira/create-without-url-not-filed" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "All 1 proposal(s) validated"
+if grep -qF "### Proposals not filed (issue creation failed)" "${GH_STDIN_LOG}" 2>/dev/null; then
+  echo "PASS: jira/create-without-url-listed-not-filed"
+else
+  echo "FAIL: jira/create-without-url-listed-not-filed — proposal missing from the not-filed list"
+  cat "${GH_STDIN_LOG}" 2>/dev/null || true
+  FAILURES=$((FAILURES + 1))
+fi
+unset FULLSEND_MOCK_CREATE_NO_URL
+
 # 3. Duplicate issue check (idempotency): skips creation and links existing issue
-export JIRA_MOCK_DUP="1"
+export FULLSEND_MOCK_DUP="match"
 run_test_stdout "jira/duplicate-skipped-and-linked" \
   "${FIXTURE_ONE_PROPOSAL}" \
   "already exists in Jira: https://mock.atlassian.net/browse/PROJ-7"
@@ -2602,15 +2584,16 @@ else
   cat "${GH_STDIN_LOG}" 2>/dev/null || true
   FAILURES=$((FAILURES + 1))
 fi
-if grep -qF 'project = \"PROJ\" AND summary ~ \"handling\"' "${CURL_LOG}" 2>/dev/null \
-  && ! grep -qF 'summary ~ \"\\\"' "${CURL_LOG}" 2>/dev/null; then
-  echo "PASS: jira/duplicate-jql-unphrased"
+# The script passes the title and the project; the CLI builds the query.
+if grep -qF -- '--project PROJ --title Improve error handling in widget service --max-candidates' "${FULLSEND_LOG}" 2>/dev/null; then
+  echo "PASS: jira/duplicate-search-title-and-project"
 else
-  echo "FAIL: jira/duplicate-jql-unphrased — expected unphrased terms in JQL search"
-  cat "${CURL_LOG}" 2>/dev/null || true
+  echo "FAIL: jira/duplicate-search-title-and-project — find-duplicates not called with the project and title"
+  cat "${FULLSEND_LOG}" 2>/dev/null || true
   FAILURES=$((FAILURES + 1))
 fi
-unset JIRA_MOCK_DUP
+assert_no_jira_rest "jira/duplicate-search-no-jql"
+unset FULLSEND_MOCK_DUP
 
 # 3b. Same summary twice in one run: file it once. The search index lags behind
 # writes, so the second proposal cannot rely on tracker_find_existing_issue.
@@ -2637,7 +2620,7 @@ else
 fi
 
 # 4. Duplicate search failure: refuses to create blindly
-export JIRA_MOCK_BAD_SEARCH="html"
+export FULLSEND_MOCK_DUP="fail"
 run_test_stdout "jira/duplicate-check-fail-refuses-create" \
   "${FIXTURE_ONE_PROPOSAL}" \
   "Jira duplicate check failed"
@@ -2654,54 +2637,94 @@ else
   cat "${GH_STDIN_LOG}" 2>/dev/null || true
   FAILURES=$((FAILURES + 1))
 fi
-unset JIRA_MOCK_BAD_SEARCH
+unset FULLSEND_MOCK_DUP
 
-# Duplicate search pagination fails closed on malformed continuation, checks
-# later pages, and respects the configured page cap.
-export JIRA_MOCK_SEARCH_PAGE2_DUP="1"
-run_test_stdout "jira/duplicate-search-page-two-match" \
+# An unparseable answer is a failed check, not "no duplicate".
+export FULLSEND_MOCK_DUP="malformed"
+run_test_stdout "jira/duplicate-search-malformed-fails-closed" \
   "${FIXTURE_ONE_PROPOSAL}" \
-  "already exists in Jira: https://mock.atlassian.net/browse/PROJ-7"
-unset JIRA_MOCK_SEARCH_PAGE2_DUP
-export JIRA_MOCK_SEARCH_MISSING_TOKEN="1"
-run_test_stdout "jira/duplicate-search-missing-token-fails-closed" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "Jira duplicate check failed"
-unset JIRA_MOCK_SEARCH_MISSING_TOKEN
-export JIRA_MOCK_SEARCH_ALWAYS_MORE="1" RETRO_JIRA_MAX_PAGES=1
-run_test_stdout "jira/duplicate-search-page-cap-fails-closed" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "duplicate check was truncated"
-unset JIRA_MOCK_SEARCH_ALWAYS_MORE RETRO_JIRA_MAX_PAGES
-export JIRA_MOCK_SEARCH_PAGE_CAP_DUP="1" RETRO_JIRA_MAX_PAGES=1
-export JIRA_MOCK_DUP="1"
-run_test_stdout "jira/duplicate-search-page-cap-match-wins" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "already exists in Jira: https://mock.atlassian.net/browse/PROJ-7"
-unset JIRA_MOCK_SEARCH_PAGE_CAP_DUP RETRO_JIRA_MAX_PAGES
-unset JIRA_MOCK_DUP
-
-# Stop words are excluded from duplicate terms, title tokenization builds a
-# single candidate query, and an empty term set uses project-only search.
-JIRA_STOPWORD_TITLE_FIXTURE=$(printf '%s' "${FIXTURE_ONE_PROPOSAL}" | jq -c '.proposals[0].title = "Fix this bug"')
-export JIRA_MOCK_STOPWORD_DUP="1"
-run_test_stdout "jira/duplicate-stopword-title" \
-  "${JIRA_STOPWORD_TITLE_FIXTURE}" \
-  "already exists in Jira: https://mock.atlassian.net/browse/PROJ-7"
-if grep -qF 'project = ' "${CURL_LOG}" && ! grep -qF 'summary ~ "this"' "${CURL_LOG}" \
-  && ! grep -qF 'summary ~ "the"' "${CURL_LOG}"; then
-  echo "PASS: jira/duplicate-stopword-title-search"
+  "Jira duplicate check returned a malformed response"
+if grep -F 'fullsend issues create' "${FULLSEND_LOG}" 2>/dev/null | grep -qvF -- '--help'; then
+  echo "FAIL: jira/duplicate-search-malformed-no-create — create called after a malformed answer"
+  FAILURES=$((FAILURES + 1))
 else
-  echo "FAIL: jira/duplicate-stopword-title-search — stop word required or no project fallback"
+  echo "PASS: jira/duplicate-search-malformed-no-create"
+fi
+unset FULLSEND_MOCK_DUP
+
+# A search the CLI could not finish (exit 15) proves nothing: the proposal is
+# not filed and is reported as not filed.
+export FULLSEND_MOCK_DUP="incomplete"
+run_test_stdout "jira/duplicate-search-incomplete-fails-closed" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "Jira duplicate check was incomplete"
+if grep -F 'fullsend issues create' "${FULLSEND_LOG}" 2>/dev/null | grep -qvF -- '--help'; then
+  echo "FAIL: jira/duplicate-search-incomplete-no-create — create called after an incomplete search"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: jira/duplicate-search-incomplete-no-create"
+fi
+if grep -qF "### Proposals not filed (issue creation failed)" "${GH_STDIN_LOG}" 2>/dev/null; then
+  echo "PASS: jira/duplicate-search-incomplete-reported-not-filed"
+else
+  echo "FAIL: jira/duplicate-search-incomplete-reported-not-filed — proposal not listed under not filed"
+  cat "${GH_STDIN_LOG}" 2>/dev/null || true
   FAILURES=$((FAILURES + 1))
 fi
-unset JIRA_MOCK_STOPWORD_DUP
+unset FULLSEND_MOCK_DUP
+
+# A match found before the search stopped still wins.
+export FULLSEND_MOCK_DUP="match-incomplete"
+run_test_stdout "jira/duplicate-search-incomplete-match-wins" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "already exists in Jira: https://mock.atlassian.net/browse/PROJ-7"
+unset FULLSEND_MOCK_DUP
+
+# A match outside RETRO_JIRA_PROJECT is refused rather than linked.
+export FULLSEND_MOCK_DUP="foreign-key"
+run_test_stdout "jira/duplicate-search-foreign-key-fails-closed" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "returned an issue key outside PROJ"
+unset FULLSEND_MOCK_DUP
+
+# RETRO_JIRA_MAX_PAGES bounds the candidates the CLI reads, in pages of 100,
+# capped at the CLI's 10,000.
+RETRO_JIRA_MAX_PAGES=1 run_test_stdout "jira/duplicate-search-page-bound" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "Created: https://mock.atlassian.net/browse/PROJ-100"
+if grep -qF -- 'fullsend issues find-duplicates' "${FULLSEND_LOG}" \
+  && grep -F -- 'fullsend issues find-duplicates' "${FULLSEND_LOG}" | grep -qF -- '--max-candidates 100 '; then
+  echo "PASS: jira/duplicate-search-page-bound-candidates"
+else
+  echo "FAIL: jira/duplicate-search-page-bound-candidates — expected --max-candidates 100"
+  cat "${FULLSEND_LOG}" 2>/dev/null || true
+  FAILURES=$((FAILURES + 1))
+fi
+RETRO_JIRA_MAX_PAGES=99999999999999999999 run_test_stdout "jira/duplicate-search-page-bound-capped" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "Created: https://mock.atlassian.net/browse/PROJ-100"
+if grep -F -- 'fullsend issues find-duplicates' "${FULLSEND_LOG}" | grep -qF -- '--max-candidates 10000 '; then
+  echo "PASS: jira/duplicate-search-page-bound-capped-candidates"
+else
+  echo "FAIL: jira/duplicate-search-page-bound-capped-candidates — expected --max-candidates 10000"
+  cat "${FULLSEND_LOG}" 2>/dev/null || true
+  FAILURES=$((FAILURES + 1))
+fi
+
+# The duplicate search gets the normalized, single-line title.
 JIRA_MULTILINE_TITLE_FIXTURE=$(printf '%s' "${FIXTURE_ONE_PROPOSAL}" | jq -c '.proposals[0].title = "Fix Jira API\nsearch"')
-export JIRA_MOCK_MULTILINE_DUP="1"
+export FULLSEND_MOCK_DUP="match"
 run_test_stdout "jira/duplicate-multiline-title" \
   "${JIRA_MULTILINE_TITLE_FIXTURE}" \
   "already exists in Jira: https://mock.atlassian.net/browse/PROJ-7"
-unset JIRA_MOCK_MULTILINE_DUP
+if grep -qF -- '--title Fix Jira API search --max-candidates' "${FULLSEND_LOG}"; then
+  echo "PASS: jira/duplicate-multiline-title-normalized"
+else
+  echo "FAIL: jira/duplicate-multiline-title-normalized — find-duplicates did not get the normalized title"
+  cat "${FULLSEND_LOG}" 2>/dev/null || true
+  FAILURES=$((FAILURES + 1))
+fi
+unset FULLSEND_MOCK_DUP
 
 # Jira Cloud rejects a summary over 255 characters or with a line break, and
 # the retro schema allows both (maxLength 256, newlines allowed). The title is
@@ -2748,61 +2771,47 @@ if grep -F 'fullsend issues create' "${FULLSEND_LOG}" 2>/dev/null | grep -qvF --
 else
   echo "PASS: jira/blank-title-no-creates"
 fi
-JIRA_ALL_STOPWORDS_FIXTURE=$(printf '%s' "${FIXTURE_ONE_PROPOSAL}" | jq -c '.proposals[0].title = "a to be"')
-export JIRA_MOCK_DUP_PROJECT_ONLY="1"
-run_test_stdout "jira/duplicate-stopword-project-fallback" \
-  "${JIRA_ALL_STOPWORDS_FIXTURE}" \
-  "already exists in Jira: https://mock.atlassian.net/browse/PROJ-7"
-if grep -qF 'project = ' "${CURL_LOG}" && ! grep -qF 'summary ~ ' "${CURL_LOG}"; then
-  echo "PASS: jira/duplicate-stopword-project-fallback-query"
+
+# 5. No create metadata is read before filing: a create Jira refuses (here a
+# required field retro does not set) fails that proposal, the CLI's error
+# carrying Jira's reason reaches the log with the fix, and the summary still
+# lists the proposal as not filed.
+export FULLSEND_MOCK_CREATE_ERROR="customfield_10050: Team is required."
+run_test_stdout "jira/create-required-field-reported-not-filed" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "jira api: 400 customfield_10050: Team is required."
+if grep -qF "set RETRO_JIRA_ISSUE_TYPE to a type the project offers, or give that field a default" "${TMPDIR}/stdout.log"; then
+  echo "PASS: jira/create-required-field-actionable-error"
 else
-  echo "FAIL: jira/duplicate-stopword-project-fallback-query"
+  echo "FAIL: jira/create-required-field-actionable-error — create failure gave no fix"
+  cat "${TMPDIR}/stdout.log"
   FAILURES=$((FAILURES + 1))
 fi
-unset JIRA_MOCK_DUP_PROJECT_ONLY
-
-# 5. Createmeta preflight check failure: required field missing reports proposal as not filed and posts summary
-export JIRA_MOCK_REQUIRED_FIELD="1"
-run_test_stdout "jira/createmeta-required-field-reported-not-filed" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "Jira project validation failed"
-if grep -qF "### Proposals not filed (issue creation failed)" "${GH_STDIN_LOG}" 2>/dev/null; then
-  echo "PASS: jira/createmeta-required-field-reported-not-filed"
+if grep -qF "### Proposals not filed (issue creation failed)" "${GH_STDIN_LOG}" 2>/dev/null \
+  && grep -qF '**Improve error handling in widget service**' "${GH_STDIN_LOG}" 2>/dev/null; then
+  echo "PASS: jira/create-required-field-listed-not-filed"
 else
-  echo "FAIL: jira/createmeta-required-field-reported-not-filed — proposal not listed under not filed"
+  echo "FAIL: jira/create-required-field-listed-not-filed — proposal not listed under not filed"
   cat "${GH_STDIN_LOG}" 2>/dev/null || true
   FAILURES=$((FAILURES + 1))
 fi
-unset JIRA_MOCK_REQUIRED_FIELD
+assert_no_jira_rest "jira/create-no-createmeta-read"
+unset FULLSEND_MOCK_CREATE_ERROR
 
-# 6. Createmeta preflight check failure: Description field missing reports proposal as not filed and posts summary
-export JIRA_MOCK_NO_DESCRIPTION="1"
-run_test_stdout "jira/createmeta-no-description-reported-not-filed" \
+# 6. An issue type the project does not offer is reported the same way.
+export FULLSEND_MOCK_CREATE_ERROR="issuetype: Specify a valid issue type"
+run_test_stdout "jira/create-unavailable-type-reported-not-filed" \
   "${FIXTURE_ONE_PROPOSAL}" \
-  "has no Description field on its create screen"
-if grep -qF "### Proposals not filed (issue creation failed)" "${GH_STDIN_LOG}" 2>/dev/null; then
-  echo "PASS: jira/createmeta-no-description-reported-not-filed"
+  "with issue type 'Task' (see the CLI error above)"
+if grep -qF "jira api: 400 issuetype: Specify a valid issue type" "${TMPDIR}/stdout.log" \
+  && grep -qF "### Proposals not filed (issue creation failed)" "${GH_STDIN_LOG}" 2>/dev/null; then
+  echo "PASS: jira/create-unavailable-type-listed-not-filed"
 else
-  echo "FAIL: jira/createmeta-no-description-reported-not-filed — proposal not listed under not filed"
-  cat "${GH_STDIN_LOG}" 2>/dev/null || true
+  echo "FAIL: jira/create-unavailable-type-listed-not-filed — Jira's reason or the summary entry is missing"
+  cat "${TMPDIR}/stdout.log" "${GH_STDIN_LOG}" 2>/dev/null || true
   FAILURES=$((FAILURES + 1))
 fi
-unset JIRA_MOCK_NO_DESCRIPTION
-
-# 6b. A required Reporter with no default is not a blocker: Jira fills it with
-# the calling account when the create omits it, so the proposal is still filed.
-export JIRA_MOCK_REPORTER_REQUIRED="1"
-run_test_stdout "jira/createmeta-required-reporter-files" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "Created: https://mock.atlassian.net/browse/PROJ-100"
-unset JIRA_MOCK_REPORTER_REQUIRED
-
-# Createmeta must collect all pages before choosing the configured issue type.
-export JIRA_MOCK_CREATEMETA_PAGES="1"
-run_test_stdout "jira/createmeta-paginated-issue-type" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "Created: https://mock.atlassian.net/browse/PROJ-100"
-unset JIRA_MOCK_CREATEMETA_PAGES
+unset FULLSEND_MOCK_CREATE_ERROR
 
 # 7. Output mode: summary_only disables issue creation
 export RETRO_MODE="summary_only"
@@ -2844,122 +2853,81 @@ else
 fi
 export RETRO_MODE="all"
 
-# 8b. Client-credentials mode mints one token per run, not one per REST call.
-# Every Jira REST call runs in a command substitution, so a mint performed
-# there is lost with the subshell and repeats the OAuth exchange for the
-# createmeta reads, the duplicate search, the label write and the create.
+# 8b. Client-credentials mode hands the client ID and secret to the CLI, which
+# mints its own access token: post-retro makes no OAuth exchange and no REST
+# call itself, and the CLI gets no token or email to choose another mode.
 export JIRA_TOKEN=""
 export FULLSEND_JIRA_CLIENT_ID="client-id"
 export FULLSEND_JIRA_CLIENT_SECRET="client-secret"
 run_test_stdout "jira/client-credentials-creates-issue" \
   "${FIXTURE_ONE_PROPOSAL}" \
   "Created: https://mock.atlassian.net/browse/PROJ-100"
-MINT_CALLS=$(grep -cF 'https://auth.atlassian.com/oauth/token' "${CURL_LOG}" 2>/dev/null || true)
-if [[ "${MINT_CALLS}" == "1" ]]; then
-  echo "PASS: jira/client-credentials-mints-once"
+assert_no_jira_rest "jira/client-credentials-no-host-mint"
+if grep -qE "^token=unset email=unset .* client-id=client-id client-secret-set=yes$" "${FULLSEND_ENV_LOG}" 2>/dev/null; then
+  echo "PASS: jira/client-credentials-passed-to-cli"
 else
-  echo "FAIL: jira/client-credentials-mints-once — ${MINT_CALLS:-0} token exchange(s), expected 1"
-  grep -F 'https://auth.atlassian.com/oauth/token' "${CURL_LOG}" 2>/dev/null || true
-  FAILURES=$((FAILURES + 1))
-fi
-if grep -qF -- '--oauth2-bearer mock-access-token' "${CURL_LOG}" 2>/dev/null; then
-  echo "PASS: jira/client-credentials-bearer-auth"
-else
-  echo "FAIL: jira/client-credentials-bearer-auth — REST calls did not use the minted token"
-  FAILURES=$((FAILURES + 1))
-fi
-# The REST root (2-4 yq reads plus the tenant_info lookup) is resolved once
-# too; re-resolving it per call repeats the unauthenticated tenant request.
-TENANT_CALLS=$(grep -cF '/_edge/tenant_info' "${CURL_LOG}" 2>/dev/null || true)
-if [[ "${TENANT_CALLS}" == "1" ]]; then
-  echo "PASS: jira/client-credentials-resolves-cloud-id-once"
-else
-  echo "FAIL: jira/client-credentials-resolves-cloud-id-once — ${TENANT_CALLS:-0} tenant_info call(s), expected 1"
+  echo "FAIL: jira/client-credentials-passed-to-cli — the CLI did not get the client credentials alone"
+  cat "${FULLSEND_ENV_LOG}" 2>/dev/null || true
   FAILURES=$((FAILURES + 1))
 fi
 export JIRA_TOKEN="fake-jira-token"
 export FULLSEND_JIRA_CLIENT_ID=""
 export FULLSEND_JIRA_CLIENT_SECRET=""
 
-# 8b2. A failed Jira init (here a token-endpoint error) must not stop the run
-# before the summary comment: every proposal is reported as not filed and the
-# summary is still posted.
+# 8b2. The client secret reaches the CLI only through its environment: no
+# fullsend command line carries it, including the duplicate search.
 export JIRA_TOKEN=""
 export FULLSEND_JIRA_CLIENT_ID="client-id"
 export FULLSEND_JIRA_CLIENT_SECRET="client-secret"
-export JIRA_MOCK_TOKEN_FAIL="1"
-run_test_stdout "jira/init-failure-still-posts-summary" \
+export FULLSEND_MOCK_DUP="match"
+run_test_stdout "jira/client-credentials-duplicate-search" \
   "${FIXTURE_ONE_PROPOSAL}" \
-  "cannot initialize Jira REST access"
-if grep -qF "### Proposals not filed (issue creation failed)" "${GH_STDIN_LOG}" 2>/dev/null \
-  && grep -qF '**Improve error handling in widget service**' "${GH_STDIN_LOG}" 2>/dev/null; then
-  echo "PASS: jira/init-failure-summary-posted"
+  "already exists in Jira: https://mock.atlassian.net/browse/PROJ-7"
+if grep -qF 'fullsend issues find-duplicates' "${FULLSEND_LOG}" \
+  && ! grep -qF -- "${FULLSEND_JIRA_CLIENT_SECRET}" "${FULLSEND_LOG}"; then
+  echo "PASS: jira/client-credentials-secret-not-in-argv"
 else
-  echo "FAIL: jira/init-failure-summary-posted — summary comment missing or proposal not listed"
-  cat "${GH_STDIN_LOG}" 2>/dev/null || true
+  echo "FAIL: jira/client-credentials-secret-not-in-argv — secret on a fullsend command line, or no search"
   FAILURES=$((FAILURES + 1))
 fi
-if grep -F 'fullsend issues create' "${FULLSEND_LOG}" 2>/dev/null | grep -qvF -- '--help'; then
-  echo "FAIL: jira/init-failure-no-create — create attempted without Jira REST access"
-  FAILURES=$((FAILURES + 1))
-else
-  echo "PASS: jira/init-failure-no-create"
-fi
-unset JIRA_MOCK_TOKEN_FAIL
+unset FULLSEND_MOCK_DUP
 export JIRA_TOKEN="fake-jira-token"
 export FULLSEND_JIRA_CLIENT_ID=""
 export FULLSEND_JIRA_CLIENT_SECRET=""
 
 # 8c. Labels are applied with an issue update, which Jira validates against the
-# edit screen: an issue type whose edit screen has no Labels field gets no
-# label write, and the issue is still filed.
-export JIRA_MOCK_NO_EDIT_LABELS="1"
-run_test_stdout "jira/edit-screen-without-labels" \
+# edit screen. No edit metadata is read first: the update is attempted, and a
+# refusal (here an edit screen without a Labels field) is a warning that names
+# the fix, while the issue stays filed and linked.
+export JIRA_MOCK_LABEL_FAIL="1"
+run_test_stdout "jira/label-refused-warns-with-fix" \
   "${FIXTURE_ONE_PROPOSAL}" \
-  "has no Labels field on its edit screen; labels will be omitted"
-if grep -qF -- '--request PUT' "${CURL_LOG}" 2>/dev/null; then
-  echo "FAIL: jira/edit-screen-without-labels-no-label-write — label PUT issued without an edit-screen Labels field"
-  FAILURES=$((FAILURES + 1))
-else
-  echo "PASS: jira/edit-screen-without-labels-no-label-write"
-fi
+  "has no Labels field on its edit screen, add the field or set RETRO_JIRA_LABELS empty; the issue is still filed."
 if grep -qF "Created: https://mock.atlassian.net/browse/PROJ-100" "${TMPDIR}/stdout.log" 2>/dev/null; then
-  echo "PASS: jira/edit-screen-without-labels-still-created"
+  echo "PASS: jira/label-refused-still-created"
 else
-  echo "FAIL: jira/edit-screen-without-labels-still-created — issue was not filed"
+  echo "FAIL: jira/label-refused-still-created — issue was not filed"
   FAILURES=$((FAILURES + 1))
 fi
-unset JIRA_MOCK_NO_EDIT_LABELS
+assert_no_jira_rest "jira/label-refused-no-editmeta-read"
+unset JIRA_MOCK_LABEL_FAIL
 
-# 8c2. A create screen without a Labels field does not block the label write:
-# the update is checked against the edit screen, which lists Labels here.
-export JIRA_MOCK_CREATE_NO_LABELS="1"
-run_test_stdout "jira/create-screen-without-labels-still-labelled" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "Created: https://mock.atlassian.net/browse/PROJ-100"
-if grep -qF -- 'fullsend issues add-label --tracker jira --project PROJ --number 100 --label ready-for-triage' "${FULLSEND_LOG}" 2>/dev/null; then
-  echo "PASS: jira/create-screen-without-labels-still-labelled-put"
+# 8c2. Without a probe to cache, every created issue gets its own label
+# attempt.
+JIRA_LABEL_TWO_PROPOSAL_FIXTURE=$(printf '%s' "${FIXTURE_ONE_PROPOSAL}" \
+  | jq -c '.proposals += [(.proposals[0] | .title = "Second proposal title")]')
+run_test_stdout "jira/label-attempted-per-issue" \
+  "${JIRA_LABEL_TWO_PROPOSAL_FIXTURE}" \
+  "Post-retro complete."
+JIRA_LABEL_CALLS=$(grep -cF 'fullsend issues add-label --tracker jira --project PROJ --number 100 --label ready-for-triage' "${FULLSEND_LOG}" 2>/dev/null || true)
+if [[ "${JIRA_LABEL_CALLS}" -eq 2 ]]; then
+  echo "PASS: jira/label-attempted-per-issue-count"
 else
-  echo "FAIL: jira/create-screen-without-labels-still-labelled-put — label update was skipped"
+  echo "FAIL: jira/label-attempted-per-issue-count — ${JIRA_LABEL_CALLS} label update(s) for 2 issues"
   cat "${FULLSEND_LOG}" 2>/dev/null || true
   FAILURES=$((FAILURES + 1))
 fi
-unset JIRA_MOCK_CREATE_NO_LABELS
-
-# 8c3. The edit-screen probe runs once per run, not once per proposal.
-JIRA_LABEL_TWO_PROPOSAL_FIXTURE=$(printf '%s' "${FIXTURE_ONE_PROPOSAL}" \
-  | jq -c '.proposals += [(.proposals[0] | .title = "Second proposal title")]')
-run_test_stdout "jira/editmeta-probe-cached" \
-  "${JIRA_LABEL_TWO_PROPOSAL_FIXTURE}" \
-  "Post-retro complete."
-JIRA_EDITMETA_PROBES=$(grep -cF '/editmeta' "${CURL_LOG}" 2>/dev/null || true)
-if [[ "${JIRA_EDITMETA_PROBES}" -eq 1 ]]; then
-  echo "PASS: jira/editmeta-probe-cached-once"
-else
-  echo "FAIL: jira/editmeta-probe-cached-once — ${JIRA_EDITMETA_PROBES} editmeta probe(s) for 2 proposals"
-  grep -F '/editmeta' "${CURL_LOG}" 2>/dev/null || true
-  FAILURES=$((FAILURES + 1))
-fi
+assert_no_jira_rest "jira/label-attempted-per-issue-no-editmeta"
 
 # 8d. A failed create is reported under "Proposals not filed" instead of
 # silently disappearing from the summary.
@@ -3089,7 +3057,6 @@ export FULLSEND_FORGE="github"
 export GH_TOKEN="fake-token"
 export ORIGINATING_URL="https://github.com/test-org/test-repo/pull/10"
 export FULLSEND_TRACKER="jira"
-export JIRA_BASE_URL="https://mock.atlassian.net"
 export JIRA_USER_EMAIL="bot@mock.example"
 export JIRA_TOKEN="fake-jira-token"
 export FULLSEND_DIR="${TMPDIR}/dot-fullsend"
@@ -3288,7 +3255,6 @@ CFGEOF
 export RETRO_JIRA_PROJECT="PROJ"
 export FULLSEND_TRACKER="jira"
 export FULLSEND_FORGE="github"
-export JIRA_BASE_URL="https://mock.atlassian.net"
 export JIRA_TOKEN="fake-jira-token"
 export FULLSEND_DIR="${TMPDIR}/dot-fullsend"
 run_test_stdout "jira/body-target-repo-and-forge-url" \
@@ -3395,35 +3361,13 @@ else
   FAILURES=$((FAILURES + 1))
 fi
 
-# 22. REST reads route through the Atlassian API gateway, as fullsend does:
-# tracker.jira.api_url (default https://api.atlassian.com) plus the cloud ID
-# discovered from the site. The site URL is never used as a REST base.
+# 22. The Jira connection is the CLI's: a custom gateway (api_url) in the
+# config is neither read nor needed by post-retro, which passes the config
+# directory to every Jira command and makes no REST call of its own.
 export FULLSEND_FORGE="github"
 export ORIGINATING_URL="https://github.com/test-org/test-repo/pull/10"
-export JIRA_BASE_URL="https://mock.atlassian.net"
 export RETRO_JIRA_PROJECT="PROJ"
 export RETRO_MODE="all"
-cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
-version: "1"
-tracker:
-  jira:
-    base_url: https://mock.atlassian.net
-    project: PROJ
-CFGEOF
-run_test_stdout "jira/rest-routes-through-gateway" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "Created: https://mock.atlassian.net/browse/PROJ-100"
-if grep -qF "https://api.atlassian.com/ex/jira/11111111-2222-3333-4444-555555555555/rest/api/3/issue/createmeta/PROJ/issuetypes" "${CURL_LOG}" \
-  && grep -qF "https://mock.atlassian.net/_edge/tenant_info" "${CURL_LOG}" \
-  && ! grep -qF "https://mock.atlassian.net/rest/api/3" "${CURL_LOG}"; then
-  echo "PASS: jira/rest-routes-through-gateway-endpoints"
-else
-  echo "FAIL: jira/rest-routes-through-gateway-endpoints — REST did not use the gateway"
-  cat "${CURL_LOG}" 2>/dev/null || true
-  FAILURES=$((FAILURES + 1))
-fi
-
-# tracker.jira.api_url overrides the gateway base.
 cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
 version: "1"
 tracker:
@@ -3432,36 +3376,24 @@ tracker:
     api_url: https://jira-gateway.example.com
     project: PROJ
 CFGEOF
-run_test_stdout "jira/rest-api-url-override" \
+run_test_stdout "jira/connection-left-to-cli" \
   "${FIXTURE_ONE_PROPOSAL}" \
   "Created: https://mock.atlassian.net/browse/PROJ-100"
-if grep -qF "https://jira-gateway.example.com/ex/jira/11111111-2222-3333-4444-555555555555/rest/api/3" "${CURL_LOG}"; then
-  echo "PASS: jira/rest-api-url-override-endpoint"
+if [[ "$(grep -F 'fullsend issues ' "${FULLSEND_LOG}" | grep -vF -- '--help' | grep -cvF -- "--fullsend-dir ${FULLSEND_DIR}")" -eq 0 ]] \
+  && grep -qF 'fullsend issues find-duplicates' "${FULLSEND_LOG}"; then
+  echo "PASS: jira/connection-left-to-cli-fullsend-dir"
 else
-  echo "FAIL: jira/rest-api-url-override-endpoint — api_url was not used"
-  cat "${CURL_LOG}" 2>/dev/null || true
+  echo "FAIL: jira/connection-left-to-cli-fullsend-dir — a Jira command ran without the config directory"
+  cat "${FULLSEND_LOG}" 2>/dev/null || true
   FAILURES=$((FAILURES + 1))
 fi
-
-# A config that names another Jira tenant fails closed before any read.
-cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
-version: "1"
-tracker:
-  jira:
-    base_url: https://other-site.atlassian.net
-    project: PROJ
-CFGEOF
-run_test_stdout "jira/rest-base-url-mismatch-denies" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "does not match JIRA_BASE_URL"
-if grep -F 'fullsend issues create' "${FULLSEND_LOG}" 2>/dev/null | grep -qvF -- '--help'; then
-  echo "FAIL: jira/rest-base-url-mismatch-no-create — create called despite tenant mismatch"
+assert_no_jira_rest "jira/connection-left-to-cli-no-rest"
+if grep -qF 'jira-gateway.example.com' "${CURL_LOG}" 2>/dev/null; then
+  echo "FAIL: jira/connection-left-to-cli-no-gateway-call — post-retro called the gateway itself"
   FAILURES=$((FAILURES + 1))
 else
-  echo "PASS: jira/rest-base-url-mismatch-no-create"
+  echo "PASS: jira/connection-left-to-cli-no-gateway-call"
 fi
-
-# Cloud ID discovery failure fails closed.
 cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
 version: "1"
 tracker:
@@ -3469,17 +3401,6 @@ tracker:
     base_url: https://mock.atlassian.net
     project: PROJ
 CFGEOF
-export JIRA_MOCK_TENANT_INFO_FAIL="1"
-run_test_stdout "jira/rest-cloud-id-failure-denies" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "failed to discover the Jira cloud ID"
-if grep -F 'fullsend issues create' "${FULLSEND_LOG}" 2>/dev/null | grep -qvF -- '--help'; then
-  echo "FAIL: jira/rest-cloud-id-failure-no-create — create called without a cloud ID"
-  FAILURES=$((FAILURES + 1))
-else
-  echo "PASS: jira/rest-cloud-id-failure-no-create"
-fi
-unset JIRA_MOCK_TENANT_INFO_FAIL
 
 # 23. issues_only files issues without posting a comment, so it does not
 # need a forge token.
@@ -3492,22 +3413,38 @@ run_test_stdout "jira/issues-only-no-forge-token" \
 export GH_TOKEN="${JIRA_SAVED_GH_TOKEN}"
 export RETRO_MODE="all"
 
-# 24. A failed createmeta check is not retried for every proposal.
+# 24. A CLI without `issues find-duplicates` cannot search for duplicates, so
+# nothing is filed. The preflight names the upgrade, runs once rather than
+# once per proposal, and the summary lists every proposal as not filed.
 JIRA_TWO_PROPOSAL_FIXTURE=$(printf '%s' "${FIXTURE_ONE_PROPOSAL}" \
   | jq -c '.proposals += [(.proposals[0] | .title = "Second proposal title")]')
-export JIRA_MOCK_REQUIRED_FIELD="1"
-run_test_stdout "jira/createmeta-failure-not-retried" \
+export FULLSEND_MOCK_FIND_DUPLICATES_HELP="missing"
+run_test_stdout "jira/cli-without-find-duplicates" \
   "${JIRA_TWO_PROPOSAL_FIXTURE}" \
-  "Jira project validation failed"
-JIRA_CREATEMETA_PROBES=$(grep -cF 'issue/createmeta/PROJ/issuetypes?' "${CURL_LOG}" || true)
-if [[ "${JIRA_CREATEMETA_PROBES}" -eq 1 ]]; then
-  echo "PASS: jira/createmeta-failure-not-retried-once"
+  "installed fullsend does not support 'issues find-duplicates'"
+JIRA_PREFLIGHT_PROBES=$(grep -cF 'fullsend issues find-duplicates --help' "${FULLSEND_LOG}" || true)
+if [[ "${JIRA_PREFLIGHT_PROBES}" -eq 1 ]]; then
+  echo "PASS: jira/cli-without-find-duplicates-probed-once"
 else
-  echo "FAIL: jira/createmeta-failure-not-retried-once — ${JIRA_CREATEMETA_PROBES} createmeta probes for 2 proposals"
-  cat "${CURL_LOG}" 2>/dev/null || true
+  echo "FAIL: jira/cli-without-find-duplicates-probed-once — ${JIRA_PREFLIGHT_PROBES} probes for 2 proposals"
+  cat "${FULLSEND_LOG}" 2>/dev/null || true
   FAILURES=$((FAILURES + 1))
 fi
-unset JIRA_MOCK_REQUIRED_FIELD
+if grep -F 'fullsend issues ' "${FULLSEND_LOG}" 2>/dev/null | grep -vF -- '--help' | grep -qE 'issues (create|find-duplicates|add-label)'; then
+  echo "FAIL: jira/cli-without-find-duplicates-no-writes — a Jira command ran after the failed preflight"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: jira/cli-without-find-duplicates-no-writes"
+fi
+if grep -qF '**Second proposal title**' "${GH_STDIN_LOG}" 2>/dev/null \
+  && grep -qF "### Proposals not filed (issue creation failed)" "${GH_STDIN_LOG}" 2>/dev/null; then
+  echo "PASS: jira/cli-without-find-duplicates-reported"
+else
+  echo "FAIL: jira/cli-without-find-duplicates-reported — proposals missing from the not-filed section"
+  cat "${GH_STDIN_LOG}" 2>/dev/null || true
+  FAILURES=$((FAILURES + 1))
+fi
+unset FULLSEND_MOCK_FIND_DUPLICATES_HELP
 
 # 24b. Help output must confirm the create command and both options used.
 for jira_help_case in missing-fullsend-dir missing-tracker unrelated-usage; do
@@ -3539,35 +3476,6 @@ else
 fi
 unset GITHUB_SERVER_URL
 export ORIGINATING_URL="https://github.com/test-org/test-repo/pull/10"
-
-# 26. Dotted and hyphenated tokens are not split into search fragments.
-JIRA_DOTTED_TITLE_FIXTURE=$(printf '%s' "${FIXTURE_ONE_PROPOSAL}" \
-  | jq -c '.proposals[0].title = "Fix post-retro.sh crash"')
-run_test_stdout "jira/duplicate-dotted-token" \
-  "${JIRA_DOTTED_TITLE_FIXTURE}" \
-  "Post-retro complete."
-if ! grep -qF 'summary ~ \"post\"' "${CURL_LOG}" 2>/dev/null \
-  && ! grep -qF 'summary ~ \"retro\"' "${CURL_LOG}" 2>/dev/null \
-  && grep -qF 'summary ~ \"crash\"' "${CURL_LOG}" 2>/dev/null; then
-  echo "PASS: jira/duplicate-dotted-token-not-split"
-else
-  echo "FAIL: jira/duplicate-dotted-token-not-split — JQL split a dotted or hyphenated token"
-  cat "${CURL_LOG}" 2>/dev/null || true
-  FAILURES=$((FAILURES + 1))
-fi
-JIRA_DOTTED_ONLY_FIXTURE=$(printf '%s' "${FIXTURE_ONE_PROPOSAL}" \
-  | jq -c '.proposals[0].title = "post-retro.sh result.json"')
-run_test_stdout "jira/duplicate-dotted-only" \
-  "${JIRA_DOTTED_ONLY_FIXTURE}" \
-  "Post-retro complete."
-if grep -qF 'project = \"PROJ\"' "${CURL_LOG}" 2>/dev/null \
-  && ! grep -qF 'summary ~ ' "${CURL_LOG}" 2>/dev/null; then
-  echo "PASS: jira/duplicate-dotted-only-project-fallback"
-else
-  echo "FAIL: jira/duplicate-dotted-only-project-fallback — expected project-only search"
-  cat "${CURL_LOG}" 2>/dev/null || true
-  FAILURES=$((FAILURES + 1))
-fi
 
 # 27. Jira credentials never reach an xtrace line.
 JIRA_XTRACE_RUN="${TMPDIR}/run-jira-xtrace"
@@ -3659,7 +3567,7 @@ else
 fi
 export RETRO_MODE="all"
 
-unset FULLSEND_TRACKER JIRA_BASE_URL JIRA_USER_EMAIL JIRA_TOKEN FULLSEND_DIR RETRO_JIRA_PROJECT RETRO_MODE
+unset FULLSEND_TRACKER JIRA_USER_EMAIL JIRA_TOKEN FULLSEND_DIR RETRO_JIRA_PROJECT RETRO_MODE
 
 # In-flight reporting integrates with filing, modes and comment limits. The
 # helper suite separately covers API freshness, identity and budget guards.

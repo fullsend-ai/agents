@@ -15,12 +15,13 @@
 #   FULLSEND_DIR    — .fullsend directory (required when FULLSEND_TRACKER=jira)
 #
 # When FULLSEND_TRACKER=jira, scripts/lib/jira-retro-ops.lib.sh (sourced
-# through retro-ops.lib.sh) also enforces JIRA_BASE_URL, RETRO_JIRA_PROJECT
-# and a Jira credential, and reads tracker.jira from FULLSEND_DIR's config.
-# RETRO_MODE=summary_only relaxes those requirements: no issue is filed.
-# A Jira-originated run additionally requires RETRO_JIRA_CONTEXT_FILE: the
-# path this script writes the issue context to is the host_files src the
-# harness mounts into the sandbox.
+# through retro-ops.lib.sh) also enforces RETRO_JIRA_PROJECT and a
+# Jira credential (the Jira site comes from FULLSEND_DIR's config). RETRO_MODE=summary_only relaxes those requirements:
+# no issue is filed. A Jira-originated run additionally requires
+# RETRO_JIRA_CONTEXT_FILE: the path this script writes the issue context to
+# (read with `fullsend issues get`, which takes the Jira connection from
+# FULLSEND_DIR's config) is the host_files src the harness mounts into the
+# sandbox.
 
 set -euo pipefail
 
@@ -71,14 +72,6 @@ if [[ "${JIRA_ORIGINATING:-false}" == "true" ]]; then
   fi
   if [[ "${JIRA_AUTH_MODE:-none}" == "none" ]]; then
     echo "ERROR: a Jira-originated retro needs JIRA_TOKEN, or FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET" >&2
-    exit 1
-  fi
-  _retro_jira_xtrace_off
-  _retro_jira_init_rc=0
-  _retro_jira_init || _retro_jira_init_rc=$?
-  _retro_jira_xtrace_restore
-  if [[ "${_retro_jira_init_rc}" -ne 0 ]]; then
-    echo "ERROR: failed to initialize Jira REST access for the originating-issue fetch" >&2
     exit 1
   fi
   if ! JIRA_CONTEXT_PATH=$(_retro_jira_write_context "${ORIGINATING_NUMBER}"); then
