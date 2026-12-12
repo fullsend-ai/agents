@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -790,6 +791,169 @@ func TestPrioritizeTrigger(t *testing.T) {
 		{name: "ready-to-code label added to an issue", fixture: "ready-to-code-labeled.json", want: false},
 		{name: "PR opened", fixture: "pr-opened.json", want: false},
 	})
+}
+
+// prioritizeOverlay holds the fields the prioritize overlays set.
+type prioritizeOverlay struct {
+	When      string   `yaml:"when"`
+	Providers []string `yaml:"providers"`
+	OpenShell struct {
+		Profiles []string `yaml:"profiles"`
+	} `yaml:"openshell"`
+	Skills    []string             `yaml:"skills"`
+	HostFiles []prioritizeHostFile `yaml:"host_files"`
+	Env       struct {
+		Runner  map[string]string `yaml:"runner"`
+		Sandbox map[string]string `yaml:"sandbox"`
+	} `yaml:"env"`
+}
+
+type prioritizeHostFile struct {
+	Src    string `yaml:"src"`
+	Dest   string `yaml:"dest"`
+	Expand bool   `yaml:"expand"`
+}
+
+// TestPrioritizeOverlays checks that harness/prioritize.yaml selects its
+// per-forge settings by runtime.forge alone, as the forge map it replaced
+// did (#1016): exactly one overlay matches each forge, with or without a
+// normalized event and whatever the event's source system, and its settings
+// equal the old forge.<platform> block. Merging that one overlay is then the
+// whole resolution. The CEL environment and the treatment of an evaluation
+// error as no match mirror fullsend's internal/harness EvaluateOverlay and
+// ResolveOverlays.
+func TestPrioritizeOverlays(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "prioritize.yaml"))
+	if err != nil {
+		t.Fatalf("reading prioritize.yaml: %v", err)
+	}
+	var h struct {
+		Forge    any                 `yaml:"forge"`
+		Overlays []prioritizeOverlay `yaml:"overlays"`
+	}
+	if err := yaml.Unmarshal(data, &h); err != nil {
+		t.Fatalf("parsing prioritize.yaml: %v", err)
+	}
+	if h.Forge != nil {
+		t.Fatal("prioritize.yaml still has a forge: block; it cannot coexist with overlays")
+	}
+
+	env, err := cel.NewEnv(
+		cel.Variable("event", cel.DynType),
+		cel.Variable("runtime", cel.DynType),
+		cel.Variable("config", cel.DynType),
+	)
+	if err != nil {
+		t.Fatalf("creating CEL env: %v", err)
+	}
+	prgs := make([]cel.Program, len(h.Overlays))
+	for i, o := range h.Overlays {
+		ast, issues := env.Compile(o.When)
+		if issues != nil && issues.Err() != nil {
+			t.Fatalf("compiling overlays[%d].when: %v", i, issues.Err())
+		}
+		if !ast.OutputType().IsExactType(types.BoolType) {
+			t.Fatalf("overlays[%d].when must evaluate to bool, got %v", i, ast.OutputType())
+		}
+		if prgs[i], err = env.Program(ast); err != nil {
+			t.Fatalf("building overlays[%d] program: %v", i, err)
+		}
+	}
+	matching := func(ev map[string]any, forge string) []int {
+		var idx []int
+		for i, prg := range prgs {
+			out, _, err := prg.Eval(map[string]any{
+				"event":   ev,
+				"runtime": map[string]any{"forge": forge},
+				"config":  map[string]any{},
+			})
+			if err != nil {
+				continue
+			}
+			if b, _ := out.Value().(bool); b {
+				idx = append(idx, i)
+			}
+		}
+		return idx
+	}
+
+	envFile := func(f string) []prioritizeHostFile {
+		return []prioritizeHostFile{{Src: "env/" + f + "/prioritize.env", Dest: "/sandbox/workspace/.env.d/prioritize.env", Expand: true}}
+	}
+	want := map[string]prioritizeOverlay{}
+	gh := prioritizeOverlay{Providers: []string{"github-ro"}, Skills: []string{"skills/github-forge"}, HostFiles: envFile("github")}
+	gh.Env.Runner = map[string]string{
+		"ISSUE_URL":      "${GITHUB_ISSUE_URL}",
+		"GH_TOKEN":       "${GH_TOKEN}",
+		"ORG":            "${ORG}",
+		"PROJECT_NUMBER": "${PROJECT_NUMBER}",
+		"FULLSEND_FORGE": "github",
+	}
+	gh.Env.Sandbox = map[string]string{"ISSUE_URL": "${GITHUB_ISSUE_URL}", "FULLSEND_FORGE": "github"}
+	want["github"] = gh
+	gl := prioritizeOverlay{Providers: []string{"providers/gitlab-ro.yaml"}, Skills: []string{"skills/gitlab-forge"}, HostFiles: envFile("gitlab")}
+	gl.OpenShell.Profiles = []string{"profiles/fullsend-gitlab-ro.yaml"}
+	gl.Env.Runner = map[string]string{
+		"ISSUE_URL":      "${GITLAB_ISSUE_URL}",
+		"GITLAB_TOKEN":   "${GITLAB_TOKEN}",
+		"FULLSEND_FORGE": "gitlab",
+	}
+	gl.Env.Sandbox = map[string]string{"ISSUE_URL": "${GITLAB_ISSUE_URL}", "FULLSEND_FORGE": "gitlab"}
+	want["gitlab"] = gl
+	// Jira credentials stay runner-only: the sandbox gets the builtin jira
+	// provider's placeholder, never JIRA_TOKEN or a FULLSEND_JIRA_* value.
+	jira := prioritizeOverlay{Providers: []string{"jira"}, Skills: []string{"skills/jira-forge"}, HostFiles: envFile("jira")}
+	jira.Env.Runner = map[string]string{
+		"ISSUE_URL":                   "${FULLSEND_WORK_ITEM_URL}",
+		"JIRA_TOKEN":                  "${FULLSEND_JIRA_TOKEN}",
+		"JIRA_USER_EMAIL":             "${FULLSEND_JIRA_EMAIL}",
+		"FULLSEND_JIRA_CLIENT_ID":     "${FULLSEND_JIRA_CLIENT_ID}",
+		"FULLSEND_JIRA_CLIENT_SECRET": "${FULLSEND_JIRA_CLIENT_SECRET}",
+		"FULLSEND_DIR":                "${FULLSEND_DIR}",
+		"JIRA_BASE_URL":               "${JIRA_BASE_URL}",
+		"FULLSEND_FORGE":              "jira",
+	}
+	jira.Env.Sandbox = map[string]string{
+		"ISSUE_URL":      "${FULLSEND_WORK_ITEM_URL}",
+		"JIRA_BASE_URL":  "${JIRA_BASE_URL}",
+		"FULLSEND_FORGE": "jira",
+	}
+	want["jira"] = jira
+
+	dir := fixturesDir(t)
+	events := []struct {
+		name string
+		ev   map[string]any
+	}{
+		// Scheduled scoring and manual runs resolve overlays against an
+		// empty event.
+		{"no event", map[string]any{}},
+		{"github event", loadFixture(t, dir, "issue-opened.json")},
+		{"gitlab event", loadFixture(t, dir, "gitlab-mr-opened.json")},
+		{"jira event", loadFixture(t, dir, "jira-fs-triage-comment.json")},
+	}
+	for _, forge := range []string{"github", "gitlab", "jira"} {
+		for _, e := range events {
+			t.Run(forge+"/"+e.name, func(t *testing.T) {
+				idx := matching(e.ev, forge)
+				if len(idx) != 1 {
+					t.Fatalf("runtime.forge %q matches overlays %v, want exactly one", forge, idx)
+				}
+				got := h.Overlays[idx[0]]
+				got.When = ""
+				if !reflect.DeepEqual(got, want[forge]) {
+					t.Errorf("runtime.forge %q resolves\n%+v\nwant\n%+v", forge, got, want[forge])
+				}
+			})
+		}
+	}
+	// Without a runtime forge nothing matches, whatever the event: Jira in
+	// particular stays opt-in through runtime.forge.
+	for _, e := range events {
+		if idx := matching(e.ev, ""); len(idx) != 0 {
+			t.Errorf("empty runtime.forge with %s matches overlays %v, want none", e.name, idx)
+		}
+	}
 }
 
 // asIssueComment turns the GitHub PR comment fixture into a comment on a
