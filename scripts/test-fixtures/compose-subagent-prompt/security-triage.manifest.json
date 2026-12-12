@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "agent": "security-triage",
+  "pr": {
+    "number": 128,
+    "owner": "fullsend-ai",
+    "repo": "agents"
+  },
+  "runtime_note": {
+    "kind": "none",
+    "personas": [
+      "correctness",
+      "risk-assessment",
+      "security"
+    ]
+  },
+  "scope_constraint": {
+    "level": "none",
+    "text": null
+  },
+  "sections": {
+    "governance_paths": [
+      "CODEOWNERS",
+      ".github/workflows/ci.yaml",
+      "harness/review.yaml"
+    ],
+    "files_to_classify": [
+      {
+        "file": "src/app.go",
+        "additions": 42,
+        "deletions": 5,
+        "summary": "Modify widget handler to null-check input",
+        "excerpt": "@@ -10,7 +10,7 @@ func HandleWidget(w *Widget) {\\n-  w.Process()\\n+  if w != nil { w.Process() }"
+      },
+      {
+        "file": "src/auth/mint.go",
+        "additions": 8,
+        "deletions": 1,
+        "summary": "Add token minting path with auth check",
+        "excerpt": "@@ -0,0 +1,9 @@ func MintToken(u User) string {"
+      }
+    ],
+    "changed_files_stats": [
+      {
+        "file": "src/app.go",
+        "additions": 42,
+        "deletions": 5
+      },
+      {
+        "file": "src/util.go",
+        "additions": 10,
+        "deletions": 2
+      },
+      {
+        "file": "src/auth/mint.go",
+        "additions": 8,
+        "deletions": 1
+      }
+    ]
+  }
+}
