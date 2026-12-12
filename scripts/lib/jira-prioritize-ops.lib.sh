@@ -33,24 +33,27 @@
 #                     client credentials, the alternative to the token.
 #                     Exactly one mode: both set fails closed, none fails.
 #   JIRA_USER_EMAIL — optional bot-user email; empty selects Bearer auth
-#   FULLSEND_DIR    — .fullsend dir whose config.yaml holds tracker.jira
+#   FULLSEND_DIR    — .fullsend dir whose config holds the Jira connection
+#                     (connections.jira or the legacy tracker.jira)
 #
 # REST routing mirrors fullsend's Jira Scoped client
-# (internal/forge/jira/scoped.go): tracker.jira.api_url is the gateway base
-# (default https://api.atlassian.com), the cloud ID is discovered from the
-# site at tracker.jira.base_url (<base_url>/_edge/tenant_info), and every
-# REST call goes to
+# (internal/forge/jira/scoped.go): the Jira connection's api_url is the
+# gateway base (default https://api.atlassian.com), the cloud ID is
+# discovered from the site at its base_url (<base_url>/_edge/tenant_info),
+# and every REST call goes to
 #   <api_url>/ex/jira/<cloudId>/rest/api/3/...
 # The site must match the ISSUE_URL host, and credentials are never sent to
 # the tenant_info lookup. A JIRA_API_URL environment variable is not read
-# here: the gateway comes only from tracker.jira in the config, as it does
-# for the `fullsend issues` CLI.
+# here: the gateway comes only from the Jira connection in the config
+# (resolved by jira-config.lib.sh), as it does for the `fullsend issues` CLI.
 
 [[ -n "${JIRA_PRIORITIZE_OPS_SH_LOADED:-}" ]] && return 0
 JIRA_PRIORITIZE_OPS_SH_LOADED=1
 
 # shellcheck source=jira-auth.lib.sh
 source "${SCRIPT_DIR}/lib/jira-auth.lib.sh"
+# shellcheck source=jira-config.lib.sh
+source "${SCRIPT_DIR}/lib/jira-config.lib.sh"
 
 _jira_require_vars() {
   if [[ -z "${JIRA_BASE_URL:-}" ]]; then
@@ -66,7 +69,7 @@ _jira_require_vars() {
 # $(_jira_api ...) calls reuse it. A mint failure is fatal: prioritize
 # writes nothing without a usable credential. Not called at source time,
 # because pre-prioritize bundles this library and only validates the URL.
-# The gateway comes from tracker.jira.api_url (default
+# The gateway comes from the Jira connection's api_url (default
 # https://api.atlassian.com), which accepts minted access tokens, so
 # JIRA_API_URL is not required in client-credentials mode.
 _jira_auth_init() {
@@ -78,29 +81,6 @@ _jira_auth_init() {
   fi
   jira_auth_mint || return 1
   _JIRA_PRIORITIZE_AUTH_READY=1
-}
-
-# Print the trimmed string value at a tracker.jira key in
-# ${FULLSEND_DIR}/config.yaml. Prints nothing when there is no config file
-# or the key is unset. Fails closed (non-zero) when the config file exists
-# but cannot be read: yq missing or a yq parse error must not be treated as
-# "no config", or Jira writes could be routed to the default gateway.
-_jira_config_value() {
-  local key="$1" cfg val
-  [[ -n "${FULLSEND_DIR:-}" ]] || return 0
-  cfg="${FULLSEND_DIR}/config.yaml"
-  [[ -f "${cfg}" ]] || return 0
-  if ! command -v yq &>/dev/null; then
-    echo "ERROR: ${cfg} exists but yq is not installed — cannot read tracker.jira.${key}" >&2
-    return 1
-  fi
-  val=$(yq -r ".tracker.jira.${key} // \"\"" "${cfg}" 2>/dev/null) || {
-    echo "ERROR: failed to parse tracker.jira.${key} from ${cfg}" >&2
-    return 1
-  }
-  val="${val#"${val%%[![:space:]]*}"}"
-  val="${val%"${val##*[![:space:]]}"}"
-  printf '%s' "${val}"
 }
 
 # Validate an https URL that credentials or lookups will be sent to: no
@@ -121,25 +101,26 @@ _jira_clean_https_url() {
   printf '%s\n' "${url}"
 }
 
-# Gateway base: tracker.jira.api_url, default https://api.atlassian.com.
+# Gateway base: the Jira connection's api_url, default
+# https://api.atlassian.com.
 _jira_gateway_base() {
   local url
-  url=$(_jira_config_value api_url) || return 1
+  url=$(jira_config_value api_url) || return 1
   _jira_clean_https_url "REST base" "${url:-https://api.atlassian.com}"
 }
 
-# Site URL used for cloud-ID discovery: tracker.jira.base_url when set,
-# else JIRA_BASE_URL (already tied to the ISSUE_URL host). It must be the
-# tenant that owns the issue, so a config pointing at another site fails
+# Site URL used for cloud-ID discovery: the Jira connection's base_url when
+# set, else JIRA_BASE_URL (already tied to the ISSUE_URL host). It must be
+# the tenant that owns the issue, so a config pointing at another site fails
 # closed instead of routing writes to a different tenant.
 _jira_site_base() {
   local cfg_base site
   _jira_require_vars || return 1
-  cfg_base=$(_jira_config_value base_url) || return 1
+  cfg_base=$(jira_config_value base_url) || return 1
   if [[ -n "${cfg_base}" ]]; then
-    cfg_base=$(_jira_clean_https_url "tracker.jira.base_url" "${cfg_base}") || return 1
+    cfg_base=$(_jira_clean_https_url "connection base_url" "${cfg_base}") || return 1
     if [[ "${cfg_base}" != "${JIRA_BASE_URL}" ]]; then
-      echo "ERROR: tracker.jira.base_url ('$(_gha_sanitize "${cfg_base}")') does not match ISSUE_URL host ('$(_gha_sanitize "${JIRA_BASE_URL}")') — refusing to route Jira calls to a different tenant" >&2
+      echo "ERROR: Jira connection base_url ('$(_gha_sanitize "${cfg_base}")') does not match ISSUE_URL host ('$(_gha_sanitize "${JIRA_BASE_URL}")') — refusing to route Jira calls to a different tenant" >&2
       return 1
     fi
   fi

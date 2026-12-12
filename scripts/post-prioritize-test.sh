@@ -1277,6 +1277,18 @@ write_jira_config() {
   return 0
 }
 
+# Assert the run failed before any Jira REST call or tenant lookup.
+assert_jira_no_rest_calls() {
+  local test_name="$1"
+  if grep -qE '/rest/api/3|_edge/tenant_info' "${CURL_LOG}"; then
+    echo "FAIL: ${test_name} — Jira call made despite an unreadable or refused config"
+    cat "${CURL_LOG}"
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "PASS: ${test_name}-no-rest-calls"
+  fi
+}
+
 if ! command -v yq &>/dev/null; then
   echo "SKIP: jira-config-* — yq not found"
 else
@@ -1345,7 +1357,88 @@ else
   fi
 
   write_jira_config "" "http://redhat.atlassian.net"
-  run_jira_test_stdout "jira-config-base-url-requires-https" "Jira tracker.jira.base_url must be https" "true"
+  run_jira_test_stdout "jira-config-base-url-requires-https" "Jira connection base_url must be https" "true"
+
+  # --- Canonical connections.jira (the migrated shape of tracker.jira) ---
+  # Resolved like fullsend's Jira connection: config.yaml over
+  # config.base.yaml, connections merged by name (a layer replaces a whole
+  # entry), tracker layered as a whole object.
+
+  write_jira_config
+  printf 'connections:\n  jira:\n    base_url: "https://redhat.atlassian.net"\n    api_url: "https://gateway.example.test"\n' \
+    > "${FULLSEND_DIR}/config.yaml"
+  run_jira_test "jira-connection-api-url-is-gateway-base"
+  assert_jira_only_rest_root "jira-connection-api-url-is-gateway-base-log" "${GATEWAY_REST}"
+
+  printf 'connections:\n  jira:\n    base_url: "https://redhat.atlassian.net"\n' > "${FULLSEND_DIR}/config.yaml"
+  run_jira_test "jira-connection-default-gateway"
+  assert_jira_only_rest_root "jira-connection-default-gateway-log" "${JIRA_DEFAULT_REST}"
+
+  printf 'connections:\n  jira:\n    base_url: "https://other.atlassian.net"\n    api_url: "https://gateway.example.test"\n' \
+    > "${FULLSEND_DIR}/config.yaml"
+  run_jira_test_stdout "jira-connection-base-url-tenant-mismatch" "does not match ISSUE_URL host" "true"
+  assert_jira_no_writes "jira-connection-base-url-tenant-mismatch"
+  assert_jira_no_rest_calls "jira-connection-base-url-tenant-mismatch"
+
+  # Inherited from config.base.yaml when config.yaml does not set it.
+  printf 'version: "1"\n' > "${FULLSEND_DIR}/config.yaml"
+  printf 'connections:\n  jira:\n    base_url: "https://redhat.atlassian.net"\n    api_url: "https://gateway.example.test"\n' \
+    > "${FULLSEND_DIR}/config.base.yaml"
+  run_jira_test "jira-connection-inherited-from-base"
+  assert_jira_only_rest_root "jira-connection-inherited-from-base-log" "${GATEWAY_REST}"
+
+  printf 'connections:\n  jira:\n    base_url: "https://other.atlassian.net"\n' > "${FULLSEND_DIR}/config.base.yaml"
+  run_jira_test_stdout "jira-connection-inherited-tenant-mismatch" "does not match ISSUE_URL host" "true"
+  assert_jira_no_writes "jira-connection-inherited-tenant-mismatch"
+
+  # The overlay entry replaces the base entry as a whole: its api_url is
+  # not merged in from the base.
+  printf 'connections:\n  jira:\n    base_url: "https://redhat.atlassian.net"\n    api_url: "https://base-gateway.example.test"\n' \
+    > "${FULLSEND_DIR}/config.base.yaml"
+  printf 'connections:\n  jira:\n    base_url: "https://redhat.atlassian.net"\n' > "${FULLSEND_DIR}/config.yaml"
+  run_jira_test "jira-connection-overlay-replaces-entry"
+  assert_jira_only_rest_root "jira-connection-overlay-replaces-entry-log" "${JIRA_DEFAULT_REST}"
+
+  # Other connections in the overlay do not hide the base's connections.jira.
+  printf 'connections:\n  vault:\n    kind: vault\n    vault_address: "https://vault.example.test"\n' \
+    > "${FULLSEND_DIR}/config.yaml"
+  run_jira_test "jira-connection-merged-by-name"
+  assert_jira_only_rest_root "jira-connection-merged-by-name-log" \
+    "https://base-gateway.example.test/ex/jira/${JIRA_CLOUD_ID_VALUE}/rest/api/3"
+
+  # Legacy tracker.jira inherited from config.base.yaml.
+  printf 'tracker:\n  jira:\n    base_url: "https://redhat.atlassian.net"\n    api_url: "https://gateway.example.test"\n' \
+    > "${FULLSEND_DIR}/config.base.yaml"
+  printf 'version: "1"\n' > "${FULLSEND_DIR}/config.yaml"
+  run_jira_test "jira-tracker-inherited-from-base"
+  assert_jira_only_rest_root "jira-tracker-inherited-from-base-log" "${GATEWAY_REST}"
+
+  # An overlay tracker replaces the base tracker as a whole object.
+  printf 'tracker:\n  jira:\n    project: AISDLC\n' > "${FULLSEND_DIR}/config.yaml"
+  run_jira_test "jira-tracker-overlay-replaces-base"
+  assert_jira_only_rest_root "jira-tracker-overlay-replaces-base-log" "${JIRA_DEFAULT_REST}"
+
+  # fullsend refuses tracker.jira combined with a Jira connection, even from
+  # different layers; neither is guessed.
+  printf 'connections:\n  jira:\n    base_url: "https://redhat.atlassian.net"\n' > "${FULLSEND_DIR}/config.yaml"
+  run_jira_test_stdout "jira-tracker-and-connection-refused" "tracker.jira cannot be combined with a Jira connection" "true"
+  assert_jira_no_writes "jira-tracker-and-connection-refused"
+  assert_jira_no_rest_calls "jira-tracker-and-connection-refused"
+  rm -f "${FULLSEND_DIR}/config.base.yaml"
+
+  # Only connections.jira carries the Jira credentials, as in fullsend: a
+  # Jira connection under another name fails closed instead of silently
+  # using the default gateway and skipping the tenant check.
+  printf 'connections:\n  work:\n    kind: jira\n    base_url: "https://other.atlassian.net"\n    api_url: "https://gateway.example.test"\n' \
+    > "${FULLSEND_DIR}/config.yaml"
+  run_jira_test_stdout "jira-connection-other-name-refused" "connections.work has no credential binding" "true"
+  assert_jira_no_writes "jira-connection-other-name-refused"
+  assert_jira_no_rest_calls "jira-connection-other-name-refused"
+
+  printf 'connections:\n  jira:\n    kind: vault\n    vault_address: "https://vault.example.test"\n' \
+    > "${FULLSEND_DIR}/config.yaml"
+  run_jira_test_stdout "jira-connection-wrong-kind-refused" "connections.jira has kind vault" "true"
+  assert_jira_no_writes "jira-connection-wrong-kind-refused"
 
   write_jira_config
 fi
@@ -1377,18 +1470,6 @@ path_without_yq() {
   printf '%s' "${out}"
 }
 
-# Assert the run failed before any Jira REST call or tenant lookup.
-assert_jira_no_rest_calls() {
-  local test_name="$1"
-  if grep -qE '/rest/api/3|_edge/tenant_info' "${CURL_LOG}"; then
-    echo "FAIL: ${test_name} — Jira call made despite unreadable config"
-    cat "${CURL_LOG}"
-    FAILURES=$((FAILURES + 1))
-  else
-    echo "PASS: ${test_name}-no-rest-calls"
-  fi
-}
-
 SAVED_PATH="${PATH}"
 PATH_NO_YQ=$(path_without_yq)
 
@@ -1404,7 +1485,7 @@ assert_jira_no_rest_calls "jira-config-present-yq-missing"
 printf '#!/usr/bin/env bash\necho "yq: parse error" >&2\nexit 1\n' > "${MOCK_BIN}/yq"
 chmod +x "${MOCK_BIN}/yq"
 write_jira_config "https://gateway.example.test"
-run_jira_test_stdout "jira-config-present-yq-parse-error" "failed to parse tracker.jira" "true"
+run_jira_test_stdout "jira-config-present-yq-parse-error" "failed to parse the Jira connection settings" "true"
 assert_jira_no_writes "jira-config-present-yq-parse-error"
 assert_jira_no_rest_calls "jira-config-present-yq-parse-error"
 

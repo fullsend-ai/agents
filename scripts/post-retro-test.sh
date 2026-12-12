@@ -3461,6 +3461,96 @@ else
   echo "PASS: jira/rest-base-url-mismatch-no-create"
 fi
 
+# The canonical connections.jira shape (what migration turns tracker.jira
+# into) routes and validates the same way, including when inherited from
+# config.base.yaml.
+assert_retro_jira_no_create() {
+  if grep -F 'fullsend issues create' "${FULLSEND_LOG}" 2>/dev/null | grep -qvF -- '--help'; then
+    echo "FAIL: $1-no-create — create called despite a refused Jira connection"
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "PASS: $1-no-create"
+  fi
+}
+cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
+version: "1"
+connections:
+  jira:
+    base_url: https://mock.atlassian.net
+    api_url: https://jira-gateway.example.com
+entity_sources:
+  jira:
+    connection: jira
+    projects: [PROJ]
+CFGEOF
+run_test_stdout "jira/connection-api-url-override" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "Created: https://mock.atlassian.net/browse/PROJ-100"
+if grep -qF "https://jira-gateway.example.com/ex/jira/11111111-2222-3333-4444-555555555555/rest/api/3" "${CURL_LOG}" \
+  && ! grep -qF "https://api.atlassian.com/ex/jira" "${CURL_LOG}"; then
+  echo "PASS: jira/connection-api-url-override-endpoint"
+else
+  echo "FAIL: jira/connection-api-url-override-endpoint — connections.jira.api_url was not used"
+  cat "${CURL_LOG}" 2>/dev/null || true
+  FAILURES=$((FAILURES + 1))
+fi
+
+cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
+version: "1"
+connections:
+  jira:
+    base_url: https://other-site.atlassian.net
+    api_url: https://jira-gateway.example.com
+CFGEOF
+run_test_stdout "jira/connection-base-url-mismatch-denies" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "does not match JIRA_BASE_URL"
+assert_retro_jira_no_create "jira/connection-base-url-mismatch"
+
+printf 'version: "1"\n' > "${FULLSEND_DIR}/config.yaml"
+cat > "${FULLSEND_DIR}/config.base.yaml" <<CFGEOF
+connections:
+  jira:
+    base_url: https://mock.atlassian.net
+    api_url: https://jira-gateway.example.com
+CFGEOF
+run_test_stdout "jira/connection-inherited-from-base" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "Created: https://mock.atlassian.net/browse/PROJ-100"
+if grep -qF "https://jira-gateway.example.com/ex/jira/11111111-2222-3333-4444-555555555555/rest/api/3" "${CURL_LOG}"; then
+  echo "PASS: jira/connection-inherited-from-base-endpoint"
+else
+  echo "FAIL: jira/connection-inherited-from-base-endpoint — inherited connections.jira.api_url was not used"
+  cat "${CURL_LOG}" 2>/dev/null || true
+  FAILURES=$((FAILURES + 1))
+fi
+
+cat > "${FULLSEND_DIR}/config.base.yaml" <<CFGEOF
+connections:
+  jira:
+    base_url: https://other-site.atlassian.net
+CFGEOF
+run_test_stdout "jira/connection-inherited-mismatch-denies" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "does not match JIRA_BASE_URL"
+assert_retro_jira_no_create "jira/connection-inherited-mismatch"
+rm -f "${FULLSEND_DIR}/config.base.yaml"
+
+# Only connections.jira carries the Jira credentials, as in fullsend: a Jira
+# connection under another name fails closed instead of falling back to the
+# default gateway without a tenant check.
+cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
+version: "1"
+connections:
+  work:
+    kind: jira
+    base_url: https://other-site.atlassian.net
+CFGEOF
+run_test_stdout "jira/connection-other-name-refused" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "connections.work has no credential binding"
+assert_retro_jira_no_create "jira/connection-other-name-refused"
+
 # Cloud ID discovery failure fails closed.
 cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
 version: "1"

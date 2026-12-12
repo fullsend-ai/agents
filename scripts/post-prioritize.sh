@@ -808,18 +808,19 @@ ${body}"
 #                     client credentials, the alternative to the token.
 #                     Exactly one mode: both set fails closed, none fails.
 #   JIRA_USER_EMAIL — optional bot-user email; empty selects Bearer auth
-#   FULLSEND_DIR    — .fullsend dir whose config.yaml holds tracker.jira
+#   FULLSEND_DIR    — .fullsend dir whose config holds the Jira connection
+#                     (connections.jira or the legacy tracker.jira)
 #
 # REST routing mirrors fullsend's Jira Scoped client
-# (internal/forge/jira/scoped.go): tracker.jira.api_url is the gateway base
-# (default https://api.atlassian.com), the cloud ID is discovered from the
-# site at tracker.jira.base_url (<base_url>/_edge/tenant_info), and every
-# REST call goes to
+# (internal/forge/jira/scoped.go): the Jira connection's api_url is the
+# gateway base (default https://api.atlassian.com), the cloud ID is
+# discovered from the site at its base_url (<base_url>/_edge/tenant_info),
+# and every REST call goes to
 #   <api_url>/ex/jira/<cloudId>/rest/api/3/...
 # The site must match the ISSUE_URL host, and credentials are never sent to
 # the tenant_info lookup. A JIRA_API_URL environment variable is not read
-# here: the gateway comes only from tracker.jira in the config, as it does
-# for the `fullsend issues` CLI.
+# here: the gateway comes only from the Jira connection in the config
+# (resolved by jira-config.lib.sh), as it does for the `fullsend issues` CLI.
 
 [[ -n "${JIRA_PRIORITIZE_OPS_SH_LOADED:-}" ]] && return 0
 JIRA_PRIORITIZE_OPS_SH_LOADED=1
@@ -1131,6 +1132,108 @@ jira_auth_fullsend() {
   fi
 }
 # END bundled: lib/jira-auth.lib.sh
+# shellcheck source=jira-config.lib.sh
+# BEGIN bundled: lib/jira-config.lib.sh
+# shellcheck shell=bash
+# jira-config.lib.sh — Effective Jira connection settings for host-side scripts.
+#
+# Bundled into the prioritize and retro scripts through their Jira libraries.
+# Their host-side Jira REST calls must reach the same gateway and tenant as
+# the `fullsend issues` CLI they also shell out to, so the settings are
+# resolved the way fullsend resolves its Jira connection
+# (config.EntityConfig.JiraConnection): connections.jira, declared explicitly
+# or translated from the legacy tracker.jira block. Only that connection uses
+# the FULLSEND_JIRA_* credentials; a Jira connection under another name has
+# no credential binding, and fullsend refuses it.
+#
+# Layering follows fullsend's config loader: config.yaml is layered over
+# config.base.yaml. connections entries merge by name, and the more specific
+# layer replaces a whole entry. tracker is layered as a whole object: a
+# missing, null or bare tracker inherits the base. An effective tracker.jira
+# cannot be combined with a Jira connection, even from different layers.
+#
+# Expected env vars:
+#   FULLSEND_DIR — .fullsend directory holding config.yaml / config.base.yaml
+
+[[ -n "${JIRA_CONFIG_SH_LOADED:-}" ]] && return 0
+JIRA_CONFIG_SH_LOADED=1
+
+# jira_config_value KEY — print the trimmed effective value of the Jira
+# connection setting KEY (base_url or api_url). Prints nothing when no layer
+# configures a Jira connection or the key is unset. Fails closed (non-zero)
+# when a config layer exists but cannot be read (yq missing or a parse
+# error), or when the configuration is one fullsend refuses, so calls are
+# never routed to the default gateway or past the tenant check by accident.
+jira_config_value() {
+  local key="$1" dir="${FULLSEND_DIR:-}" cfg json result
+  local tracker="null" base_conns="{}" overlay_conns="{}"
+  [[ -n "${dir}" ]] || return 0
+  [[ -f "${dir}/config.yaml" || -f "${dir}/config.base.yaml" ]] || return 0
+  if ! command -v yq &>/dev/null; then
+    echo "ERROR: a config file exists under FULLSEND_DIR but yq is not installed — cannot read the Jira connection ${key}" >&2
+    return 1
+  fi
+  # Base first, so the overlay replaces what it sets.
+  for cfg in config.base.yaml config.yaml; do
+    [[ -f "${dir}/${cfg}" ]] || continue
+    json=$(yq -o=json -I=0 '.tracker' "${dir}/${cfg}" 2>/dev/null) || {
+      echo "ERROR: failed to parse the Jira connection settings from ${cfg}" >&2
+      return 1
+    }
+    [[ -n "${json}" && "${json}" != "null" ]] && tracker="${json}"
+    json=$(yq -o=json -I=0 '.connections // {}' "${dir}/${cfg}" 2>/dev/null) || {
+      echo "ERROR: failed to parse the Jira connection settings from ${cfg}" >&2
+      return 1
+    }
+    [[ -n "${json}" ]] || json="{}"
+    if [[ "${cfg}" == "config.yaml" ]]; then
+      overlay_conns="${json}"
+    else
+      base_conns="${json}"
+    fi
+  done
+  # Prints "V<value>" or "E<error>".
+  result=$(jq -nr --arg key "${key}" --argjson t "${tracker}" \
+    --argjson base "${base_conns}" --argjson overlay "${overlay_conns}" '
+    def str: if . == null then "" elif type == "string" then . else tostring end;
+    if ($base | type) != "object" or ($overlay | type) != "object" then
+      "Econnections must be a mapping"
+    else
+      ($base + $overlay) as $c
+      | [$c | to_entries[] | select(.key != "jira" and (.value | type) == "object" and .value.kind == "jira") | .key] as $others
+      | if ($t | type) == "object" and ($t | has("jira")) then
+          if ($c | has("jira")) or ($others | length) > 0 then
+            "Etracker.jira cannot be combined with a Jira connection (connections.\((([$c | keys[] | select(. == "jira")]) + $others) | join(", connections."))): move the tracker.jira settings to connections.jira and remove tracker"
+          else
+            "V" + ($t.jira | if type == "object" then .[$key] else null end | str)
+          end
+        elif $c | has("jira") then
+          ($c.jira | if type == "object" then . else {} end) as $j
+          | ($j.kind | str) as $kind
+          | if $kind != "" and $kind != "jira" then
+              "Econnections.jira has kind \($kind), not jira"
+            else
+              "V" + ($j[$key] | str)
+            end
+        elif ($others | length) > 0 then
+          "EJira connection connections.\($others | join(", connections.")) has no credential binding, because only connections.jira uses the FULLSEND_JIRA_* credentials: rename it to jira"
+        else
+          "V"
+        end
+    end') || {
+    echo "ERROR: failed to resolve the Jira connection ${key} from the config under FULLSEND_DIR" >&2
+    return 1
+  }
+  if [[ "${result}" != V* ]]; then
+    echo "ERROR: $(_gha_sanitize "${result#E}")" >&2
+    return 1
+  fi
+  result="${result#V}"
+  result="${result#"${result%%[![:space:]]*}"}"
+  result="${result%"${result##*[![:space:]]}"}"
+  printf '%s' "${result}"
+}
+# END bundled: lib/jira-config.lib.sh
 
 _jira_require_vars() {
   if [[ -z "${JIRA_BASE_URL:-}" ]]; then
@@ -1146,7 +1249,7 @@ _jira_require_vars() {
 # $(_jira_api ...) calls reuse it. A mint failure is fatal: prioritize
 # writes nothing without a usable credential. Not called at source time,
 # because pre-prioritize bundles this library and only validates the URL.
-# The gateway comes from tracker.jira.api_url (default
+# The gateway comes from the Jira connection's api_url (default
 # https://api.atlassian.com), which accepts minted access tokens, so
 # JIRA_API_URL is not required in client-credentials mode.
 _jira_auth_init() {
@@ -1158,29 +1261,6 @@ _jira_auth_init() {
   fi
   jira_auth_mint || return 1
   _JIRA_PRIORITIZE_AUTH_READY=1
-}
-
-# Print the trimmed string value at a tracker.jira key in
-# ${FULLSEND_DIR}/config.yaml. Prints nothing when there is no config file
-# or the key is unset. Fails closed (non-zero) when the config file exists
-# but cannot be read: yq missing or a yq parse error must not be treated as
-# "no config", or Jira writes could be routed to the default gateway.
-_jira_config_value() {
-  local key="$1" cfg val
-  [[ -n "${FULLSEND_DIR:-}" ]] || return 0
-  cfg="${FULLSEND_DIR}/config.yaml"
-  [[ -f "${cfg}" ]] || return 0
-  if ! command -v yq &>/dev/null; then
-    echo "ERROR: ${cfg} exists but yq is not installed — cannot read tracker.jira.${key}" >&2
-    return 1
-  fi
-  val=$(yq -r ".tracker.jira.${key} // \"\"" "${cfg}" 2>/dev/null) || {
-    echo "ERROR: failed to parse tracker.jira.${key} from ${cfg}" >&2
-    return 1
-  }
-  val="${val#"${val%%[![:space:]]*}"}"
-  val="${val%"${val##*[![:space:]]}"}"
-  printf '%s' "${val}"
 }
 
 # Validate an https URL that credentials or lookups will be sent to: no
@@ -1201,25 +1281,26 @@ _jira_clean_https_url() {
   printf '%s\n' "${url}"
 }
 
-# Gateway base: tracker.jira.api_url, default https://api.atlassian.com.
+# Gateway base: the Jira connection's api_url, default
+# https://api.atlassian.com.
 _jira_gateway_base() {
   local url
-  url=$(_jira_config_value api_url) || return 1
+  url=$(jira_config_value api_url) || return 1
   _jira_clean_https_url "REST base" "${url:-https://api.atlassian.com}"
 }
 
-# Site URL used for cloud-ID discovery: tracker.jira.base_url when set,
-# else JIRA_BASE_URL (already tied to the ISSUE_URL host). It must be the
-# tenant that owns the issue, so a config pointing at another site fails
+# Site URL used for cloud-ID discovery: the Jira connection's base_url when
+# set, else JIRA_BASE_URL (already tied to the ISSUE_URL host). It must be
+# the tenant that owns the issue, so a config pointing at another site fails
 # closed instead of routing writes to a different tenant.
 _jira_site_base() {
   local cfg_base site
   _jira_require_vars || return 1
-  cfg_base=$(_jira_config_value base_url) || return 1
+  cfg_base=$(jira_config_value base_url) || return 1
   if [[ -n "${cfg_base}" ]]; then
-    cfg_base=$(_jira_clean_https_url "tracker.jira.base_url" "${cfg_base}") || return 1
+    cfg_base=$(_jira_clean_https_url "connection base_url" "${cfg_base}") || return 1
     if [[ "${cfg_base}" != "${JIRA_BASE_URL}" ]]; then
-      echo "ERROR: tracker.jira.base_url ('$(_gha_sanitize "${cfg_base}")') does not match ISSUE_URL host ('$(_gha_sanitize "${JIRA_BASE_URL}")') — refusing to route Jira calls to a different tenant" >&2
+      echo "ERROR: Jira connection base_url ('$(_gha_sanitize "${cfg_base}")') does not match ISSUE_URL host ('$(_gha_sanitize "${JIRA_BASE_URL}")') — refusing to route Jira calls to a different tenant" >&2
       return 1
     fi
   fi
