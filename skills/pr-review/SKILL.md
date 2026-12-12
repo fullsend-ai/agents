@@ -389,8 +389,7 @@ incident.
    per-repo via harness composition), so it is never unset in practice.
 3. Compose a spawn prompt containing:
 
-   **Part 1 — Sub-agent definition:** the full markdown body of the
-   security-triage sub-agent file (everything after the frontmatter)
+   **Part 1 — Sub-agent definition:** `sub-agents/security-triage.md`
 
    **Part 2 — Governance paths:** the resolved list from step 2 above
    (this procedure's own governance-paths resolution step, not the
@@ -431,8 +430,8 @@ incident.
    ...
    ```
 
-4. Spawn with `prompt` composed from parts 1–3, in the step 4 item 2
-   dispatch shape, except:
+4. Build and spawn it as in step 4 item 2 (only `--agent`, and parts
+   2–3 as `--context`), in that dispatch shape, except:
    - **pi, persona listed:** `subagent_type`: `security-triage`, no
      `model` — the runner resolves the model and the read-only tools.
    - **Claude Code (no runtime note):** `model`: `haiku`,
@@ -517,10 +516,7 @@ be absent from the result JSON.
 
 **Procedure:**
 
-1. Read `sub-agents/risk-assessment.md` for the sub-agent definition.
-2. Read the linked skill from the skill-loading table (Part 3):
-   `../pr-risk-assessment/SKILL.md`.
-3. **Fetch prior risk assessment (re-reviews only).** If this is a
+1. **Fetch prior risk assessment (re-reviews only).** If this is a
    re-review (step 2a found a non-empty `prior-review.txt` and
    `PRIOR_REVIEW_PROVENANCE` is `app-verified`), fetch the prior risk
    assessment from the PR's sticky comment using the forge API:
@@ -553,19 +549,16 @@ be absent from the result JSON.
    review or comment was deleted), skip — the sub-agent will operate
    without anchoring.
 
-4. Compose a spawn prompt containing:
+2. Compose a spawn prompt containing:
 
-   **Part 1 — Sub-agent definition:** the full markdown body of the
-   risk-assessment sub-agent file (everything after the frontmatter)
+   **Part 1 — Sub-agent definition:** its roster `path`
 
-   **Part 2 — Linked skill:** the full contents of
-   `skills/pr-risk-assessment/SKILL.md` (everything after the
-   frontmatter)
+   **Part 2 — Linked skill:** `../pr-risk-assessment/SKILL.md`
 
    **Part 3 — Context:** the PR's changed file list with per-file
    diff stats (additions, deletions), PR metadata (title, author,
    labels, body path), linked issue context (if any), and prior risk
-   assessment (if available from step 3). Format as:
+   assessment (if available from item 1). Format as:
 
    ```markdown
    ## Context
@@ -585,16 +578,17 @@ be absent from the result JSON.
    <prior score, level, and rationale — or "none (first review)">
    ```
 
-5. Do not spawn it here. Dispatch the composed prompt (parts 1–3) with
-   the step 4 dimension sub-agents, in the step 4 item 2 dispatch shape
-   (persona `risk-assessment`). Nothing in step 4 consumes its output
+3. Do not spawn it here. Step 4 item 2 builds it (only `--agent`,
+   `--skill`, and `--context` for Part 3) and dispatches it with the
+   dimension sub-agents, in its dispatch shape (persona
+   `risk-assessment`). Nothing in step 4 consumes its output
    (it only goes into `agent-result.json`, step 7).
 
-6. Parse the risk assessment output. The sub-agent returns a JSON
+4. Parse the risk assessment output. The sub-agent returns a JSON
    object with `score`, `level`, `rationale`, and optional signal
    arrays.
 
-7. Store the `risk_assessment` object for inclusion in
+5. Store the `risk_assessment` object for inclusion in
    `agent-result.json` (step 7).
 
 **Failure fallback:** If risk assessment fails, log an info note and
@@ -668,16 +662,7 @@ constraint:
 > read project docs, surrounding files, git history, or directory listings.
 
 Include `scope_constraint` in each sub-agent's context package. When
-it is not `"none"`, prepend it to the sub-agent prompt as:
-
-```markdown
-## Scope constraint (HARD LIMIT — set by orchestrator)
-
-{scope_constraint}
-```
-
-This section appears before the sub-agent definition so the model sees
-the constraint first.
+it is not `"none"`, step 4 Part 0 puts it first.
 
 #### 3f. Security-prioritized context (large PRs with triage results)
 
@@ -722,31 +707,19 @@ For each selected **dimension** sub-agent (from step 3c — excludes
 runs in step 6d; `risk-assessment`, composed in 3c-2, is dispatched
 here):
 
-1. Compose the spawn prompt from:
+1. Prompt parts (item 2 writes them to a file):
 
-   **Part 0 — Scope constraint (conditional):** If `scope_constraint`
-   from step 3e is not `"none"`, prepend:
+   **Part 0 — Scope constraint (conditional):** If step 3e's
+   `scope_constraint` is not `"none"`, it comes first, under
+   `## Scope constraint (HARD LIMIT — set by orchestrator)`.
 
-   ```markdown
-   ## Scope constraint (HARD LIMIT — set by orchestrator)
+   **Part 1 — Sub-agent definition:** its roster `path`
 
-   {scope_constraint}
-   ```
+   **Part 2 — Meta-prompt:** `meta-prompt.md`, its "You are reviewing
+   PR" template filled in
 
-   This MUST appear before the sub-agent definition so the model sees
-   the hard limit first.
-
-   **Part 1 — Sub-agent definition:** the full markdown body of the
-   sub-agent file at the persona's roster `path` (everything after the
-   frontmatter)
-
-   **Part 2 — Meta-prompt:** Read `meta-prompt.md`, fill in the "You are
-   reviewing PR" template, and include everything else verbatim
-
-   **Part 3 — Linked skill (conditional):** Check the skill-loading
-   table below. If the sub-agent has a linked skill, read the skill
-   file and include its contents verbatim after the sub-agent
-   definition. Runtime-fetching sub-agents load their own skills.
+   **Part 3 — Linked skill (conditional):** its skill in this table,
+   if any. Runtime-fetching sub-agents load their own skills.
 
    | Sub-agent          | Linked skill |
    |--------------------|--------------|
@@ -811,13 +784,28 @@ here):
    <scope_constraint value or "none">
    ```
 
-   **Part 5 — Dispatch guard flag:**
+   **Part 5 — Dispatch guard flag:** `REVIEW_SUB_AGENT_TRUE`
 
-   ```markdown
-   REVIEW_SUB_AGENT_TRUE
+2. Write Part 4 with your file-writing tool to
+   `/sandbox/workspace/prompts/<persona>.context.md` (shared sections
+   may go in one file, passed as another `--context`), then build every
+   prompt in one Bash call, one script run per sub-agent (pi, Codex:
+   `PI_CODING_AGENT_DIR`, `CODEX_HOME`):
+
+   ```bash
+   bash "${CLAUDE_CONFIG_DIR}/skills/pr-review/scripts/write-spawn-prompt.sh" --out /sandbox/workspace/prompts/docs-currency.md --agent sub-agents/docs-currency.md --scope '<scope_constraint>' --meta-prompt --skill ../docs-review/SKILL.md --context /sandbox/workspace/prompts/docs-currency.context.md --guard
    ```
 
-2. Spawn the subagents with `prompt` composed from parts 1–5 above.
+   `--scope`, single-quoted, unless `"none"`; `--skill` per Part 3;
+   Part 2 needs `PR_NUMBER` and `REPO_FULL_NAME`. On a non-zero exit,
+   apply that sub-agent's failure fallback. Each spawn's prompt is this
+   request (`<file>`: `--out`; no flag without `--guard`):
+
+   ```text
+   Read all of <file> first: it is your full instructions and context. Follow it and return the output it asks for. REVIEW_SUB_AGENT_TRUE
+   ```
+
+   Never paste the file into a spawn request or read it back yourself.
    The dispatch shape depends on the "Runtime note" at the end of your
    system prompt: present or not, which runtime, what it registered.
 
@@ -993,13 +981,11 @@ budget section), skip the challenger: keep the merged finding set from
 <n>s remaining`, and continue to 6e. On Codex, recheck before each
 wait: under 240, close it; with no `completed` message, apply item 4.
 
-1. Compose the spawn prompt from:
+1. Prompt parts (item 2 writes them to a file):
 
-   **Part 1 — Sub-agent definition:** the full markdown body of the
-   challenger sub-agent file (everything after the frontmatter)
+   **Part 1 — Sub-agent definition:** its roster `path`
 
-   **Part 2 — Meta-prompt:** Read `meta-prompt.md`, fill in the "You
-   are reviewing PR" template, and include everything else verbatim
+   **Part 2 — Meta-prompt:** as in step 4
 
    **Part 3 — Context package:** the merged finding set from steps
    6a–6c (as a JSON array), plus the full PR diff and changed files
@@ -1028,14 +1014,11 @@ wait: under 240, close it; with no `completed` message, apply item 4.
    <title, author, labels, is_draft, pr_body_path>
    ```
 
-   **Part 4 — Dispatch guard flag:**
+   **Part 4 — Dispatch guard flag:** `REVIEW_SUB_AGENT_TRUE`
 
-   ```markdown
-   REVIEW_SUB_AGENT_TRUE
-   ```
-
-2. Spawn it with `prompt` from parts 1–4, in the step 4 item 2
-   dispatch shape (persona `challenger`), after step 4 completes —
+2. Build and spawn it as in step 4 item 2 (Part 3 as `--context`; no
+   `--scope` or `--skill`), in that dispatch shape (persona
+   `challenger`), after step 4 completes —
    Claude Code and pi: `run_in_background: false` (step 4); Codex:
    once its children close.
 
