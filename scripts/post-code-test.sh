@@ -1199,7 +1199,7 @@ run_noop_test "noop-on-main-with-changes" \
 # Test helper — reimplements uncommitted-work detection from post-code.src.sh
 # so we can test porcelain filtering without a git repo.
 # ---------------------------------------------------------------------------
-AGENT_ARTIFACT_PATTERNS=".agentready/ .fullsend-workspace/"
+AGENT_ARTIFACT_PATTERNS=".agentready/ .fullsend-workspace/ .fullsend-cache/"
 
 is_agent_artifact_path() {
   local file="$1"
@@ -1332,6 +1332,21 @@ run_uncommitted_work_test "mixed-real-and-artifact-fails" \
   "agent/42-fix-widget" "" $'M  src/widget.go\n?? .fullsend-workspace/tmp' \
   "fail:uncommitted:M  src/widget.go" 1
 
+# fullsend fetch-cache files only (detached HEAD) → still a genuine no-op
+run_uncommitted_work_test "fullsend-cache-only-still-noop" \
+  "" "" $'?? .fullsend/.fullsend-cache/fetch-audit.jsonl\n?? .fullsend/.fullsend-cache/resources/sha256/abc123/content\n?? .fullsend/.fullsend-cache/resources/sha256/abc123/metadata.json' \
+  "noop:branch" 0
+
+# fullsend fetch-cache files + a real source change → fail, list only the real file
+run_uncommitted_work_test "fullsend-cache-plus-real-change-fails" \
+  "agent/42-fix-widget" "" $'?? .fullsend/.fullsend-cache/fetch-audit.jsonl\n M src/widget.go' \
+  "fail:uncommitted: M src/widget.go" 1
+
+# fullsend fetch-cache files + modified .fullsend/config.yaml → fail
+run_uncommitted_work_test "fullsend-cache-plus-config-change-fails" \
+  "agent/42-fix-widget" "" $'?? .fullsend/.fullsend-cache/fetch-audit.jsonl\n M .fullsend/config.yaml' \
+  "fail:uncommitted: M .fullsend/config.yaml" 1
+
 # Renames in porcelain use "old -> new"; the destination must be checked
 run_uncommitted_work_test "rename-to-real-file-fails" \
   "agent/42-fix-widget" "" $'R  old.go -> src/new.go' \
@@ -1412,7 +1427,7 @@ run_stale_branch_test "branch-with-open-pr" \
 # ---------------------------------------------------------------------------
 strip_agent_artifacts() {
   local changed_files="$1"
-  local agent_artifact_patterns=".agentready/ .fullsend-workspace/"
+  local agent_artifact_patterns=".agentready/ .fullsend-workspace/ .fullsend-cache/"
   local stripped=""
 
   for file in ${changed_files}; do
@@ -1463,6 +1478,11 @@ run_artifact_test "strip-agentready-file" \
 run_artifact_test "strip-fullsend-workspace-file" \
   ".fullsend-workspace/scratch.txt src/main.go" \
   ".fullsend-workspace/scratch.txt"
+
+# fullsend fetch cache under .fullsend/ is stripped; .fullsend/config.yaml is kept
+run_artifact_test "strip-fullsend-cache-keep-config" \
+  ".fullsend/.fullsend-cache/x .fullsend/config.yaml src/main.go" \
+  ".fullsend/.fullsend-cache/x"
 
 # Nested paths should also be stripped
 run_artifact_test "strip-nested-agentready" \

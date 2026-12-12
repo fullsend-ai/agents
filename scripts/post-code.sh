@@ -4238,8 +4238,11 @@ maybe_transition_jira_pr_ready() {
 # treat that as "agent determined no changes needed" and exit 0, which
 # makes the CLI status badge report Success. Fail closed instead so the
 # badge is Failure and the issue comment lists the discarded files.
+#
+# .fullsend-cache/ is fullsend's own fetch cache (e.g.
+# .fullsend/.fullsend-cache/), written by `fullsend run`, not agent work.
 # ---------------------------------------------------------------------------
-AGENT_ARTIFACT_PATTERNS=".agentready/ .fullsend-workspace/"
+AGENT_ARTIFACT_PATTERNS=".agentready/ .fullsend-workspace/ .fullsend-cache/"
 
 is_agent_artifact_path() {
   local file="$1"
