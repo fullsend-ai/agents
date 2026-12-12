@@ -143,7 +143,7 @@
         "id": {
           "type": "string",
           "pattern": "^f_[a-zA-Z0-9]+$",
-          "description": "Stable id copied from the prior projection. Omit on a new finding; the post-script assigns f_ plus random hex. Do not derive it from the file, line, or text."
+          "description": "Stable id copied from the prior projection, only onto the same concern its summary describes. Omit on a new finding, including a different defect at the same file and line; the post-script assigns f_ plus random hex. Do not derive it from the file, line, or text."
         },
         "dimension": {
           "type": "string",
