@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # skill-env-reachability-test.sh — Verify that every SKILL.md file
 # references only env vars reachable from its delivering harness's
-# env.sandbox, sandbox runtime injection, provider credentials, or
-# documented per-invocation inputs.
+# env.sandbox, the sandbox env contract published by fullsend, provider
+# credentials, or documented per-invocation inputs.
 #
 # For each harness file, extract the union of all env.sandbox keys
 # (top-level, forge blocks, and overlays), then extract all skill
@@ -11,7 +11,16 @@
 # identifiers and ${VAR} template expansions) and verify every
 # reference is reachable.
 #
-# Run from the repo root: bash scripts/skill-env-reachability-test.sh
+# Variables the harness does not deliver are validated against
+# fullsend's env-references.schema.json (fullsend ADR 0146) instead of a
+# hand-maintained list, so a PR here cannot edit the list that gates it
+# (#1677; original reachability gap #1672). By default the schema comes
+# from the latest stable fullsend release; any lookup, fetch, parse, or
+# schema error fails the gate. There is no fallback.
+#
+# Run from the repo root:
+#   bash scripts/skill-env-reachability-test.sh          # latest release (PR time)
+#   bash scripts/skill-env-reachability-test.sh --main   # refs/heads/main (nightly drift check)
 
 set -euo pipefail
 
@@ -26,25 +35,27 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 FAILURES=0
 
 # ---------------------------------------------------------------------------
-# Sandbox runtime vars — injected into the sandbox on every runtime by
-# the bootstrap (PATH), the fullsend runtime (FULLSEND_*), or the
-# gcp-vertex.env host file mounted by every harness
-# (GOOGLE_APPLICATION_CREDENTIALS) — not declared in env.sandbox.
-# Provider credentials (GH_TOKEN, GITLAB_TOKEN, JIRA_TOKEN) are NOT
-# universal: each exists only in harnesses that list the matching
-# provider, so they are validated per harness (see
-# extract_provider_tokens). Runtime-specific vars (config dirs) and
-# host-side-only vars must not be listed here; track per-skill gaps in
-# KNOWN_GAPS instead.
+# Sandbox env contract — fullsend's generated env-references.schema.json.
+# Shared skills must work under every runtime, so they validate under
+# "portable" (see the schema's README). Runtime-specific vars (config
+# dirs) are unreachable there; track per-skill gaps in KNOWN_GAPS.
+# Provider credentials (GH_TOKEN, GITLAB_TOKEN, JIRA_TOKEN) are validated
+# per harness (see extract_provider_tokens), and harness_delivered names
+# pass only when the harness delivers them.
 # ---------------------------------------------------------------------------
-SANDBOX_RUNTIME_VARS=(
-  FULLSEND_OUTPUT_DIR
-  FULLSEND_OUTPUT_SCHEMA
-  FULLSEND_PERSONAS_FILE
-  FULLSEND_ROLE
-  GOOGLE_APPLICATION_CREDENTIALS
-  PATH
-)
+CONTRACT_REPO="fullsend-ai/fullsend"
+CONTRACT_PATH="docs/normative/sandbox-env/v1/env-references.schema.json"
+CONTRACT_RUNTIME="portable"
+
+CONTRACT_MODE="release"
+case "${1:-}" in
+  "") ;;
+  --main) CONTRACT_MODE="main" ;;
+  *)
+    echo "ERROR: unknown argument: $1 (usage: $0 [--main])"
+    exit 1
+    ;;
+esac
 
 # ---------------------------------------------------------------------------
 # Non-env tokens — uppercase tokens that appear in backtick text or
@@ -181,13 +192,56 @@ assert_warn() {
   echo "WARN: ${test_name} — ${detail}"
 }
 
-# is_sandbox_runtime_var VAR — return 0 if VAR is a sandbox runtime var
-is_sandbox_runtime_var() {
-  local var="$1"
-  for rtvar in "${SANDBOX_RUNTIME_VARS[@]}"; do
-    [[ "$var" == "$rtvar" ]] && return 0
-  done
-  return 1
+# fetch_contract_schema DEST — resolve the contract ref and download
+# env-references.schema.json to DEST. Release mode resolves the latest
+# stable fullsend release once; --main uses refs/heads/main. Every
+# failure exits non-zero: an unverifiable contract is a failed check.
+fetch_contract_schema() {
+  local dest="$1" ref release tag
+  if [[ "${CONTRACT_MODE}" == "main" ]]; then
+    ref="refs/heads/main"
+  else
+    if ! release="$(curl -fsSL --retry 2 --max-time 30 \
+      -H "Accept: application/vnd.github+json" \
+      "https://api.github.com/repos/${CONTRACT_REPO}/releases/latest")"; then
+      echo "ERROR: cannot look up the latest ${CONTRACT_REPO} release"
+      return 1
+    fi
+    if ! tag="$(jq -er '.tag_name | strings' <<< "${release}" 2>/dev/null)"; then
+      echo "ERROR: cannot parse the latest ${CONTRACT_REPO} release response"
+      return 1
+    fi
+    # /releases/latest excludes drafts and pre-releases; also refuse any
+    # tag that is not a plain stable version.
+    if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      echo "ERROR: latest ${CONTRACT_REPO} release tag is not a stable version: ${tag}"
+      return 1
+    fi
+    ref="refs/tags/${tag}"
+  fi
+  local url="https://raw.githubusercontent.com/${CONTRACT_REPO}/${ref}/${CONTRACT_PATH}"
+  echo "Sandbox env contract: ${CONTRACT_REPO} ${ref} (runtime: ${CONTRACT_RUNTIME})"
+  echo "  ${url}"
+  if ! curl -fsSL --retry 2 --max-time 30 "${url}" > "${dest}"; then
+    echo "ERROR: cannot fetch the sandbox env contract from ${url}"
+    return 1
+  fi
+}
+
+# contract_classify VAR — set CONTRACT_STATUS[VAR] and CONTRACT_DETAIL[VAR]
+# from skill-env-contract.py (cached per run).
+declare -A CONTRACT_STATUS=() CONTRACT_DETAIL=()
+contract_classify() {
+  local var="$1" line status detail
+  [[ -n "${CONTRACT_STATUS[$var]+x}" ]] && return 0
+  line="$(python3 "${SCRIPT_DIR}/skill-env-contract.py" \
+    "${CONTRACT_SCHEMA}" "${CONTRACT_RUNTIME}" "${var}")" || {
+    echo "ERROR: sandbox env contract check failed for ${var}"
+    exit 1
+  }
+  IFS=$'\t' read -r _ status detail <<< "${line}"
+  CONTRACT_STATUS[$var]="${status}"
+  CONTRACT_DETAIL[$var]="${detail}"
 }
 
 # is_non_env_token TOKEN — return 0 if TOKEN is a non-env token
@@ -332,6 +386,16 @@ extract_env_var_refs() {
 }
 
 # ---------------------------------------------------------------------------
+# Fetch and validate the sandbox env contract (fail closed)
+# ---------------------------------------------------------------------------
+CONTRACT_SCHEMA="$(mktemp)"
+trap 'rm -f "${CONTRACT_SCHEMA}"' EXIT
+fetch_contract_schema "${CONTRACT_SCHEMA}" || exit 1
+# With no variables, the helper only validates the schema and runtime.
+python3 "${SCRIPT_DIR}/skill-env-contract.py" "${CONTRACT_SCHEMA}" "${CONTRACT_RUNTIME}" || exit 1
+echo ""
+
+# ---------------------------------------------------------------------------
 # Discover harness files
 # ---------------------------------------------------------------------------
 HARNESS_DIR="${REPO_ROOT}/harness"
@@ -426,11 +490,6 @@ for harness in "${HARNESS_FILES[@]}"; do
         fi
       fi
 
-      # Skip sandbox runtime vars
-      if is_sandbox_runtime_var "$var"; then
-        continue
-      fi
-
       # Skip provider-delivered tokens for this harness (GH_TOKEN,
       # GITLAB_TOKEN, JIRA_TOKEN are only reachable when the harness
       # lists the matching provider)
@@ -448,6 +507,21 @@ for harness in "${HARNESS_FILES[@]}"; do
       if [[ -n "${CALLER_INPUTS[$gap_key]+x}" ]]; then
         continue
       fi
+
+      # Check the sandbox env contract. A harness_delivered name was
+      # already accepted above if this harness delivers it.
+      contract_classify "$var"
+      contract_status="${CONTRACT_STATUS[$var]}"
+      contract_detail="${CONTRACT_DETAIL[$var]}"
+      if [[ "$contract_status" == "reachable" ]]; then
+        continue
+      fi
+      if [[ "$contract_status" == "deprecated" ]]; then
+        assert_warn "${skill_name}/${harness_name}" "${var} is deprecated in the sandbox env contract (${contract_detail}); migrate off it"
+        local_pass=false
+        continue
+      fi
+
       if [[ -n "${KNOWN_GAPS[$gap_key]+x}" ]]; then
         assert_warn "${skill_name}/${harness_name}" "${var} unreachable (tracked: ${KNOWN_GAPS[$gap_key]})"
         local_pass=false
@@ -455,7 +529,12 @@ for harness in "${HARNESS_FILES[@]}"; do
       fi
 
       # FAIL — not reachable
-      assert_fail "${skill_name}/${harness_name}" "${var} not in env.sandbox"
+      if [[ "$contract_status" == "harness_delivered" ]]; then
+        reason="not delivered by harness ${harness_name} (${contract_detail}: reachable only when the harness delivers it)"
+      else
+        reason="not in env.sandbox of harness ${harness_name} and unreachable under runtime ${CONTRACT_RUNTIME} (${contract_detail})"
+      fi
+      assert_fail "${skill_name}/${harness_name}" "skill ${skill_name}: ${var} ${reason}"
       local_pass=false
     done <<< "$all_vars"
 
