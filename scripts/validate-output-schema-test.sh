@@ -59,20 +59,113 @@ run_test "valid-insufficient" \
   "true"
 
 run_test "valid-sufficient" \
-  '{"action":"sufficient","reasoning":"clear","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix ptr","proposed_test_case":"test_fix"},"comment":"Triage complete."}' \
+  '{"action":"sufficient","reasoning":"clear","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix ptr","proposed_test_case":"test_fix","open_causes":[{"cause":"null ptr","evidence":"crash trace","verified":true}],"ruled_out":[]},"comment":"Triage complete."}' \
   "true"
 
 run_test "valid-sufficient-promote-true" \
-  '{"action":"sufficient","reasoning":"clear","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix ptr","proposed_test_case":"test_fix","promote_to_ready_to_code":true},"comment":"Triage complete."}' \
+  '{"action":"sufficient","reasoning":"clear","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix ptr","proposed_test_case":"test_fix","open_causes":[{"cause":"null ptr","evidence":"crash trace","verified":true}],"ruled_out":[],"promote_to_ready_to_code":true},"comment":"Triage complete."}' \
   "true"
 
 run_test "valid-sufficient-promote-false" \
-  '{"action":"sufficient","reasoning":"clear","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix ptr","proposed_test_case":"test_fix","promote_to_ready_to_code":false},"comment":"Triage complete."}' \
+  '{"action":"sufficient","reasoning":"clear","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix ptr","proposed_test_case":"test_fix","open_causes":[{"cause":"null ptr","evidence":"crash trace","verified":true}],"ruled_out":[],"promote_to_ready_to_code":false},"comment":"Triage complete."}' \
   "true"
 
 run_test "invalid-promote-not-boolean" \
-  '{"action":"sufficient","reasoning":"clear","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix ptr","proposed_test_case":"test_fix","promote_to_ready_to_code":"yes"},"comment":"Triage complete."}' \
+  '{"action":"sufficient","reasoning":"clear","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix ptr","proposed_test_case":"test_fix","open_causes":[{"cause":"null ptr","evidence":"crash trace","verified":true}],"ruled_out":[],"promote_to_ready_to_code":"yes"},"comment":"Triage complete."}' \
   "false"
+
+# Cause lists: optional in the schema for now (staged, so older results and
+# fullsend's behaviour fixtures stay valid); open_causes non-empty when present,
+# ruled_out may be empty.
+run_test "valid-sufficient-with-ruled-out" \
+  '{"action":"sufficient","reasoning":"clear","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix ptr","proposed_test_case":"test_fix","open_causes":[{"cause":"null ptr","evidence":"crash trace","verified":true}],"ruled_out":[{"cause":"regex rejects +","evidence":"the class includes +","verified":true}]},"comment":"Triage complete."}' \
+  "true"
+
+run_test "sufficient-missing-open-causes" \
+  '{"action":"sufficient","reasoning":"clear","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix ptr","proposed_test_case":"test_fix","ruled_out":[]},"comment":"Triage complete."}' \
+  "true"
+
+run_test "sufficient-empty-open-causes" \
+  '{"action":"sufficient","reasoning":"clear","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix ptr","proposed_test_case":"test_fix","open_causes":[],"ruled_out":[]},"comment":"Triage complete."}' \
+  "false"
+
+run_test "sufficient-missing-ruled-out" \
+  '{"action":"sufficient","reasoning":"clear","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix ptr","proposed_test_case":"test_fix","open_causes":[{"cause":"null ptr","evidence":"crash trace","verified":true}]},"comment":"Triage complete."}' \
+  "true"
+
+run_test "cause-missing-verified" \
+  '{"action":"sufficient","reasoning":"clear","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix ptr","proposed_test_case":"test_fix","open_causes":[{"cause":"null ptr","evidence":"crash trace"}],"ruled_out":[]},"comment":"Triage complete."}' \
+  "false"
+
+run_test "cause-extra-field" \
+  '{"action":"sufficient","reasoning":"clear","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix ptr","proposed_test_case":"test_fix","open_causes":[{"cause":"null ptr","evidence":"crash trace","verified":true,"note":"x"}],"ruled_out":[]},"comment":"Triage complete."}' \
+  "false"
+
+run_test "evidence-whitespace-only" \
+  '{"action":"sufficient","reasoning":"clear","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix ptr","proposed_test_case":"test_fix","open_causes":[{"cause":"null ptr","evidence":"   ","verified":true}],"ruled_out":[]},"comment":"Triage complete."}' \
+  "true"
+
+run_test "cause-too-long" \
+  '{"action":"sufficient","reasoning":"clear","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix ptr","proposed_test_case":"test_fix","open_causes":[{"cause":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","evidence":"crash trace","verified":true}],"ruled_out":[]},"comment":"Triage complete."}' \
+  "true"
+
+run_test "open-causes-over-ten" \
+  '{"action":"sufficient","reasoning":"clear","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix ptr","proposed_test_case":"test_fix","open_causes":[{"cause":"null ptr","evidence":"crash trace","verified":true},{"cause":"null ptr","evidence":"crash trace","verified":true},{"cause":"null ptr","evidence":"crash trace","verified":true},{"cause":"null ptr","evidence":"crash trace","verified":true},{"cause":"null ptr","evidence":"crash trace","verified":true},{"cause":"null ptr","evidence":"crash trace","verified":true},{"cause":"null ptr","evidence":"crash trace","verified":true},{"cause":"null ptr","evidence":"crash trace","verified":true},{"cause":"null ptr","evidence":"crash trace","verified":true},{"cause":"null ptr","evidence":"crash trace","verified":true},{"cause":"null ptr","evidence":"crash trace","verified":true}],"ruled_out":[]},"comment":"Triage complete."}' \
+  "false"
+
+# --- "Other open candidates" evidence is the one text the schema bounds ---
+# That entry's evidence names the causes past the tenth and is kept whole
+# when the state is stored, so an oversized entry would only fail later, at
+# the state's escaped-length cap, taking a whole sufficient triage with it.
+# The schema bounds it at validation instead: maxLength 4000 (counted in
+# code points), so the agent is asked to merge the names into fewer,
+# broader causes and retry. Every other entry's evidence is bounded only by
+# the post-script (still valid however long).
+OTHER_CAP="$(jq -r '."$defs".cause.then.properties.evidence.maxLength // 0' "${SCHEMA}")"
+if [[ "${OTHER_CAP}" -lt 1 ]]; then
+  echo "FAIL: other-candidates-cap-present — no maxLength on the Other open candidates evidence in ${SCHEMA}"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: other-candidates-cap-present"
+fi
+
+other_candidates_result() {
+  # $1: the evidence string, $2: the cause name (default the overflow entry)
+  jq -cn --arg cause "${2:-Other open candidates}" --arg evidence "$1" '
+    {action: "sufficient", reasoning: "clear",
+     clarity_scores: {symptom: 0.9, cause: 0.8, reproduction: 0.9, impact: 0.7, overall: 0.85},
+     triage_summary: {title: "Bug", severity: "high", category: "bug", problem: "crash",
+       root_cause_hypothesis: "null ptr", reproduction_steps: ["step 1"], impact: "all users",
+       recommended_fix: "fix ptr", proposed_test_case: "test_fix",
+       open_causes: [{cause: $cause, evidence: $evidence, verified: false}], ruled_out: []},
+     comment: "Triage complete."}'
+}
+
+# Table: ASCII, CJK and emoji evidence at, just under and just over the cap.
+# maxLength counts code points (a CJK ideograph and an emoji are one each),
+# so the same size boundary holds for every script.
+for script in "s" "漢" "🎉"; do
+  case "${script}" in
+    s) label="ascii" ;;
+    漢) label="cjk" ;;
+    🎉) label="emoji" ;;
+  esac
+  for delta in -1 0 1; do
+    size=$((OTHER_CAP + delta))
+    evidence="$(jq -nr --argjson n "${size}" --arg s "${script}" '$s * $n')"
+    if [[ ${delta} -le 0 ]]; then expect="true"; else expect="false"; fi
+    run_test "other-candidates-evidence-${label}-${size}" \
+      "$(other_candidates_result "${evidence}")" \
+      "${expect}"
+  done
+done
+
+# The bound is that entry's alone: a same-length evidence on an ordinary
+# cause entry still validates, so only the post-script trims it.
+over_evidence="$(jq -nr --argjson n "$((OTHER_CAP + 1))" '"s" * $n')"
+run_test "plain-entry-evidence-over-other-cap-valid" \
+  "$(other_candidates_result "${over_evidence}" "some other cause")" \
+  "true"
 
 run_test "valid-duplicate" \
   '{"action":"duplicate","reasoning":"same as #10","duplicate_of":10,"comment":"Duplicate of #10."}' \
@@ -451,7 +544,7 @@ run_test "invalid-json" \
   "false"
 
 run_test "additional-properties-rejected" \
-  '{"action":"sufficient","reasoning":"ok","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix","proposed_test_case":"test"},"comment":"Done.","injected_field":"malicious"}' \
+  '{"action":"sufficient","reasoning":"ok","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix","proposed_test_case":"test","open_causes":[{"cause":"null ptr","evidence":"crash trace","verified":true}],"ruled_out":[]},"comment":"Done.","injected_field":"malicious"}' \
   "false"
 
 # --- Allowed-properties output tests ---
@@ -496,12 +589,12 @@ run_test_output() {
 }
 
 run_test_output "additional-properties-shows-allowed" \
-  '{"action":"sufficient","reasoning":"ok","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix","proposed_test_case":"test"},"comment":"Done.","injected_field":"malicious"}' \
+  '{"action":"sufficient","reasoning":"ok","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix","proposed_test_case":"test","open_causes":[{"cause":"null ptr","evidence":"crash trace","verified":true}],"ruled_out":[]},"comment":"Done.","injected_field":"malicious"}' \
   "false" \
   "allowed properties:"
 
 run_test_output "additional-properties-lists-known-keys" \
-  '{"action":"sufficient","reasoning":"ok","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix","proposed_test_case":"test"},"comment":"Done.","injected_field":"malicious"}' \
+  '{"action":"sufficient","reasoning":"ok","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix","proposed_test_case":"test","open_causes":[{"cause":"null ptr","evidence":"crash trace","verified":true}],"ruled_out":[]},"comment":"Done.","injected_field":"malicious"}' \
   "false" \
   "action, clarity_scores, comment, component_actions, duplicate_of, label_actions, move_to, prerequisites, pull_requests, reasoning, sub_issues, triage_summary"
 
@@ -511,7 +604,7 @@ run_test_output "valid-output-no-allowed-line" \
   ""
 
 run_test "invalid-category-rejected" \
-  '{"action":"sufficient","reasoning":"ok","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"invented-category","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix","proposed_test_case":"test"},"comment":"Done."}' \
+  '{"action":"sufficient","reasoning":"ok","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"invented-category","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix","proposed_test_case":"test","open_causes":[{"cause":"null ptr","evidence":"crash trace","verified":true}],"ruled_out":[]},"comment":"Done."}' \
   "false"
 
 # --- fix-result.schema.json conditional allOf/if/then rules ---

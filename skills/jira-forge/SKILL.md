@@ -66,9 +66,17 @@ ISSUE_KEY="${ISSUE_URL##*/browse/}"
 curl --fail-with-body --silent "${JIRA_AUTH_FLAG}" "${JIRA_AUTH}" \
   "${JIRA_API_URL:-${JIRA_BASE_URL}}/rest/api/3/issue/${ISSUE_KEY}"
 
-# List issue comments (newest first, so the most recent reply is on page one)
+# List comments, newest first. expand=properties adds each one's properties:
+# fullsend's marker is key "fullsend.sticky-marker", value
+# {"marker": "<!-- fullsend:... -->"}, else in the body. In the body a rule is
+# a "rule" node; a folded block is an "expand" node, attrs.title "Previous run...".
 curl --fail-with-body --silent "${JIRA_AUTH_FLAG}" "${JIRA_AUTH}" \
-  "${JIRA_API_URL:-${JIRA_BASE_URL}}/rest/api/3/issue/${ISSUE_KEY}/comment?orderBy=-created&maxResults=50"
+  "${JIRA_API_URL:-${JIRA_BASE_URL}}/rest/api/3/issue/${ISSUE_KEY}/comment?orderBy=-created&maxResults=50&expand=properties"
+
+# The account fullsend posts as: compare its accountId with a comment's
+# author.accountId to find fullsend's own comments.
+curl --fail-with-body --silent "${JIRA_AUTH_FLAG}" "${JIRA_AUTH}" \
+  "${JIRA_API_URL:-${JIRA_BASE_URL}}/rest/api/3/myself"
 
 # List open issues in the project
 curl --fail-with-body --silent "${JIRA_AUTH_FLAG}" "${JIRA_AUTH}" \
@@ -89,7 +97,9 @@ nothing.
 the previous response's `nextPageToken` field. Stop when the field is absent
 or null. Comment listing is a separate endpoint and still uses
 `startAt`/`maxResults`; a single page returns at most `maxResults` comments,
-so use `orderBy=-created` when you only need the latest replies.
+so use `orderBy=-created` when you only need the latest replies. To read
+every comment, repeat with `&startAt=N` (add each page's count to `N`) until
+`startAt + maxResults >= total` or a page is empty.
 
 **Error handling:** Always use `--fail-with-body` so HTTP errors (e.g. 410
 Gone) cause curl to exit non-zero instead of silently returning an error body
