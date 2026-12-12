@@ -43,6 +43,28 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [[ -n "${FIX_OPS_SH_LOADED:-}" ]] && return 0
 FIX_OPS_SH_LOADED=1
 
+# shellcheck source=forge-push-url.lib.sh
+# BEGIN bundled: lib/forge-push-url.lib.sh
+# forge-push-url.lib.sh — Shared builder for the credentialed push URL.
+#
+# GitHub uses x-access-token with the server URL; GitLab uses oauth2 with the
+# trusted origin. The shape is identical otherwise, so both forge families
+# build through _forge_push_url_build instead of duplicating the format.
+
+# shellcheck shell=bash
+
+[[ -n "${FORGE_PUSH_URL_SH_LOADED:-}" ]] && return 0
+FORGE_PUSH_URL_SH_LOADED=1
+
+# _forge_push_url_build <user> <host> <token> — print
+#   https://<user>:<token>@<host>/<REPO_FULL_NAME>.git
+# <host> must carry no scheme. REPO_FULL_NAME comes from the environment.
+_forge_push_url_build() {
+  local user="$1" host="$2" token="$3"
+  printf '%s\n' "https://${user}:${token}@${host}/${REPO_FULL_NAME}.git"
+}
+# END bundled: lib/forge-push-url.lib.sh
+
 case "${FULLSEND_FORGE:-}" in
   github)
 # BEGIN bundled: lib/github-fix-ops.lib.sh
@@ -449,6 +471,8 @@ _github_url_path() {
   printf '%s\n' "${url#"${base}"}"
 }
 # END bundled: lib/github-host.lib.sh
+# shellcheck source=forge-push-url.lib.sh
+# (already bundled: lib/forge-push-url.lib.sh)
 
 if ! declare -F gha_echo >/dev/null 2>&1; then
   gha_echo() {
@@ -531,11 +555,17 @@ forge_get_pr_labels() {
 
 # --- Push operations ---
 
-forge_set_push_remote() {
+# forge_push_remote_url TOKEN — print the credentialed push URL.
+forge_push_remote_url() {
   local token="$1" server
   server=$(_github_server_url) || return 1
-  git remote set-url origin \
-    "https://x-access-token:${token}@${server#https://}/${REPO_FULL_NAME}.git"
+  _forge_push_url_build x-access-token "${server#https://}" "${token}"
+}
+
+forge_set_push_remote() {
+  local url
+  url="$(forge_push_remote_url "$1")" || return 1
+  git remote set-url origin "${url}"
 }
 
 forge_setup_push_token() {
@@ -847,6 +877,8 @@ _validate_gitlab_origin() {
   fi
 }
 # END bundled: lib/gitlab-host-validation.lib.sh
+# shellcheck source=forge-push-url.lib.sh
+# (already bundled: lib/forge-push-url.lib.sh)
 
 if ! declare -F gha_echo >/dev/null 2>&1; then
   gha_echo() {
@@ -980,12 +1012,19 @@ forge_get_pr_labels() {
 
 # --- Push operations ---
 
-forge_set_push_remote() {
-  local token="$1"
+# forge_push_remote_url TOKEN — print the credentialed push URL.
+forge_push_remote_url() {
+  local token="$1" origin
   [[ -n "${GITLAB_HOST:-}" ]] || { echo "ERROR: GITLAB_HOST is not set — call forge_parse_pr_url first" >&2; return 1; }
   _validate_gitlab_host "${GITLAB_HOST}" || return 1
-  git remote set-url origin \
-    "https://oauth2:${token}@${GITLAB_HOST}/${REPO_FULL_NAME}.git"
+  origin="$(_gitlab_trusted_origin)" || return 1
+  _forge_push_url_build oauth2 "${origin#https://}" "${token}"
+}
+
+forge_set_push_remote() {
+  local url
+  url="$(forge_push_remote_url "$1")" || return 1
+  git remote set-url origin "${url}"
 }
 
 # forge_push_branch BRANCH [--force-with-lease] — plain git push.

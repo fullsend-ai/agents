@@ -194,14 +194,18 @@ signoff_strip_range() {
 }
 
 # ---------------------------------------------------------------------------
-# precommit_install_deps <target_branch>
+# precommit_install_deps <target_branch> [<target_rev>]
 #
 # Auto-install pre-commit tool dependencies from .pre-commit-tools.yaml.
+# The target branch's copy of .pre-commit-tools.yaml is read from
+# <target_rev> (default: origin/<target_branch>); publishing callers pass
+# the SHA they pinned from a fresh fetch of the target.
 # Looks for resolve-precommit-tools.py and install-precommit-tools.sh
 # relative to the calling script, then in workspace fallback paths.
 # ---------------------------------------------------------------------------
 precommit_install_deps() {
   local _pid_target_branch="${1:-main}"
+  local _pid_target_rev="${2:-origin/${_pid_target_branch}}"
 
   if [ ! -f .pre-commit-config.yaml ]; then
     return 0
@@ -250,7 +254,7 @@ precommit_install_deps() {
   _pid_manifest="$(mktemp)"
   _pid_local_reg="$(mktemp)"
   local _pid_args=(".")
-  if git show "origin/${_pid_target_branch}:.pre-commit-tools.yaml" \
+  if git show "${_pid_target_rev}:.pre-commit-tools.yaml" \
        > "${_pid_local_reg}" 2>/dev/null; then
     _pid_args+=("--local-registry" "${_pid_local_reg}")
   fi
@@ -266,7 +270,7 @@ precommit_install_deps() {
 }
 
 # ---------------------------------------------------------------------------
-# precommit_run_gate <changed_files_var> <scan_range> <target_branch> <merge_base>
+# precommit_run_gate <changed_files_var> <scan_range> <target_branch> <merge_base> [<target_rev>]
 #
 # Run pre-commit on changed files with optional auto-fix retry.
 #
@@ -279,6 +283,9 @@ precommit_install_deps() {
 #        stripped before use — they add --first-parent internally instead.
 #   $3 — target branch name (for fallback diff derivation)
 #   $4 — merge-base commit (for diff derivation after auto-fix)
+#   $5 — optional target revision for the fallback diff when $4 is empty
+#        (default: origin/<target_branch>); publishing callers pass the SHA
+#        they pinned from a fresh fetch of the target
 #
 # The function always returns 0.  Callers inspect the output variables to
 # decide what to do (post_fail_to_issue, exit 1, etc.).
@@ -293,6 +300,8 @@ precommit_run_gate() {
   local _pg_scan_range="$2"
   local _pg_target_branch="$3"
   local _pg_merge_base="$4"
+  local _pg_target_rev="${5:-origin/${_pg_target_branch}}"
+  local _pg_target_pinned="${5:+true}"
   # signoff_* helpers take a plain git-rev-list range and add --first-parent
   # themselves; strip any "--first-parent " prefix a caller folded into $2
   # for the gitleaks --log-opts use below, so the two don't fight over quoting.
@@ -415,9 +424,14 @@ precommit_run_gate() {
     if [ -n "${_pg_merge_base}" ]; then
       _pg_new_changed="$(git diff --name-only "${_pg_merge_base}..HEAD")"
     else
-      _pg_new_changed="$(git diff --name-only \
-        "origin/${_pg_target_branch}..HEAD" 2>/dev/null \
-        || git diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+      if [ "${_pg_target_pinned}" = "true" ]; then
+        # A pinned target leaves no reason to guess a narrower range.
+        _pg_new_changed="$(git diff --name-only "${_pg_target_rev}..HEAD" 2>/dev/null || true)"
+      else
+        _pg_new_changed="$(git diff --name-only \
+          "${_pg_target_rev}..HEAD" 2>/dev/null \
+          || git diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+      fi
     fi
 
     if [ -z "${_pg_new_changed}" ]; then

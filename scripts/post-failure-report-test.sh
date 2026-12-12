@@ -281,6 +281,19 @@ run_sanitize_gha_log_test "sanitize-gha-log-strips-workflow-commands" \
   $'::error::boom' \
   "::error::"
 
+run_sanitize_gha_log_test "sanitize-gha-log-reassembly-stays-inert" \
+  ':%0A:warning:%0A:x' \
+  "::warning::"
+
+run_sanitize_gha_log_test "sanitize-gha-log-strips-control-characters" \
+  "$(printf 'bad\x1b[31m\x01\rend')" \
+  $'\x1b'
+
+run_sanitize_gha_log_test "sanitize-gha-log-percent-neutralized" \
+  '100%0Acoverage' \
+  '%0A'
+
+
 run_categorize_push_test() {
   local test_name="$1"
   local push_output="$2"
@@ -1376,7 +1389,7 @@ done
 
 # Even a hostile PATH present before library loading must not select filters.
 _filter_tmp="$(mktemp -d)"
-for _filter in sed awk tail cat grep; do
+for _filter in sed awk tail cat grep tr; do
   printf '#!/usr/bin/env bash\nprintf "untrusted filter invoked\\n" >> "%s"\nexit 99\n' \
     "${_filter_tmp}/invocations" > "${_filter_tmp}/${_filter}"
   chmod +x "${_filter_tmp}/${_filter}"

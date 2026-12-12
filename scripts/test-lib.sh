@@ -25,6 +25,26 @@ resolve_agent_script() {
   fi
 }
 
+# Publish runs require PRE_AGENT_HEAD; workflows always set it. Default it
+# to the commit before the agent's last one, as the script did when unset.
+ensure_pre_agent_head_default() {
+  if [ -n "${TEST_UNSET_PRE_AGENT_HEAD:-}" ]; then
+    unset PRE_AGENT_HEAD
+  else
+    : "${PRE_AGENT_HEAD:=$(git -C "${REPO_DIR}" rev-parse HEAD~1 2>/dev/null || true)}"
+    export PRE_AGENT_HEAD
+  fi
+}
+
+# pin_shim_dispatch <real_git_text> — print the mock-git dispatch line that
+# maps the credentialed forge URL onto the fixture remote. The output is the
+# literal text the generated mock should contain (unquoted heredocs insert
+# command-substitution output verbatim), so the pattern keeps its plain "$*".
+pin_shim_dispatch() {
+  printf 'case " $* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "%s" %s "$@" ;; esac' \
+    "${PIN_LS_REMOTE_SHIM}" "$1"
+}
+
 parse_script_test_args() {
   for arg in "$@"; do
     case "${arg}" in

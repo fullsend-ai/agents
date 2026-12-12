@@ -21,6 +21,8 @@ GITHUB_FIX_OPS_SH_LOADED=1
 source "${BASH_SOURCE[0]%/*}/github-signed-push.lib.sh"
 # shellcheck source=github-host.lib.sh
 source "${BASH_SOURCE[0]%/*}/github-host.lib.sh"
+# shellcheck source=forge-push-url.lib.sh
+source "${BASH_SOURCE[0]%/*}/forge-push-url.lib.sh"
 
 if ! declare -F gha_echo >/dev/null 2>&1; then
   gha_echo() {
@@ -103,11 +105,17 @@ forge_get_pr_labels() {
 
 # --- Push operations ---
 
-forge_set_push_remote() {
+# forge_push_remote_url TOKEN — print the credentialed push URL.
+forge_push_remote_url() {
   local token="$1" server
   server=$(_github_server_url) || return 1
-  git remote set-url origin \
-    "https://x-access-token:${token}@${server#https://}/${REPO_FULL_NAME}.git"
+  _forge_push_url_build x-access-token "${server#https://}" "${token}"
+}
+
+forge_set_push_remote() {
+  local url
+  url="$(forge_push_remote_url "$1")" || return 1
+  git remote set-url origin "${url}"
 }
 
 forge_setup_push_token() {

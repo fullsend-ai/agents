@@ -11,6 +11,9 @@ parse_script_test_args "$@"
 POST_SCRIPT="$(resolve_agent_script post-code "${SCRIPT_DIR}")"
 # shellcheck source=lib/gitleaks-install.lib.sh
 source "${SCRIPT_DIR}/lib/gitleaks-install.lib.sh"
+# Maps the target pin's credentialed URL onto the fixture remote; the mock
+# git below resolves it at run time from the environment.
+export PIN_LS_REMOTE_SHIM="${SCRIPT_DIR}/test-fixtures/pin-ls-remote-shim.sh"
 
 TEST_DIR="$(mktemp -d)"
 trap 'rm -rf "${TEST_DIR}"' EXIT
@@ -35,6 +38,8 @@ mkdir -p "${TEST_HOME}/.local/bin" "${TEST_DIR}/bin"
 cat > "${TEST_DIR}/bin/git" <<'EOF'
 #!/usr/bin/env bash
 if [ "$1 $2" = "remote set-url" ]; then exit 0; fi
+# The target pin passes the credentialed URL explicitly; map it to the fixture remote.
+case " $* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" "${REAL_GIT}" "$@" ;; esac
 exec "${REAL_GIT}" "$@"
 EOF
 cat > "${TEST_DIR}/bin/gh" <<'EOF'

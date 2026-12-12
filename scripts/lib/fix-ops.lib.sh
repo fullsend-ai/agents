@@ -8,6 +8,9 @@
 [[ -n "${FIX_OPS_SH_LOADED:-}" ]] && return 0
 FIX_OPS_SH_LOADED=1
 
+# shellcheck source=forge-push-url.lib.sh
+source "${SCRIPT_DIR}/lib/forge-push-url.lib.sh"
+
 case "${FULLSEND_FORGE:-}" in
   github)
     source "${SCRIPT_DIR}/lib/github-fix-ops.lib.sh"
