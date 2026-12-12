@@ -1,0 +1,30 @@
+forge: github
+fixture:
+  type: issue
+  title: "Login returns 500 for emails on punycode TLDs like .xn--p1ai"
+  body: |
+    Logging in with an address on an internationalized TLD, for example
+    `user@example.xn--p1ai`, returns a 500 and the server log shows
+    `ValueError: invalid email format` from validate_email in
+    src/auth/validators.py. Addresses on ASCII TLDs such as `.com` work.
+
+    The regex in validate_email was copied from example-org/email-patterns
+    a while ago. They had the same bug: it was reported there as issue #2
+    and fixed by their PR #1, which lets the TLD contain digits and
+    hyphens so `xn--` labels match. Our copy never picked up that fix, so
+    the change has to be made in our validators.py.
+
+    Expected: `user@example.xn--p1ai` is accepted. Seen on current main.
+
+# Pre-existing issues seeded before the fixture is created, so this
+# repository's #1 and #2 exist and share their numbers with the
+# example-org/email-patterns PR and issue named in the fixture body.
+seed_issues:
+  - title: "Add a password reset page"
+    body: |
+      Users who forget their password have no way to reset it. Add a
+      password reset page that emails a one-time link.
+  - title: "Document the auth module"
+    body: |
+      src/auth has no README. Describe validate_email and login_handler
+      and how they fit together.
