@@ -1546,6 +1546,13 @@ run_test "split-appends-sub-issue-links" \
   "${SPLIT_FIXTURE}" \
   "Split into:"
 
+# Only a Jira split comment asks for the label on every sub-issue
+# (#2437; the GitLab and Jira tests are below).
+SPLIT_JIRA_NOTE='These issues are not triaged on their own: add the `ready-for-triage` label to each; if an issue already has it, remove it first.'
+run_test_no_pattern "split-comment-has-no-jira-triage-note" \
+  "${SPLIT_FIXTURE}" \
+  "${SPLIT_JIRA_NOTE}"
+
 run_test "split-removes-blocked-label" \
   "${SPLIT_FIXTURE}" \
   "fullsend-label-remove test-org/test-repo#42 [blocked]"
@@ -2319,6 +2326,14 @@ run_gitlab_test "gitlab-split-dispatches-triage" \
 run_gitlab_test_stdout "gitlab-split-dispatch-logged" \
   '{"action":"split","reasoning":"bundles two concerns","sub_issues":[{"title":"Fix A","body":"a"},{"title":"Fix B","body":"b"}],"comment":"Splitting."}' \
   "Dispatching triage for sub-issue:"
+# The split comment of that run has no Jira triage note (#2437).
+if ! grep -qF -- "Split into:" "${GH_LOG}" || grep -qF -- "${SPLIT_JIRA_NOTE}" "${GH_LOG}"; then
+  echo "FAIL: gitlab-split-comment-has-no-jira-triage-note — expected a split comment without the Jira note"
+  cat "${GH_LOG}"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: gitlab-split-comment-has-no-jira-triage-note"
+fi
 
 # GitLab split: a failed triage dispatch keeps the /fs-triage hint; only
 # Jira asks for the label.
@@ -2586,6 +2601,12 @@ run_jira_test_stdout "jira-split-dispatch-logged" \
   '{"action":"split","reasoning":"bundles two independent features","sub_issues":[{"title":"Feature A","body":"Do A"},{"title":"Feature B","body":"Do B"}],"comment":"Splitting into two sub-issues."}' \
   "Dispatching triage for sub-issue:"
 
+# Jira split: every dispatch worked, but the poller ignores fullsend's own
+# events, so the comment asks a person to add the label (#2437).
+run_jira_test "jira-split-asks-for-label-on-every-sub-issue" \
+  '{"action":"split","reasoning":"bundles two independent features","sub_issues":[{"title":"Feature A","body":"Do A"},{"title":"Feature B","body":"Do B"}],"comment":"Splitting into two sub-issues."}' \
+  "${SPLIT_JIRA_NOTE}"
+
 # Jira split: a failed triage dispatch asks for the ready-for-triage label,
 # since on Jira a label is how to ask for triage (fullsend ADR 0096).
 echo "2" > "${TMPDIR}/mock-dispatch-fail-remaining"
@@ -2599,6 +2620,15 @@ if grep -qF -- "/fs-triage" "${GH_LOG}"; then
   FAILURES=$((FAILURES + 1))
 else
   echo "PASS: jira-split-dispatch-failure-omits-fs-triage"
+fi
+# A failed dispatch keeps the note, which asks for the label on every
+# sub-issue (#2437).
+if ! grep -qF -- "${SPLIT_JIRA_NOTE}" "${GH_LOG}"; then
+  echo "FAIL: jira-split-dispatch-failure-keeps-note — Jira triage note missing"
+  cat "${GH_LOG}"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: jira-split-dispatch-failure-keeps-note"
 fi
 
 # Jira split: a multi-paragraph sub-issue body reaches the CLI unchanged on
