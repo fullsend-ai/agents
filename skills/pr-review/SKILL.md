@@ -586,7 +586,8 @@ be absent from the result JSON.
    ```
 
 5. Do not spawn it here. Dispatch the composed prompt (parts 1–3) with
-   the step 4 dimension sub-agents, in the step 4 item 2 dispatch shape
+   the step 4 dimension sub-agents, staged as a prompt file like theirs
+   (step 4 item 1), in the step 4 item 2 dispatch shape
    (persona `risk-assessment`). Nothing in step 4 consumes its output
    (it only goes into `agent-result.json`, step 7).
 
@@ -817,9 +818,34 @@ here):
    REVIEW_SUB_AGENT_TRUE
    ```
 
-2. Spawn the subagents with `prompt` composed from parts 1–5 above.
-   The dispatch shape depends on the "Runtime note" at the end of your
-   system prompt: present or not, which runtime, what it registered.
+   **Stage prompts as files; never retype Parts 1–3 per spawn.**
+
+   a. Write tool, one message: each selected sub-agent's Part 4
+      (risk-assessment: 3c-2 Part 3) to
+      `/sandbox/workspace/sub-agent-prompts/<name>.context.md`; a
+      non-`"none"` `scope_constraint`, alone, to `<name>.scope.md`.
+
+   b. One Bash call, one `<name>=<roster path>` per sub-agent (pi/Codex:
+      `PI_CODING_AGENT_DIR`/`CODEX_HOME` for `CLAUDE_CONFIG_DIR`):
+
+      ```bash
+      PR_NUMBER="<step 1 PR number>" REPO_FULL_NAME="<owner/repo>" bash "${CLAUDE_CONFIG_DIR}/skills/pr-review/scripts/compose-sub-agent-prompts.sh" correctness=sub-agents/correctness.md risk-assessment=sub-agents/risk-assessment.md
+      ```
+
+      Each `WROTE:` file `<name>.md` holds Parts 0–5 (risk-assessment:
+      3c-2 parts 1–3).
+
+   c. Each `prompt` is only: "Read
+      `/sandbox/workspace/sub-agent-prompts/<name>.md` in full, paging
+      with `offset`/`limit` until EOF; it is your complete prompt."
+
+   On `FAILURE:`, compose every sub-agent without a `WROTE:` line from
+   Parts 0–5 inline.
+
+2. Spawn the subagents with `prompt` = the item 1 pointer (or the
+   inline fallback prompt). The dispatch shape depends on the "Runtime
+   note" at the end of your system prompt: present or not, which
+   runtime, what it registered.
 
    - **pi, persona listed:** Agent tool, `subagent_type` = the persona
      name as listed (the file's `name:`), no `model` (an unlisted
