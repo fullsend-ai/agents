@@ -608,6 +608,14 @@ ${FAILED_CREATES}"
       COMMENT="${COMMENT}
 
 **Split into:**${CREATED_URLS}"
+      # On Jira the poller ignores fullsend's own events, so neither the
+      # create nor the ready-for-triage added above starts triage on a
+      # sub-issue: a person adds the label (fullsend ADR 0096).
+      if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+        COMMENT="${COMMENT}
+
+These issues are not triaged on their own: add the \`ready-for-triage\` label to each; if an issue already has it, remove it first."
+      fi
     fi
 
     if [[ -n "${DENIED_CREATES}" ]]; then
