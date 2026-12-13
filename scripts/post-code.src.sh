@@ -1386,6 +1386,18 @@ else
   PR_TITLE="${COMMIT_SUBJECT}"
 fi
 
+# Injecting the scope runs after the agent validated its subject with gitlint,
+# so it can push a compliant subject past T1 (fullsend-ai/fullsend#1626). Keep the subject then.
+if [ "${PR_TITLE}" != "${COMMIT_SUBJECT}" ] && [ -f .gitlint ]; then
+  TITLE_MAX="$(awk -F= '/^\[/ { s = ($0 == "[title-max-length]") }
+    s && $1 ~ /^[[:space:]]*line-length[[:space:]]*$/ { gsub(/[[:space:]]/, "", $2); print $2; exit }' .gitlint)"
+  [[ "${TITLE_MAX}" =~ ^[0-9]+$ ]] || TITLE_MAX=72 # gitlint's T1 default
+  if [ "$(LC_ALL=C.UTF-8 bash -c 'echo "${#1}"' _ "${PR_TITLE}")" -gt "${TITLE_MAX}" ]; then
+    gha_echo warning "PR title would exceed .gitlint title-max-length (${TITLE_MAX}) with the injected scope; using the commit subject"
+    PR_TITLE="${COMMIT_SUBJECT}"
+  fi
+fi
+
 if [ -z "${COMMIT_BODY}" ]; then
   COMMIT_BODY="$(extract_commit_body)"
 fi
