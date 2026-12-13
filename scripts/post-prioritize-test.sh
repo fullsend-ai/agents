@@ -993,6 +993,33 @@ run_gitlab_test_curl_pattern "gitlab-sticky-comment-preserves-history" \
   "Previous run"
 rm -f "${MOCK_NOTES_FILE}"
 
+# Test: sticky comment finds a note where fullsend merged its status header
+# ahead of the marker, and folds the old body without a duplicate marker.
+printf '%s' '[{"id":400,"body":"<!-- fullsend:agent-status:123 -->\n<!-- fullsend:status:terminal -->\nFinished Prioritize\n<!-- fullsend:prioritize-agent -->\nOld merged RICE summary","author":{"username":"fullsend-bot"}}]' > "${MOCK_NOTES_FILE}"
+run_gitlab_test_curl_pattern "gitlab-sticky-comment-updates-merged-note" \
+  "notes/400"
+for expected in "Previous run" "Old merged RICE summary"; do
+  if ! grep -qF -- "${expected}" "${CURL_LOG}"; then
+    echo "FAIL: gitlab-sticky-comment-updates-merged-note — '${expected}' not in PUT body"
+    FAILURES=$((FAILURES + 1))
+  fi
+done
+if grep -qxF "<!-- fullsend:prioritize-agent -->" "${CURL_LOG}"; then
+  echo "FAIL: gitlab-sticky-comment-updates-merged-note — marker line kept in Previous run block"
+  FAILURES=$((FAILURES + 1))
+fi
+rm -f "${MOCK_NOTES_FILE}"
+
+# Test: sticky comment ignores a bot note that quotes the marker mid-line.
+printf '%s' '[{"id":500,"body":"Status header\nSee <!-- fullsend:prioritize-agent --> mid-line","author":{"username":"fullsend-bot"}}]' > "${MOCK_NOTES_FILE}"
+run_gitlab_test_curl_pattern "gitlab-sticky-comment-ignores-mid-line-marker" \
+  "--request POST"
+if grep -qF "notes/500" "${CURL_LOG}"; then
+  echo "FAIL: gitlab-sticky-comment-ignores-mid-line-marker — note 500 was updated (PUT)"
+  FAILURES=$((FAILURES + 1))
+fi
+rm -f "${MOCK_NOTES_FILE}"
+
 # --- GitLab subgroup URL parsing ---
 
 # Test: forge_parse_issue_url handles subgroup URLs correctly.

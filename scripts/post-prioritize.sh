@@ -737,9 +737,11 @@ ${body}"
     page=$((page + 1))
   done
 
+  # Match the marker at the start of any line, not only the start of the
+  # body: fullsend merges its run-status header ahead of the marker.
   local match
   match=$(echo "${notes}" | jq --arg marker "${marker}" --arg user "${bot_user}" \
-    '[.[] | select(.author.username == $user and (.body | startswith($marker)))][0] // empty')
+    '[.[] | select(.author.username == $user and (.body | split("\n") | any(startswith($marker))))][0] // empty')
 
   local note_id
   note_id=$(echo "${match}" | jq -r '.id // empty')
@@ -750,7 +752,7 @@ ${body}"
     local stripped_old
     local escaped_marker
     escaped_marker=$(printf '%s' "${marker}" | sed 's/[].[*^$()+?{|\\]/\\&/g; s|/|\\/|g')
-    stripped_old=$(echo "${old_body}" | sed "1{/^${escaped_marker}$/d;}")
+    stripped_old=$(echo "${old_body}" | sed "/^${escaped_marker}$/d")
     if [[ -n "${stripped_old}" ]]; then
       local history
       history=$(printf '\n\n<details>\n<summary>Previous run</summary>\n\n%s\n\n</details>' "${stripped_old}")
