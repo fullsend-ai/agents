@@ -256,6 +256,39 @@ run_test "ci-type" \
   "10" \
   "ci(#10): update workflow permissions"
 
+# --- T1 guard (fullsend-ai/fullsend#1626): run the real block extracted from the bundled script ---
+TITLE_GUARD="$(awk '/Injecting the scope runs after/ { on = 1 } on && /^$/ { exit } on' "${POST_SCRIPT}")"
+guard_title() { # <gitlint content or "-" for none> <commit subject> <injected title>
+  local dir COMMIT_SUBJECT="$2" PR_TITLE="$3"
+  dir="$(mktemp -d)"
+  [ "$1" = "-" ] || printf '%s\n' "$1" >"${dir}/.gitlint"
+  (
+    cd "${dir}" || exit 1
+    # shellcheck disable=SC2317,SC2329 # stands in for the bundled helper, called via eval
+    gha_echo() { echo "::${1}::${2:-}" >&2; }
+    eval "${TITLE_GUARD}" 2>/dev/null
+    echo "${PR_TITLE}"
+  )
+  rm -rf "${dir}"
+}
+check_guard() { # <name> <expected> <actual>
+  if [ "$2" = "$3" ]; then echo "PASS: $1"; else
+    echo "FAIL: $1"; echo "  expected: '$2'"; echo "  actual:   '$3'"; FAILURES=$((FAILURES + 1)); fi
+}
+s1225="fix: add fix role to PerRepoDefaultRoles for review→fix dispatch loop" # 69 chars
+t1225="fix(#1220): add fix role to PerRepoDefaultRoles for review→fix dispatch loop" # 76 chars
+check_guard "t1-guard-reverts-over-limit" "${s1225}" \
+  "$(guard_title $'[title-max-length]\nline-length=72' "${s1225}" "${t1225}")"
+check_guard "t1-guard-default-72-without-section" "${s1225}" \
+  "$(guard_title $'[general]\ncontrib=CT1' "${s1225}" "${t1225}")"
+check_guard "t1-guard-keeps-under-limit" "${t1225}" \
+  "$(guard_title $'[title-max-length]\nline-length=100' "${s1225}" "${t1225}")"
+check_guard "t1-guard-keeps-exactly-at-limit" "${t1225}" \
+  "$(guard_title $'[title-max-length]\nline-length = 76' "${s1225}" "${t1225}")"
+check_guard "t1-guard-ignores-other-section-line-length" "${t1225}" \
+  "$(guard_title $'[body-max-line-length]\nline-length=72\n[title-max-length]\nline-length=80' "${s1225}" "${t1225}")"
+check_guard "t1-guard-no-gitlint" "${t1225}" "$(guard_title - "${s1225}" "${t1225}")"
+
 actual_external_title="$(rewrite_title "fix: handle cross-forge work" "FSENDAI-4804" external)"
 if [ "${actual_external_title}" != "fix(FSENDAI-4804): handle cross-forge work" ]; then
   echo "FAIL: external-tracker-title-uses-work-item-key"
