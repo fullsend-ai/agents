@@ -99,3 +99,58 @@ case "${FULLSEND_TRACKER}" in
     exit 1
     ;;
 esac
+
+# --- Origin input ---
+
+# A forge-originated retro takes the PR, MR or issue URL in ORIGINATING_URL. A
+# Jira-originated retro takes the issue key in ORIGINATING_JIRA_ISSUE_KEY and
+# nothing else: ORIGINATING_URL does not accept a Jira URL, so the Jira site is
+# never a caller-supplied value. The URL retro records for a Jira issue is the
+# one the fullsend CLI returns (see jira-retro-ops.lib.sh).
+#
+# Sets ORIGINATING_URL (possibly empty), ORIGINATING_JIRA_ISSUE_KEY,
+# JIRA_ORIGINATING and, for a Jira key, ORIGINATING_REPO (the project key) and
+# ORIGINATING_NUMBER (the issue key). RETRO_ORIGIN_URL is the URL that proposal
+# footers cite; a forge run sets it here, a Jira run sets it once the CLI has
+# returned the issue URL.
+retro_check_origin_inputs() {
+  local jira_url_re='^https://[a-zA-Z0-9.-]+/browse/([A-Z][A-Z0-9_]*-[0-9]+)$'
+  ORIGINATING_URL="${ORIGINATING_URL:-}"
+  ORIGINATING_JIRA_ISSUE_KEY="${ORIGINATING_JIRA_ISSUE_KEY:-}"
+  RETRO_ORIGIN_URL=""
+  JIRA_ORIGINATING="false"
+
+  if [[ "${ORIGINATING_URL}" =~ ${jira_url_re} ]]; then
+    echo "ERROR: ORIGINATING_URL no longer accepts a Jira issue URL. Set ORIGINATING_JIRA_ISSUE_KEY=${BASH_REMATCH[1]} (the issue key at the end of the URL), set FULLSEND_TRACKER=jira, and leave ORIGINATING_URL empty. The Jira site comes from the fullsend connection under FULLSEND_DIR, not from the caller." >&2
+    return 1
+  fi
+
+  if [[ -z "${ORIGINATING_JIRA_ISSUE_KEY}" ]]; then
+    if [[ -z "${ORIGINATING_URL}" ]]; then
+      echo "ERROR: ORIGINATING_URL is required (or ORIGINATING_JIRA_ISSUE_KEY for a Jira-originated retro)" >&2
+      return 1
+    fi
+    # shellcheck disable=SC2034 # consumed by post-retro
+    RETRO_ORIGIN_URL="${ORIGINATING_URL}"
+    return 0
+  fi
+
+  if [[ -n "${ORIGINATING_URL}" ]]; then
+    echo "ERROR: set either ORIGINATING_URL (a GitHub or GitLab URL) or ORIGINATING_JIRA_ISSUE_KEY, not both" >&2
+    return 1
+  fi
+  if [[ ! "${ORIGINATING_JIRA_ISSUE_KEY}" =~ ^[A-Z][A-Z0-9_]*-[0-9]+$ ]]; then
+    echo "ERROR: ORIGINATING_JIRA_ISSUE_KEY must be a Jira issue key such as PROJ-123 (got: $(_gha_sanitize "${ORIGINATING_JIRA_ISSUE_KEY}"))" >&2
+    return 1
+  fi
+  if [[ "${FULLSEND_TRACKER}" != "jira" ]]; then
+    echo "ERROR: ORIGINATING_JIRA_ISSUE_KEY requires FULLSEND_TRACKER=jira" >&2
+    return 1
+  fi
+  # shellcheck disable=SC2034 # consumed by pre-retro and post-retro
+  JIRA_ORIGINATING="true"
+  # shellcheck disable=SC2034 # consumed by post-retro
+  ORIGINATING_REPO="${ORIGINATING_JIRA_ISSUE_KEY%-*}"
+  # shellcheck disable=SC2034 # consumed by post-retro
+  ORIGINATING_NUMBER="${ORIGINATING_JIRA_ISSUE_KEY}"
+}

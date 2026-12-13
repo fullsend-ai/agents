@@ -2,16 +2,16 @@
 name: retro-analysis-jira
 description: >
   Jira-specific recipes for the retro-analysis skill. Use the host-fetched
-  issue context when ORIGINATING_URL is a Jira issue, and trace the agent
+  issue context when the run is Jira-originated (RETRO_JIRA_CONTEXT is set and ORIGINATING_URL is empty), and trace the agent
   side on the originating forge, which is the only system the sandbox can
   reach.
 ---
 
 # Retro Analysis — Jira-Originated Work
 
-A retro whose `ORIGINATING_URL` is a Jira issue URL
-(`https://<site>.atlassian.net/browse/<issue-key>`) analyzes a work item that
-lives in Jira but was actioned on the forge. This skill covers both halves.
+A retro started from a Jira issue key (`ORIGINATING_URL` is empty; the issue
+key is in `RETRO_JIRA_CONTEXT` as `issue.key`) analyzes a work item
+that lives in Jira but was actioned on the forge. This skill covers both halves.
 
 ## Reading the originating issue
 
@@ -39,8 +39,8 @@ The file contains:
 | `comments[]` | `id`, `author`, `created`, `body` for each comment, oldest first. |
 | `comments_truncated`, `issue.description_truncated` | `true` when the host capped the payload. Say so in `summary` rather than treating the text as complete. |
 
-If `RETRO_JIRA_CONTEXT` is missing or empty while `ORIGINATING_URL` is a Jira
-URL, the host fetch did not run. Record that gap in `summary` and analyze only
+If `RETRO_JIRA_CONTEXT` is missing or empty on a run that has no
+`ORIGINATING_URL`, the host fetch did not run. Record that gap in `summary` and analyze only
 what the forge shows. Never invent issue text, comments, or status.
 
 ## Tracing the agent side on the forge

@@ -16,9 +16,9 @@ No additional setup is required beyond the standard fullsend configuration.
 
 ## Triggers
 
-The retro agent runs automatically when a PR is closed (merged or not), including after a merge. On GitLab, the equivalent merge-request close event triggers it as well. The Jira integration below changes where the retro's proposals are filed, not where the retrospective starts: for a PR/MR-close or `/fs-retro` run the agent still traces the forge workflow. For example, with `FULLSEND_TRACKER=jira`, closing a PR or MR starts the retrospective, its validated proposals are filed in the configured Jira project, and the summary comment is posted back to that PR or MR — once dispatch supplies Jira credentials to forge-originated runs ([Jira integration](#jira-integration) covers what happens until then).
+The retro agent runs automatically when a PR is closed (merged or not), including after a merge. On GitLab, the equivalent merge-request close event triggers it as well. The Jira integration below changes where the retro's proposals are filed, not where the retrospective starts: for a PR/MR-close or `/fs-retro` run the agent still traces the forge workflow. For example, with `FULLSEND_TRACKER=jira`, closing a PR or MR starts the retrospective, its validated proposals are filed in the configured Jira project, and the summary comment is posted back to that PR or MR ([Jira integration](#jira-integration) covers the credential forwarding and what is still unverified).
 
-A retro can also start from a Jira issue for a manually dispatched run: pass the issue URL (`https://<site>.atlassian.net/browse/<issue-key>`) as `ORIGINATING_URL` with `FULLSEND_TRACKER=jira`. The host pre-script fetches the issue and its comments (the sandbox has no Atlassian route or Jira credential), the agent reads them from `RETRO_JIRA_CONTEXT` and traces the forge side of the workflow, and the retrospective summary is posted back to the Jira issue with `fullsend issues post-comment --tracker jira`. Jira events are still not dispatched or polled: [Jira-originated runs](#jira-originated-runs) covers the requirements and the current limits.
+A retro can also start from a Jira issue for a manually dispatched run: pass the issue key (for example `PROJ-123`) as `ORIGINATING_JIRA_ISSUE_KEY` with `FULLSEND_TRACKER=jira`, and leave `ORIGINATING_URL` empty. `ORIGINATING_URL` no longer accepts a Jira issue URL. The host pre-script fetches the issue and its comments (the sandbox has no Atlassian route or Jira credential), the agent reads them from `RETRO_JIRA_CONTEXT` and traces the forge side of the workflow, and the retrospective summary is posted back to the Jira issue with `fullsend issues post-comment --tracker jira`. Jira events are still not dispatched or polled: [Jira-originated runs](#jira-originated-runs) covers the requirements and the current limits.
 
 It can also be triggered manually with the `/fs-retro` command.
 
@@ -57,6 +57,7 @@ See [Customizing with AGENTS.md](https://fullsend.sh/docs/guides/user/customizin
 |----------|-------------|---------|--------------|
 | `FULLSEND_FORGE` | Forge platform. Set automatically by the harness `forge.<platform>.env` section. | (set by harness) | `"github"`, `"gitlab"` |
 | `FULLSEND_TRACKER` | Target tracker for proposals. Defaults to `FULLSEND_FORGE`. | (matches `FULLSEND_FORGE`) | `"jira"`, or the same value as `FULLSEND_FORGE` (cross-forge filing is not supported) |
+| `ORIGINATING_JIRA_ISSUE_KEY` | Jira issue key of a Jira-originated run, used instead of `ORIGINATING_URL` (which must then be empty). Needs `FULLSEND_TRACKER=jira`. A Jira issue URL in `ORIGINATING_URL` is rejected. Host-only: the runner scripts read it and the sandbox does not receive it; the agent gets the key from `issue.key` in `RETRO_JIRA_CONTEXT`. | none | Jira issue key, e.g. `"PROJ-123"` |
 | `RETRO_MODE` | Output mode. `all` creates issues and posts summary; `summary_only` disables issue creation and lists proposals in the summary; `issues_only` files issues without posting a summary. | `"all"` | `"all"`, `"summary_only"`, `"issues_only"` |
 | `RETRO_INFLIGHT_PR_FRESHNESS_DAYS` | Maximum age of activity on open implementation PRs/MRs or issues used as suppression evidence. Set the same value in runner and sandbox. | `"30"` | Integer from `1` to `3650` |
 | `RETRO_ARCH_DOC_WINDOW_DAYS` | Discovery window for architectural document changes and recent merges. Recency alone does not establish coverage. Set the same value in runner and sandbox. | `"90"` | Integer from `1` to `3650` |
@@ -65,19 +66,18 @@ See [Customizing with AGENTS.md](https://fullsend.sh/docs/guides/user/customizin
 | `RETRO_JIRA_PROJECT` | Jira project key where proposal issues are filed when `FULLSEND_TRACKER=jira`. | none (required for Jira issue creation) | Jira project key (e.g. `"PROJ"`) |
 | `RETRO_JIRA_ISSUE_TYPE` | Issue type name for created Jira issues. | `"Task"` | e.g. `"Task"`, `"Improvement"` |
 | `RETRO_JIRA_LABELS` | Comma-separated Jira labels retro applies to created issues. Set empty to create issues without labels. | `"ready-for-triage"` | Label names of 1–64 characters from letters, digits, `.`, `_`, and `-` |
-| `JIRA_BASE_URL` | Jira Cloud base URL (`https://<site>.atlassian.net`). Required when `FULLSEND_TRACKER=jira` (except forge summary-only runs). | none | Jira Cloud URL (`https://<site>.atlassian.net`) |
 | `JIRA_TOKEN` | Jira API token. Required when `FULLSEND_TRACKER=jira` (except forge summary-only runs), unless using OAuth client credentials. | none | Secret string |
-| `FULLSEND_JIRA_CLIENT_ID` / `FULLSEND_JIRA_CLIENT_SECRET` | OAuth client credentials alternative to `JIRA_TOKEN`. The access token they mint is sent through the Atlassian API gateway (`tracker.jira.api_url`). | none | Secret credentials |
-| `FULLSEND_DIR` | The `.fullsend` directory itself (the directory that holds `config.yaml`), used for CLI issue operations and the `tracker.jira` policy. Required when `FULLSEND_TRACKER=jira` (except forge summary-only runs). | none | Directory path |
+| `FULLSEND_JIRA_CLIENT_ID` / `FULLSEND_JIRA_CLIENT_SECRET` | OAuth client credentials alternative to `JIRA_TOKEN`. They are passed to the `fullsend` CLI, which mints the access token and sends it through the configured Atlassian API gateway. | none | Secret credentials |
+| `FULLSEND_DIR` | The `.fullsend` directory itself (the directory that holds `config.yaml`). Every Jira operation runs as a `fullsend issues` command with this directory, which supplies the Jira connection and its `allowed_targets` policy. Required when `FULLSEND_TRACKER=jira` (except forge summary-only runs). | none | Directory path |
 | `JIRA_USER_EMAIL` | Bot-user email. When set, uses Basic auth with email and token; when unset or empty, uses Bearer auth. | none | Email address |
-| `RETRO_JIRA_MAX_PAGES` | Maximum pages fetched per paginated Jira read. | `50` | Positive integer |
+| `RETRO_JIRA_MAX_PAGES` | Bounds the Jira duplicate search at this many pages of 100 candidates (at most 10,000). A search that stops at the bound without a match is incomplete, and the proposal is not filed. | `50` | Positive integer |
 | `RETRO_JIRA_CONTEXT_FILE` | Host path the pre-script writes the originating Jira issue context to; `harness/retro.yaml` mounts exactly this path into the sandbox. Set it in the environment `fullsend run` starts in (see [Jira-originated runs](#jira-originated-runs)). | none (required for a Jira-originated run) | Absolute host path |
 | `RETRO_JIRA_CONTEXT_MAX_BYTES` | Byte cap for the context file; oldest comments are dropped first and `comments_truncated` is set. | `262144` | Positive integer |
-| `RETRO_JIRA_CONTEXT_MAX_PAGES` | Maximum comment pages fetched for the context file; the page cap drops the newest comments. | `10` | Positive integer |
+| `RETRO_JIRA_CONTEXT_MAX_PAGES` | Bounds the comments kept in the context file at this many pages of 100 (at most 10,000). Beyond it the oldest comments are dropped and `comments_truncated` is set. | `10` | Positive integer |
 | `RETRO_JIRA_CONTEXT_COMMENT_CHARS` | Per-comment character cap in the context file; a clipped body ends in `…(truncated)`. | `4000` | Positive integer |
 | `RETRO_JIRA_CONTEXT_DESCRIPTION_CHARS` | Description character cap in the context file; sets `issue.description_truncated` when it applies. | `20000` | Positive integer |
 
-REST reads (create metadata, issue edit metadata, duplicate search, label updates) are routed the same way as the `fullsend` CLI, as described in [Jira REST routing](#jira-rest-routing).
+Retro makes no Jira REST call of its own. The issue read, the duplicate search, the create, the labels and the comment all go through the `fullsend` CLI, as described in [Jira connection and CLI version](#jira-connection-and-cli-version).
 
 ### In-flight and architectural work
 
@@ -185,15 +185,15 @@ Retro can deliver findings and improvement proposals to Jira Cloud instead of Gi
 - **Jira issue creation:** When `FULLSEND_TRACKER=jira`, retro files validated proposals into an operator-configured Jira Cloud project (`RETRO_JIRA_PROJECT`). Model proposals do not select arbitrary Jira projects.
 - **Dedup search against forge:** The agent's duplicate search (`related_issues`) searches existing issues on the originating forge. Numeric references in the proposal receipt are rendered as full forge issue URLs, and proposals record their intended `Target repository`.
 - **Configurable output modes:** `RETRO_MODE` supports `all` (default: creates Jira issues and posts summary comment), `summary_only` (posts summary comment with proposals listed without creating issues), or `issues_only` (creates issues without posting summary; exits non-zero if proposals fail or are skipped).
-- **Idempotency & retry protection:** Before filing an issue in Jira, retro checks for an existing issue in `RETRO_JIRA_PROJECT` with an identical summary, and it skips any summary it already filed earlier in the same run, because the search index lags behind writes. Reruns that produce different titles can still create duplicates. Issues that already exist are reported under `### Already filed (existing issue)` in the summary comment, not under `### Proposals filed`.
+- **Idempotency & retry protection:** Before filing an issue in Jira, retro runs `fullsend issues find-duplicates` for an issue in `RETRO_JIRA_PROJECT` with an identical summary (white space collapsed), in any state. It also skips any summary it already filed earlier in the same run, because the search index lags behind writes. A failed search, or one that stops before it finds a match (exit status 15), is not treated as "no duplicate": the proposal is not filed and is listed as not filed. Reruns that produce different titles can still create duplicates. Issues that already exist are reported under `### Already filed (existing issue)` in the summary comment, not under `### Proposals filed`.
 - **Traceability:** Created Jira issues preserve the originating GitHub/GitLab PR URL in the body footer, and the retro summary comment links back to all created Jira issues.
 - **Body size:** The `fullsend` CLI rejects a Jira body over 32 KiB before converting the Markdown, so an oversized proposal body is truncated at a character boundary, marked as truncated, and keeps the originating-URL footer. The issue is still filed; the full text remains on the originating PR/MR.
 - **Title size:** Jira Cloud rejects a summary over 255 characters or containing a line break, and the retro result schema permits both, so a Jira-bound proposal title is normalized once — whitespace (including CR/LF) collapsed to single spaces, trimmed, and cut to 255 characters on a code-point boundary — before the duplicate check, the in-run dedupe set and the create. Dedupe therefore compares the summary Jira stores rather than the raw model output.
 - **Comment size:** The same 32 KiB limit applies to the summary comment posted back to a Jira-originated issue, and it is measured in bytes. An oversized summary is truncated on a character boundary under that cap (leaving room for the CLI's marker neutralization) and marked as truncated.
-- **Preflight validation:** Checks Jira create metadata (`createmeta`) before creating issues. Fails with a warning and reports uncreated proposals in the summary if the issue type is missing or requires fields retro does not provide.
-- **Labels:** Applied by an issue update after creation, which Jira validates against the issue's edit screen. An issue type whose edit screen has no Labels field gets no labels and a warning; the issue is still filed.
+- **Preflight and create errors:** Before the first create, retro checks that the installed `fullsend` supports `issues create --tracker jira --fullsend-dir` and `issues find-duplicates`. An older CLI files nothing and lists every proposal as not filed. Jira's create metadata is not read in advance. When Jira refuses a create, for example for an issue type the project does not offer or a required field retro does not set (retro sets only the summary and description), that proposal is listed as not filed. The log then shows the CLI's error with Jira's reason, and the fix: change `RETRO_JIRA_ISSUE_TYPE` or give the field a default.
+- **Labels:** Applied with `fullsend issues add-label` after creation. Jira checks the update against the issue's edit screen, and retro reads no edit metadata first. If an issue type's edit screen has no Labels field, the update fails and retro logs a warning naming the fix; the issue is still filed.
 
-To have retrospectives triggered by PR/MR close file their proposals in Jira, set `FULLSEND_TRACKER=jira` and the Jira variables in the runner env by extending the harness with `base:` composition. This configures the destination, not the event trigger; the repo must have the standard retro harness dispatch enabled (the dispatch mechanism that routes PR close events and `/fs-retro` comments to this harness). PR close triggers retro whether merged or not, and `/fs-retro` remains available for manual runs. A Jira issue URL as `ORIGINATING_URL` is supported only for a manually dispatched run; automatic Jira issue polling/dispatch is not implemented.
+To have retrospectives triggered by PR/MR close file their proposals in Jira, set `FULLSEND_TRACKER=jira` and the Jira variables in the runner env by extending the harness with `base:` composition. This configures the destination, not the event trigger; the repo must have the standard retro harness dispatch enabled (the dispatch mechanism that routes PR close events and `/fs-retro` comments to this harness). PR close triggers retro whether merged or not, and `/fs-retro` remains available for manual runs. A Jira issue key as `ORIGINATING_JIRA_ISSUE_KEY` is supported only for a manually dispatched run; automatic Jira issue polling/dispatch is not implemented.
 
 ```yaml
 # .fullsend/retro.yaml
@@ -204,7 +204,6 @@ env:
     RETRO_JIRA_PROJECT: PROJ
     RETRO_JIRA_ISSUE_TYPE: Task
     RETRO_MODE: all
-    JIRA_BASE_URL: ${JIRA_BASE_URL}
     # Fullsend exposes the Jira credentials to the runner as FULLSEND_JIRA_*.
     JIRA_TOKEN: ${FULLSEND_JIRA_TOKEN}
     # Instead of JIRA_TOKEN, configure both client credentials:
@@ -213,19 +212,39 @@ env:
     # Bot user only. Omit for a service account token (Bearer auth).
     JIRA_USER_EMAIL: ${FULLSEND_JIRA_EMAIL}
     FULLSEND_DIR: ${FULLSEND_DIR}
+    # Jira-originated runs only (see below). Do not add it to an overlay that
+    # serves PR/MR-close runs: fullsend requires every ${VAR} here to be set.
+    # ORIGINATING_JIRA_ISSUE_KEY: ${ORIGINATING_JIRA_ISSUE_KEY}
 ```
 
 ### Jira-originated runs
 
 A retro can analyze a Jira work item instead of a PR/MR or forge issue. This
-is reached by a manually dispatched `fullsend run` that passes the issue URL
-as `ORIGINATING_URL`; automatic Jira dispatch is not implemented.
+is reached by a manually dispatched `fullsend run` that passes the issue key
+as `ORIGINATING_JIRA_ISSUE_KEY` (for example `PROJ-123`) and leaves
+`ORIGINATING_URL` empty; automatic Jira dispatch is not implemented. Set one
+of the two, never both. `ORIGINATING_URL` keeps accepting only GitHub and
+GitLab PR, MR and issue URLs, including for runs whose proposals are filed in
+Jira.
+
+**Upgrading from the Jira URL input:** a run that sets `ORIGINATING_URL` to a
+`https://<site>.atlassian.net/browse/<issue-key>` URL now fails before any work
+with a message naming the key to use. Move the key at the end of the URL into
+`ORIGINATING_JIRA_ISSUE_KEY`, export `ORIGINATING_URL` as an empty string (the
+harness expands `${ORIGINATING_URL}`, so the variable must still be set), and
+add `ORIGINATING_JIRA_ISSUE_KEY: ${ORIGINATING_JIRA_ISSUE_KEY}` to the
+overlay's `env.runner` so the pre and post scripts receive it. The Jira site is
+not part of the input: it comes from the connection under `FULLSEND_DIR`.
 
 The sandbox has no route to Atlassian and no Jira credential, so the split is:
 
-- **Host (`pre-retro.sh`)** validates the URL against `JIRA_BASE_URL`, fetches
-  the issue and every comment (oldest first) through the Jira REST API with the
-  runner's credentials, and writes `RETRO_JIRA_CONTEXT_FILE`. That variable is
+- **Host (`pre-retro.sh`)** validates the key, reads the issue and its
+  comments (oldest first, as Markdown) with `fullsend issues get` and the
+  runner's credentials, and writes `RETRO_JIRA_CONTEXT_FILE`. The issue URL in
+  the context is the one the CLI returned, and the run stops when that
+  response does not name the requested issue. `post-retro.sh` reads that URL
+  back from the file for proposal footers, so the context, the links and the
+  footers cite one URL. `RETRO_JIRA_CONTEXT_FILE` is
   required for this run: the harness declares it as the `host_files` src it
   mounts, so the path written here and the path mounted are one setting. The
   harness mounts it into the sandbox as `/sandbox/workspace/jira-origin.json`,
@@ -241,7 +260,7 @@ The sandbox has no route to Atlassian and no Jira credential, so the split is:
   `RETRO_JIRA_PROJECT` and posts the summary back to the originating issue
   with `fullsend issues post-comment --tracker jira`.
 
-Requirements: `FULLSEND_TRACKER=jira`, the Jira variables from the
+Requirements: `FULLSEND_TRACKER=jira`, `ORIGINATING_JIRA_ISSUE_KEY`, the Jira variables from the
 [overlay](#jira-integration), `FULLSEND_DIR`, `RETRO_JIRA_CONTEXT_FILE` (an
 absolute host path, exported for the run), and a forge whose token lets the
 agent read the run logs — the harness still declares `GH_TOKEN`
@@ -267,51 +286,61 @@ export RETRO_JIRA_CONTEXT_FILE="${RUNNER_TEMP}/jira-origin-${GITHUB_RUN_ID}.json
 
 The context file is capped so a long issue cannot exhaust the agent's context:
 `RETRO_JIRA_CONTEXT_MAX_BYTES` (default `262144`) drops the oldest comments
-first and sets `comments_truncated`; `RETRO_JIRA_CONTEXT_COMMENT_CHARS`
+first and sets `comments_truncated`. `RETRO_JIRA_CONTEXT_COMMENT_CHARS`
 (default `4000`) and `RETRO_JIRA_CONTEXT_DESCRIPTION_CHARS` (default `20000`)
-truncate individual bodies and set `description_truncated`; and
-`RETRO_JIRA_CONTEXT_MAX_PAGES` (default `10`) bounds comment pagination, which
-also sets `comments_truncated` — comments are requested oldest first, so a page
-cap drops the newest ones. The agent is told to report those truncations in its
-summary rather than treat the text as complete.
+truncate individual bodies and set `description_truncated`.
+`RETRO_JIRA_CONTEXT_MAX_PAGES` (default `10`) keeps the newest 100 comments per
+page, so 1,000 by default, and also sets `comments_truncated` when it drops
+any. `comments_truncated` is set as well when Jira's listing cap stopped the
+CLI before it read every comment. The agent is told to report those
+truncations in its summary rather than treat the text as complete.
 
-### Jira REST routing
+### Jira connection and CLI version
 
-Retro routes its own REST reads and label writes exactly as the `fullsend` CLI routes Jira calls:
+Retro makes no Jira REST call and reads no Jira configuration itself. Every Jira read and write is a `fullsend issues` command (`get`, `find-duplicates`, `create`, `add-label`, `post-comment`) run with `--tracker jira --fullsend-dir "$FULLSEND_DIR"`. The CLI does the following:
 
-- `tracker.jira.api_url` in `FULLSEND_DIR`'s config is the Atlassian gateway base. It defaults to `https://api.atlassian.com`.
-- The cloud ID is discovered from the site at `tracker.jira.base_url` (`<site>/_edge/tenant_info`); the lookup carries no credentials.
-- Every REST call goes to `<api_url>/ex/jira/<cloudId>/rest/api/3/...`.
+- It takes the site (`base_url`), the optional Atlassian API gateway (`api_url`) and the `allowed_targets` policy from `connections.jira`, or the legacy `tracker.jira`, in `FULLSEND_DIR`'s config, layered over `config.base.yaml`.
+- It discovers the site's cloud ID.
+- It mints the access token for client credentials.
 
-No `JIRA_API_URL` environment variable is read. When `tracker.jira.base_url` is set it must equal `JIRA_BASE_URL`, so reads and CLI writes cannot be split across tenants. The configuration is read from `FULLSEND_DIR`, the same directory the CLI reads, and an overlay that sets `tracker` replaces the preset's `tracker` block as a whole.
+No `JIRA_API_URL` or `JIRA_BASE_URL` environment variable is read. Fullsend's resolved configuration is the only authority for which Jira site retro talks to: retro has no separate destination setting and makes no comparison between the environment and the configuration. Every issue URL it reports or records is the one the CLI returned.
 
-For a PR/MR-close run, fullsend must also hand the Jira credentials to the
-runner: the overlay maps them from `FULLSEND_JIRA_TOKEN` and
-`FULLSEND_JIRA_EMAIL` (or the client credentials). That is the gap for
-forge-originated runs: for a github or gitlab event, dispatch passes no Jira
-credentials and unsets `FULLSEND_JIRA_TOKEN`, `FULLSEND_JIRA_EMAIL` and the
-client credentials, so the mapping has nothing to resolve.
+Retro keeps the checks that do not depend on a second site setting:
+
+- The CLI enforces the `allowed_targets` policy and handles the credentials.
+- `ORIGINATING_JIRA_ISSUE_KEY` must be a Jira issue key and needs `FULLSEND_TRACKER=jira`; a Jira URL in `ORIGINATING_URL` is rejected. A GitHub or GitLab URL in `ORIGINATING_URL` stays a valid origin whichever tracker receives the proposals.
+- A Jira issue read must return the browse URL of the issue that was requested.
+- A created or matched issue must carry a key in `RETRO_JIRA_PROJECT` and a URL from the CLI.
+
+To change the Jira site, change the connection in `FULLSEND_DIR`'s config.
+
+**Migration note:** `JIRA_BASE_URL` is no longer read by retro; remove it from the overlay's `env.runner`. Set the Jira site in the connection under `FULLSEND_DIR`. `RETRO_JIRA_CONTEXT_MAX_PAGES` and `RETRO_JIRA_MAX_PAGES` keep their names but changed meaning. The first now keeps the newest comments instead of reading the oldest pages. The second now bounds only the duplicate search, not every paginated read. Review any override you set before upgrading.
+
+Jira retro needs a fullsend release that includes `issues find-duplicates` and the bounded `issues get` ([fullsend#10187](https://github.com/fullsend-ai/fullsend/issues/10187), merged in [fullsend#10248](https://github.com/fullsend-ai/fullsend/pull/10248) after v0.59.0). The scripts check the installed CLI before they use it. With an older CLI, post-retro files no Jira proposals and lists them as not filed, and a Jira-originated pre-retro fails with an upgrade message.
+
+For a PR/MR-close run, the overlay maps the Jira credentials from
+`FULLSEND_JIRA_TOKEN` and `FULLSEND_JIRA_EMAIL` (or the client credentials).
+Fullsend dispatch now forwards that credential set to forge-originated retro
+runs
+([fullsend-ai/fullsend#10070](https://github.com/fullsend-ai/fullsend/pull/10070)),
+so the mapping resolves for a github or gitlab event. Other forge-originated
+stages still receive no Jira credential.
 [fullsend-ai/fullsend#2267](https://github.com/fullsend-ai/fullsend/issues/2267)
 is the request to add Jira support to this agent, which this implementation
-satisfies; it is not the credential gap, which needs a dispatch change that no
-issue tracks yet.
+satisfies.
 
-So this overlay does not work for PR/MR-close or `/fs-retro` runs yet, and it
-does not fail the way a missing credential usually would. fullsend validates
-every `${VAR}` in `env.runner` against the host environment before any
-pre-script runs, so an unset `FULLSEND_JIRA_TOKEN` (or an unset
-`FULLSEND_JIRA_CLIENT_ID`/`FULLSEND_JIRA_CLIENT_SECRET` pair) aborts the whole
-run with `FULLSEND_JIRA_TOKEN is not set (referenced by
-env.runner[JIRA_TOKEN])`. No retro runs at all, so that run produces neither
-Jira issues nor a forge summary. `${JIRA_BASE_URL}` resolves only when the
-repository sets the `JIRA_BASE_URL` variable that dispatch forwards; otherwise
-set the site URL literally in the overlay, since `action.yml` does not export
-it. Jira-originated runs are not reached by dispatch at all: no route hands
-retro a Jira event, a Jira URL or Jira credentials, and the harness still
-declares `GH_TOKEN` (`GITLAB_TOKEN` on GitLab) in `env.runner`, so fullsend
-requires a forge token before the pre-script runs. Treat forge-originated Jira
-filing as unverified until dispatch passes those credentials and this path has
-run once against a test repository.
+Jira-originated runs are still not reached by dispatch: no route hands retro a
+Jira event, and the harness still declares `GH_TOKEN` (`GITLAB_TOKEN` on
+GitLab) in `env.runner`, so fullsend requires a forge token before the
+pre-script runs.
+
+Not validated end to end: no live run against Jira has exercised this path.
+Treat Jira filing, forge-originated and Jira-originated alike, as unverified
+until it has run once against a test Jira project with a fullsend release that
+includes the CLI changes above. Aligning fullsend's credential validation with
+the `ORIGINATING_JIRA_ISSUE_KEY` input is a follow-up tracked in
+[fullsend-ai/fullsend#10258](https://github.com/fullsend-ai/fullsend/issues/10258);
+this repository does not fix it.
 
 Cross-project issue creation in Jira is checked by the `fullsend` CLI against the Jira connection's `allowed_targets.projects` in `config.yaml` under `FULLSEND_DIR`, which the CLI also needs for its `tracker.jira` (or `connections.jira`) settings. The configured primary project is allowed too, so `RETRO_JIRA_PROJECT` must be the primary project or a listed target (case-insensitively). Labels from `RETRO_JIRA_LABELS` are added with `fullsend issues add-label`, which checks the same policy.
 
