@@ -132,6 +132,10 @@ if [[ -n "\${BODY}" ]]; then
 else
   echo "fullsend \$*" >> "${GH_LOG}"
 fi
+if [[ "\$2" == "set-fields" && -n "\${FS_SET_FIELDS_RC:-}" ]]; then
+  echo "mock set-fields failure" >&2
+  exit "\${FS_SET_FIELDS_RC}"
+fi
 MOCKEOF
 chmod +x "${MOCK_BIN}/fullsend"
 
@@ -1021,96 +1025,34 @@ run_test "github-after-gitlab-smoke" "" 8
 
 # ---------------------------------------------------------------------------
 # Jira forge tests
-# Verify FULLSEND_FORGE=jira routes REST through the upstream gateway
-# (<api_url>/ex/jira/<cloudId>/rest/api/3), writes the five RICE custom
-# fields (Confidence mapped onto the shared select; RICE Score uses the
-# unmapped float), posts the unmapped breakdown in the sticky comment,
-# and never calls gh or writes Rank/Priority.
+# Verify FULLSEND_FORGE=jira writes the five RICE fields with one
+# `fullsend issues set-fields` call (Confidence mapped onto the shared
+# select; RICE Score uses the unmapped float), posts the unmapped breakdown
+# in the sticky comment, reads no fullsend configuration, calls no Jira REST
+# API, and never calls gh or writes Rank/Priority.
 # ---------------------------------------------------------------------------
 
 export FULLSEND_FORGE="jira"
 export ISSUE_URL="https://redhat.atlassian.net/browse/AISDLC-8"
 export JIRA_TOKEN="fake-jira-token"
 export JIRA_USER_EMAIL="bot@example.com"
+# fullsend run exports the Jira connection's base_url as JIRA_BASE_URL.
+export JIRA_BASE_URL="https://redhat.atlassian.net"
 export FULLSEND_DIR="${TEST_TMPDIR}/fullsend-dir"
 mkdir -p "${FULLSEND_DIR}"
-unset GH_TOKEN ORG PROJECT_NUMBER GITLAB_TOKEN CI_SERVER_HOST JIRA_API_URL
-unset JIRA_BASE_URL
+unset GH_TOKEN ORG PROJECT_NUMBER GITLAB_TOKEN CI_SERVER_HOST JIRA_API_URL FS_SET_FIELDS_RC
 
 CURL_LOG="${TEST_TMPDIR}/jira-curl-calls.log"
-CURL_DATA_FILE="${TEST_TMPDIR}/jira-curl-data.json"
-MOCK_FIELDS_FILE="${TEST_TMPDIR}/jira-fields.json"
-MOCK_TENANT_FILE="${TEST_TMPDIR}/jira-tenant-info.json"
 
-JIRA_CLOUD_ID_VALUE="11111111-2222-3333-4444-555555555555"
-JIRA_DEFAULT_GATEWAY="https://api.atlassian.com"
-JIRA_DEFAULT_REST="${JIRA_DEFAULT_GATEWAY}/ex/jira/${JIRA_CLOUD_ID_VALUE}/rest/api/3"
-
-DEFAULT_JIRA_FIELDS='[
-  {"id":"customfield_10105","name":"RICE Score","schema":{"type":"number"}},
-  {"id":"customfield_10862","name":"Reach","schema":{"type":"number"}},
-  {"id":"customfield_10836","name":"Impact","schema":{"type":"number"}},
-  {"id":"customfield_10637","name":"Effort","schema":{"type":"number"}},
-  {"id":"customfield_10838","name":"Confidence","schema":{"type":"option"}},
-  {"id":"customfield_10101","name":"RICE Reach","schema":{"type":"number"}},
-  {"id":"priority","name":"Priority","schema":{"type":"priority"}},
-  {"id":"customfield_10019","name":"Rank","schema":{"type":"any"}},
-  {"id":"assignee","name":"Assignee","schema":{"type":"user"}},
-  {"id":"status","name":"Status","schema":{"type":"status"}}
-]'
-echo "${DEFAULT_JIRA_FIELDS}" > "${MOCK_FIELDS_FILE}"
-echo "{\"cloudId\":\"${JIRA_CLOUD_ID_VALUE}\"}" > "${MOCK_TENANT_FILE}"
-
+# Any curl call is a direct Jira REST call or token mint the CLI now owns.
 cat > "${MOCK_BIN}/curl" <<CURLMOCK
 #!/usr/bin/env bash
 echo "curl \$*" >> "${CURL_LOG}"
-
-URL=""
-METHOD="GET"
-shift_next=""
-for arg in "\$@"; do
-  case "\${arg}" in
-    --request) shift_next=method ;;
-    --data) shift_next=data ;;
-    --user|--header|--connect-timeout|--max-time|--write-out|--oauth2-bearer)
-      shift_next=skip
-      ;;
-    --fail|--silent|--show-error) ;;
-    *)
-      if [[ "\${shift_next:-}" == "method" ]]; then
-        METHOD="\${arg}"
-        shift_next=""
-      elif [[ "\${shift_next:-}" == "data" ]]; then
-        printf '%s' "\${arg}" > "${CURL_DATA_FILE}"
-        shift_next=""
-      elif [[ "\${shift_next:-}" == "skip" ]]; then
-        shift_next=""
-      elif [[ "\${arg}" =~ ^https:// ]]; then
-        URL="\${arg}"
-      fi
-      ;;
-  esac
-done
-
-if [[ "\${URL}" == */_edge/tenant_info ]]; then
-  cat "${MOCK_TENANT_FILE}"
-  exit 0
-fi
-
-if [[ "\${URL}" == */rest/api/3/field ]]; then
-  cat "${MOCK_FIELDS_FILE}"
-  exit 0
-fi
-
-if [[ "\${URL}" == */rest/api/3/issue/* ]] && [[ "\${METHOD}" == "PUT" ]]; then
-  echo '{}'
-  exit 0
-fi
-
-echo '{"ok":true}'
-exit 0
+echo '{}'
 CURLMOCK
 chmod +x "${MOCK_BIN}/curl"
+
+SET_FIELDS_PREFIX="fullsend issues set-fields --tracker jira --fullsend-dir ${FULLSEND_DIR} --project AISDLC --number 8"
 
 run_jira_test() {
   local test_name="$1"
@@ -1123,7 +1065,6 @@ run_jira_test() {
   : > "${CURL_LOG}"
   : > "${GH_LOG}"
   : > "${FS_ENV_LOG}"
-  rm -f "${CURL_DATA_FILE}"
 
   local exit_code=0
   (cd "${run_dir}" && bash "${POST_SCRIPT}") > "${TEST_TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
@@ -1154,402 +1095,90 @@ run_jira_test_stdout() {
   local expected_stdout="$2"
   local expect_failure="${3:-false}"
 
-  local run_dir="${TEST_TMPDIR}/run-${test_name}"
-  mkdir -p "${run_dir}/iteration-1/output"
-  echo "${FIXTURE_JSON}" > "${run_dir}/iteration-1/output/agent-result.json"
-
-  : > "${CURL_LOG}"
-  : > "${GH_LOG}"
-  : > "${FS_ENV_LOG}"
-  rm -f "${CURL_DATA_FILE}"
-
-  local exit_code=0
-  (cd "${run_dir}" && bash "${POST_SCRIPT}") > "${TEST_TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
-
-  if [[ "${expect_failure}" == "true" ]]; then
-    if [[ ${exit_code} -eq 0 ]]; then
-      echo "FAIL: ${test_name} — expected failure but got success"
-      FAILURES=$((FAILURES + 1))
-      return
-    fi
-  elif [[ ${exit_code} -ne 0 ]]; then
-    echo "FAIL: ${test_name} — exit code ${exit_code}"
-    cat "${TEST_TMPDIR}/stdout-${test_name}.log"
-    FAILURES=$((FAILURES + 1))
-    return
-  fi
-
-  if ! grep -qF -- "${expected_stdout}" "${TEST_TMPDIR}/stdout-${test_name}.log"; then
+  run_jira_test "${test_name}" "${expect_failure}"
+  local log="${TEST_TMPDIR}/stdout-${test_name}.log"
+  if ! grep -qF -- "${expected_stdout}" "${log}"; then
     echo "FAIL: ${test_name} — expected output containing '${expected_stdout}'"
-    cat "${TEST_TMPDIR}/stdout-${test_name}.log"
+    cat "${log}"
     FAILURES=$((FAILURES + 1))
     return
   fi
-
-  echo "PASS: ${test_name}"
+  echo "PASS: ${test_name}-message"
 }
 
-# Assert no REST write happened and nothing was sent to a gateway.
+# Assert set-fields was not called and no comment was posted.
 assert_jira_no_writes() {
   local test_name="$1"
-  if [[ -f "${CURL_DATA_FILE}" ]] || grep -qF -- '--request PUT' "${CURL_LOG}"; then
-    echo "FAIL: ${test_name} — a Jira write was sent"
-    cat "${CURL_LOG}"
+  if grep -qF 'issues set-fields' "${GH_LOG}"; then
+    echo "FAIL: ${test_name} — fullsend issues set-fields was called"
+    cat "${GH_LOG}"
+    FAILURES=$((FAILURES + 1))
+  elif grep -qF 'issues post-comment' "${GH_LOG}"; then
+    echo "FAIL: ${test_name} — a comment was posted"
+    cat "${GH_LOG}"
     FAILURES=$((FAILURES + 1))
   else
     echo "PASS: ${test_name}-no-writes"
   fi
 }
 
-# Assert a log has no /rest/api/3 call outside <rest_root>.
-assert_jira_only_rest_root() {
+# Assert no direct Jira REST call (or token mint) was made.
+assert_jira_no_curl() {
   local test_name="$1"
-  local rest_root="$2"
-  if grep -F '/rest/api/3' "${CURL_LOG}" | grep -vqF "${rest_root}/"; then
-    echo "FAIL: ${test_name} — REST call outside ${rest_root}"
+  if [[ -s "${CURL_LOG}" ]]; then
+    echo "FAIL: ${test_name} — curl was called"
     cat "${CURL_LOG}"
     FAILURES=$((FAILURES + 1))
   else
-    echo "PASS: ${test_name}"
+    echo "PASS: ${test_name}-no-curl"
   fi
 }
 
 run_jira_test "jira-happy-path"
-
-run_jira_test "jira-no-gh-calls"
+assert_jira_no_curl "jira-happy-path"
 if grep -qE '^gh ' "${GH_LOG}"; then
   echo "FAIL: jira-no-gh-calls — gh was called but should not be on jira forge"
   cat "${GH_LOG}"
   FAILURES=$((FAILURES + 1))
 else
-  echo "PASS: jira-no-gh-calls-log-empty"
+  echo "PASS: jira-no-gh-calls"
 fi
 
-# --- Gateway URL format and cloud-ID routing ---
+# --- Five-field write through the CLI ---
 
-# Default gateway: the cloud ID comes from the site's tenant_info and REST
-# goes to https://api.atlassian.com/ex/jira/<cloudId>/rest/api/3, never to
-# the site or to <gateway>/rest/api/3 directly.
-run_jira_test "jira-default-gateway-url-format"
-if grep -qF "curl --fail --silent --show-error --connect-timeout 10 --max-time 30 https://redhat.atlassian.net/_edge/tenant_info" "${CURL_LOG}"; then
-  echo "PASS: jira-cloud-id-discovered-from-site-tenant-info"
-else
-  echo "FAIL: jira-cloud-id-discovered-from-site-tenant-info"
-  cat "${CURL_LOG}"
-  FAILURES=$((FAILURES + 1))
-fi
-if grep -qF "${JIRA_DEFAULT_REST}/field" "${CURL_LOG}" \
-  && grep -qF "${JIRA_DEFAULT_REST}/issue/AISDLC-8" "${CURL_LOG}"; then
-  echo "PASS: jira-default-gateway-routes-field-list-and-update"
-else
-  echo "FAIL: jira-default-gateway-routes-field-list-and-update — expected calls at ${JIRA_DEFAULT_REST}"
-  cat "${CURL_LOG}"
-  FAILURES=$((FAILURES + 1))
-fi
-assert_jira_only_rest_root "jira-default-gateway-only-ex-jira-rest" "${JIRA_DEFAULT_REST}"
-if grep -qF "atlassian.net/rest/api/3" "${CURL_LOG}" \
-  || grep -qF "${JIRA_DEFAULT_GATEWAY}/rest/api/3" "${CURL_LOG}"; then
-  echo "FAIL: jira-no-direct-rest-api — /rest/api/3 appended directly to a base"
-  cat "${CURL_LOG}"
-  FAILURES=$((FAILURES + 1))
-else
-  echo "PASS: jira-no-direct-rest-api"
-fi
-# The cloud ID is looked up once per run.
-if [[ "$(grep -cF '/_edge/tenant_info' "${CURL_LOG}")" -eq 1 ]]; then
-  echo "PASS: jira-cloud-id-resolved-once"
-else
-  echo "FAIL: jira-cloud-id-resolved-once"
-  cat "${CURL_LOG}"
-  FAILURES=$((FAILURES + 1))
-fi
-
-write_jira_config() {
-  # $1 = api_url (optional), $2 = base_url (optional)
-  rm -f "${FULLSEND_DIR}/config.yaml"
-  [[ -n "${1:-}${2:-}" ]] || return 0
-  {
-    echo "tracker:"
-    echo "  jira:"
-    [[ -n "${1:-}" ]] && echo "    api_url: \"${1}\""
-    [[ -n "${2:-}" ]] && echo "    base_url: \"${2}\""
-  } > "${FULLSEND_DIR}/config.yaml"
-  return 0
-}
-
-if ! command -v yq &>/dev/null; then
-  echo "SKIP: jira-config-* — yq not found"
-else
-  # tracker.jira.api_url is the gateway base; /ex/jira/<cloudId> is appended.
-  write_jira_config "https://gateway.example.test/" "https://redhat.atlassian.net/"
-  GATEWAY_REST="https://gateway.example.test/ex/jira/${JIRA_CLOUD_ID_VALUE}/rest/api/3"
-  run_jira_test "jira-config-api-url-is-gateway-base"
-  if grep -qF "${GATEWAY_REST}/field" "${CURL_LOG}" \
-    && grep -qF "${GATEWAY_REST}/issue/AISDLC-8" "${CURL_LOG}"; then
-    echo "PASS: jira-config-api-url-routes-through-ex-jira"
-  else
-    echo "FAIL: jira-config-api-url-routes-through-ex-jira — expected calls at ${GATEWAY_REST}"
-    cat "${CURL_LOG}"
-    FAILURES=$((FAILURES + 1))
-  fi
-  assert_jira_only_rest_root "jira-config-api-url-no-other-rest-base" "${GATEWAY_REST}"
-  # Cloud ID still comes from the site, not from the gateway.
-  if grep -F '_edge/tenant_info' "${CURL_LOG}" | grep -qvF "https://redhat.atlassian.net/_edge/tenant_info"; then
-    echo "FAIL: jira-config-tenant-info-from-site-only"
-    cat "${CURL_LOG}"
-    FAILURES=$((FAILURES + 1))
-  else
-    echo "PASS: jira-config-tenant-info-from-site-only"
-  fi
-
-  # A JIRA_API_URL environment variable (which fullsend run sets to a full
-  # gateway URL for the sandbox) must not redirect host-side calls.
-  export JIRA_API_URL="https://env-gateway.example.test/ex/jira/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-  run_jira_test "jira-env-api-url-ignored"
-  if grep -qF "env-gateway.example.test" "${CURL_LOG}"; then
-    echo "FAIL: jira-env-api-url-ignored — REST call used JIRA_API_URL"
-    cat "${CURL_LOG}"
-    FAILURES=$((FAILURES + 1))
-  else
-    echo "PASS: jira-env-api-url-ignored-log"
-  fi
-  unset JIRA_API_URL
-
-  # Scalar `tracker: jira` carries no connection settings: default gateway.
-  printf 'tracker: jira\n' > "${FULLSEND_DIR}/config.yaml"
-  run_jira_test "jira-scalar-tracker-uses-default-gateway"
-  assert_jira_only_rest_root "jira-scalar-tracker-uses-default-gateway-log" "${JIRA_DEFAULT_REST}"
-
-  # --- Invalid or mismatched destinations ---
-
-  write_jira_config "http://evil.example"
-  run_jira_test_stdout "jira-config-api-url-requires-https" "Jira REST base must be https" "true"
-  assert_jira_no_writes "jira-config-api-url-requires-https"
-
-  write_jira_config "https://user:pw@evil.example"
-  run_jira_test_stdout "jira-config-api-url-rejects-userinfo" "is not a plain https URL" "true"
-  assert_jira_no_writes "jira-config-api-url-rejects-userinfo"
-
-  write_jira_config "https://evil.example/path?x=1"
-  run_jira_test_stdout "jira-config-api-url-rejects-query" "is not a plain https URL" "true"
-  assert_jira_no_writes "jira-config-api-url-rejects-query"
-
-  write_jira_config "" "https://other.atlassian.net"
-  run_jira_test_stdout "jira-config-base-url-tenant-mismatch" "does not match ISSUE_URL host" "true"
-  assert_jira_no_writes "jira-config-base-url-tenant-mismatch"
-  if grep -qF '_edge/tenant_info' "${CURL_LOG}"; then
-    echo "FAIL: jira-config-base-url-tenant-mismatch — tenant lookup ran for a mismatched site"
-    FAILURES=$((FAILURES + 1))
-  else
-    echo "PASS: jira-config-base-url-tenant-mismatch-no-lookup"
-  fi
-
-  write_jira_config "" "http://redhat.atlassian.net"
-  run_jira_test_stdout "jira-config-base-url-requires-https" "Jira tracker.jira.base_url must be https" "true"
-
-  write_jira_config
-fi
-
-# --- config.yaml present but unreadable: fail closed ---
-# A missing yq or a yq parse error must not be treated as "no config": that
-# would silently route writes to the default gateway.
-
-# Print a PATH equal to the current one but with every yq hidden: any
-# directory that holds a yq is replaced by a directory of symlinks to its
-# other executables.
-path_without_yq() {
-  local dir out="" shim idx=0 f
-  local -a dirs
-  IFS=: read -r -a dirs <<< "${PATH}"
-  for dir in "${dirs[@]}"; do
-    if [[ -x "${dir}/yq" ]]; then
-      idx=$((idx + 1))
-      shim="${TEST_TMPDIR}/no-yq-bin-${idx}"
-      mkdir -p "${shim}"
-      for f in "${dir}"/*; do
-        [[ -x "${f}" && ! -d "${f}" && "${f##*/}" != "yq" ]] || continue
-        ln -sf "${f}" "${shim}/${f##*/}"
-      done
-      dir="${shim}"
-    fi
-    out="${out:+${out}:}${dir}"
-  done
-  printf '%s' "${out}"
-}
-
-# Assert the run failed before any Jira REST call or tenant lookup.
-assert_jira_no_rest_calls() {
-  local test_name="$1"
-  if grep -qE '/rest/api/3|_edge/tenant_info' "${CURL_LOG}"; then
-    echo "FAIL: ${test_name} — Jira call made despite unreadable config"
-    cat "${CURL_LOG}"
-    FAILURES=$((FAILURES + 1))
-  else
-    echo "PASS: ${test_name}-no-rest-calls"
-  fi
-}
-
-SAVED_PATH="${PATH}"
-PATH_NO_YQ=$(path_without_yq)
-
-# config.yaml present + yq missing → fail, no field PUT.
-write_jira_config "https://gateway.example.test"
-export PATH="${PATH_NO_YQ}"
-run_jira_test_stdout "jira-config-present-yq-missing" "yq is not installed" "true"
-export PATH="${SAVED_PATH}"
-assert_jira_no_writes "jira-config-present-yq-missing"
-assert_jira_no_rest_calls "jira-config-present-yq-missing"
-
-# config.yaml present + yq parse error → fail, no field PUT.
-printf '#!/usr/bin/env bash\necho "yq: parse error" >&2\nexit 1\n' > "${MOCK_BIN}/yq"
-chmod +x "${MOCK_BIN}/yq"
-write_jira_config "https://gateway.example.test"
-run_jira_test_stdout "jira-config-present-yq-parse-error" "failed to parse tracker.jira" "true"
-assert_jira_no_writes "jira-config-present-yq-parse-error"
-assert_jira_no_rest_calls "jira-config-present-yq-parse-error"
-
-# config.yaml present + yq succeeds with empty keys → default gateway.
-printf '#!/usr/bin/env bash\nprintf "\\n"\n' > "${MOCK_BIN}/yq"
-printf 'tracker:\n  jira: {}\n' > "${FULLSEND_DIR}/config.yaml"
-run_jira_test "jira-config-present-empty-keys-uses-default-gateway"
-assert_jira_only_rest_root "jira-config-present-empty-keys-uses-default-gateway-log" "${JIRA_DEFAULT_REST}"
-rm -f "${MOCK_BIN}/yq"
-
-# config.yaml absent + yq missing → today's behavior (default gateway).
-write_jira_config
-export PATH="${PATH_NO_YQ}"
-run_jira_test "jira-config-absent-yq-missing-uses-default-gateway"
-export PATH="${SAVED_PATH}"
-assert_jira_only_rest_root "jira-config-absent-yq-missing-uses-default-gateway-log" "${JIRA_DEFAULT_REST}"
-
-# Cloud-ID discovery failures fail closed and send no credentials or writes.
-echo '{"cloudId":"../../evil"}' > "${MOCK_TENANT_FILE}"
-run_jira_test_stdout "jira-invalid-cloud-id-fails" "returned no valid cloudId" "true"
-assert_jira_no_writes "jira-invalid-cloud-id"
-if grep -qF '/rest/api/3' "${CURL_LOG}"; then
-  echo "FAIL: jira-invalid-cloud-id — REST call made with an invalid cloud ID"
-  cat "${CURL_LOG}"
-  FAILURES=$((FAILURES + 1))
-else
-  echo "PASS: jira-invalid-cloud-id-no-rest-calls"
-fi
-echo '{}' > "${MOCK_TENANT_FILE}"
-run_jira_test_stdout "jira-missing-cloud-id-fails" "returned no valid cloudId" "true"
-assert_jira_no_writes "jira-missing-cloud-id"
-echo "{\"cloudId\":\"${JIRA_CLOUD_ID_VALUE}\"}" > "${MOCK_TENANT_FILE}"
-
-# The tenant_info lookup is unauthenticated: no credentials go to the site.
-run_jira_test "jira-tenant-info-lookup-unauthenticated"
-if grep -F '_edge/tenant_info' "${CURL_LOG}" | grep -qE -- '--user|--oauth2-bearer|fake-jira-token'; then
-  echo "FAIL: jira-tenant-info-lookup-unauthenticated — credentials sent to tenant_info"
-  cat "${CURL_LOG}"
-  FAILURES=$((FAILURES + 1))
-else
-  echo "PASS: jira-tenant-info-lookup-sends-no-credentials"
-fi
-
-SAVED_ISSUE_URL="${ISSUE_URL}"
-export ISSUE_URL="https://evil.example/browse/AISDLC-8"
-run_jira_test "jira-rejects-non-allowlisted-host" "true"
-assert_jira_no_writes "jira-rejects-non-allowlisted-host"
-export ISSUE_URL="${SAVED_ISSUE_URL}"
-
-export JIRA_BASE_URL="https://other.atlassian.net"
-run_jira_test_stdout "jira-base-url-mismatch-fails" "does not match ISSUE_URL host" "true"
-assert_jira_no_writes "jira-base-url-mismatch"
-unset JIRA_BASE_URL
-
-# --- Authentication: bot user (Basic) and service account (Bearer) ---
-
-# Bot user: JIRA_USER_EMAIL set -> Basic auth for the REST calls, and the
-# sticky-comment CLI gets both FULLSEND_JIRA_TOKEN and FULLSEND_JIRA_EMAIL.
-run_jira_test "jira-bot-user-auth"
-if grep -F "${JIRA_DEFAULT_REST}/" "${CURL_LOG}" | grep -vqF -- "--user bot@example.com:fake-jira-token"; then
-  echo "FAIL: jira-bot-user-auth — a REST call lacked Basic auth"
-  cat "${CURL_LOG}"
-  FAILURES=$((FAILURES + 1))
-elif grep -qF -- '--oauth2-bearer' "${CURL_LOG}"; then
-  echo "FAIL: jira-bot-user-auth — Bearer auth used with an email set"
-  FAILURES=$((FAILURES + 1))
-else
-  echo "PASS: jira-bot-user-auth-rest-basic"
-fi
-if grep -qF "email=bot@example.com token=fake-jira-token" "${FS_ENV_LOG}"; then
-  echo "PASS: jira-bot-user-auth-cli-env"
-else
-  echo "FAIL: jira-bot-user-auth-cli-env"
-  cat "${FS_ENV_LOG}"
-  FAILURES=$((FAILURES + 1))
-fi
-
-# Service account: no email (or whitespace only) -> Bearer auth, and the CLI
-# must not see an inherited FULLSEND_JIRA_EMAIL.
-for sa_email in "" "   "; do
-  export JIRA_USER_EMAIL="${sa_email}"
-  export FULLSEND_JIRA_EMAIL="stale@example.com"
-  run_jira_test "jira-service-account-auth"
-  if grep -F "${JIRA_DEFAULT_REST}/" "${CURL_LOG}" | grep -vqF -- "--oauth2-bearer fake-jira-token"; then
-    echo "FAIL: jira-service-account-auth — a REST call lacked Bearer auth (email='${sa_email}')"
-    cat "${CURL_LOG}"
-    FAILURES=$((FAILURES + 1))
-  elif grep -qF -- '--user' "${CURL_LOG}"; then
-    echo "FAIL: jira-service-account-auth — Basic auth used without an email"
-    FAILURES=$((FAILURES + 1))
-  else
-    echo "PASS: jira-service-account-auth-rest-bearer"
-  fi
-  if grep -qF "email=<unset> token=fake-jira-token" "${FS_ENV_LOG}"; then
-    echo "PASS: jira-service-account-auth-cli-env"
-  else
-    echo "FAIL: jira-service-account-auth-cli-env (email='${sa_email}')"
-    cat "${FS_ENV_LOG}"
-    FAILURES=$((FAILURES + 1))
-  fi
-done
-unset FULLSEND_JIRA_EMAIL
-export JIRA_USER_EMAIL="bot@example.com"
-
-# --- Five-field update payload ---
-
-# PUT body is Reach/Impact/Effort/RICE Score as numbers and Confidence as
-# the mapped select. Fixture Confidence 0.8 → 100% (High). RICE Score is
+# One set-fields call names the five RICE fields, numbers and the mapped
+# Confidence option. Fixture Confidence 0.8 → 100% (High). RICE Score is
 # still (3 * 2 * 0.8 / 2 = 2.4) from the unmapped float.
 run_jira_test "jira-writes-five-rice-fields"
-if [[ ! -f "${CURL_DATA_FILE}" ]]; then
-  echo "FAIL: jira-writes-five-rice-fields — no PUT body captured"
+EXPECTED_SET_FIELDS="${SET_FIELDS_PREFIX} --field Reach:number=3 --field Impact:number=2 --field Effort:number=2 --field RICE Score:number=2.4 --field Confidence:string=100% (High)"
+if grep -qxF -- "${EXPECTED_SET_FIELDS}" "${GH_LOG}"; then
+  echo "PASS: jira-writes-five-rice-fields-cli"
+else
+  echo "FAIL: jira-writes-five-rice-fields-cli — expected: ${EXPECTED_SET_FIELDS}"
+  cat "${GH_LOG}"
+  FAILURES=$((FAILURES + 1))
+fi
+if [[ "$(grep -cF 'issues set-fields' "${GH_LOG}")" -eq 1 ]] \
+  && [[ "$(grep -F 'issues set-fields' "${GH_LOG}" | grep -oF -- '--field ' | wc -l)" -eq 5 ]]; then
+  echo "PASS: jira-single-set-fields-call-with-five-fields"
+else
+  echo "FAIL: jira-single-set-fields-call-with-five-fields"
+  cat "${GH_LOG}"
+  FAILURES=$((FAILURES + 1))
+fi
+if grep -F 'issues set-fields' "${GH_LOG}" | grep -Eiq 'rank|priority|status|assignee|--hidden'; then
+  echo "FAIL: jira-does-not-write-rank-or-priority — unexpected field in set-fields"
+  cat "${GH_LOG}"
   FAILURES=$((FAILURES + 1))
 else
-  if jq -e '
-    (.fields | length) == 5
-    and .fields.customfield_10862 == 3
-    and .fields.customfield_10836 == 2
-    and .fields.customfield_10637 == 2
-    and .fields.customfield_10105 == 2.4
-    and .fields.customfield_10838.value == "100% (High)"
-  ' "${CURL_DATA_FILE}" >/dev/null; then
-    echo "PASS: jira-writes-five-rice-fields-payload"
-  else
-    echo "FAIL: jira-writes-five-rice-fields — unexpected payload"
-    cat "${CURL_DATA_FILE}"
-    FAILURES=$((FAILURES + 1))
-  fi
-  if jq -e '.fields | has("priority") or has("rank") or has("assignee") or has("status")' "${CURL_DATA_FILE}" >/dev/null; then
-    echo "FAIL: jira-writes-five-rice-fields — payload includes Rank/Priority/status/assignee"
-    FAILURES=$((FAILURES + 1))
-  fi
-  if jq -e '.fields.customfield_10105 == 2.4' "${CURL_DATA_FILE}" >/dev/null; then
-    echo "PASS: jira-rice-score-uses-unmapped-confidence-float"
-  else
-    echo "FAIL: jira-rice-score-uses-unmapped-confidence-float"
-    cat "${CURL_DATA_FILE}"
-    FAILURES=$((FAILURES + 1))
-  fi
+  echo "PASS: jira-does-not-write-rank-or-priority"
 fi
-if [[ "$(grep -cF -- '--request PUT' "${CURL_LOG}")" -eq 1 ]]; then
-  echo "PASS: jira-single-put-request"
+# The fields are written before the comment is posted.
+if [[ "$(grep -nF 'issues set-fields' "${GH_LOG}" | cut -d: -f1)" -lt "$(grep -nF 'issues post-comment' "${GH_LOG}" | cut -d: -f1)" ]]; then
+  echo "PASS: jira-fields-written-before-comment"
 else
-  echo "FAIL: jira-single-put-request"
-  cat "${CURL_LOG}"
+  echo "FAIL: jira-fields-written-before-comment"
+  cat "${GH_LOG}"
   FAILURES=$((FAILURES + 1))
 fi
 
@@ -1559,20 +1188,12 @@ SAVED_FIXTURE_JSON="${FIXTURE_JSON}"
 FIXTURE_JSON="${FIXTURE_JSON/\"confidence\": 0.8/\"confidence\": 0.6}"
 run_jira_test "jira-maps-confidence-medium"
 FIXTURE_JSON="${SAVED_FIXTURE_JSON}"
-if [[ ! -f "${CURL_DATA_FILE}" ]]; then
-  echo "FAIL: jira-maps-confidence-medium — no PUT body captured"
-  FAILURES=$((FAILURES + 1))
+if grep -F 'issues set-fields' "${GH_LOG}" | grep -qF -- '--field RICE Score:number=1.8 --field Confidence:string=75% (Medium)'; then
+  echo "PASS: jira-maps-confidence-medium-fields"
 else
-  if jq -e '
-    .fields.customfield_10838 == {"value":"75% (Medium)"}
-    and .fields.customfield_10105 == 1.8
-  ' "${CURL_DATA_FILE}" >/dev/null; then
-    echo "PASS: jira-maps-confidence-medium-payload"
-  else
-    echo "FAIL: jira-maps-confidence-medium — expected 75% (Medium) and RICE Score 1.8"
-    cat "${CURL_DATA_FILE}"
-    FAILURES=$((FAILURES + 1))
-  fi
+  echo "FAIL: jira-maps-confidence-medium — expected 75% (Medium) and RICE Score 1.8"
+  cat "${GH_LOG}"
+  FAILURES=$((FAILURES + 1))
 fi
 if grep -qF 'Confidence: 0.6**' "${GH_LOG}"; then
   echo "PASS: jira-maps-confidence-medium-comment-keeps-float"
@@ -1586,24 +1207,12 @@ SAVED_FIXTURE_JSON="${FIXTURE_JSON}"
 FIXTURE_JSON="${FIXTURE_JSON/\"confidence\": 0.8/\"confidence\": 0.2}"
 run_jira_test "jira-maps-confidence-low"
 FIXTURE_JSON="${SAVED_FIXTURE_JSON}"
-if jq -e '.fields.customfield_10838 == {"value":"50% (Low)"}' "${CURL_DATA_FILE}" >/dev/null; then
-  echo "PASS: jira-maps-confidence-low-payload"
+if grep -F 'issues set-fields' "${GH_LOG}" | grep -qF -- '--field Confidence:string=50% (Low)'; then
+  echo "PASS: jira-maps-confidence-low-fields"
 else
   echo "FAIL: jira-maps-confidence-low — expected 50% (Low)"
-  cat "${CURL_DATA_FILE}"
+  cat "${GH_LOG}"
   FAILURES=$((FAILURES + 1))
-fi
-
-# Rank (customfield_10019) and Priority must never appear in the PUT body
-# or the request URL.
-run_jira_test "jira-does-not-write-rank-or-priority"
-if grep -Eiq 'customfield_10019|"priority"|"Rank"|/rank' "${CURL_LOG}" "${CURL_DATA_FILE}"; then
-  echo "FAIL: jira-does-not-write-rank-or-priority — Rank/Priority mentioned in curl"
-  cat "${CURL_LOG}"
-  cat "${CURL_DATA_FILE}"
-  FAILURES=$((FAILURES + 1))
-else
-  echo "PASS: jira-does-not-write-rank-or-priority-log"
 fi
 
 # --- Sticky comment carries the complete breakdown ---
@@ -1660,155 +1269,148 @@ else
   FAILURES=$((FAILURES + 1))
 fi
 
-# --- Field resolution fails closed ---
+# --- set-fields failures fail closed, with an actionable message ---
+# The CLI resolves the fields; its exit code says why a write failed. No
+# comment is posted after a failed write.
 
-# Missing RICE Score field: nothing is written.
-echo '[{"id":"priority","name":"Priority","schema":{"type":"priority"}},{"id":"customfield_10019","name":"Rank","schema":{"type":"any"}}]' > "${MOCK_FIELDS_FILE}"
-run_jira_test_stdout "jira-missing-field-fails" "Jira field 'RICE Score' not found" "true"
-assert_jira_no_writes "jira-missing-field"
-if grep -qF 'post-comment' "${GH_LOG}"; then
-  echo "FAIL: jira-missing-field — comment posted after a failed field write"
-  FAILURES=$((FAILURES + 1))
-fi
+assert_jira_no_comment() {
+  local test_name="$1"
+  if grep -qF 'issues post-comment' "${GH_LOG}"; then
+    echo "FAIL: ${test_name} — comment posted after a failed field write"
+    cat "${GH_LOG}"
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "PASS: ${test_name}-no-comment"
+  fi
+}
 
-# The old five-field names and the superseded score field name are not enough.
-echo '[{"id":"customfield_10101","name":"RICE Reach","schema":{"type":"number"}},{"id":"customfield_10105","name":"RICE PRIORITY SCORE","schema":{"type":"number"}}]' > "${MOCK_FIELDS_FILE}"
-run_jira_test_stdout "jira-legacy-field-names-not-accepted" "Jira field 'RICE Score' not found" "true"
-assert_jira_no_writes "jira-legacy-field-names"
+for case_spec in \
+  "12|jira-set-fields-denied|not an allowed target of the Jira connection" \
+  "14|jira-set-fields-unsupported|does not support Jira field writes" \
+  "15|jira-set-fields-undefined|a Jira administrator must create the Reach, Impact, Effort and RICE Score" \
+  "16|jira-set-fields-invalid|is ambiguous, has the wrong type, or Jira rejected its value" \
+  "1|jira-set-fields-other-failure|failed to write RICE fields on AISDLC-8 with fullsend issues set-fields (exit 1)"; do
+  IFS='|' read -r case_rc case_name case_msg <<< "${case_spec}"
+  export FS_SET_FIELDS_RC="${case_rc}"
+  run_jira_test_stdout "${case_name}" "${case_msg}" "true"
+  unset FS_SET_FIELDS_RC
+  assert_jira_no_comment "${case_name}"
+  assert_jira_no_curl "${case_name}"
+done
 
-# Duplicate field name of the same schema type: ambiguous, so fail closed.
-echo '[{"id":"customfield_10105","name":"RICE Score","schema":{"type":"number"}},{"id":"customfield_10106","name":"RICE Score","schema":{"type":"number"}}]' > "${MOCK_FIELDS_FILE}"
-run_jira_test_stdout "jira-duplicate-field-fails" "not found or not unique (matches=2)" "true"
-assert_jira_no_writes "jira-duplicate-field"
+# --- Tenant check: the run's connection site must own the issue ---
 
-# A site-wide Impact select next to another Impact number field is not
-# ambiguous: write the unique number field.
-echo "${DEFAULT_JIRA_FIELDS}" | jq '. + [{"id":"customfield_10004","name":"Impact","schema":{"type":"option"}}]' > "${MOCK_FIELDS_FILE}"
-run_jira_test "jira-impact-number-amid-site-select"
-if [[ ! -f "${CURL_DATA_FILE}" ]]; then
-  echo "FAIL: jira-impact-number-amid-site-select — no PUT body captured"
-  FAILURES=$((FAILURES + 1))
-elif jq -e '.fields.customfield_10836 == 2 and (.fields | has("customfield_10004") | not)' "${CURL_DATA_FILE}" >/dev/null; then
-  echo "PASS: jira-impact-number-amid-site-select"
+# Without the JIRA_BASE_URL fullsend run exports, the issue's site cannot be
+# checked against the configured one, so nothing is written.
+unset JIRA_BASE_URL
+run_jira_test_stdout "jira-unset-base-url-fails" "JIRA_BASE_URL is not set" "true"
+assert_jira_no_writes "jira-unset-base-url-fails"
+export JIRA_BASE_URL="https://redhat.atlassian.net"
+
+export JIRA_BASE_URL="https://other.atlassian.net"
+run_jira_test_stdout "jira-base-url-mismatch-fails" "does not match ISSUE_URL host" "true"
+assert_jira_no_writes "jira-base-url-mismatch"
+export JIRA_BASE_URL="https://redhat.atlassian.net/"
+run_jira_test "jira-base-url-trailing-slash-accepted"
+export JIRA_BASE_URL="https://redhat.atlassian.net"
+
+SAVED_ISSUE_URL="${ISSUE_URL}"
+export ISSUE_URL="https://evil.example/browse/AISDLC-8"
+run_jira_test "jira-rejects-non-allowlisted-host" "true"
+assert_jira_no_writes "jira-rejects-non-allowlisted-host"
+export ISSUE_URL="${SAVED_ISSUE_URL}"
+
+SAVED_FULLSEND_DIR="${FULLSEND_DIR}"
+unset FULLSEND_DIR
+run_jira_test_stdout "jira-unset-fullsend-dir-fails" "FULLSEND_DIR is not set" "true"
+assert_jira_no_writes "jira-unset-fullsend-dir-fails"
+export FULLSEND_DIR="${SAVED_FULLSEND_DIR}"
+
+# --- No configuration reader or direct REST client remains ---
+
+for script in "${POST_SCRIPT}" "${SCRIPT_DIR}/lib/jira-prioritize-ops.lib.sh"; do
+  if grep -nE '_jira_config_value|tracker\.jira\.|yq |/rest/api/3|_edge/tenant_info|_jira_api ' "${script}"; then
+    echo "FAIL: jira-no-config-reader — ${script##*/} still reads config or calls Jira REST"
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "PASS: jira-no-config-reader: ${script##*/}"
+  fi
+done
+
+# --- Authentication: bot user (Basic) and service account (Bearer) ---
+
+# Bot user: JIRA_USER_EMAIL set -> both CLI calls get FULLSEND_JIRA_TOKEN
+# and FULLSEND_JIRA_EMAIL.
+run_jira_test "jira-bot-user-auth"
+if [[ "$(grep -cxF "email=bot@example.com token=fake-jira-token client-id=<unset> client-secret=" "${FS_ENV_LOG}")" -eq 2 ]]; then
+  echo "PASS: jira-bot-user-auth-cli-env"
 else
-  echo "FAIL: jira-impact-number-amid-site-select — expected number Impact customfield_10836"
-  cat "${CURL_DATA_FILE}"
+  echo "FAIL: jira-bot-user-auth-cli-env"
+  cat "${FS_ENV_LOG}"
   FAILURES=$((FAILURES + 1))
 fi
-echo "${DEFAULT_JIRA_FIELDS}" > "${MOCK_FIELDS_FILE}"
 
-# A system field that happens to be named "RICE Score" must not be written.
-echo '[{"id":"priority","name":"RICE Score","schema":{"type":"priority"}}]' > "${MOCK_FIELDS_FILE}"
-run_jira_test_stdout "jira-rejects-system-field-named-rice" "not a custom field" "true"
-assert_jira_no_writes "jira-rejects-system-field-named-rice"
-
-# A custom field of the wrong type must not be written.
-echo '[{"id":"customfield_10105","name":"RICE Score","schema":{"type":"string"}},{"id":"customfield_10862","name":"Reach","schema":{"type":"number"}},{"id":"customfield_10836","name":"Impact","schema":{"type":"number"}},{"id":"customfield_10637","name":"Effort","schema":{"type":"number"}},{"id":"customfield_10838","name":"Confidence","schema":{"type":"option"}}]' > "${MOCK_FIELDS_FILE}"
-run_jira_test_stdout "jira-rejects-non-number-custom-field" "expected number" "true"
-assert_jira_no_writes "jira-rejects-non-number-custom-field"
-
-# Confidence must stay a select. A number Confidence field is refused.
-echo '[{"id":"customfield_10105","name":"RICE Score","schema":{"type":"number"}},{"id":"customfield_10862","name":"Reach","schema":{"type":"number"}},{"id":"customfield_10836","name":"Impact","schema":{"type":"number"}},{"id":"customfield_10637","name":"Effort","schema":{"type":"number"}},{"id":"customfield_10838","name":"Confidence","schema":{"type":"number"}}]' > "${MOCK_FIELDS_FILE}"
-run_jira_test_stdout "jira-rejects-confidence-number-field" "expected option" "true"
-assert_jira_no_writes "jira-rejects-confidence-number-field"
-
-# "RICE Reach" is not "Reach".
-echo '[{"id":"customfield_10105","name":"RICE Score","schema":{"type":"number"}},{"id":"customfield_10101","name":"RICE Reach","schema":{"type":"number"}},{"id":"customfield_10836","name":"Impact","schema":{"type":"number"}},{"id":"customfield_10637","name":"Effort","schema":{"type":"number"}},{"id":"customfield_10838","name":"Confidence","schema":{"type":"option"}}]' > "${MOCK_FIELDS_FILE}"
-run_jira_test_stdout "jira-rejects-legacy-reach-name" "Jira field 'Reach' not found" "true"
-assert_jira_no_writes "jira-rejects-legacy-reach-name"
-echo "${DEFAULT_JIRA_FIELDS}" > "${MOCK_FIELDS_FILE}"
+# Service account: no email (or whitespace only) -> the CLI must not see an
+# inherited FULLSEND_JIRA_EMAIL.
+for sa_email in "" "   "; do
+  export JIRA_USER_EMAIL="${sa_email}"
+  export FULLSEND_JIRA_EMAIL="stale@example.com"
+  run_jira_test "jira-service-account-auth"
+  if [[ "$(grep -cF "email=<unset> token=fake-jira-token" "${FS_ENV_LOG}")" -eq 2 ]]; then
+    echo "PASS: jira-service-account-auth-cli-env"
+  else
+    echo "FAIL: jira-service-account-auth-cli-env (email='${sa_email}')"
+    cat "${FS_ENV_LOG}"
+    FAILURES=$((FAILURES + 1))
+  fi
+done
+unset FULLSEND_JIRA_EMAIL
+export JIRA_USER_EMAIL="bot@example.com"
 
 SAVED_JIRA_TOKEN="${JIRA_TOKEN}"
 unset JIRA_TOKEN
-run_jira_test "jira-unset-token-fails" "true"
+run_jira_test_stdout "jira-unset-token-fails" "JIRA_TOKEN must be set" "true"
+assert_jira_no_writes "jira-unset-token-fails"
 export JIRA_TOKEN="${SAVED_JIRA_TOKEN}"
 
 # --- OAuth 2.0 client credentials (#1926) ---
 # post-prioritize selects the credential mode with jira_auth_select before
-# any Jira call. Token-only mode is covered above. Client credentials alone
-# mint a Bearer access token: the RICE Score write and the sticky comment
-# work without JIRA_TOKEN, REST calls use the minted token and never Basic
-# auth, the CLI gets the client variables and no token or email, and the
-# secret reaches no command line and no output. The curl mock is wrapped to
-# answer the Atlassian token endpoint (body on stdin).
-JIRA_CLIENT_SECRET_VALUE="prioritize-client-secret-DO-NOT-LEAK"
-mv "${MOCK_BIN}/curl" "${TEST_TMPDIR}/curl-before-client"
-cat > "${MOCK_BIN}/curl" <<CURLMOCK
-#!/usr/bin/env bash
-for arg in "\$@"; do
-  if [[ "\${arg}" == "https://auth.atlassian.com/oauth/token" ]]; then
-    echo "curl \$*" >> "${CURL_LOG}"
-    cat > /dev/null
-    printf '{"access_token":"minted-access-token","expires_in":3600}\n200'
-    exit 0
-  fi
-done
-exec "${TEST_TMPDIR}/curl-before-client" "\$@"
-CURLMOCK
-chmod +x "${MOCK_BIN}/curl"
-
-SAVED_JIRA_TOKEN="${JIRA_TOKEN}"
+# any Jira call. Client credentials alone: the field write and the sticky
+# comment work without JIRA_TOKEN, the CLI gets the client variables and no
+# token or email and mints for itself (no curl), and the secret reaches no
+# command line and no output.
+JIRA_CLIENT_SECRET_VALUE="test-client-secret-value"
 export JIRA_TOKEN=""
 export FULLSEND_JIRA_CLIENT_ID="client-id-1"
 export FULLSEND_JIRA_CLIENT_SECRET="${JIRA_CLIENT_SECRET_VALUE}"
 
-# Client credentials only (JIRA_USER_EMAIL is still set by the harness
-# mapping and must not select Basic auth).
 run_jira_test "jira-client-credentials-only"
-if [[ -f "${CURL_DATA_FILE}" ]] \
-  && jq -e '.fields.customfield_10105 == 2.4 and .fields.customfield_10838.value == "100% (High)"' "${CURL_DATA_FILE}" >/dev/null \
-  && grep -qF -- '--request PUT' "${CURL_LOG}"; then
-  echo "PASS: jira-client-credentials-only-writes-rice-score"
+assert_jira_no_curl "jira-client-credentials-only"
+if grep -qF "${SET_FIELDS_PREFIX}" "${GH_LOG}" \
+  && grep -qF 'fullsend issues post-comment --tracker jira' "${GH_LOG}" \
+  && [[ "$(grep -cxF "email=<unset> token=<unset> client-id=client-id-1 client-secret=set" "${FS_ENV_LOG}")" -eq 2 ]]; then
+  echo "PASS: jira-client-credentials-only-cli-env"
 else
-  echo "FAIL: jira-client-credentials-only-writes-rice-score — expected the RICE Score PUT"
-  cat "${CURL_LOG}" "${TEST_TMPDIR}/stdout-jira-client-credentials-only.log"
-  FAILURES=$((FAILURES + 1))
-fi
-if grep -F "${JIRA_DEFAULT_REST}/" "${CURL_LOG}" | grep -vqF -- "--oauth2-bearer minted-access-token" \
-  || ! grep -qF "${JIRA_DEFAULT_REST}/field" "${CURL_LOG}" \
-  || grep -qF -- '--user' "${CURL_LOG}"; then
-  echo "FAIL: jira-client-credentials-only-rest-bearer — expected the minted Bearer token on every REST call and no Basic auth"
-  cat "${CURL_LOG}"
-  FAILURES=$((FAILURES + 1))
-else
-  echo "PASS: jira-client-credentials-only-rest-bearer"
-fi
-if grep -qF 'fullsend issues post-comment --tracker jira' "${GH_LOG}" \
-  && grep -qF '**RICE Score: 2.4**' "${GH_LOG}" \
-  && grep -qF "email=<unset> token=<unset> client-id=client-id-1 client-secret=set" "${FS_ENV_LOG}"; then
-  echo "PASS: jira-client-credentials-only-sticky-comment-cli-env"
-else
-  echo "FAIL: jira-client-credentials-only-sticky-comment-cli-env — expected the sticky comment with client vars and no token or email for the CLI"
+  echo "FAIL: jira-client-credentials-only-cli-env — expected set-fields and post-comment with client vars and no token or email"
   cat "${GH_LOG}" "${FS_ENV_LOG}"
   FAILURES=$((FAILURES + 1))
 fi
-if grep -qx "::add-mask::minted-access-token" "${TEST_TMPDIR}/stdout-jira-client-credentials-only.log" \
-  && ! grep -qF "${JIRA_CLIENT_SECRET_VALUE}" "${CURL_LOG}" "${GH_LOG}" "${TEST_TMPDIR}/stdout-jira-client-credentials-only.log"; then
-  echo "PASS: jira-client-credentials-only-secret-hidden"
-else
-  echo "FAIL: jira-client-credentials-only-secret-hidden — expected a masked access token and no client secret in argv or output"
-  cat "${CURL_LOG}" "${TEST_TMPDIR}/stdout-jira-client-credentials-only.log"
+if grep -qF "${JIRA_CLIENT_SECRET_VALUE}" "${GH_LOG}" "${TEST_TMPDIR}/stdout-jira-client-credentials-only.log"; then
+  echo "FAIL: jira-client-credentials-only-secret-hidden — client secret in argv or output"
   FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: jira-client-credentials-only-secret-hidden"
 fi
 
-# A token next to client credentials fails closed: no Jira call at all and
-# no write, and the error names the variables, never the secret.
+# A token next to client credentials fails closed: no CLI call and no
+# write, and the error names the variables, never the secret.
 export JIRA_TOKEN="${SAVED_JIRA_TOKEN}"
 run_jira_test_stdout "jira-token-and-client-credentials-fail" "not both" "true"
 assert_jira_no_writes "jira-token-and-client-credentials-fail"
-if [[ -s "${CURL_LOG}" ]]; then
-  echo "FAIL: jira-token-and-client-credentials-fail — a Jira or auth call was made"
-  cat "${CURL_LOG}"
-  FAILURES=$((FAILURES + 1))
-elif grep -qE '^fullsend ' "${GH_LOG}"; then
-  echo "FAIL: jira-token-and-client-credentials-fail — the fullsend CLI was called"
-  cat "${GH_LOG}"
-  FAILURES=$((FAILURES + 1))
-elif grep -qF "${JIRA_CLIENT_SECRET_VALUE}" "${TEST_TMPDIR}/stdout-jira-token-and-client-credentials-fail.log"; then
+assert_jira_no_curl "jira-token-and-client-credentials-fail"
+if grep -qF "${JIRA_CLIENT_SECRET_VALUE}" "${TEST_TMPDIR}/stdout-jira-token-and-client-credentials-fail.log"; then
   echo "FAIL: jira-token-and-client-credentials-fail — the client secret appeared in the output"
   FAILURES=$((FAILURES + 1))
-else
-  echo "PASS: jira-token-and-client-credentials-fail-no-calls"
 fi
 
 # Only one of the two client variables fails closed too.
@@ -1819,7 +1421,6 @@ assert_jira_no_writes "jira-client-id-without-secret-fails"
 
 unset FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET
 export JIRA_TOKEN="${SAVED_JIRA_TOKEN}"
-mv "${TEST_TMPDIR}/curl-before-client" "${MOCK_BIN}/curl"
 
 # Restore GitHub forge and prove no Jira state leaked into it.
 export FULLSEND_FORGE="github"
