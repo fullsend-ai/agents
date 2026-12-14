@@ -1154,14 +1154,14 @@ reset_attachment_stage
 run_attachment_case versions
 attachment_check versions-exit test "${RUN_EXIT}" -eq 0
 attachment_check versions-members attachment_members issue/RHAISTRAT-3189-review.md issue/numeric-id.md \
-  issue/url.md issue/x.md 'issue/caf_ _ notes-26.md' 'issue/caf_ _ notes-27.md' issue/readme.md
+  issue/url.md issue/x.md 'issue/caf_ _ notes~26.md' 'issue/caf_ _ notes~27.md' issue/readme.md
 attachment_check created-winner attachment_content issue/RHAISTRAT-3189-review.md $'revised review\n'
 attachment_check numeric-id-winner attachment_content issue/numeric-id.md $'numeric winner\n'
 attachment_check basename-collision-winner attachment_content issue/x.md $'basename winner\n'
 # Distinct Jira filenames that sanitize to one archive name both survive; the
 # archive name gains the attachment id so neither is treated as a version.
-attachment_check replaced-character-collision-newer attachment_content 'issue/caf_ _ notes-26.md' $'newer notes\n'
-attachment_check replaced-character-collision-older attachment_content 'issue/caf_ _ notes-27.md' $'older notes\n'
+attachment_check replaced-character-collision-newer attachment_content 'issue/caf_ _ notes~26.md' $'newer notes\n'
+attachment_check replaced-character-collision-older attachment_content 'issue/caf_ _ notes~27.md' $'older notes\n'
 attachment_check case-only-collision-winner attachment_content issue/readme.md $'newer case variant\n'
 # The URL tie has the same numeric ID, hence the same download endpoint. Its
 # winning metadata is observable via the original filename in the manifest.
@@ -1169,8 +1169,8 @@ attachment_check versions-manifest attachment_manifest_matches '
   .unavailable == [] and .lookup_errors == [] and
   (.documents | sort_by(.path) | map([.path, .filename, .duplicates_skipped])) == [
     ["issue/RHAISTRAT-3189-review.md", "RHAISTRAT-3189-review.md", 1],
-    ["issue/caf_ _ notes-26.md", "café # notes.md", 0],
-    ["issue/caf_ _ notes-27.md", "café _ notes.md", 0],
+    ["issue/caf_ _ notes~26.md", "café # notes.md", 0],
+    ["issue/caf_ _ notes~27.md", "café _ notes.md", 0],
     ["issue/numeric-id.md", "numeric-id.md", 1],
     ["issue/readme.md", "readme.md", 1],
     ["issue/url.md", "../url.md", 1],
@@ -1182,6 +1182,24 @@ for id in 1317730 10 23 25 26 27 28; do
   version_downloads+=("/attachment/content/${id}?redirect=false")
 done
 attachment_check versions-only-download-winners attachment_requests attachment "${version_downloads[@]}"
+
+# A disambiguated name must not collide with a name that was already unique:
+# a?.md and a*.md both sanitize to a_.md, and a_-1.md is a distinct document.
+reset_attachment_stage
+run_attachment_case sanitized-collision
+attachment_check sanitized-collision-exit test "${RUN_EXIT}" -eq 0
+attachment_check sanitized-collision-members attachment_members issue/a_-1.md 'issue/a_~1.md' 'issue/a_~2.md'
+attachment_check sanitized-collision-first-content attachment_content 'issue/a_~1.md' $'one\n'
+attachment_check sanitized-collision-second-content attachment_content 'issue/a_~2.md' $'two\n'
+attachment_check sanitized-collision-unique-content attachment_content issue/a_-1.md $'three\n'
+attachment_check sanitized-collision-manifest attachment_manifest_matches '
+  .unavailable == [] and .lookup_errors == [] and
+  (.documents | sort_by(.path) | map([.path, .filename, .duplicates_skipped])) == [
+    ["issue/a_-1.md", "a_-1.md", 0],
+    ["issue/a_~1.md", "a?.md", 0],
+    ["issue/a_~2.md", "a*.md", 0]
+  ]
+'
 
 reset_attachment_stage
 run_attachment_case too-large

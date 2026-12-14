@@ -111,6 +111,25 @@ prescript_output() {
 # repository-controlled tools run. Relies on jira-auth.lib.sh and
 # jira-triage-ops.lib.sh (jira_auth_curl, jira_auth_mint, _jira_require_vars,
 # _jira_api_base) when credentials are available.
+#
+# Expected env vars:
+#   RUNNER_TEMP      — required; the runner temp root that holds this job's
+#                      staging directory
+#   GITHUB_RUN_ID or CI_JOB_ID
+#                    — required; identifies this CI job in the staging path.
+#                      GITHUB_RUN_ATTEMPT and GITHUB_JOB are used when set
+#   JIRA_TOKEN       — Jira API token (the code harness maps
+#                      FULLSEND_JIRA_TOKEN to it). Or, instead of it:
+#   FULLSEND_JIRA_CLIENT_ID, FULLSEND_JIRA_CLIENT_SECRET
+#                    — service-account OAuth 2.0 client credentials; REST
+#                      calls then use an access token minted on the runner
+#                      and need JIRA_API_URL. Setting both modes fails.
+#   JIRA_USER_EMAIL  — (optional) bot-user email; with it, requests use Basic
+#                      auth, without it Bearer auth. See lib/jira-auth.lib.sh
+#   JIRA_CODE_ATTACHMENTS_MAX_FILE_BYTES, JIRA_CODE_ATTACHMENTS_MAX_TOTAL_BYTES,
+#   JIRA_CODE_ATTACHMENTS_DEADLINE_SECONDS
+#                    — (optional) caps for one staging run; defaults 10 MiB,
+#                      25 MiB and 120 seconds
 
 [[ -n "${JIRA_CODE_ATTACHMENTS_SH_LOADED:-}" ]] && return 0
 JIRA_CODE_ATTACHMENTS_SH_LOADED=1
@@ -170,12 +189,14 @@ _jira_code_attachment_candidates() {
     def version_key: [(.created // ""), ((.id | tonumber?) // -1), (.content // "")];
     def numeric_id: (.id | tostring | if test("\\A[0-9]+\\z") then . else "-" end);
     def unique_name($name; $id):
+      # "~" cannot survive sanitize: the allow-list has no "~", so no original
+      # name collides with a disambiguated one, and ids are unique.
       $name
       | if test("\\.[^./]+$") then
           capture("(?<stem>.*)(?<ext>\\.[^./]+)$") as $m
-          | $m.stem + "-" + $id + $m.ext
+          | $m.stem + "~" + $id + $m.ext
         else
-          . + "-" + $id
+          . + "~" + $id
         end;
     (.fields.attachment | if type == "array" then . else error("invalid attachments") end) as $attachments
     | (
