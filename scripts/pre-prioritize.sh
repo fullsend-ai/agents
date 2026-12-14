@@ -778,8 +778,12 @@ ${body}"
 # never used to compute RICE Score. Never writes Rank, Priority, status,
 # assignee, or any other Jira field.
 #
+# Confidence is requested as `string/select`, so the CLI itself refuses a
+# Confidence field that is not a Jira select (exit 16) and writes nothing.
+#
 # Needs the fullsend CLI release after v0.59.0, the first with
-# `issues set-fields`.
+# `issues set-fields`, and a build that includes fullsend-ai/fullsend#10461
+# (the `string/select` field type).
 #
 # Jira Cloud only (v1): the issue host must match *.atlassian.net.
 #
@@ -1235,7 +1239,7 @@ forge_update_project_scores() {
     --field "Impact:number=${impact}" \
     --field "Effort:number=${effort}" \
     --field "RICE Score:number=${score}" \
-    --field "Confidence:string=${conf_option}" >/dev/null || rc=$?
+    --field "Confidence:string/select=${conf_option}" >/dev/null || rc=$?
   case "${rc}" in
     0)
       echo "Jira RICE fields updated."

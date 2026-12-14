@@ -1150,7 +1150,7 @@ fi
 # Confidence option. Fixture Confidence 0.8 → 100% (High). RICE Score is
 # still (3 * 2 * 0.8 / 2 = 2.4) from the unmapped float.
 run_jira_test "jira-writes-five-rice-fields"
-EXPECTED_SET_FIELDS="${SET_FIELDS_PREFIX} --field Reach:number=3 --field Impact:number=2 --field Effort:number=2 --field RICE Score:number=2.4 --field Confidence:string=100% (High)"
+EXPECTED_SET_FIELDS="${SET_FIELDS_PREFIX} --field Reach:number=3 --field Impact:number=2 --field Effort:number=2 --field RICE Score:number=2.4 --field Confidence:string/select=100% (High)"
 if grep -qxF -- "${EXPECTED_SET_FIELDS}" "${GH_LOG}"; then
   echo "PASS: jira-writes-five-rice-fields-cli"
 else
@@ -1188,7 +1188,7 @@ SAVED_FIXTURE_JSON="${FIXTURE_JSON}"
 FIXTURE_JSON="${FIXTURE_JSON/\"confidence\": 0.8/\"confidence\": 0.6}"
 run_jira_test "jira-maps-confidence-medium"
 FIXTURE_JSON="${SAVED_FIXTURE_JSON}"
-if grep -F 'issues set-fields' "${GH_LOG}" | grep -qF -- '--field RICE Score:number=1.8 --field Confidence:string=75% (Medium)'; then
+if grep -F 'issues set-fields' "${GH_LOG}" | grep -qF -- '--field RICE Score:number=1.8 --field Confidence:string/select=75% (Medium)'; then
   echo "PASS: jira-maps-confidence-medium-fields"
 else
   echo "FAIL: jira-maps-confidence-medium — expected 75% (Medium) and RICE Score 1.8"
@@ -1207,7 +1207,7 @@ SAVED_FIXTURE_JSON="${FIXTURE_JSON}"
 FIXTURE_JSON="${FIXTURE_JSON/\"confidence\": 0.8/\"confidence\": 0.2}"
 run_jira_test "jira-maps-confidence-low"
 FIXTURE_JSON="${SAVED_FIXTURE_JSON}"
-if grep -F 'issues set-fields' "${GH_LOG}" | grep -qF -- '--field Confidence:string=50% (Low)'; then
+if grep -F 'issues set-fields' "${GH_LOG}" | grep -qF -- '--field Confidence:string/select=50% (Low)'; then
   echo "PASS: jira-maps-confidence-low-fields"
 else
   echo "FAIL: jira-maps-confidence-low — expected 50% (Low)"
