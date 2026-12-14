@@ -96,6 +96,7 @@ script-test:
 	$(call run-timed,bash scripts/pr-review-provisional-result-test.sh)
 	$(call run-timed,bash scripts/pr-review-remediation-test.sh)
 	$(call run-timed,bash scripts/pr-review-dependency-scope-test.sh)
+	$(call run-timed,bash scripts/filter-review-diff-test.sh)
 	$(call run-timed,bash scripts/compose-subagent-prompt-test.sh)
 	$(call run-timed,bash scripts/post-review-test.sh)
 	$(call run-timed,bash scripts/risk-tier1-test.sh)
@@ -136,7 +137,6 @@ script-test:
 	$(call run-timed,bash .github/scripts/workflow-triggers-test.sh)
 	$(call run-timed,test "$(SCRIPT_TEST_TARGET)" = bundled || (cd harness/triggertest && GOWORK=off GOFLAGS= go test -count=1 ./...))
 	$(call run-timed,bash .github/scripts/check-dco-signoff-test.sh)
-	$(call run-timed,bash scripts/filter-review-diff-test.sh)
 
 test: script-test
 
