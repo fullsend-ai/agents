@@ -25,6 +25,70 @@
 #   The script body itself resolves siblings relative to its own location (BASH_SOURCE)
 #   and requires no env var.
 #
+# Workspace mode (what pr-review uses):
+#   compose-subagent-prompt.sh --agent <stem> --runtime-kind pi|codex|none
+#     [--personas <a,b>] [--scope-level none|trivial|small|intent-trivial]
+#     [--dep-scope none|own|full] [--forge github|gitlab] [--workspace <dir>]
+#     [--prior-findings <file>] [--remediation-candidates <file>]
+#     [--triage <file>] [--dependency-scope <file>] [--findings <file>]
+#     [--prior-risk <file>]
+#     --output <file|-> --dispatch <file|->
+#
+#   The caller passes only its own choices; the composer reads every value
+#   that comes from the PR (file names, title, labels, author, body, commit
+#   messages, issue text, head-tree status lines) from the files the forge
+#   recipes already wrote, so none of that text passes through a shell command
+#   the caller writes. It builds a version-1 manifest from them with jq
+#   (--arg / --rawfile / --slurpfile only) and then runs the same validation and
+#   rendering as --manifest mode, so output is identical for the same data.
+#
+#   Caller flags (validated):
+#     --agent           sub-agents/<stem>.md must exist; ^[a-z0-9][a-z0-9-]*$
+#     --runtime-kind    pi|codex|none (required, from the system prompt's runtime note)
+#     --personas        comma list, each ^[a-z0-9][a-z0-9-]*$; names with no staged
+#                       sub-agents/<name>.md are dropped (they cannot be this agent)
+#     --scope-level     stock levels only; custom scope text is --manifest only
+#     --dep-scope       after a SCOPED dependency run: own (pr-diff.txt +
+#                       dep-scope/files) or full (pr-full-diff.txt + full file list)
+#     --forge           default FULLSEND_FORGE, else whichever metadata file exists
+#     --workspace       default COMPOSE_STAGING_ROOT, else /sandbox/workspace
+#
+#   Workspace files read (GitHub name / GitLab name):
+#     pr-data.json / mr-data.json        pr.number/owner/repo, pr_metadata title,
+#                                        author, labels, is_draft
+#     pr-body.txt / mr-body.txt          pr_metadata.pr_body_path (path only)
+#     pr-files.json / mr-changes.json    changed_files, changed_files_stats,
+#                                        files_to_classify (security-triage: first
+#                                        50 patch lines, at most 2000 characters)
+#     pr-diff.txt, pr-full-diff.txt      diff_path (must exist)
+#     dep-scope/files                    changed_files with --dep-scope own
+#     pr-head.manifest                   pr_head_manifest (required for dimension
+#                                        and challenger prompts)
+#     pr-commit-messages.txt + -available + -incomplete
+#                                        commit_messages (GitHub only)
+#     issue-context.txt                  issue_context path + first 4000 characters
+#                                        as evidence, when non-empty
+#     pr-incremental-diff.txt, pr-changed-files.txt, pr-compare-incomplete
+#                                        incremental_diff, changed_since_prior
+#                                        (only when PRIOR_REVIEW_SHA is set; the
+#                                        list is used only when the compare
+#                                        flag file says exactly "false")
+#   Environment read: PRIOR_REVIEW_SHA (hex), PRIOR_REVIEW_PROVENANCE
+#   ([a-z0-9-]), REVIEW_PROTECTED_PATHS (security-triage governance_paths,
+#   split on commas and trimmed).
+#
+#   Values the caller judges are JSON or text files it writes with its
+#   file-writing tool inside the workspace and passes by path:
+#     --prior-findings, --remediation-candidates, --findings: JSON arrays
+#     --triage: the validated security-triage result object; the composer
+#       orders pr-head.manifest lines into security-critical (tagged with the
+#       reason) and standard, and renders the classification summary
+#     --dependency-scope: the dependency-scope paragraph (text)
+#     --prior-risk: {score, level, rationale}
+#   File names that contain control characters (a newline, for example) are
+#   shown JSON-quoted, as pr-head.manifest already does, so one name stays on
+#   one line of the prompt. A missing or malformed required file fails closed.
+#
 # Sibling resolution:
 #   SKILL_DIR is derived from BASH_SOURCE[0] — "${BASH_SOURCE%/*}/.." — so the
 #   composer reads sub-agents/<agent>.md, meta-prompt.md, and linked skills
@@ -137,6 +201,23 @@ MANIFEST_FILE=""
 # Staging root for path validation — overridable for host-side testing via COMPOSE_STAGING_ROOT
 STAGING_ROOT="${COMPOSE_STAGING_ROOT:-/sandbox/workspace}"
 
+# Workspace mode flags (see header). Empty means not given.
+WS_FLAG_SEEN=""
+WS_AGENT=""
+WS_RUNTIME_KIND=""
+WS_PERSONAS=""
+WS_SCOPE_LEVEL=""
+WS_DEP_SCOPE=""
+WS_FORGE=""
+WS_ROOT_FLAG=""
+WS_PRIOR_FINDINGS_FILE=""
+WS_REMEDIATION_FILE=""
+WS_TRIAGE_FILE=""
+WS_DEPENDENCY_SCOPE_FILE=""
+WS_FINDINGS_FILE=""
+WS_PRIOR_RISK_FILE=""
+WS_DERIVED_TMP=""
+
 # --- GHA sanitization (SH-010) ---
 # Strip control characters, neutralize ::, percent-encode % — in that order.
 _gha_sanitize() {
@@ -173,6 +254,9 @@ _fail() {
   fi
   if [ -n "${MANIFEST_TMP:-}" ] && [ -f "${MANIFEST_TMP}" ]; then
     rm -f "${MANIFEST_TMP}"
+  fi
+  if [ -n "${WS_DERIVED_TMP:-}" ] && [ -f "${WS_DERIVED_TMP}" ]; then
+    rm -f "${WS_DERIVED_TMP}"
   fi
   exit 1
 }
@@ -296,14 +380,18 @@ usage() {
   fi
   cat >&2 <<'EOF'
 Usage: compose-subagent-prompt.sh --manifest <file|-> --output <file|-> --dispatch <file|->
+       compose-subagent-prompt.sh --agent <stem> --runtime-kind <kind> [workspace flags]
+                                  --output <file|-> --dispatch <file|->
   --manifest <file|->  manifest JSON file, or - for stdin
+  --agent <stem>       workspace mode: read PR data from the workspace files
   --output   <file|->  prompt output file, or - for stdout
   --dispatch <file|->  dispatch-shape JSON file, or - for stdout
 
   Exactly one of --output / --dispatch may be "-".
-  All three flags are required.
+  --output, --dispatch and one of --manifest / --agent are required.
 
-  Manifest schema version 1 is the authoritative input (see header comment).
+  Manifest schema version 1 is the authoritative input; workspace mode
+  flags and the files they read are listed in the header comment.
 EOF
   exit 2
 }
@@ -387,6 +475,28 @@ parse_args() {
         DISPATCH="$2"
         shift 2
         ;;
+      --agent|--runtime-kind|--personas|--scope-level|--dep-scope|--forge|--workspace|--prior-findings|--remediation-candidates|--triage|--dependency-scope|--findings|--prior-risk)
+        if [ $# -lt 2 ]; then
+          usage "missing argument for $1"
+        fi
+        WS_FLAG_SEEN="$1"
+        case "$1" in
+          --agent) WS_AGENT="$2" ;;
+          --runtime-kind) WS_RUNTIME_KIND="$2" ;;
+          --personas) WS_PERSONAS="$2" ;;
+          --scope-level) WS_SCOPE_LEVEL="$2" ;;
+          --dep-scope) WS_DEP_SCOPE="$2" ;;
+          --forge) WS_FORGE="$2" ;;
+          --workspace) WS_ROOT_FLAG="$2" ;;
+          --prior-findings) WS_PRIOR_FINDINGS_FILE="$2" ;;
+          --remediation-candidates) WS_REMEDIATION_FILE="$2" ;;
+          --triage) WS_TRIAGE_FILE="$2" ;;
+          --dependency-scope) WS_DEPENDENCY_SCOPE_FILE="$2" ;;
+          --findings) WS_FINDINGS_FILE="$2" ;;
+          --prior-risk) WS_PRIOR_RISK_FILE="$2" ;;
+        esac
+        shift 2
+        ;;
       --help|-h)
         usage
         ;;
@@ -396,8 +506,14 @@ parse_args() {
     esac
   done
 
-  if [ -z "${MANIFEST}" ]; then
-    usage "missing required --manifest <file|->"
+  if [ -n "${MANIFEST}" ] && [ -n "${WS_FLAG_SEEN}" ]; then
+    usage "--manifest cannot be combined with workspace flags (${WS_FLAG_SEEN})"
+  fi
+  if [ -z "${MANIFEST}" ] && [ -n "${WS_FLAG_SEEN}" ] && [ -z "${WS_AGENT}" ]; then
+    usage "missing required --agent <stem> for workspace mode"
+  fi
+  if [ -z "${MANIFEST}" ] && [ -z "${WS_AGENT}" ]; then
+    usage "missing required --manifest <file|-> or --agent <stem>"
   fi
   if [ -z "${OUTPUT}" ]; then
     usage "missing required --output <file|->"
@@ -2012,6 +2128,394 @@ _render_challenger_prompt() {
   } >> "$out"
 }
 
+# --- Workspace mode (see header) ---
+# Every jq program below is a fixed string; data reaches jq only through
+# --arg, --rawfile and --slurpfile.
+
+# Normalizes the forge's metadata and files list into one object:
+# {number, owner, repo, title, author, labels, is_draft, files[], head[]}.
+# GitLab's changes payload has no per-file counts, so they are counted from
+# the diff's +/- lines.
+WS_DERIVE_FILTER='
+def count_prefixed($c): [splits("\n")] | map(select(startswith($c))) | length;
+($data[0]) as $d | ($list[0]) as $l |
+(if $forge == "github" then
+  { number: $d.number, owner: $d.base.repo.owner.login, repo: $d.base.repo.name,
+    title: $d.title, author: $d.user.login,
+    labels: [($d.labels // [])[] | .name],
+    is_draft: ($d.draft == true),
+    files: [$l[] | {file: .filename, additions: (.additions // 0),
+                    deletions: (.deletions // 0), patch: (.patch // "")}] }
+ else
+  (($d.web_url // "") | capture("^https://[^/]+/(?<p>.+)/-/merge_requests/[0-9]+$").p) as $p |
+  { number: $d.iid, owner: ($p | split("/") | .[:-1] | join("/")), repo: ($p | split("/") | last),
+    title: $d.title, author: $d.author.username,
+    labels: [($d.labels // [])[] | if type == "object" then .name else . end],
+    is_draft: (($d.draft // $d.work_in_progress // false) == true),
+    files: [$l.changes[] | (.diff // "") as $diff
+            | {file: .new_path, additions: ($diff | count_prefixed("+")),
+               deletions: ($diff | count_prefixed("-")), patch: $diff}] }
+ end)
+| .head = ($head | split("\n") | map(select(length > 0)))'
+
+WS_DERIVED_CHECK='
+type == "object"
+and (.number | type == "number" and . >= 1 and . == floor)
+and (.owner | type == "string" and test("^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$"))
+and (.repo | type == "string" and test("^[A-Za-z0-9._-]+$"))
+and (.title | type == "string") and (.author | type == "string")
+and (.labels | type == "array" and all(.[]; type == "string"))
+and (.files | type == "array" and all(.[]; (.file | type == "string" and length > 0)
+     and (.additions | type == "number") and (.deletions | type == "number")
+     and (.patch | type == "string")))'
+
+# Maps the normalized object plus caller choices onto a version-1 manifest.
+WS_MANIFEST_FILTER='
+def shown: if test("[[:cntrl:]]") then @json else . end;
+def lines: split("\n") | map(select(length > 0));
+def oneline: gsub("[[:cntrl:]]"; " ");
+($derived[0]) as $p |
+($triage[0]) as $t |
+($p.files | map(.file | shown)) as $all_files |
+{
+  version: 1,
+  agent: $agent,
+  pr: {number: $p.number, owner: $p.owner, repo: $p.repo},
+  runtime_note: {kind: $kind, personas: ($personas | split(",") | map(select(length > 0)))},
+  scope_constraint: {level: $level, text: null},
+  sections: (
+    { diff_path: $diff_path,
+      changed_files: (if $agent != "challenger" and $use_dep_files == "1"
+                      then ($dep_files | lines | map(shown)) else $all_files end),
+      changed_files_stats: [$p.files[] | {file: (.file | shown), additions, deletions}],
+      pr_metadata: {title: $p.title, author: $p.author, labels: $p.labels,
+                    is_draft: $p.is_draft, pr_body_path: $body_path} }
+    + (if ($p.head | length) == 0 then {}
+       elif $t == null then {pr_head_manifest: $p.head}
+       else
+         ([$t.security_critical_files[]
+           | {key: .file, value: ((.reason // "") | tostring | oneline | .[0:200])}]
+          | from_entries) as $crit
+         | [$p.head[] | {line: ., path: ((capture("^[^ ]+ (?<p>.*)$") // {p: ""}).p)}] as $hl
+         | { pr_head_security_critical:
+               [$hl[] | select(.path as $x | $crit | has($x)) | "\(.line) — \($crit[.path])"],
+             pr_head_standard: [$hl[] | select(.path as $x | $crit | has($x) | not) | .line],
+             security_triage_classification:
+               ((($t.summary // "") | tostring) + "\nSecurity-critical files: "
+                + (if ($t.security_critical_files | length) == 0 then "none"
+                   else ([$t.security_critical_files[]
+                          | "\(.file | shown) (\((.reason // "") | tostring | oneline))"]
+                         | join(", ")) end)
+                | .[0:4000]) }
+       end)
+    + (if $prior_sha == "" then {}
+       else { prior_review_sha: $prior_sha, incremental_diff: $incremental_path,
+              changed_since_prior: (if $compare_complete == "1"
+                                    then ($changed_since | lines | map(shown)) else "all" end) } end)
+    + (if $provenance == "" then {} else {prior_review_provenance: $provenance} end)
+    + (if $commit_path == "" then {}
+       else {commit_messages: {path: $commit_path, available: true,
+                               incomplete: ($commit_incomplete == "true")}} end)
+    + (if $issue_path == "" then {}
+       else {issue_context: {path: $issue_path, available: true,
+                             evidence: ($issue_text | .[0:4000])}} end)
+    + (if $prior_findings[0] == null then {} else {prior_findings: $prior_findings[0]} end)
+    + (if $remediation[0] == null then {} else {remediation_candidates: $remediation[0]} end)
+    + (if $dependency_scope_set == "1"
+       then {dependency_scope: ($dependency_scope | sub("\\s+$"; ""))} else {} end)
+    + (if $agent == "security-triage" then
+         { governance_paths: ($governance | split(",") | map(gsub("^\\s+|\\s+$"; ""))
+                              | map(select(length > 0))),
+           files_to_classify: [$p.files[] | {file: (.file | shown), additions, deletions,
+                                excerpt: (.patch | split("\n") | .[:50] | join("\n") | .[0:2000])}] }
+       else {} end)
+    + (if $agent == "challenger" then {findings_to_challenge: $findings[0]} else {} end)
+    + (if $agent == "risk-assessment" and $prior_risk[0] != null
+       then {prior_risk_assessment: $prior_risk[0]} else {} end)
+  )
+}'
+
+_ws_name_ok() {
+  [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]]
+}
+
+_ws_require_file() {
+  local f="$1" what="$2"
+  if [ ! -f "$f" ] || [ ! -r "$f" ]; then
+    _fail "workspace file missing or unreadable (${what}): $(_sanitize_and_truncate "$f")"
+  fi
+}
+
+# _ws_require_json FILE WHAT FILTER — FILTER is one of this script's fixed checks.
+_ws_require_json() {
+  local f="$1" what="$2" filter="$3"
+  _ws_require_file "$f" "$what"
+  if ! jq -e "$filter" "$f" >/dev/null 2>&1; then  # SH-009: the exit code decides; jq's stderr is noise
+    _fail "workspace file malformed (${what}): $(_sanitize_and_truncate "$f")"
+  fi
+}
+
+# A file the caller wrote: inside the workspace, no symlinked component, regular file.
+_ws_caller_file() {
+  local f="$1" flag="$2"
+  case "$f" in
+    /*) ;;
+    *) _fail "${flag} must be an absolute path inside ${STAGING_ROOT}: $(_sanitize_and_truncate "$f")" ;;
+  esac
+  _validate_staging_path "$f" "$flag"
+  _ws_require_file "$f" "$flag"
+}
+
+_ws_resolve_root() {
+  if [ -n "${WS_ROOT_FLAG}" ]; then
+    STAGING_ROOT="${WS_ROOT_FLAG}"
+  fi
+  STAGING_ROOT="${STAGING_ROOT%/}"
+  case "${STAGING_ROOT}" in
+    /?*) ;;
+    *) _fail "workspace must be an absolute directory path: $(_sanitize_and_truncate "${STAGING_ROOT}")" ;;
+  esac
+  if [ ! -d "${STAGING_ROOT}" ]; then
+    _fail "workspace directory not found: $(_sanitize_and_truncate "${STAGING_ROOT}")"
+  fi
+}
+
+_ws_resolve_forge() {
+  local forge="${WS_FORGE:-${FULLSEND_FORGE:-}}"
+  if [ -z "$forge" ]; then
+    if [ -f "${STAGING_ROOT}/pr-data.json" ] && [ ! -f "${STAGING_ROOT}/mr-data.json" ]; then
+      forge=github
+    elif [ -f "${STAGING_ROOT}/mr-data.json" ] && [ ! -f "${STAGING_ROOT}/pr-data.json" ]; then
+      forge=gitlab
+    else
+      _fail "cannot tell the forge: pass --forge github|gitlab (or set FULLSEND_FORGE)"
+    fi
+  fi
+  case "$forge" in
+    github|gitlab) WS_FORGE="$forge" ;;
+    *) _fail "forge must be github or gitlab, got $(_sanitize_and_truncate "$forge")" ;;
+  esac
+}
+
+_ws_validate_flags() {
+  if ! _ws_name_ok "${WS_AGENT}"; then
+    _fail "--agent must match ^[a-z0-9][a-z0-9-]*\$, got $(_sanitize_and_truncate "${WS_AGENT}")"
+  fi
+  if [ ! -f "${SUB_AGENTS_DIR}/${WS_AGENT}.md" ]; then
+    _fail "unknown agent: ${WS_AGENT} (no sub-agents/${WS_AGENT}.md)"
+  fi
+  case "${WS_RUNTIME_KIND}" in
+    pi|codex|none) ;;
+    "") _fail "--runtime-kind is required (pi, codex or none)" ;;
+    *) _fail "--runtime-kind must be one of pi, codex, none, got $(_sanitize_and_truncate "${WS_RUNTIME_KIND}")" ;;
+  esac
+  WS_SCOPE_LEVEL="${WS_SCOPE_LEVEL:-none}"
+  case "${WS_SCOPE_LEVEL}" in
+    none|trivial|small|intent-trivial) ;;
+    *) _fail "--scope-level must be one of none, trivial, small, intent-trivial, got $(_sanitize_and_truncate "${WS_SCOPE_LEVEL}")" ;;
+  esac
+  WS_DEP_SCOPE="${WS_DEP_SCOPE:-none}"
+  case "${WS_DEP_SCOPE}" in
+    none|own|full) ;;
+    *) _fail "--dep-scope must be one of none, own, full, got $(_sanitize_and_truncate "${WS_DEP_SCOPE}")" ;;
+  esac
+  # Personas: names only; keep the staged ones (the dispatch rule only asks
+  # whether this agent's own name is listed).
+  if ! [[ "${WS_PERSONAS}" =~ ^[a-z0-9,\ -]*$ ]]; then
+    _fail "--personas must be a comma-separated list of persona names, got $(_sanitize_and_truncate "${WS_PERSONAS}")"
+  fi
+  local kept="" p
+  local -a plist=()
+  IFS=',' read -ra plist <<< "${WS_PERSONAS}"
+  for p in "${plist[@]}"; do
+    p="${p// /}"
+    if [ -z "$p" ]; then
+      continue
+    fi
+    if ! _ws_name_ok "$p"; then
+      _fail "--personas entry is not a persona name: $(_sanitize_and_truncate "$p")"
+    fi
+    if [ -f "${SUB_AGENTS_DIR}/${p}.md" ]; then
+      kept="${kept:+${kept},}${p}"
+    fi
+  done
+  WS_PERSONAS="${kept}"
+
+  if [ -n "${WS_PRIOR_FINDINGS_FILE}" ]; then
+    _ws_caller_file "${WS_PRIOR_FINDINGS_FILE}" "--prior-findings"
+    _ws_require_json "${WS_PRIOR_FINDINGS_FILE}" "--prior-findings" 'type == "array"'
+  fi
+  if [ -n "${WS_REMEDIATION_FILE}" ]; then
+    _ws_caller_file "${WS_REMEDIATION_FILE}" "--remediation-candidates"
+    _ws_require_json "${WS_REMEDIATION_FILE}" "--remediation-candidates" 'type == "array"'
+  fi
+  if [ -n "${WS_FINDINGS_FILE}" ]; then
+    _ws_caller_file "${WS_FINDINGS_FILE}" "--findings"
+    _ws_require_json "${WS_FINDINGS_FILE}" "--findings" 'type == "array"'
+  elif [ "${WS_AGENT}" = "challenger" ]; then
+    _fail "challenger requires --findings <file>"
+  fi
+  if [ -n "${WS_TRIAGE_FILE}" ]; then
+    _ws_caller_file "${WS_TRIAGE_FILE}" "--triage"
+    _ws_require_json "${WS_TRIAGE_FILE}" "--triage" 'type == "object"
+      and (.security_critical_files | type == "array")
+      and all(.security_critical_files[]; type == "object" and (.file | type == "string"))
+      and (.standard_files | type == "array")'
+  fi
+  if [ -n "${WS_PRIOR_RISK_FILE}" ]; then
+    _ws_caller_file "${WS_PRIOR_RISK_FILE}" "--prior-risk"
+    _ws_require_json "${WS_PRIOR_RISK_FILE}" "--prior-risk" 'type == "object"'
+  fi
+  if [ -n "${WS_DEPENDENCY_SCOPE_FILE}" ]; then
+    _ws_caller_file "${WS_DEPENDENCY_SCOPE_FILE}" "--dependency-scope"
+  fi
+}
+
+# _ws_derive OUT HEAD_REQUIRED — normalized PR data from the forge files.
+_ws_derive() {
+  local out="$1" head_required="$2" ws="${STAGING_ROOT}"
+  local data list list_filter body head
+  if [ "${WS_FORGE}" = "github" ]; then
+    data="${ws}/pr-data.json"; list="${ws}/pr-files.json"; body="${ws}/pr-body.txt"
+    list_filter='type == "array"'
+  else
+    data="${ws}/mr-data.json"; list="${ws}/mr-changes.json"; body="${ws}/mr-body.txt"
+    list_filter='type == "object" and (.changes | type == "array")'
+  fi
+  _ws_require_json "$data" "PR metadata" 'type == "object"'
+  _ws_require_json "$list" "changed files list" "$list_filter"
+  _ws_require_file "$body" "PR body"
+  head="${ws}/pr-head.manifest"
+  if [ ! -f "$head" ]; then
+    if [ "$head_required" = "1" ]; then
+      _fail "workspace file missing (PR head status list): $(_sanitize_and_truncate "$head")"
+    fi
+    head=/dev/null
+  fi
+  if ! jq -n --arg forge "${WS_FORGE}" --slurpfile data "$data" --slurpfile list "$list" \
+      --rawfile head "$head" "${WS_DERIVE_FILTER}" > "$out" 2>/dev/null; then  # SH-009: the exit code decides
+    _fail "cannot read PR data from the workspace files: $(_sanitize_and_truncate "$data")"
+  fi
+  if ! jq -e "${WS_DERIVED_CHECK}" "$out" >/dev/null 2>&1; then  # SH-009: the exit code decides
+    _fail "PR data in the workspace files is malformed: $(_sanitize_and_truncate "$data")"
+  fi
+}
+
+# _ws_build_manifest DERIVED OUT
+_ws_build_manifest() {
+  local derived="$1" out="$2" ws="${STAGING_ROOT}"
+  local body_path diff_path dep_files=/dev/null use_dep_files=0
+  if [ "${WS_FORGE}" = "github" ]; then
+    body_path="${ws}/pr-body.txt"
+  else
+    body_path="${ws}/mr-body.txt"
+  fi
+  if [ "${WS_DEP_SCOPE}" = "full" ]; then
+    diff_path="${ws}/pr-full-diff.txt"
+  else
+    diff_path="${ws}/pr-diff.txt"
+  fi
+  _ws_require_file "$diff_path" "diff"
+  if [ "${WS_DEP_SCOPE}" = "own" ]; then
+    dep_files="${ws}/dep-scope/files"
+    _ws_require_file "$dep_files" "dependency-scoped file list"
+    use_dep_files=1
+  fi
+
+  local prior_sha="${PRIOR_REVIEW_SHA:-}" provenance="${PRIOR_REVIEW_PROVENANCE:-}"
+  if [ -n "$prior_sha" ] && ! [[ "$prior_sha" =~ ^[0-9a-f]{7,64}$ ]]; then
+    _fail "PRIOR_REVIEW_SHA must be a hex commit SHA, got $(_sanitize_and_truncate "$prior_sha")"
+  fi
+  if [ -n "$provenance" ] && ! [[ "$provenance" =~ ^[a-z0-9-]{1,64}$ ]]; then
+    _fail "PRIOR_REVIEW_PROVENANCE has an unexpected value: $(_sanitize_and_truncate "$provenance")"
+  fi
+  local incremental_path="" changed_since=/dev/null compare_complete=0
+  if [ -n "$prior_sha" ]; then
+    # Missing or non-"false" compare state is incomplete (re-review step 2a).
+    incremental_path="${ws}/pr-diff.txt"
+    if [ -f "${ws}/pr-incremental-diff.txt" ]; then
+      incremental_path="${ws}/pr-incremental-diff.txt"
+      if [ -f "${ws}/pr-changed-files.txt" ] \
+        && [ "$(cat "${ws}/pr-compare-incomplete" 2>/dev/null)" = "false" ]; then  # SH-009: a missing flag file means incomplete
+        changed_since="${ws}/pr-changed-files.txt"
+        compare_complete=1
+      fi
+    fi
+  fi
+
+  local commit_path="" commit_incomplete="true"
+  if [ "${WS_FORGE}" = "github" ] && [ -f "${ws}/pr-commit-messages.txt" ] \
+    && [ "$(cat "${ws}/pr-commit-messages-available" 2>/dev/null)" = "true" ]; then  # SH-009: a missing flag file means unavailable
+    commit_path="${ws}/pr-commit-messages.txt"
+    if [ "$(cat "${ws}/pr-commit-messages-incomplete" 2>/dev/null)" = "false" ]; then  # SH-009: a missing flag file means incomplete
+      commit_incomplete="false"
+    fi
+  fi
+
+  local issue_path="" issue_file=/dev/null
+  if [ -s "${ws}/issue-context.txt" ]; then
+    issue_path="${ws}/issue-context.txt"
+    issue_file="${issue_path}"
+  fi
+
+  local dependency_scope_set=0
+  if [ -n "${WS_DEPENDENCY_SCOPE_FILE}" ]; then
+    dependency_scope_set=1
+  fi
+
+  if ! jq -n \
+      --slurpfile derived "$derived" \
+      --slurpfile triage "${WS_TRIAGE_FILE:-/dev/null}" \
+      --slurpfile prior_findings "${WS_PRIOR_FINDINGS_FILE:-/dev/null}" \
+      --slurpfile remediation "${WS_REMEDIATION_FILE:-/dev/null}" \
+      --slurpfile findings "${WS_FINDINGS_FILE:-/dev/null}" \
+      --slurpfile prior_risk "${WS_PRIOR_RISK_FILE:-/dev/null}" \
+      --rawfile dependency_scope "${WS_DEPENDENCY_SCOPE_FILE:-/dev/null}" \
+      --rawfile dep_files "$dep_files" \
+      --rawfile changed_since "$changed_since" \
+      --rawfile issue_text "$issue_file" \
+      --arg agent "${WS_AGENT}" \
+      --arg kind "${WS_RUNTIME_KIND}" \
+      --arg personas "${WS_PERSONAS}" \
+      --arg level "${WS_SCOPE_LEVEL}" \
+      --arg diff_path "$diff_path" \
+      --arg body_path "$body_path" \
+      --arg use_dep_files "$use_dep_files" \
+      --arg prior_sha "$prior_sha" \
+      --arg provenance "$provenance" \
+      --arg incremental_path "$incremental_path" \
+      --arg compare_complete "$compare_complete" \
+      --arg commit_path "$commit_path" \
+      --arg commit_incomplete "$commit_incomplete" \
+      --arg issue_path "$issue_path" \
+      --arg dependency_scope_set "$dependency_scope_set" \
+      --arg governance "${REVIEW_PROTECTED_PATHS:-}" \
+      "${WS_MANIFEST_FILTER}" > "$out" 2>/dev/null; then  # SH-009: the exit code decides
+    _fail "cannot build the sub-agent manifest from the workspace files"
+  fi
+}
+
+# Builds the manifest for --agent mode into MANIFEST_TMP and points
+# MANIFEST_FILE at it; the normal validation and rendering follow.
+_ws_compose_manifest() {
+  _ws_resolve_root
+  _ws_validate_flags
+  _ws_resolve_forge
+  local head_required=1
+  case "${WS_AGENT}" in
+    security-triage|risk-assessment) head_required=0 ;;
+  esac
+  WS_DERIVED_TMP="$(mktemp /tmp/review-subagent-derived.XXXXXX)" \
+    || _fail "cannot create a temporary file"
+  _ws_derive "${WS_DERIVED_TMP}" "$head_required"
+  MANIFEST_TMP="$(mktemp /tmp/review-subagent-workspace-manifest.XXXXXX)" \
+    || _fail "cannot create a temporary file"
+  _ws_build_manifest "${WS_DERIVED_TMP}" "${MANIFEST_TMP}"
+  rm -f "${WS_DERIVED_TMP}"
+  WS_DERIVED_TMP=""
+  MANIFEST_FILE="${MANIFEST_TMP}"
+}
+
 main() {
   parse_args "$@"
 
@@ -2023,7 +2527,9 @@ main() {
   _validate_sibling_inputs
 
     # Resolve manifest file (handle stdin)
-  if [ "${MANIFEST}" = "-" ]; then
+  if [ -n "${WS_AGENT}" ]; then
+    _ws_compose_manifest
+  elif [ "${MANIFEST}" = "-" ]; then
     MANIFEST_TMP="$(mktemp /tmp/review-subagent-manifest.XXXXXX.json)"
     cat > "${MANIFEST_TMP}"
     MANIFEST_FILE="${MANIFEST_TMP}"

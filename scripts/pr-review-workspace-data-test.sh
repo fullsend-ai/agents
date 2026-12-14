@@ -1,0 +1,415 @@
+#!/usr/bin/env bash
+# pr-review-workspace-data-test.sh — compose-subagent-prompt.sh workspace mode
+# and write-review-context.sh read PR-author text (file names, title, labels,
+# commit messages, issue text) from the workspace files and keep it verbatim,
+# without that text passing through any shell command.
+#
+# The fixture workspace carries changed files named `EOF`, `it's.md`,
+# `$(touch PWNED).txt`, `a"b.go`, one with backticks, `${HOME}.cfg`, and one
+# with newlines; the title, labels, commit messages and issue text carry the
+# same kinds of characters. Every fixture file is built with jq --arg or
+# printf '%s', never by interpolating the text into a command.
+#
+# Run from repo root: bash scripts/pr-review-workspace-data-test.sh
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+COMPOSE="${REPO_ROOT}/skills/pr-review/scripts/compose-subagent-prompt.sh"
+CONTEXT_WRITER="${REPO_ROOT}/skills/pr-review/scripts/write-review-context.sh"
+
+FAILURES=0
+WORK="$(mktemp -d)"
+trap 'rm -rf "${WORK}"' EXIT
+# Commands run from here, so a stray relative `touch` would land inside WORK.
+mkdir -p "${WORK}/cwd"
+cd "${WORK}/cwd"
+
+# The host's forge and prior-review settings must not leak into the fixtures.
+unset FULLSEND_FORGE PRIOR_REVIEW_SHA PRIOR_REVIEW_PROVENANCE REVIEW_PROTECTED_PATHS COMPOSE_STAGING_ROOT
+
+pass() { echo "PASS: $1"; }
+fail() {
+  echo "FAIL: $1"
+  FAILURES=$((FAILURES + 1))
+}
+check() {
+  local name="$1"
+  shift
+  if "$@"; then pass "${name}"; else fail "${name}"; fi
+}
+has_line() { grep -qxF -e "$2" "$1"; }
+lacks() { ! grep -qF -e "$2" "$1"; }
+
+# section FILE HEADING — the lines after the first line equal to HEADING, up
+# to the next empty line or `### ` heading.
+section() {
+  awk -v h="$2" 'f && ($0 == "" || /^### /) { exit } f { print } $0 == h { f = 1 }' "$1"
+}
+
+# same_lines NAME EXPECTED_FILE ACTUAL_TEXT — exact multi-line comparison.
+same_lines() {
+  local name="$1" expected="$2" actual="$3"
+  if [ "$(cat "${expected}")" = "${actual}" ]; then
+    pass "${name}"
+  else
+    fail "${name}"
+    diff -u "${expected}" <(printf '%s\n' "${actual}") | head -20 || true
+  fi
+}
+
+# No marker file anywhere a substituted command could have written one.
+no_marker() {
+  test -z "$(find "${WORK}" "${REPO_ROOT}/skills" "${REPO_ROOT}/scripts" -name PWNED 2>/dev/null)" \
+    && test ! -e "${REPO_ROOT}/PWNED" && test ! -e /tmp/PWNED
+}
+
+# compose OUT_NAME ARGS... — run the composer in workspace mode on WS.
+compose() {
+  local name="$1"
+  shift
+  RC=0
+  COMPOSE_STAGING_ROOT="${WS}" bash "${COMPOSE}" "$@" \
+    --output "${WORK}/${name}.prompt" --dispatch "${WORK}/${name}.dispatch" \
+    > "${WORK}/${name}.stdout" 2> "${WORK}/${name}.stderr" || RC=$?
+}
+
+# --- fixture values ----------------------------------------------------------
+N1='EOF'
+N2="it's.md"
+N3='$(touch PWNED).txt'
+N4='a"b.go'
+N5='x`touch PWNED`y.sh'
+N6=$'dir/line1\nEOF\nline3.txt'
+N6_SHOWN='"dir/line1\nEOF\nline3.txt"'
+N7='${HOME}.cfg'
+TITLE=$'Fix $(touch PWNED) it\'s "q" `touch PWNED`'
+LABEL1='x$(touch PWNED)'
+LABEL2="it's"
+COMMITS=$'first line\nEOF\n$(touch PWNED) it\'s\n'
+ISSUE=$'{"number":5,"title":"Issue it\'s $(touch PWNED)","body":"EOF"}\n'
+
+# make_github_ws DIR — a GitHub workspace as the forge recipes leave it.
+make_github_ws() {
+  local ws="$1"
+  mkdir -p "${ws}"
+  jq -n --arg t "${TITLE}" --arg l1 "${LABEL1}" --arg l2 "${LABEL2}" \
+    '{number: 42, title: $t, user: {login: "bob"}, labels: [{name: $l1}, {name: $l2}],
+      draft: false, commits: 3, head: {sha: "0123456789abcdef0123456789abcdef01234567"},
+      base: {repo: {name: "repo", owner: {login: "org"}, full_name: "org/repo"}}}' \
+    > "${ws}/pr-data.json"
+  jq -n --arg n1 "${N1}" --arg n2 "${N2}" --arg n3 "${N3}" --arg n4 "${N4}" \
+    --arg n5 "${N5}" --arg n6 "${N6}" --arg n7 "${N7}" \
+    '[{filename: $n1, additions: 1, deletions: 0, status: "added", patch: "@@ -0,0 +1 @@\n+EOF"},
+      {filename: $n2, additions: 2, deletions: 1, status: "modified", patch: "@@ -1 +1,2 @@\n-a\n+b\n+c"},
+      {filename: $n3, additions: 3, deletions: 0, status: "added", patch: "@@ -0,0 +1,3 @@\n+1\n+2\n+3"},
+      {filename: $n4, additions: 0, deletions: 4, status: "modified", patch: "@@"},
+      {filename: $n5, additions: 5, deletions: 5, status: "modified", patch: "@@"},
+      {filename: $n6, additions: 6, deletions: 0, status: "added", patch: "@@"},
+      {filename: $n7, additions: 7, deletions: 1, status: "modified", patch: "@@"}]' \
+    > "${ws}/pr-files.json"
+  printf '%s\n' "PR body it's \$(touch PWNED)" > "${ws}/pr-body.txt"
+  printf '%s\n' 'diff --git a/x b/x' > "${ws}/pr-diff.txt"
+  printf '%s\n' "ok ${N1}" "ok ${N2}" "ok ${N3}" "ok ${N4}" "ok ${N5}" \
+    "unsafe ${N6_SHOWN}" "ok ${N7}" > "${ws}/pr-head.manifest"
+  printf '%s' "${COMMITS}" > "${ws}/pr-commit-messages.txt"
+  printf '%s\n' true > "${ws}/pr-commit-messages-available"
+  printf '%s\n' false > "${ws}/pr-commit-messages-incomplete"
+  printf '%s' "${ISSUE}" > "${ws}/issue-context.txt"
+}
+
+WS="${WORK}/ws"
+make_github_ws "${WS}"
+
+EXPECTED_FILES="${WORK}/expected-files.txt"
+printf '%s\n' "${N1}" "${N2}" "${N3}" "${N4}" "${N5}" "${N6_SHOWN}" "${N7}" > "${EXPECTED_FILES}"
+
+# --- dimension prompt (correctness) -----------------------------------------
+compose dim --agent correctness --runtime-kind pi --personas 'correctness, security,not-staged'
+P="${WORK}/dim.prompt"
+check "dimension: composer exits 0" test "${RC}" -eq 0
+check "dimension: stderr is empty" test ! -s "${WORK}/dim.stderr"
+same_lines "dimension: changed files are every name, verbatim, one per line" \
+  "${EXPECTED_FILES}" "$(section "${P}" '### Changed files')"
+same_lines "dimension: PR head lines are pr-head.manifest verbatim" \
+  "${WS}/pr-head.manifest" "$(section "${P}" 'Status other than `ok`: state that tree verification is unavailable.')"
+check "dimension: title verbatim" has_line "${P}" "Title: ${TITLE}"
+check "dimension: labels verbatim" has_line "${P}" "Labels: ${LABEL1}, ${LABEL2}"
+check "dimension: author from the PR metadata" has_line "${P}" "Author: bob"
+check "dimension: body path, not body text" has_line "${P}" "Body path: ${WS}/pr-body.txt"
+check "dimension: diff path" has_line "${P}" "Read \`${WS}/pr-diff.txt\`."
+check "dimension: meta-prompt filled from the PR metadata" has_line "${P}" "You are reviewing PR #42 in org/repo."
+check "dimension: commit messages by path, complete" has_line "${P}" "${WS}/pr-commit-messages.txt; true; false"
+check "dimension: issue context path" has_line "${P}" "Path: ${WS}/issue-context.txt"
+check "dimension: issue text kept verbatim as evidence" has_line "${P}" "Evidence: $(head -1 "${WS}/issue-context.txt")"
+check "dimension: untrusted fence exactly once" \
+  test "$(grep -cxF '<untrusted-prior-review-data>' "${P}")" -eq 1 -a "$(grep -cxF '</untrusted-prior-review-data>' "${P}")" -eq 1
+check "dimension: guard flag last" test "$(tail -1 "${P}")" = "REVIEW_SUB_AGENT_TRUE"
+check "dimension: dispatch is the pi listed shape" test "$(cat "${WORK}/dim.dispatch")" = '{"subagent_type":"correctness"}'
+check "dimension: no marker file was created" no_marker
+
+# Same data through --manifest mode, with the manifest built by jq --arg: the
+# workspace mode must render byte-identical output.
+PARITY_MANIFEST="${WORK}/parity.json"
+jq -n --rawfile files "${EXPECTED_FILES}" --rawfile head "${WS}/pr-head.manifest" \
+  --rawfile issue "${WS}/issue-context.txt" --slurpfile stats "${WS}/pr-files.json" \
+  --arg ws "${WS}" --arg t "${TITLE}" --arg l1 "${LABEL1}" --arg l2 "${LABEL2}" '
+  def lines: split("\n") | map(select(length > 0));
+  ($files | lines) as $f |
+  {version: 1, agent: "correctness", pr: {number: 42, owner: "org", repo: "repo"},
+   runtime_note: {kind: "pi", personas: ["correctness", "security"]},
+   scope_constraint: {level: "none", text: null},
+   sections: {diff_path: "\($ws)/pr-diff.txt", changed_files: $f,
+     changed_files_stats: [range(0; $f | length) as $i
+       | {file: $f[$i], additions: $stats[0][$i].additions, deletions: $stats[0][$i].deletions}],
+     pr_head_manifest: ($head | lines),
+     pr_metadata: {title: $t, author: "bob", labels: [$l1, $l2], is_draft: false,
+                   pr_body_path: "\($ws)/pr-body.txt"},
+     commit_messages: {path: "\($ws)/pr-commit-messages.txt", available: true, incomplete: false},
+     issue_context: {path: "\($ws)/issue-context.txt", available: true, evidence: $issue}}}' \
+  > "${PARITY_MANIFEST}"
+RC=0
+COMPOSE_STAGING_ROOT="${WS}" bash "${COMPOSE}" --manifest "${PARITY_MANIFEST}" \
+  --output "${WORK}/parity.prompt" --dispatch "${WORK}/parity.dispatch" 2> "${WORK}/parity.stderr" || RC=$?
+check "parity: --manifest mode accepts the equivalent manifest" test "${RC}" -eq 0
+check "parity: workspace mode prompt is byte-identical to --manifest mode" cmp -s "${P}" "${WORK}/parity.prompt"
+check "parity: dispatch is identical" cmp -s "${WORK}/dim.dispatch" "${WORK}/parity.dispatch"
+
+# --- risk-assessment ------------------------------------------------------------
+compose risk --agent risk-assessment --runtime-kind none
+P="${WORK}/risk.prompt"
+check "risk: composer exits 0" test "${RC}" -eq 0
+EXPECTED_ROWS="${WORK}/expected-rows.txt"
+{
+  printf '%s\n' '| File | Additions | Deletions |' '|------|-----------|-----------|'
+  printf '| %s | 1 | 0 |\n| %s | 2 | 1 |\n| %s | 3 | 0 |\n| %s | 0 | 4 |\n' "${N1}" "${N2}" "${N3}" "${N4}"
+  printf '| %s | 5 | 5 |\n| %s | 6 | 0 |\n| %s | 7 | 1 |\n' "${N5}" "${N6_SHOWN}" "${N7}"
+} > "${EXPECTED_ROWS}"
+same_lines "risk: stats table rows carry every name and count" "${EXPECTED_ROWS}" "$(section "${P}" '### Changed files')"
+check "risk: title verbatim" has_line "${P}" "Title: ${TITLE}"
+check "risk: no prior assessment renders the first-review line" has_line "${P}" "none (first review)"
+check "risk: no marker file was created" no_marker
+
+printf '%s\n' '{"score": 2, "level": "low", "rationale": "it'"'"'s fine"}' > "${WS}/prior-risk.json"
+compose risk2 --agent risk-assessment --runtime-kind none --prior-risk "${WS}/prior-risk.json"
+check "risk: --prior-risk file is rendered" has_line "${WORK}/risk2.prompt" "Rationale: it's fine"
+
+# --- security-triage ------------------------------------------------------------
+RC=0
+REVIEW_PROTECTED_PATHS=' .github/**, agents/** ,' COMPOSE_STAGING_ROOT="${WS}" bash "${COMPOSE}" \
+  --agent security-triage --runtime-kind codex \
+  --output "${WORK}/triage.prompt" --dispatch "${WORK}/triage.dispatch" 2> "${WORK}/triage.stderr" || RC=$?
+P="${WORK}/triage.prompt"
+check "triage: composer exits 0" test "${RC}" -eq 0
+check "triage: governance paths split and trimmed" \
+  test "$(section "${P}" '## Active governance paths')" = "$(printf '%s\n' '- .github/**' '- agents/**')"
+check "triage: file rows carry names verbatim" has_line "${P}" "| ${N3} | 3 | 0 |"
+check "triage: diff summary heading per file" has_line "${P}" "### ${N5}"
+check "triage: excerpt is the patch" has_line "${P}" "+EOF"
+check "triage: codex dispatch falls back to explore" test "$(cat "${WORK}/triage.dispatch")" = '{"agent_type":"explore","fork_context":false}'
+check "triage: no marker file was created" no_marker
+
+# --- security with a triage result --------------------------------------------
+jq -n --arg n3 "${N3}" --arg n2 "${N2}" \
+  '{security_critical_files: [{file: $n3, reason: "token\nhandling"}],
+    standard_files: [$n2], summary: "one file it'"'"'s critical"}' > "${WS}/security-triage.json"
+compose sec --agent security --runtime-kind none --triage "${WS}/security-triage.json"
+P="${WORK}/sec.prompt"
+check "security: composer exits 0" test "${RC}" -eq 0
+check "security: critical file first, tagged with a one-line reason" \
+  test "$(section "${P}" '### Security-critical files')" = "ok ${N3} — token handling"
+check "security: other manifest lines are standard" has_line "${P}" "ok ${N1}"
+check "security: classification summary" has_line "${P}" "one file it's critical"
+check "security: no marker file was created" no_marker
+
+# --- challenger -------------------------------------------------------------------
+jq -n --arg f "${N2}" '[{severity: "high", category: "logic-error", file: $f, line: 3,
+  description: "it'"'"'s $(touch PWNED) wrong", dimension: "correctness"}]' > "${WS}/challenger-findings.json"
+mkdir -p "${WS}/dep-scope"
+printf '%s\n' "${N2}" > "${WS}/dep-scope/files"
+compose chal --agent challenger --runtime-kind pi --personas challenger --dep-scope own \
+  --findings "${WS}/challenger-findings.json"
+P="${WORK}/chal.prompt"
+check "challenger: composer exits 0" test "${RC}" -eq 0
+same_lines "challenger: full changed-file list" "${EXPECTED_FILES}" "$(section "${P}" '### Changed files')"
+check "challenger: findings rendered from the file" \
+  test "$(section "${P}" '### Findings to challenge')" = "$(jq -c '.[0]' "${WS}/challenger-findings.json")"
+check "challenger: no marker file was created" no_marker
+
+# --- dependency scope -------------------------------------------------------------
+compose own --agent style-conventions --runtime-kind none --dep-scope own --scope-level trivial
+check "dep-scope own: changed files from dep-scope/files" test "$(section "${WORK}/own.prompt" '### Changed files')" = "${N2}"
+check "dep-scope own: scope block first" test "$(head -1 "${WORK}/own.prompt")" = "## Scope constraint (HARD LIMIT — set by orchestrator)"
+printf '%s\n' 'full diff' > "${WS}/pr-full-diff.txt"
+printf '%s\n' 'This PR carries commits `abc1234` from open PR(s) `#7`.' > "${WS}/dependency-scope.md"
+compose full --agent security --runtime-kind none --dep-scope full --dependency-scope "${WS}/dependency-scope.md"
+check "dep-scope full: full diff path" has_line "${WORK}/full.prompt" "Read \`${WS}/pr-full-diff.txt\`."
+same_lines "dep-scope full: full changed-file list" "${EXPECTED_FILES}" "$(section "${WORK}/full.prompt" '### Changed files')"
+check "dep-scope full: dependency paragraph from the file" \
+  test "$(section "${WORK}/full.prompt" '### Dependency scope')" = 'This PR carries commits `abc1234` from open PR(s) `#7`.'
+
+# --- re-review compare state ------------------------------------------------------
+printf '%s\n' "${N3}" "${N1}" > "${WS}/pr-changed-files.txt"
+printf '%s\n' 'incremental' > "${WS}/pr-incremental-diff.txt"
+printf '%s\n' false > "${WS}/pr-compare-incomplete"
+jq -n --arg f "${N3}" '[{severity: "medium", category: "logic-error", file: $f, id: "f_abc"}]' > "${WS}/prior-correctness.json"
+RC=0
+PRIOR_REVIEW_SHA=0123456789abcdef0123456789abcdef01234567 PRIOR_REVIEW_PROVENANCE=app-verified \
+  COMPOSE_STAGING_ROOT="${WS}" bash "${COMPOSE}" --agent correctness --runtime-kind none \
+  --prior-findings "${WS}/prior-correctness.json" \
+  --output "${WORK}/rr.prompt" --dispatch "${WORK}/rr.dispatch" 2> "${WORK}/rr.stderr" || RC=$?
+P="${WORK}/rr.prompt"
+check "re-review: composer exits 0" test "${RC}" -eq 0
+check "re-review: changed since prior from the complete compare" \
+  test "$(section "${P}" '### Changed since prior review')" = "$(printf '%s\n' "${N3}" "${N1}")"
+check "re-review: incremental diff path" grep -qF "${WS}/pr-incremental-diff.txt" "${P}"
+check "re-review: prior findings from the file" has_line "${P}" "$(jq -c '.[0]' "${WS}/prior-correctness.json")"
+check "re-review: provenance from the environment" has_line "${P}" "app-verified"
+printf '%s\n' true > "${WS}/pr-compare-incomplete"
+RC=0
+PRIOR_REVIEW_SHA=0123456789abcdef0123456789abcdef01234567 COMPOSE_STAGING_ROOT="${WS}" bash "${COMPOSE}" \
+  --agent correctness --runtime-kind none \
+  --output "${WORK}/rr2.prompt" --dispatch "${WORK}/rr2.dispatch" 2> /dev/null || RC=$?
+check "re-review: an incomplete compare means all files changed" \
+  test "$(section "${WORK}/rr2.prompt" '### Changed since prior review')" = "all"
+rm -f "${WS}/pr-changed-files.txt" "${WS}/pr-incremental-diff.txt" "${WS}/pr-compare-incomplete"
+
+# --- GitLab workspace ---------------------------------------------------------------
+GL="${WORK}/gl"
+mkdir -p "${GL}"
+jq -n --arg t "${TITLE}" --arg l1 "${LABEL1}" \
+  '{iid: 9, title: $t, author: {username: "carol"}, labels: [$l1], draft: true,
+    sha: "0123456789abcdef0123456789abcdef01234567",
+    web_url: "https://gitlab.example.com/grp/sub/proj/-/merge_requests/9"}' > "${GL}/mr-data.json"
+jq -n --arg n3 "${N3}" --arg n6 "${N6}" \
+  '{changes: [{new_path: $n3, diff: "@@ -1 +1,2 @@\n+a\n+b\n-c\n"}, {new_path: $n6, diff: ""}]}' > "${GL}/mr-changes.json"
+printf '%s\n' 'body' > "${GL}/mr-body.txt"
+printf '%s\n' 'diff' > "${GL}/pr-diff.txt"
+printf '%s\n' "ok ${N3}" "unsafe ${N6_SHOWN}" > "${GL}/pr-head.manifest"
+RC=0
+COMPOSE_STAGING_ROOT="${GL}" FULLSEND_FORGE=gitlab bash "${COMPOSE}" --agent risk-assessment --runtime-kind none \
+  --output "${WORK}/gl.prompt" --dispatch "${WORK}/gl.dispatch" 2> "${WORK}/gl.stderr" || RC=$?
+check "gitlab: composer exits 0" test "${RC}" -eq 0
+check "gitlab: counts from the diff lines" has_line "${WORK}/gl.prompt" "| ${N3} | 2 | 1 |"
+check "gitlab: newline name shown quoted" has_line "${WORK}/gl.prompt" "| ${N6_SHOWN} | 0 | 0 |"
+check "gitlab: author username" has_line "${WORK}/gl.prompt" "Author: carol"
+check "gitlab: body path is mr-body.txt" has_line "${WORK}/gl.prompt" "Body path: ${GL}/mr-body.txt"
+WS_SAVED="${WS}"
+WS="${GL}"
+compose gldim --agent correctness --runtime-kind none --forge gitlab
+WS="${WS_SAVED}"
+check "gitlab: nested project path fills owner/repo" has_line "${WORK}/gldim.prompt" "You are reviewing PR #9 in grp/sub/proj."
+check "gitlab: no commit messages on GitLab" has_line "${WORK}/gldim.prompt" "omitted; false; false"
+check "gitlab: no marker file was created" no_marker
+
+# --- fail closed --------------------------------------------------------------------
+# expect_fail NAME [ENV=VAL...] -- ARGS... : non-zero exit, empty prompt and dispatch,
+# a diagnostic on stderr.
+expect_fail() {
+  local name="$1"
+  shift
+  local -a envs=()
+  while [ "$1" != "--" ]; do envs+=("$1"); shift; done
+  shift
+  printf 'stale' > "${WORK}/f.prompt"
+  printf 'stale' > "${WORK}/f.dispatch"
+  RC=0
+  env "COMPOSE_STAGING_ROOT=${WS}" "${envs[@]}" bash "${COMPOSE}" "$@" \
+    --output "${WORK}/f.prompt" --dispatch "${WORK}/f.dispatch" > "${WORK}/f.stdout" 2> "${WORK}/f.stderr" || RC=$?
+  # Usage errors stop before the outputs are touched; later failures empty them.
+  if [ "${RC}" -ne 0 ] && [ ! -s "${WORK}/f.stdout" ] && [ -s "${WORK}/f.stderr" ] \
+    && ! grep -q 'REVIEW_SUB_AGENT_TRUE' "${WORK}/f.prompt" \
+    && ! grep -q '[{]' "${WORK}/f.dispatch"; then
+    pass "${name}"
+  else
+    fail "${name} (rc=${RC}, stderr: $(head -c 200 "${WORK}/f.stderr"))"
+  fi
+}
+expect_fail "fail: --agent with a path" -- --agent ../correctness --runtime-kind none
+expect_fail "fail: unknown agent" -- --agent no-such-agent --runtime-kind none
+expect_fail "fail: missing --runtime-kind" -- --agent correctness
+expect_fail "fail: bad --runtime-kind" -- --agent correctness --runtime-kind 'pi;x'
+expect_fail "fail: bad --scope-level" -- --agent correctness --runtime-kind none --scope-level huge
+expect_fail "fail: --personas with shell characters" -- --agent correctness --runtime-kind pi --personas 'a,$(touch PWNED)'
+expect_fail "fail: --manifest combined with workspace flags" -- --manifest "${PARITY_MANIFEST}" --agent correctness
+# A well-formed array outside the workspace: only the confinement rule rejects it.
+printf '%s\n' '[]' > "${WORK}/outside.json"
+expect_fail "fail: caller file outside the workspace" -- --agent correctness --runtime-kind none --prior-findings "${WORK}/outside.json"
+ln -s "${WORK}/outside.json" "${WS}/linked.json"
+expect_fail "fail: caller file through a symlink" -- --agent correctness --runtime-kind none --prior-findings "${WS}/linked.json"
+rm -f "${WS}/linked.json"
+printf '%s\n' '{"not": "an array"}' > "${WS}/bad-findings.json"
+expect_fail "fail: --prior-findings not an array" -- --agent correctness --runtime-kind none --prior-findings "${WS}/bad-findings.json"
+expect_fail "fail: challenger without --findings" -- --agent challenger --runtime-kind none
+expect_fail "fail: bad PRIOR_REVIEW_SHA" PRIOR_REVIEW_SHA='abc$(x)' -- --agent correctness --runtime-kind none
+expect_fail "fail: forge cannot be told" FULLSEND_FORGE=forgejo -- --agent correctness --runtime-kind none
+mv "${WS}/pr-files.json" "${WS}/pr-files.json.bak"
+expect_fail "fail: files list missing" -- --agent correctness --runtime-kind none
+printf '%s' '[{"filename": ' > "${WS}/pr-files.json"
+expect_fail "fail: files list malformed" -- --agent correctness --runtime-kind none
+mv "${WS}/pr-files.json.bak" "${WS}/pr-files.json"
+mv "${WS}/pr-head.manifest" "${WS}/pr-head.manifest.bak"
+expect_fail "fail: dimension prompt without pr-head.manifest" -- --agent correctness --runtime-kind none
+mv "${WS}/pr-head.manifest.bak" "${WS}/pr-head.manifest"
+cp "${WS}/pr-data.json" "${WS}/pr-data.json.bak"
+jq '.base.repo.name = "re po;x"' "${WS}/pr-data.json.bak" > "${WS}/pr-data.json"
+expect_fail "fail: repo name outside the safe set" -- --agent correctness --runtime-kind none
+mv "${WS}/pr-data.json.bak" "${WS}/pr-data.json"
+check "fail closed: no marker file was created" no_marker
+
+# --- shared context file --------------------------------------------------------------
+RC=0
+COMPOSE_STAGING_ROOT="${WS}" bash "${CONTEXT_WRITER}" > "${WORK}/ctx.stdout" 2> "${WORK}/ctx.stderr" || RC=$?
+C="${WS}/review-context.md"
+check "context: writer exits 0" test "${RC}" -eq 0
+check "context: writes the default path" test -s "${C}"
+EXPECTED_BULLETS="${WORK}/expected-bullets.txt"
+{
+  printf -- '- %s (+1/-0)\n- %s (+2/-1)\n- %s (+3/-0)\n- %s (+0/-4)\n' "${N1}" "${N2}" "${N3}" "${N4}"
+  printf -- '- %s (+5/-5)\n- %s (+6/-0)\n- %s (+7/-1)\n' "${N5}" "${N6_SHOWN}" "${N7}"
+} > "${EXPECTED_BULLETS}"
+same_lines "context: one bullet per changed file, names verbatim" "${EXPECTED_BULLETS}" \
+  "$(sed -n '/^## Changed files/,$p' "${C}" | sed '1,2d')"
+check "context: totals line" has_line "${C}" "## Changed files (7; +24/-11)"
+check "context: title verbatim" has_line "${C}" "- Title: ${TITLE}"
+check "context: labels verbatim" has_line "${C}" "- Labels: ${LABEL1}, ${LABEL2}"
+check "context: commit messages path" has_line "${C}" "- Commit messages: ${WS}/pr-commit-messages.txt"
+check "context: issue context path" has_line "${C}" "- Linked issues: ${WS}/issue-context.txt"
+check "context: no marker file was created" no_marker
+jq --arg t $'two\nlines' '.title = $t' "${WS}/pr-data.json" > "${WS}/pr-data.json.new"
+mv "${WS}/pr-data.json.new" "${WS}/pr-data.json"
+RC=0
+COMPOSE_STAGING_ROOT="${WS}" bash "${CONTEXT_WRITER}" --output "${WORK}/ctx2.md" > /dev/null 2>&1 || RC=$?
+check "context: a newline in the title stays on one line" has_line "${WORK}/ctx2.md" "- Title: two lines"
+printf 'keep' > "${WORK}/ctx3.md"
+mv "${WS}/pr-files.json" "${WS}/pr-files.json.bak"
+RC=0
+COMPOSE_STAGING_ROOT="${WS}" bash "${CONTEXT_WRITER}" --output "${WORK}/ctx3.md" > /dev/null 2> "${WORK}/ctx3.stderr" || RC=$?
+mv "${WS}/pr-files.json.bak" "${WS}/pr-files.json"
+check "context: missing files list fails closed" test "${RC}" -ne 0 -a -s "${WORK}/ctx3.stderr"
+check "context: failure leaves the old output untouched" test "$(cat "${WORK}/ctx3.md")" = "keep"
+
+# --- the pre-change pattern breaks on these names ------------------------------------
+# What the old step 4 left to the model: write the manifest with a shell
+# heredoc that pastes the changed file names. Run it in its own directory:
+# `$(touch PWNED)` in a name runs, and the newline name's `EOF` line ends the
+# heredoc early.
+OLD="${WORK}/old-recipe"
+mkdir -p "${OLD}"
+{
+  printf '%s\n' 'cat > manifest.json <<EOF' '{"sections": {"changed_files": ['
+  jq -r '.[] | "  \"\(.filename)\","' "${WS}/pr-files.json"
+  printf '%s\n' ']}}' 'EOF'
+} > "${OLD}/model-written.sh"
+(cd "${OLD}" && env -i PATH="${PATH}" bash model-written.sh > /dev/null 2>&1) || true
+check "old pattern: the heredoc runs a substitution from a file name" test -e "${OLD}/PWNED"
+check "old pattern: the heredoc is cut short by a file named EOF" \
+  test "$(jq -r '.sections.changed_files | length' "${OLD}/manifest.json" 2>/dev/null || echo broken)" != "7"
+rm -f "${OLD}/PWNED"
+
+if [[ "${FAILURES}" -gt 0 ]]; then
+  echo "${FAILURES} failure(s)"
+  exit 1
+fi
+echo "All pr-review workspace data checks passed"
