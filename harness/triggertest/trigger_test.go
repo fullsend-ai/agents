@@ -45,6 +45,40 @@ func loadTrigger(t *testing.T, harnessFile string) string {
 	return h.Trigger
 }
 
+// overlayWhen returns the when of the overlay in harness/<harnessFile> that
+// sets key to "true" in env.<block>, where block is runner or sandbox. It
+// fails unless exactly one overlay sets key in that block.
+func overlayWhen(t *testing.T, harnessFile, block, key string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", harnessFile))
+	if err != nil {
+		t.Fatalf("reading %s: %v", harnessFile, err)
+	}
+	var h struct {
+		Overlays []struct {
+			When string                       `yaml:"when"`
+			Env  map[string]map[string]string `yaml:"env"`
+		} `yaml:"overlays"`
+	}
+	if err := yaml.Unmarshal(data, &h); err != nil {
+		t.Fatalf("parsing %s: %v", harnessFile, err)
+	}
+	when, n := "", 0
+	for _, o := range h.Overlays {
+		if v, ok := o.Env[block][key]; ok {
+			if v != "true" {
+				t.Fatalf("an overlay in %s sets env.%s %s to %q, not \"true\"", harnessFile, block, key, v)
+			}
+			when = o.When
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d overlays in %s set env.%s %s, want 1", n, harnessFile, block, key)
+	}
+	return when
+}
+
 func compileTrigger(t *testing.T, expr string) cel.Program {
 	t.Helper()
 	env, err := cel.NewEnv(cel.Variable("event", cel.DynType))
@@ -117,26 +151,78 @@ type triggerCase struct {
 
 func runTriggerCases(t *testing.T, harnessFile string, cases []triggerCase) {
 	t.Helper()
-	prg := compileTrigger(t, loadTrigger(t, filepath.Join("..", harnessFile)))
+	runCases(t, compileTrigger(t, loadTrigger(t, filepath.Join("..", harnessFile))), cases)
+}
+
+// runCases evaluates a compiled trigger or overlay when against each case.
+func runCases(t *testing.T, prg cel.Program, cases []triggerCase) {
+	t.Helper()
 	dir := fixturesDir(t)
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ev := loadFixture(t, dir, tc.fixture)
-			if tc.edit != nil {
-				tc.edit(t, ev)
+		for _, spelling := range []string{"legacy", "canonical", "mixed"} {
+			t.Run(tc.name+"/"+spelling, func(t *testing.T) {
+				ev := loadFixture(t, dir, tc.fixture)
+				if tc.edit != nil {
+					tc.edit(t, ev)
+				}
+				if spelling != "legacy" {
+					useCanonicalLabels(t, ev, spelling == "mixed")
+				}
+				out, _, err := prg.Eval(map[string]any{"event": ev})
+				if err != nil {
+					t.Fatalf("evaluating trigger: %v", err)
+				}
+				got, ok := out.Value().(bool)
+				if !ok {
+					t.Fatalf("trigger result is %T, not bool", out.Value())
+				}
+				if got != tc.want {
+					t.Errorf("trigger = %v, want %v", got, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// Exercise the same authorization, command and event-shape cases against
+// both naming generations. Mixed state must not alter stop/opt-in precedence.
+func useCanonicalLabels(t *testing.T, ev map[string]any, mixed bool) {
+	t.Helper()
+	aliases := map[string]string{
+		"ready-for-triage": "fs:triage:ready",
+		"skip-triage":      "fs:triage:skip",
+		"ready-to-code":    "fs:code:ready",
+		"ready-for-review": "fs:review:ready",
+		"fullsend-no-fix":  "fs:fix:no-fix",
+		"fullsend-fix":     "fs:fix:opt-in",
+	}
+	// empty-event cases clear(ev); there is nothing to dual-read.
+	state, _ := ev["state"].(map[string]any)
+	if state != nil {
+		if labels, ok := state["labels"].([]any); ok {
+			converted := make([]any, 0, len(labels)*2)
+			for _, label := range labels {
+				name, _ := label.(string)
+				if canonical, exists := aliases[name]; exists {
+					if mixed {
+						converted = append(converted, name)
+					}
+					converted = append(converted, canonical)
+				} else {
+					converted = append(converted, label)
+				}
 			}
-			out, _, err := prg.Eval(map[string]any{"event": ev})
-			if err != nil {
-				t.Fatalf("evaluating trigger: %v", err)
+			state["labels"] = converted
+		}
+	}
+	if transition, _ := ev["transition"].(map[string]any); transition != nil {
+		if label, ok := transition["label"].(map[string]any); ok {
+			if name, ok := label["name"].(string); ok {
+				if canonical, exists := aliases[name]; exists {
+					label["name"] = canonical
+				}
 			}
-			got, ok := out.Value().(bool)
-			if !ok {
-				t.Fatalf("trigger result is %T, not bool", out.Value())
-			}
-			if got != tc.want {
-				t.Errorf("trigger = %v, want %v", got, tc.want)
-			}
-		})
+		}
 	}
 }
 
@@ -639,33 +725,8 @@ func TestTriageTrigger(t *testing.T) {
 // TestTriageSkipLabelOverrideOverlay checks the triage overlay that marks a
 // human /fs-triage as an override of the skip labels (#2076).
 func TestTriageSkipLabelOverrideOverlay(t *testing.T) {
-	data, err := os.ReadFile(filepath.Join("..", "triage.yaml"))
-	if err != nil {
-		t.Fatalf("reading triage.yaml: %v", err)
-	}
-	var h struct {
-		Overlays []struct {
-			When string `yaml:"when"`
-			Env  struct {
-				Runner map[string]string `yaml:"runner"`
-			} `yaml:"env"`
-		} `yaml:"overlays"`
-	}
-	if err := yaml.Unmarshal(data, &h); err != nil {
-		t.Fatalf("parsing triage.yaml: %v", err)
-	}
-	when := ""
-	for _, o := range h.Overlays {
-		if o.Env.Runner["TRIAGE_SKIP_LABEL_OVERRIDE"] == "true" {
-			when = o.When
-		}
-	}
-	if when == "" {
-		t.Fatal("triage.yaml has no overlay that sets TRIAGE_SKIP_LABEL_OVERRIDE")
-	}
-	prg := compileTrigger(t, when)
-	dir := fixturesDir(t)
-	cases := []triggerCase{
+	prg := compileTrigger(t, overlayWhen(t, "triage.yaml", "runner", "TRIAGE_SKIP_LABEL_OVERRIDE"))
+	runCases(t, prg, []triggerCase{
 		{name: "/fs-triage comment on a Jira issue", fixture: "jira-fs-triage-comment.json", want: true},
 		{
 			name:    "/fs-triage comment on an issue",
@@ -695,31 +756,17 @@ func TestTriageSkipLabelOverrideOverlay(t *testing.T) {
 		{name: "/fs-fix comment on a PR", fixture: "fs-fix-comment.json", want: false},
 		{name: "issue opened", fixture: "issue-opened.json", want: false},
 		{name: "ready-to-code label added to an issue", fixture: "ready-to-code-labeled.json", want: false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ev := loadFixture(t, dir, tc.fixture)
-			if tc.edit != nil {
-				tc.edit(t, ev)
-			}
-			out, _, err := prg.Eval(map[string]any{"event": ev})
-			if err != nil {
-				t.Fatalf("evaluating overlay: %v", err)
-			}
-			if got, _ := out.Value().(bool); got != tc.want {
-				t.Errorf("overlay = %v, want %v", got, tc.want)
-			}
-		})
-	}
-	// Runs without a normalized event resolve overlays against an empty
-	// event, where the skip must hold.
-	out, _, err := prg.Eval(map[string]any{"event": map[string]any{}})
-	if err != nil {
-		t.Fatalf("evaluating overlay on an empty event: %v", err)
-	}
-	if got, _ := out.Value().(bool); got {
-		t.Error("overlay matches an empty event")
-	}
+		// Runs without a normalized event resolve overlays against an empty
+		// event, where the skip must hold.
+		{
+			name:    "empty event",
+			fixture: "jira-fs-triage-comment.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				clear(ev)
+			},
+			want: false,
+		},
+	})
 }
 
 func TestPrioritizeTrigger(t *testing.T) {
@@ -942,33 +989,8 @@ func TestCodeTrigger(t *testing.T) {
 // a label added on Jira started the run. fullsend removes that label as the
 // run starts (fullsend ADR 0096), under the same three conditions.
 func TestCodeStartedByLabelOverlay(t *testing.T) {
-	data, err := os.ReadFile(filepath.Join("..", "code.yaml"))
-	if err != nil {
-		t.Fatalf("reading code.yaml: %v", err)
-	}
-	var h struct {
-		Overlays []struct {
-			When string `yaml:"when"`
-			Env  struct {
-				Sandbox map[string]string `yaml:"sandbox"`
-			} `yaml:"env"`
-		} `yaml:"overlays"`
-	}
-	if err := yaml.Unmarshal(data, &h); err != nil {
-		t.Fatalf("parsing code.yaml: %v", err)
-	}
-	when := ""
-	for _, o := range h.Overlays {
-		if o.Env.Sandbox["CODE_STARTED_BY_LABEL"] == "true" {
-			when = o.When
-		}
-	}
-	if when == "" {
-		t.Fatal("code.yaml has no overlay that sets CODE_STARTED_BY_LABEL")
-	}
-	prg := compileTrigger(t, when)
-	dir := fixturesDir(t)
-	cases := []triggerCase{
+	prg := compileTrigger(t, overlayWhen(t, "code.yaml", "sandbox", "CODE_STARTED_BY_LABEL"))
+	runCases(t, prg, []triggerCase{
 		{
 			name:    "ready-to-code label added to a Jira issue",
 			fixture: "jira-fs-triage-comment.json",
@@ -1018,31 +1040,17 @@ func TestCodeStartedByLabelOverlay(t *testing.T) {
 			},
 			want: false,
 		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ev := loadFixture(t, dir, tc.fixture)
-			if tc.edit != nil {
-				tc.edit(t, ev)
-			}
-			out, _, err := prg.Eval(map[string]any{"event": ev})
-			if err != nil {
-				t.Fatalf("evaluating overlay: %v", err)
-			}
-			if got, _ := out.Value().(bool); got != tc.want {
-				t.Errorf("overlay = %v, want %v", got, tc.want)
-			}
-		})
-	}
-	// Runs without a normalized event resolve overlays against an empty
-	// event, where the agent keeps its label check.
-	out, _, err := prg.Eval(map[string]any{"event": map[string]any{}})
-	if err != nil {
-		t.Fatalf("evaluating overlay on an empty event: %v", err)
-	}
-	if got, _ := out.Value().(bool); got {
-		t.Error("overlay matches an empty event")
-	}
+		// Runs without a normalized event resolve overlays against an empty
+		// event, where the agent keeps its label check.
+		{
+			name:    "empty event",
+			fixture: "jira-fs-triage-comment.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				clear(ev)
+			},
+			want: false,
+		},
+	})
 }
 
 func TestFixTrigger(t *testing.T) {

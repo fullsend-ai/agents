@@ -29,8 +29,6 @@
 #                         instead of JIRA_TOKEN (needs JIRA_API_URL)
 #   GH_TOKEN / GITLAB_TOKEN — target forge token for the existing-PR check;
 #                         the check is skipped when unset
-#   COMMENT_BODY       — trigger comment; when unset, read from the dispatch
-#                         event payload (${FULLSEND_DIR}/dispatch/event-payload.json)
 #   CODE_JIRA_STARTED_TRANSITION — optional Jira transition after preflight; "off"
 #                         (default) disables it; not proof the sandbox started
 #   CODE_FORCE         — "true" bypasses the existing-PR and child-issue checks
@@ -184,27 +182,46 @@ CODE_OPS_SH_LOADED=1
 [[ -n "${FORGE_TRANSIENT_RETRY_SH_LOADED:-}" ]] && return 0
 FORGE_TRANSIENT_RETRY_SH_LOADED=1
 
+# Resolve the filters this lib needs through the system default PATH, like
+# post-failure-report.lib.sh's guard — diagnostics pass through these, and
+# PATH may include repo-installed tools by this point in the run.
+_forge_retry_system_filter() {
+  local tool="$1" resolved=""
+  if ! resolved="$(command -p -v "${tool}")" || [[ "${resolved}" != /* ]] || [ ! -x "${resolved}" ]; then
+    printf 'ERROR: required system filter %s is unavailable in the system default PATH\n' "${tool}" >&2
+    return 1
+  fi
+  printf '%s' "${resolved}"
+}
+# In executed bundles, return is invalid and exit is reached.
+# shellcheck disable=SC2317
+_FORGE_RETRY_TR="$(_forge_retry_system_filter tr)" || { return 1 2>/dev/null || exit 1; }
+# shellcheck disable=SC2317
+_FORGE_RETRY_GREP="$(_forge_retry_system_filter grep)" || { return 1 2>/dev/null || exit 1; }
+# shellcheck disable=SC2317
+_FORGE_RETRY_CAT="$(_forge_retry_system_filter cat)" || { return 1 2>/dev/null || exit 1; }
+
 forge_is_transient_error() {
   local text="$1"
   local lower
-  lower=$(printf '%s' "${text}" | tr '[:upper:]' '[:lower:]')
+  lower=$(printf '%s' "${text}" | "${_FORGE_RETRY_TR}" '[:upper:]' '[:lower:]')
 
-  if echo "${lower}" | grep -qE \
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
     'http[[:space:]]*5[0-9][0-9]|status([:]|[[:space:]]+code:?)[[:space:]]*5[0-9][0-9]|error:[[:space:]]*5[0-9][0-9]|\(http 5[0-9][0-9]\)'; then
     return 0
   fi
-  if echo "${lower}" | grep -qE \
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
     'internal server error|service unavailable|bad gateway|gateway timeout'; then
     return 0
   fi
-  if echo "${lower}" | grep -qE \
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
     'context deadline exceeded|connection reset|i/o timeout|operation timed out|timed out'; then
     return 0
   fi
   # Go net/http (gh) and curl timeout diagnostics that carry no other marker.
   # Specific phrases only: a bare "timeout" would match branch names such as
   # "agent/42-fix-webhook-timeout".
-  if echo "${lower}" | grep -qE \
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
     'tls handshake timeout|ssl connection timeout|timeout awaiting response headers|connection timeout after|client\.timeout exceeded'; then
     return 0
   fi
@@ -215,8 +232,8 @@ forge_is_transient_error() {
 # include this phrase; other 422/400 validation errors do not.
 forge_is_already_exists_error() {
   local lower
-  lower=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
-  grep -qE 'already exists' <<< "${lower}"
+  lower=$(printf '%s' "$1" | "${_FORGE_RETRY_TR}" '[:upper:]' '[:lower:]')
+  "${_FORGE_RETRY_GREP}" -qE 'already exists' <<< "${lower}"
 }
 
 _forge_retry_notice() {
@@ -246,7 +263,7 @@ _forge_retry_sanitize() {
     # length-limited PR comment.
     text="$(sanitize_failure_detail "${text}" 0)"
   fi
-  text="$(printf '%s' "${text}" | LC_ALL=C tr -d '\000-\010\013-\037\177')"
+  text="$(printf '%s' "${text}" | LC_ALL=C "${_FORGE_RETRY_TR}" -d '\000-\010\013-\037\177')"
   text="${text//%/%25}"
   text="${text//::/%3A%3A}"
   printf '%s' "${text}"
@@ -277,11 +294,11 @@ forge_retry_transient() {
     if [ "${rc}" -eq 0 ]; then
       # shellcheck disable=SC2034
       FORGE_RETRY_LAST_ERROR=""
-      cat "${outfile}"
+      "${_FORGE_RETRY_CAT}" "${outfile}"
       return 0
     fi
 
-    combined=$(cat "${outfile}" "${errfile}")
+    combined=$("${_FORGE_RETRY_CAT}" "${outfile}" "${errfile}")
     if [ "${attempt}" -lt "${max_attempts}" ] && forge_is_transient_error "${combined}"; then
       _forge_retry_notice \
         "Transient forge error (attempt ${attempt}/${max_attempts}); retrying in ${delay}s..."
@@ -305,6 +322,27 @@ forge_retry_transient() {
   return 1
 }
 # END bundled: lib/forge-transient-retry.lib.sh
+# shellcheck source=forge-push-url.lib.sh
+# BEGIN bundled: lib/forge-push-url.lib.sh
+# forge-push-url.lib.sh — Shared builder for the credentialed push URL.
+#
+# GitHub uses x-access-token with the server URL; GitLab uses oauth2 with the
+# trusted origin. The shape is identical otherwise, so both forge families
+# build through _forge_push_url_build instead of duplicating the format.
+
+# shellcheck shell=bash
+
+[[ -n "${FORGE_PUSH_URL_SH_LOADED:-}" ]] && return 0
+FORGE_PUSH_URL_SH_LOADED=1
+
+# _forge_push_url_build <user> <host> <token> — print
+#   https://<user>:<token>@<host>/<REPO_FULL_NAME>.git
+# <host> must carry no scheme. REPO_FULL_NAME comes from the environment.
+_forge_push_url_build() {
+  local user="$1" host="$2" token="$3"
+  printf '%s\n' "https://${user}:${token}@${host}/${REPO_FULL_NAME}.git"
+}
+# END bundled: lib/forge-push-url.lib.sh
 
 case "${FULLSEND_FORGE:-}" in
   github)
@@ -327,6 +365,8 @@ GITHUB_CODE_OPS_SH_LOADED=1
 
 # shellcheck source=forge-transient-retry.lib.sh
 # (already bundled: lib/forge-transient-retry.lib.sh)
+# shellcheck source=forge-push-url.lib.sh
+# (already bundled: lib/forge-push-url.lib.sh)
 # forge_push_branch: a plain git push, or with GITHUB_SIGNED_COMMITS=true the
 # API publish that gets the commits signed by GitHub.
 # shellcheck source=github-signed-push.lib.sh
@@ -929,11 +969,17 @@ forge_get_default_branch() {
   GH_TOKEN="${token}" gh api "repos/${REPO_FULL_NAME}" --jq '.default_branch' 2>/dev/null || echo 'main'
 }
 
-forge_set_push_remote() {
+# forge_push_remote_url TOKEN — print the credentialed push URL.
+forge_push_remote_url() {
   local token="$1" server
   server=$(_github_server_url) || return 1
-  git remote set-url origin \
-    "https://x-access-token:${token}@${server#https://}/${REPO_FULL_NAME}.git"
+  _forge_push_url_build x-access-token "${server#https://}" "${token}"
+}
+
+forge_set_push_remote() {
+  local url
+  url="$(forge_push_remote_url "$1")" || return 1
+  git remote set-url origin "${url}"
 }
 
 forge_check_remote_branch() {
@@ -1163,6 +1209,8 @@ _validate_gitlab_origin() {
   fi
 }
 # END bundled: lib/gitlab-host-validation.lib.sh
+# shellcheck source=forge-push-url.lib.sh
+# (already bundled: lib/forge-push-url.lib.sh)
 # shellcheck source=forge-transient-retry.lib.sh
 # (already bundled: lib/forge-transient-retry.lib.sh)
 
@@ -1485,10 +1533,17 @@ forge_get_default_branch() {
   echo "${project_json}" | jq -r '.default_branch // "main"' 2>/dev/null || echo 'main'
 }
 
+# forge_push_remote_url TOKEN — print the credentialed push URL.
+forge_push_remote_url() {
+  local token="$1" origin
+  origin="$(_gitlab_trusted_origin)" || return 1
+  _forge_push_url_build oauth2 "${origin#https://}" "${token}"
+}
+
 forge_set_push_remote() {
-  local token="$1"
-  git remote set-url origin \
-    "https://oauth2:${token}@${GITLAB_HOST}/${REPO_FULL_NAME}.git"
+  local url
+  url="$(forge_push_remote_url "$1")" || return 1
+  git remote set-url origin "${url}"
 }
 
 # forge_push_branch BRANCH [--force-with-lease] — plain git push.
@@ -1782,8 +1837,8 @@ fi
 #   - an issue with child issues (JQL "parent = KEY", subtasks excluded,
 #     so a story split into subtasks still runs) skips the run;
 #     a failed child query logs a warning and proceeds (fail open);
-#   - `/fs-code --force` on the trigger comment's first line, or
-#     CODE_FORCE=true, bypasses both checks.
+#   - CODE_FORCE=true bypasses both checks. Unlike pre-code.src.sh there is
+#     no `/fs-code --force` (fullsend ADR 0096).
 # A skip writes skipped=true through prescript_output and posts one sticky
 # comment on the Jira issue; a failed Jira write still skips. A missing
 # forge token skips the PR check; missing Jira credentials skip the child
@@ -1795,9 +1850,6 @@ fi
 # With client credentials, REST calls send a minted Bearer token to
 # JIRA_API_URL only (#1926).
 #
-# On a GitLab target, the trigger comment reaches neither COMMENT_BODY nor
-# the dispatch payload file, so `/fs-code --force` has no effect there until
-# fullsend exports COMMENT_BODY for Jira jobs (fullsend-ai/fullsend#9187).
 # The GitHub check reads the newest 500 open PRs.
 
 # jira-triage-ops.lib.sh exits at load time without Jira credentials, so
@@ -2426,14 +2478,6 @@ fi
 
 SKIP_COMMENT_MARKER="<!-- fullsend:pre-code-jira-skip -->"
 
-# _jira_first_line_token TEXT N — print the Nth whitespace-separated token of
-# the first line of TEXT. Parameter expansion instead of `head -1` avoids
-# SIGPIPE on a large TEXT under pipefail.
-_jira_first_line_token() {
-  local first_line="${1%%$'\n'*}"
-  printf '%s' "${first_line}" | tr -d '\r' | awk -v n="$2" '{print $n}'
-}
-
 # _jira_post_skip_comment BODY — post the skip comment through
 # `fullsend issues post-comment`, which takes the Jira site and API gateway
 # from tracker.jira in FULLSEND_DIR's config.yaml. Never fails: a skip must
@@ -2525,38 +2569,8 @@ _jira_child_count() {
   printf '%s' "${resp}" | jq -er '.issues | length' 2>/dev/null
 }
 
-# --force counts only as the command's flag token on the trigger comment's
-# first line, the same tokenization as pre-code.src.sh. COMMENT_BODY wins
-# when set; otherwise read the dispatch event payload. A label-triggered run
-# has no comment and therefore no --force.
-FORCE_WORD=""
-if [[ -n "${COMMENT_BODY:-}" ]]; then
-  FORCE_WORD="$(_jira_first_line_token "${COMMENT_BODY}" 2)"
-else
-  EVENT_PAYLOAD_FILE=""
-  for _payload_candidate in \
-    "${FULLSEND_DIR:+${FULLSEND_DIR}/dispatch/event-payload.json}" \
-    "${GITHUB_WORKSPACE:-.}/.fullsend/dispatch/event-payload.json"; do
-    if [[ -n "${_payload_candidate}" && -f "${_payload_candidate}" ]]; then
-      EVENT_PAYLOAD_FILE="${_payload_candidate}"
-      break
-    fi
-  done
-  if [[ -n "${EVENT_PAYLOAD_FILE}" ]]; then
-    # .comment.body is the full comment ("/fs-code --force ..."); the
-    # normalized instruction is the rest of line 1 after the command.
-    _trigger_line="$(jq -r '(.comment.body // "") | (split("\n")[0] // "")' "${EVENT_PAYLOAD_FILE}" 2>/dev/null)" || _trigger_line=""
-    if [[ -n "${_trigger_line}" ]]; then
-      FORCE_WORD="$(_jira_first_line_token "${_trigger_line}" 2)"
-    else
-      _trigger_line="$(jq -r '(._normalized_event.transition.comment.instruction // "") | (split("\n")[0] // "")' "${EVENT_PAYLOAD_FILE}" 2>/dev/null)" || _trigger_line=""
-      FORCE_WORD="$(_jira_first_line_token "${_trigger_line}" 1)"
-    fi
-  fi
-fi
-
 SKIP_EXISTING_CHECKS=0
-if [[ "${CODE_FORCE:-}" == "true" ]] || [[ "${FORCE_WORD}" == "--force" ]]; then
+if [[ "${CODE_FORCE:-}" == "true" ]]; then
   echo "Force override — skipping existing-PR and child-issue checks"
   SKIP_EXISTING_CHECKS=1
 fi
@@ -2588,7 +2602,7 @@ if [[ "${SKIP_EXISTING_CHECKS}" -eq 0 ]]; then
       _jira_post_skip_comment "An open pull request already addresses ${ISSUE_KEY} — skipping automated implementation.
 ${PR_LIST_MD}
 
-To override, comment \`/fs-code --force\` on this issue."
+To run the code agent anyway, close every pull request listed above, then add the \`ready-to-code\` label again. If the label is still on the issue, remove it first."
 
       echo "Skipping code agent — existing PR(s) found for ${ISSUE_KEY}"
       prescript_output "skipped" "true"
@@ -2607,7 +2621,7 @@ To override, comment \`/fs-code --force\` on this issue."
 
       _jira_post_skip_comment "${ISSUE_KEY} has child issues — skipping automated implementation.
 
-The code agent implements leaf work items. Use the child issues for implementation, or comment \`/fs-code --force\` to implement this parent issue anyway."
+The code agent implements leaf work items. Add the \`ready-to-code\` label to the child issues instead. If a child already has it, remove it first."
 
       prescript_output "skipped" "true"
       prescript_output "reason" "${ISSUE_KEY} has child issue(s); implement the child issues instead"

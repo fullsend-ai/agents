@@ -43,6 +43,28 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [[ -n "${FIX_OPS_SH_LOADED:-}" ]] && return 0
 FIX_OPS_SH_LOADED=1
 
+# shellcheck source=forge-push-url.lib.sh
+# BEGIN bundled: lib/forge-push-url.lib.sh
+# forge-push-url.lib.sh — Shared builder for the credentialed push URL.
+#
+# GitHub uses x-access-token with the server URL; GitLab uses oauth2 with the
+# trusted origin. The shape is identical otherwise, so both forge families
+# build through _forge_push_url_build instead of duplicating the format.
+
+# shellcheck shell=bash
+
+[[ -n "${FORGE_PUSH_URL_SH_LOADED:-}" ]] && return 0
+FORGE_PUSH_URL_SH_LOADED=1
+
+# _forge_push_url_build <user> <host> <token> — print
+#   https://<user>:<token>@<host>/<REPO_FULL_NAME>.git
+# <host> must carry no scheme. REPO_FULL_NAME comes from the environment.
+_forge_push_url_build() {
+  local user="$1" host="$2" token="$3"
+  printf '%s\n' "https://${user}:${token}@${host}/${REPO_FULL_NAME}.git"
+}
+# END bundled: lib/forge-push-url.lib.sh
+
 case "${FULLSEND_FORGE:-}" in
   github)
 # BEGIN bundled: lib/github-fix-ops.lib.sh
@@ -449,6 +471,8 @@ _github_url_path() {
   printf '%s\n' "${url#"${base}"}"
 }
 # END bundled: lib/github-host.lib.sh
+# shellcheck source=forge-push-url.lib.sh
+# (already bundled: lib/forge-push-url.lib.sh)
 
 if ! declare -F gha_echo >/dev/null 2>&1; then
   gha_echo() {
@@ -531,11 +555,17 @@ forge_get_pr_labels() {
 
 # --- Push operations ---
 
-forge_set_push_remote() {
+# forge_push_remote_url TOKEN — print the credentialed push URL.
+forge_push_remote_url() {
   local token="$1" server
   server=$(_github_server_url) || return 1
-  git remote set-url origin \
-    "https://x-access-token:${token}@${server#https://}/${REPO_FULL_NAME}.git"
+  _forge_push_url_build x-access-token "${server#https://}" "${token}"
+}
+
+forge_set_push_remote() {
+  local url
+  url="$(forge_push_remote_url "$1")" || return 1
+  git remote set-url origin "${url}"
 }
 
 forge_setup_push_token() {
@@ -847,6 +877,8 @@ _validate_gitlab_origin() {
   fi
 }
 # END bundled: lib/gitlab-host-validation.lib.sh
+# shellcheck source=forge-push-url.lib.sh
+# (already bundled: lib/forge-push-url.lib.sh)
 
 if ! declare -F gha_echo >/dev/null 2>&1; then
   gha_echo() {
@@ -980,12 +1012,19 @@ forge_get_pr_labels() {
 
 # --- Push operations ---
 
-forge_set_push_remote() {
-  local token="$1"
+# forge_push_remote_url TOKEN — print the credentialed push URL.
+forge_push_remote_url() {
+  local token="$1" origin
   [[ -n "${GITLAB_HOST:-}" ]] || { echo "ERROR: GITLAB_HOST is not set — call forge_parse_pr_url first" >&2; return 1; }
   _validate_gitlab_host "${GITLAB_HOST}" || return 1
-  git remote set-url origin \
-    "https://oauth2:${token}@${GITLAB_HOST}/${REPO_FULL_NAME}.git"
+  origin="$(_gitlab_trusted_origin)" || return 1
+  _forge_push_url_build oauth2 "${origin#https://}" "${token}"
+}
+
+forge_set_push_remote() {
+  local url
+  url="$(forge_push_remote_url "$1")" || return 1
+  git remote set-url origin "${url}"
 }
 
 # forge_push_branch BRANCH [--force-with-lease] — plain git push.
@@ -1136,7 +1175,7 @@ is_human_history_rewrite_request() {
 }
 
 # fix_budget_from_labels LABELS BOT_CAP — prints the per-PR automatic fix
-# budget N from a maintainer-set `fullsend-fix-budget/N` label when it
+# budget N from a maintainer-set `fullsend-fix-budget/N` or `fs:fix:budget/N` label when it
 # lowers BOT_CAP, or nothing when no label applies (issue #1680). LABELS is
 # newline-separated (forge_get_pr_labels output). A label is ignored when N
 # is not a positive integer without leading zeros, is oversized (more than
@@ -1147,8 +1186,8 @@ fix_budget_from_labels() {
   local labels="${1:-}" bot_cap="${2:-}" label n best=""
   [[ "${bot_cap}" =~ ^[0-9]{1,9}$ ]] || return 0
   while IFS= read -r label; do
-    [[ "${label}" =~ ^fullsend-fix-budget/([1-9][0-9]{0,8})$ ]] || continue
-    n="${BASH_REMATCH[1]}"
+    [[ "${label}" =~ ^(fullsend-fix-budget|fs:fix:budget)/([1-9][0-9]{0,8})$ ]] || continue
+    n="${BASH_REMATCH[2]}"
     [ "${n}" -lt "${bot_cap}" ] || continue
     if [ -z "${best}" ] || [ "${n}" -lt "${best}" ]; then
       best="${n}"
@@ -1309,11 +1348,11 @@ if is_bot_user "${TRIGGER_SOURCE}"; then
   if PR_LABELS_LIVE="$(forge_get_pr_labels "${PR_NUMBER}")"; then
     FIX_BUDGET="$(fix_budget_from_labels "${PR_LABELS_LIVE}" "${BOT_CAP}")"
   else
-    gha_echo warning "Could not read PR labels — any fullsend-fix-budget/N label is ignored for this run"
+    gha_echo warning "Could not read PR labels — any per-PR fix budget label is ignored for this run"
   fi
   CAP="${FIX_BUDGET:-${BOT_CAP}}"
   if [ -n "${FIX_BUDGET}" ]; then
-    echo "Label fullsend-fix-budget/${FIX_BUDGET} lowers the automatic fix cap from ${BOT_CAP} to ${FIX_BUDGET}"
+    echo "Label budget ${FIX_BUDGET} lowers the automatic fix cap from ${BOT_CAP} to ${FIX_BUDGET}"
   fi
 else
   CAP="${HUMAN_CAP}"
@@ -1322,7 +1361,7 @@ fi
 if [[ "${ITERATION}" -gt "${CAP}" ]]; then
   if is_bot_user "${TRIGGER_SOURCE}"; then
     if [ -n "${FIX_BUDGET}" ]; then
-      gha_echo error "Fix iteration ${ITERATION} exceeds the per-PR automatic fix budget of ${CAP} set by label fullsend-fix-budget/${FIX_BUDGET}. Escalating to human."
+      gha_echo error "Fix iteration ${ITERATION} exceeds the per-PR automatic fix budget of ${CAP} set by budget labels: ${FIX_BUDGET}. Escalating to human."
     else
       gha_echo error "Fix iteration ${ITERATION} exceeds bot cap of ${CAP}. Escalating to human."
     fi

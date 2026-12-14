@@ -517,7 +517,8 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
   TITLE=$(jq -r ".new_issues[${i}].title" "${RESULT_FILE}")
   BODY=$(jq -r ".new_issues[${i}].body" "${RESULT_FILE}")
   CONFIDENCE=$(jq -r ".new_issues[${i}].confidence" "${RESULT_FILE}")
-  LABELS=$(jq -r ".new_issues[${i}].labels // [\"meeting-notes\"] | join(\",\")" "${RESULT_FILE}")
+  LABELS=$(jq -c ".new_issues[${i}].labels // [\"meeting-notes\"]" "${RESULT_FILE}")
+  LABEL_TEXT=$(jq -r 'join(",")' <<<"${LABELS}")
   AC=$(jq -r ".new_issues[${i}].acceptance_criteria // empty" "${RESULT_FILE}")
   AC_FIELD=""
   ACTIVITY_FIELD=""
@@ -531,16 +532,25 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
   # Gate: sensitive content (deterministic PII/secret patterns)
   # Labels are model-produced free text (Jira creates them on the fly), so
   # they pass the same gates as the title and body.
-  if contains_sensitive "${TITLE}" || contains_sensitive "${BODY}" || contains_sensitive "${LABELS}" || contains_sensitive "${AC}"; then
+  if contains_sensitive "${TITLE}" || contains_sensitive "${BODY}" || contains_sensitive "${LABEL_TEXT}" || contains_sensitive "${AC}"; then
     gate_reject_content "$((i + 1))" "${NEW_COUNT}" "sensitive content"
     continue
   fi
 
   # Gate: suspicious Unicode (prompt injection defense)
-  if contains_suspicious_unicode "${TITLE}" || contains_suspicious_unicode "${BODY}" || contains_suspicious_unicode "${LABELS}" || contains_suspicious_unicode "${AC}"; then
+  if contains_suspicious_unicode "${TITLE}" || contains_suspicious_unicode "${BODY}" || contains_suspicious_unicode "${LABEL_TEXT}" || contains_suspicious_unicode "${AC}"; then
     gate_reject_content "$((i + 1))" "${NEW_COUNT}" "suspicious Unicode (potential prompt injection)"
     continue
   fi
+
+  # Preserve the legacy provenance/default separately from contextual model
+  # labels. An explicit empty list still requests no labels, and Jira's
+  # operator allowlist still decides whether provenance is applied.
+  PROVENANCE_LABEL=""
+  if jq -e 'index("meeting-notes") != null' <<<"${LABELS}" >/dev/null; then
+    PROVENANCE_LABEL="meeting-notes"
+  fi
+  LABELS=$(jq -c 'map(select(. != "meeting-notes"))' <<<"${LABELS}")
 
   # Gate: confidence
   if ! is_valid_confidence "${CONFIDENCE}"; then
@@ -619,7 +629,7 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
 
   if [[ "${DRY_RUN}" == "true" ]]; then
     echo "    [DRY RUN] Would create issue: ${SAFE_TITLE}"
-    DISPLAY_LABELS=$(forge_normalize_labels "${LABELS}")
+    DISPLAY_LABELS=$(forge_normalize_labels "${LABELS}" "${PROVENANCE_LABEL}")
     echo "    [DRY RUN] Labels: $(_gha_sanitize "${DISPLAY_LABELS}")"
     echo "    [DRY RUN] Body length: ${BODY_LEN} chars"
     [[ -z "${AC_VALUE}" ]] || echo "    [DRY RUN] Would set Acceptance Criteria (${AC_FIELD})"
@@ -641,7 +651,7 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
       fi
     fi
     CREATE_RC=0
-    ISSUE_URL=$(printf '%s' "${FULL_BODY}" | forge_create_issue "${SCRIBE_REPO}" "${TITLE}" "${LABELS}") || CREATE_RC=$?
+    ISSUE_URL=$(printf '%s' "${FULL_BODY}" | forge_create_issue "${SCRIBE_REPO}" "${TITLE}" "${LABELS}" "${PROVENANCE_LABEL}") || CREATE_RC=$?
     if [[ ${CREATE_RC} -ne 0 && ${CREATE_RC} -ne 2 ]]; then
       echo "    ERROR: forge_create_issue failed (exit ${CREATE_RC})"
       unset "NEW_ISSUE_TITLES[$((${#NEW_ISSUE_TITLES[@]} - 1))]"

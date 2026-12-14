@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "agent": "challenger",
+  "pr": {
+    "number": 128,
+    "owner": "fullsend-ai",
+    "repo": "agents"
+  },
+  "runtime_note": {
+    "kind": "pi",
+    "personas": [
+      "challenger"
+    ]
+  },
+  "scope_constraint": {
+    "level": "none",
+    "text": null
+  },
+  "sections": {
+    "diff_path": "/sandbox/workspace/pr-diff.txt",
+    "pr_head_manifest": [
+      "ok src/app.go",
+      "ok src/util.go",
+      "ok src/auth/mint.go",
+      "ok harness/review.yaml"
+    ],
+    "changed_files": [
+      "src/app.go",
+      "src/util.go",
+      "src/auth/mint.go"
+    ],
+    "dependency_scope": "PR #128 depends on fullsend-ai/agents#127 [linked] (base: abc123def456), excludes deadbeef123456 via dependency scope",
+    "findings_to_challenge": [
+      {
+        "severity": "high",
+        "category": "logic-error",
+        "file": "src/app.go",
+        "line": 42,
+        "description": "Missing nil check",
+        "root_cause": "assumes widget non-nil without validation"
+      },
+      {
+        "severity": "medium",
+        "category": "style-convention",
+        "file": "src/util.go",
+        "line": 17,
+        "description": "Naming does not follow camelCase",
+        "root_cause": "uses snake_case"
+      }
+    ],
+    "pr_metadata": {
+      "title": "Fix widget handling in app layer",
+      "author": "jflowers",
+      "labels": [
+        "bug",
+        "needs-review"
+      ],
+      "is_draft": false,
+      "pr_body_path": "/sandbox/workspace/pr-body.txt"
+    },
+    "issue_context": "Issue #42: Widget fails when input is null. See linked design doc at docs/design.md.",
+    "commit_messages": {
+      "path": "/sandbox/workspace/commit-messages.txt",
+      "available": true,
+      "incomplete": false
+    }
+  }
+}

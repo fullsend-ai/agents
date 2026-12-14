@@ -31,9 +31,15 @@ slug: fullsend-ai-triage
 # triaging again once the gate recognizes fullsend bots
 # (fullsend-ai/fullsend#8329); post-triage already avoids issue edits for the
 # same reason. The expression is forge-neutral, so a Jira poller that
-# dispatches triage also matches Jira issues opened or edited.
+# dispatches triage matches the same events, but only a person's: the
+# poller drops the events of bot accounts, its own included, before
+# matching, so the ready-for-triage that post-triage adds to a sub-issue
+# starts nothing on Jira (#2437). A fullsend that includes
+# fullsend-ai/fullsend#10095 also drops Jira comments (fullsend ADR 0096).
 # The skip-triage label (#2076) blocks the automatic paths; only a human
-# /fs-triage overrides it. This guard is an early filter: a long label list
+# /fs-triage overrides it, and on Jira there is none once comments are
+# dropped: a person removes every skip label, then adds ready-for-triage.
+# This guard is an early filter: a long label list
 # can truncate state.labels on some transports, so pre-triage, which reads
 # the labels from the tracker, is the authoritative check and also covers
 # the labels in TRIAGE_SKIP_LABELS.
@@ -43,12 +49,12 @@ trigger: >
   (event.entity.kind == "work_item"
     && event.transition.kind in ["opened", "edited"]
     && event.actor.kind == "human"
-    && !("skip-triage" in event.state.labels))
+    && !("skip-triage" in event.state.labels || "fs:triage:skip" in event.state.labels))
   || (event.entity.kind == "work_item"
     && event.transition.kind == "label_changed"
-    && event.transition.label.name == "ready-for-triage"
+    && event.transition.label.name in ["ready-for-triage", "fs:triage:ready"]
     && event.transition.label.action == "added"
-    && !("skip-triage" in event.state.labels))
+    && !("skip-triage" in event.state.labels || "fs:triage:skip" in event.state.labels))
   || (event.entity.kind in ["work_item", "change_proposal"]
     && event.transition.kind == "comment_added"
     && has(event.transition.comment.command)

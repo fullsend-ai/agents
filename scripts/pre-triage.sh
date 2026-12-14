@@ -1004,8 +1004,8 @@ esac
 # shellcheck source=issues-cli.lib.sh
 # BEGIN bundled: lib/issues-cli.lib.sh
 # shellcheck shell=bash
-# issues-cli.lib.sh — Issue creation, label and component changes through the
-# fullsend CLI.
+# issues-cli.lib.sh — Issue reads, duplicate search, creation, label and
+# component changes through the fullsend CLI.
 #
 # Bundled into the triage and retro scripts. The `fullsend issues create`,
 # `add-label` and `remove-label` commands check the destination against the
@@ -1021,8 +1021,10 @@ esac
 # is never changed. The component commands (`list-components`,
 # `add-component`, `remove-component`) exit with ISSUES_CLI_UNSUPPORTED_RC
 # (14) on a tracker without components (GitHub, GitLab) and send no
-# request. Every other failure (validation, credentials, API, transport)
-# exits with status 1.
+# request. `find-duplicates` exits with ISSUES_CLI_INCOMPLETE_RC (15) when it
+# found no match but could not finish the search, so the absence of a match
+# proves nothing. Every other failure (validation, credentials, API,
+# transport) exits with status 1.
 #
 # Expected globals:
 #   FULLSEND_TRACKER       — github, gitlab, or jira
@@ -1046,6 +1048,8 @@ ISSUES_CLI_DENIED_RC=12
 ISSUES_CLI_SKIPPED_RC=13
 # shellcheck disable=SC2034 # read by the scripts that source this file
 ISSUES_CLI_UNSUPPORTED_RC=14
+# shellcheck disable=SC2034 # read by the scripts that source this file
+ISSUES_CLI_INCOMPLETE_RC=15
 
 # Print the directory to pass as --fullsend-dir: FULLSEND_DIR when set,
 # otherwise the config checkout in the CI workspace (the workspace itself for
@@ -1260,6 +1264,27 @@ tracker_create_issue() {
   printf '%s\n' "${response}"
 }
 
+# tracker_move_issue TARGET — move the triaged GitHub/GitLab issue to the
+# repository TARGET (owner/repo, or the full GitLab project path) with
+# `fullsend issues move`, and print the CLI's JSON result, which carries the
+# destination's dest_number and dest_url. The CLI creates the destination,
+# closes the source with a cross-link, and resumes a partly finished move
+# from its marker. Returns ISSUES_CLI_DENIED_RC when the destination is
+# refused, non-zero otherwise on failure.
+tracker_move_issue() {
+  local target="$1" response rc=0
+  response=$(issues_cli move --source "${REPO}#${ISSUE_NUMBER}" --target "${target}") || rc=$?
+  if [[ ${rc} -ne 0 ]]; then
+    return "${rc}"
+  fi
+  if ! jq -e '(.dest_number | type == "number") and (.dest_url | type == "string" and length > 0)' \
+      <<<"${response}" > /dev/null 2>&1; then
+    echo "ERROR: fullsend issues move returned no destination number and URL for ${target}" >&2
+    return 1
+  fi
+  printf '%s\n' "${response}"
+}
+
 # tracker_dispatch_triage TARGET NUMBER CREATED_URL — apply ready-for-triage
 # to an issue this run created, so the dispatch shim picks it up:
 # issues.opened from a workflow-driven create may not start a new run, while
@@ -1322,16 +1347,18 @@ tracker_post_comment() {
   tracker_post_marked_comment "${body}" "${marker}"
 }
 
-# triage_find_skip_label — print the first skip label on the issue (#2076).
+# triage_find_skip_labels — print each skip label on the issue (#2076), one
+# per line in issue order.
 # A skip label keeps an issue with a planning process: the built-in
-# skip-triage, plus each label in the comma-separated TRIAGE_SKIP_LABELS.
+# skip-triage or fs:triage:skip, plus each label in TRIAGE_SKIP_LABELS.
 # Returns 0 when the issue carries one, 1 when it carries none, and 2 when
 # its labels cannot be read. Call after tracker_parse_issue_url.
-triage_find_skip_label() {
+triage_find_skip_labels() {
+  local found=1
   local issue_labels
   issue_labels=$(tracker_list_issue_labels) || return 2
 
-  local skip_labels=("skip-triage") extra_labels label
+  local skip_labels=("skip-triage" "fs:triage:skip") extra_labels label
   IFS=',' read -ra extra_labels <<< "${TRIAGE_SKIP_LABELS:-}"
   for label in "${extra_labels[@]}"; do
     label="${label#"${label%%[![:space:]]*}"}"
@@ -1344,11 +1371,20 @@ triage_find_skip_label() {
     for label in "${skip_labels[@]}"; do
       if [[ -n "${current}" && "${current}" == "${label}" ]]; then
         printf '%s\n' "${current}"
-        return 0
+        found=0
+        break
       fi
     done
   done <<< "${issue_labels}"
-  return 1
+  return "${found}"
+}
+
+# triage_find_skip_label — print the first skip label on the issue, with
+# the return codes of triage_find_skip_labels.
+triage_find_skip_label() {
+  local labels
+  labels="$(triage_find_skip_labels)" || return "$?"
+  printf '%s\n' "${labels%%$'\n'*}"
 }
 # END bundled: lib/triage-ops.lib.sh
 # shellcheck source=lib/github-triage-images.lib.sh
@@ -1823,12 +1859,33 @@ if [[ "${TRIAGE_SKIP_LABEL_OVERRIDE:-}" == "true" ]]; then
   echo "Human /fs-triage request — skip labels do not apply"
 else
   skip_rc=0
-  SKIP_LABEL="$(triage_find_skip_label)" || skip_rc=$?
+  SKIP_LABELS="$(triage_find_skip_labels)" || skip_rc=$?
   if [[ "${skip_rc}" -eq 0 ]]; then
-    SAFE_SKIP_LABEL="$(_gha_sanitize "${SKIP_LABEL}")"
+    SAFE_SKIP_LABEL="$(_gha_sanitize "${SKIP_LABELS%%$'\n'*}")"
     echo "::notice::Issue carries skip label '${SAFE_SKIP_LABEL}' — skipping triage"
     prescript_output "skipped" "true"
-    prescript_output "reason" "issue carries skip label '${SAFE_SKIP_LABEL}'; comment /fs-triage to triage it anyway"
+    SKIP_WHAT="skip label '${SAFE_SKIP_LABEL}'"
+    SKIP_HINT="comment /fs-triage to triage it anyway"
+    if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+      # The person removes the labels by name, so they skip the log escaping.
+      # fullsend turns this reason from Markdown into Jira's ADF, so \ ` * _ &
+      # get a backslash; [ and < none, since its sanitizeDetail escapes them.
+      SKIP_LABELS="$(sed 's/[\\`*_&]/\\&/g' <<< "${SKIP_LABELS}")"
+      # Name every skip label: while one stays on the issue, adding
+      # ready-for-triage again does not triage it. The names go last,
+      # because fullsend's status comment shortens a long reason.
+      SKIP_NAMES=""
+      while IFS= read -r label; do
+        SKIP_NAMES+="${SKIP_NAMES:+, }'${label}'"
+      done <<< "${SKIP_LABELS}"
+      SKIP_WHAT="a skip label"
+      SKIP_HINT="to triage it, remove it (and ready-for-triage if present), then add ready-for-triage. Skip label: ${SKIP_NAMES}"
+      if [[ "${SKIP_LABELS}" == *$'\n'* ]]; then
+        SKIP_WHAT="skip labels"
+        SKIP_HINT="to triage it, remove all of them (and ready-for-triage if present), then add ready-for-triage. Skip labels: ${SKIP_NAMES}"
+      fi
+    fi
+    prescript_output "reason" "issue carries ${SKIP_WHAT}; ${SKIP_HINT}"
     exit 0
   elif [[ "${skip_rc}" -ne 1 ]]; then
     echo "::error::Cannot read the issue labels to check for skip labels" >&2
@@ -1838,7 +1895,11 @@ fi
 
 echo "Resetting triage labels on ${REPO}#${ISSUE_NUMBER}"
 
-TRIAGE_LABELS=(needs-info ready-to-code duplicate feature question not-planned completed pr-open)
+TRIAGE_LABELS=(
+  needs-info ready-to-code duplicate feature question not-planned completed pr-open
+  fs:triage:needs-info fs:code:ready fs:triage:duplicate fs:triage:category/feature
+  fs:triage:question fs:triage:not-planned fs:triage:completed fs:code:pr-open
+)
 
 tracker_strip_labels "${TRIAGE_LABELS[@]}"
 tracker_verify_labels_stripped "${TRIAGE_LABELS[@]}"

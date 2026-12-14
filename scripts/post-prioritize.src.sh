@@ -21,11 +21,12 @@
 #                     or FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET
 #                     (OAuth 2.0 client credentials) instead; not both
 #   JIRA_USER_EMAIL — optional bot-user email (from FULLSEND_JIRA_EMAIL)
-#   FULLSEND_DIR    — .fullsend dir for tracker.jira: base_url (site for
-#                     cloud-ID discovery), api_url (gateway base, default
-#                     https://api.atlassian.com), and the sticky comment.
-#                     REST goes to <api_url>/ex/jira/<cloudId>/rest/api/3.
-#   JIRA_BASE_URL   — Jira site URL; derived from ISSUE_URL when unset
+#   FULLSEND_DIR    — .fullsend dir passed to `fullsend issues set-fields`
+#                     and `fullsend issues post-comment`, which resolve the
+#                     Jira connection, gateway and credentials themselves.
+#   JIRA_BASE_URL   — the Jira connection's site URL, exported by
+#                     fullsend run; must match the ISSUE_URL host. Field
+#                     writes fail closed when it is unset.
 
 set -euo pipefail
 
