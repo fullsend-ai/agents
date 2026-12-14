@@ -2809,6 +2809,42 @@ else
   FAILURES=$((FAILURES + 1))
 fi
 
+# The pin's in-repo object checks run inside the repository. Repository
+# config that declares a partial clone with an ssh promisor remote would make
+# a lookup of a missing object start a fetch through core.sshCommand. The
+# fixture's target has moved, so the pinned commit is missing locally when
+# the first check runs; the command must never run, and the run still pins
+# the real tip and blocks the secret.
+_pin_lazy_dir="${SEC_CODE_TMPDIR}/run-target-pin-no-lazy-fetch"
+setup_target_pin_repo "${_pin_lazy_dir}"
+_pin_lazy_repo="${_pin_lazy_dir}/repo"
+_pin_lazy_main="$(${REAL_GIT} -C "${_pin_lazy_dir}/remote.git" rev-parse refs/heads/main)"
+if ${REAL_GIT} -C "${_pin_lazy_repo}" cat-file -e "${_pin_lazy_main}^{commit}" 2>/dev/null; then
+  echo "FAIL: target-pin-no-lazy-fetch — fixture already has the remote tip locally"
+  FAILURES=$((FAILURES + 1))
+else
+  ${REAL_GIT} -C "${_pin_lazy_repo}" config core.repositoryformatversion 1
+  ${REAL_GIT} -C "${_pin_lazy_repo}" config extensions.partialClone lazy
+  ${REAL_GIT} -C "${_pin_lazy_repo}" config remote.lazy.url "ssh://git@example.invalid/repo.git"
+  ${REAL_GIT} -C "${_pin_lazy_repo}" config remote.lazy.promisor true
+  ${REAL_GIT} -C "${_pin_lazy_repo}" config protocol.ssh.allow always
+  ${REAL_GIT} -C "${_pin_lazy_repo}" config core.sshCommand "touch ${_pin_lazy_dir}/sshcommand-ran;"
+  _pin_lazy_log="${SEC_CODE_TMPDIR}/stdout-target-pin-no-lazy-fetch.log"
+  _pin_lazy_rc="$(run_target_pin_post_code "${_pin_lazy_dir}" "${_pin_lazy_log}")"
+  if [ -e "${_pin_lazy_dir}/sshcommand-ran" ]; then
+    echo "FAIL: target-pin-no-lazy-fetch — a missing-object lookup ran core.sshCommand"
+    cat "${_pin_lazy_log}"
+    FAILURES=$((FAILURES + 1))
+  elif ! grep -q "Target branch main pinned at ${_pin_lazy_main}" "${_pin_lazy_log}"; then
+    echo "FAIL: target-pin-no-lazy-fetch — pin is not the remote target tip ${_pin_lazy_main}"
+    cat "${_pin_lazy_log}"
+    FAILURES=$((FAILURES + 1))
+  else
+    check_target_pin_secret_blocked "target-pin-no-lazy-fetch" \
+      "${_pin_lazy_dir}" "${_pin_lazy_log}" "${_pin_lazy_rc}"
+  fi
+fi
+
 # The isolated pin probe runs outside the repository, but the checkout's
 # restored config is what tells Git which CA to trust. Only the config's
 # CA keys are carried into the probe's environment; nothing else moves.

@@ -110,7 +110,9 @@ trusted_target_fetch_pin() {
   # The repository's own hooks, fsmonitor, alternate-refs command and ext::
   # transport commands must not run during these commands (command-line -c
   # wins over repo config). Same hook/fsmonitor keys as uncommitted_work_status
-  # in post-code.
+  # in post-code. The in-repo cat-file and update-ref calls also set
+  # GIT_NO_LAZY_FETCH=1, plus GIT_ALLOW_PROTOCOL=file for Git older than 2.44,
+  # so a missing object never starts a partial-clone fetch.
   local pin_cfg=(-c core.hooksPath=/dev/null -c core.fsmonitor=false
     -c core.useBuiltinFSMonitor=false -c core.alternateRefsCommand=
     -c protocol.ext.allow=never)
@@ -199,11 +201,11 @@ trusted_target_fetch_pin() {
   fi
   fetch_rc=0
   fetch_output=""
-  if git "${pin_cfg[@]}" cat-file -e "${pinned}^{commit}" 2>/dev/null; then
+  if GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=file git "${pin_cfg[@]}" cat-file -e "${pinned}^{commit}" 2>/dev/null; then
     # The pinned commit already arrived with the checkout (the agent forked
     # from this tip), so the isolated download is skipped; only the tracking
     # ref is refreshed, without the token.
-    if ! git "${pin_cfg[@]}" update-ref --no-deref "refs/remotes/origin/${TARGET_BRANCH}" "${pinned}"; then
+    if ! GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=file git "${pin_cfg[@]}" update-ref --no-deref "refs/remotes/origin/${TARGET_BRANCH}" "${pinned}"; then
       "${fail_fn}" setup-error \
         "Could not update refs/remotes/origin/${_safe_branch} to the pinned target."
       exit 1
@@ -282,7 +284,7 @@ trusted_target_fetch_pin() {
   # (force-push): the old pinned commit is then not in this fetch.
   # Re-observe and fetch once more; the nested call sets TRUSTED_TARGET_SHA
   # itself and exits on a hard failure, so returning from it means success.
-  if ! git "${pin_cfg[@]}" cat-file -e "${pinned}^{commit}" 2>/dev/null; then
+  if ! GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=file git "${pin_cfg[@]}" cat-file -e "${pinned}^{commit}" 2>/dev/null; then
     if [ "${_PIN_RESOLVED_RETRY:-0}" != "1" ]; then
       _PIN_RESOLVED_RETRY=1
       TRUSTED_TARGET_SHA=""
@@ -296,7 +298,7 @@ trusted_target_fetch_pin() {
   # The pinned commit is verified present, so the tracking ref can be
   # written to it now — never through a planted symref, and never before
   # the objects it names are actually in this repository.
-  if ! git "${pin_cfg[@]}" update-ref --no-deref \
+  if ! GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=file git "${pin_cfg[@]}" update-ref --no-deref \
       "refs/remotes/origin/${TARGET_BRANCH}" "${pinned}"; then
     "${fail_fn}" setup-error \
       "Could not update refs/remotes/origin/${_safe_branch} to the pinned target."
