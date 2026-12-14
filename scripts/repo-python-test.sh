@@ -24,6 +24,9 @@ FAILURES=0
 TMPROOT="$(mktemp -d)"
 trap 'rm -rf "${TMPROOT}"' EXIT
 
+# Most fixtures model an x64 runner regardless of the developer's machine.
+export RUNNER_ARCH=X64
+
 pass() { echo "PASS: $1"; }
 fail() { echo "FAIL: $1 — $2"; FAILURES=$((FAILURES + 1)); }
 
@@ -38,13 +41,18 @@ mk_repo() {
   printf '%s' "${d}"
 }
 
+mk_fake_python() {
+  printf '#!/bin/sh\nprintf "%%s\\n" "Python %s"\n' "$2" > "$1"
+  chmod +x "$1"
+}
+
 # mk_toolcache <root> <version> [arch] — one fake GitHub tool-cache entry,
 # with the python3 / pythonX.Y pair the real tool cache ships.
 mk_toolcache() {
   local root="$1" version="$2" arch="${3:-x64}" minor
   minor="${version%.*}"
   mkdir -p "${root}/${version}/${arch}/bin"
-  printf '#!/bin/sh\nexit 0\n' > "${root}/${version}/${arch}/bin/python3"
+  mk_fake_python "${root}/${version}/${arch}/bin/python3" "${version}"
   cp "${root}/${version}/${arch}/bin/python3" "${root}/${version}/${arch}/bin/python${minor}"
   chmod +x "${root}/${version}/${arch}/bin/python3" \
            "${root}/${version}/${arch}/bin/python${minor}"
@@ -214,12 +222,68 @@ assert_contains "runner-tool-cache-root-resolved" "__PYTHON__=<${runner_cache}/P
 run_helper cache-override "${repo}" "${CACHE}" "" "${runner_cache}"
 assert_contains "explicit-cache-override-wins" "__PYTHON__=<${CACHE}/9.14.7/x64/bin/python9.14>"
 
-# A cached version can be exposed when the arm64 entry is the only one present.
+# Both layouts are cached; the runner's architecture decides which one is used.
 repo="$(mk_repo arm64-pin)"
 printf 'default_language_version:\n  python: python9.13\nrepos: []\n' \
   > "${repo}/.pre-commit-config.yaml"
-run_helper arm64-pin "${repo}" "${CACHE}"
+mk_toolcache "${CACHE}" 9.13.9 x64
+RUNNER_ARCH=ARM64 run_helper arm64-pin "${repo}" "${CACHE}"
 assert_contains "arm64-pin-resolves" "__PYTHON__=<${CACHE}/9.13.9/arm64/bin/python9.13>"
+run_helper x64-pin "${repo}" "${CACHE}"
+assert_contains "x64-pin-resolves" "__PYTHON__=<${CACHE}/9.13.9/x64/bin/python9.13>"
+
+uname_bin="${TMPROOT}/uname-bin"
+mkdir -p "${uname_bin}"
+printf '#!/bin/sh\nprintf "aarch64\\n"\n' > "${uname_bin}/uname"
+chmod +x "${uname_bin}/uname"
+RUNNER_ARCH='' run_helper uname-arm64 "${repo}" "${CACHE}" "${uname_bin}"
+assert_contains "uname-fallback-selects-arm64" "__PYTHON__=<${CACHE}/9.13.9/arm64/bin/python9.13>"
+
+# Do not fall back to another architecture when the native cache is empty.
+repo="$(mk_repo foreign-cache)"
+printf 'default_language_version: {python: python9.14}\nrepos: []\n' \
+  > "${repo}/.pre-commit-config.yaml"
+RUNNER_ARCH=ARM64 run_helper foreign-cache "${repo}" "${CACHE}"
+assert_contains "foreign-cache-ignored" "__PYTHON__=<>"
+
+# A cache entry can be marked executable yet fail to start.
+repo="$(mk_repo broken-cache)"
+printf 'default_language_version: {python: python9.16}\nrepos: []\n' \
+  > "${repo}/.pre-commit-config.yaml"
+mk_toolcache "${CACHE}" 9.16.1
+mk_toolcache "${CACHE}" 9.16.2
+printf '#!/bin/sh\nexit 126\n' > "${CACHE}/9.16.1/x64/bin/python9.16"
+run_helper broken-cache "${repo}" "${CACHE}"
+assert_contains "broken-cache-entry-skipped" "__PYTHON__=<${CACHE}/9.16.2/x64/bin/python9.16>"
+
+# An exact patch must win over other cached patches and a wrong patch on PATH.
+repo="$(mk_repo exact-patch)"
+printf 'default_language_version: {python: python9.14.9}\nrepos: []\n' \
+  > "${repo}/.pre-commit-config.yaml"
+mk_toolcache "${CACHE}" 9.14.9
+run_helper exact-patch "${repo}" "${CACHE}"
+assert_contains "exact-patch-selected" "__PYTHON__=<${CACHE}/9.14.9/x64/bin/python9.14>"
+
+patch_bin="${TMPROOT}/patch-bin"
+mkdir -p "${patch_bin}"
+mk_fake_python "${patch_bin}/python9.14" 9.14.7
+run_helper wrong-patch-on-path "${repo}" "${CACHE}" "${patch_bin}"
+assert_contains "wrong-patch-on-path-ignored" "__PYTHON__=<${CACHE}/9.14.9/x64/bin/python9.14>"
+mk_fake_python "${patch_bin}/python9.14" 9.14.9
+run_helper exact-patch-on-path "${repo}" "${CACHE}" "${patch_bin}"
+assert_contains "exact-patch-on-path-noop" "__PYTHON__=<>"
+assert_missing "exact-patch-on-path-no-warning" "::warning::"
+
+repo="$(mk_repo missing-patch)"
+printf 'default_language_version: {python: python9.14.8}\nrepos: []\n' \
+  > "${repo}/.pre-commit-config.yaml"
+run_helper missing-patch "${repo}" "${CACHE}"
+assert_contains "missing-patch-does-not-use-another-patch" "__PYTHON__=<>"
+assert_contains "missing-patch-warns-with-exact-version" "::warning::Pre-commit pins Python 9.14.8"
+mk_toolcache "${CACHE}" 9.14.8
+mk_fake_python "${CACHE}/9.14.8/x64/bin/python9.14" 9.14.7
+run_helper mislabeled-cache "${repo}" "${CACHE}"
+assert_contains "mislabeled-cache-entry-ignored" "__PYTHON__=<>"
 
 # Project metadata does not pin the interpreter pre-commit asks virtualenv for.
 repo="$(mk_repo project-metadata)"

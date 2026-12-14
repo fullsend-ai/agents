@@ -1293,26 +1293,6 @@ precommit_install_deps() {
 }
 
 # ---------------------------------------------------------------------------
-# _precommit_python_minor <raw>
-#
-# Normalize a declared interpreter to major.minor: "python3.14" and
-# "cpython-3.14.10" both print "3.14". Prints nothing when the value does not
-# pin a minor — the bare "python3" that means "whatever the runner has" is not
-# something to resolve.
-# ---------------------------------------------------------------------------
-_precommit_python_minor() {
-  local spec
-  spec="$(printf '%s' "${1:-}" | tr -d '[:space:]')"
-  spec="${spec//\"/}"
-  spec="${spec//\'/}"
-  spec="${spec#cpython-}"
-  spec="${spec#python}"
-  if [[ "${spec}" =~ ^([0-9]+\.[0-9]+)(\.[0-9]+)?$ ]]; then
-    printf '%s' "${BASH_REMATCH[1]}"
-  fi
-}
-
-# ---------------------------------------------------------------------------
 # _precommit_cached_python
 #
 # pre-commit resolves a hook's language_version through PATH: when
@@ -1327,7 +1307,8 @@ _precommit_python_minor() {
 # a language:python repository.
 #
 # Prints the cached executable for the explicit pre-commit default Python
-# declaration. Project metadata does not select pre-commit's hook interpreter.
+# declaration. Exact patch pins must match the executable's version. Project
+# metadata does not select pre-commit's hook interpreter.
 #
 # Uses an interpreter already in the runner's tool cache, on hosted or
 # self-hosted runners. Warns rather than downloading one in a post-script.
@@ -1339,9 +1320,9 @@ _precommit_python_minor() {
 # PRECOMMIT_PYTHON_TOOLCACHE_DIR overrides the tool-cache root (tests).
 # ---------------------------------------------------------------------------
 _precommit_cached_python() {
-  local raw="" spec=""
+  local raw="" spec minor arch candidate version version_dir
+  local -a version_dirs
   local cache_dir="${PRECOMMIT_PYTHON_TOOLCACHE_DIR:-${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}/Python}"
-  local candidate=""
 
   if [ -f .pre-commit-config.yaml ]; then
     if ! raw="$(
@@ -1396,23 +1377,51 @@ PY
       return 0
     fi
   fi
-  spec="$(_precommit_python_minor "${raw}")"
+  spec="$(printf '%s' "${raw}" | tr -d '[:space:]')"
+  spec="${spec//\"/}"
+  spec="${spec//\'/}"
+  spec="${spec#cpython-}"
+  spec="${spec#python}"
+  [[ "${spec}" =~ ^([0-9]+\.[0-9]+)(\.[0-9]+)?$ ]] || return 0
+  minor="${BASH_REMATCH[1]}"
 
-  [ -z "${spec}" ] && return 0
-  if command -v "python${spec}" >/dev/null 2>&1; then
-    return 0
+  [[ "${cache_dir}" == /* ]] || cache_dir="${PWD}/${cache_dir}"
+  if [ "${spec}" = "${minor}" ]; then
+    if command -v "python${minor}" >/dev/null 2>&1; then
+      return 0
+    fi
+    version_dirs=("${cache_dir}/${minor}".*)
+  else
+    for candidate in "python${spec}" "python${minor}"; do
+      if version="$(command "${candidate}" --version 2>/dev/null)" &&
+           [ "${version}" = "Python ${spec}" ]; then
+        return 0
+      fi
+    done
+    version_dirs=("${cache_dir}/${spec}")
   fi
 
-  # The runner may already have the interpreter on disk, just off PATH.
-  [[ "${cache_dir}" == /* ]] || cache_dir="${PWD}/${cache_dir}"
-  for candidate in "${cache_dir}/${spec}".*/x64/bin/python"${spec}" \
-                   "${cache_dir}/${spec}".*/arm64/bin/python"${spec}"; do
+  case "${RUNNER_ARCH:-$(uname -m)}" in
+    X64|x64|x86_64|amd64) arch=x64 ;;
+    ARM64|arm64|aarch64) arch=arm64 ;;
+    *)
+      gha_echo warning "Pre-commit pins Python ${spec}, but the runner architecture has no supported Python tool-cache layout" >&2
+      return 0
+      ;;
+  esac
+
+  for version_dir in "${version_dirs[@]}"; do
+    candidate="${version_dir}/${arch}/bin/python${minor}"
     [ -x "${candidate}" ] || continue
-    printf '%s\n' "${candidate}"
-    return 0
+    version="$("${candidate}" --version 2>/dev/null)" || continue
+    if [[ "${version}" == "Python ${spec}" ||
+          ( "${spec}" == "${minor}" && "${version}" == "Python ${minor}."* ) ]]; then
+      printf '%s\n' "${candidate}"
+      return 0
+    fi
   done
 
-  gha_echo warning "Pre-commit pins Python ${spec}, which is not on PATH — language:python hook environments will fail to build" >&2
+  gha_echo warning "Pre-commit pins Python ${spec}, but no matching interpreter was found on PATH or in the ${arch} tool cache" >&2
   return 0
 }
 
