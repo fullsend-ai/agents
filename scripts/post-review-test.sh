@@ -4827,6 +4827,10 @@ run_risk_comment_test "risk-bad-degraded-header-line" \
   "${RISK_BAD_DEGRADED}" \
   "**Risk Assessment: low (1/5)** · degraded: unspecified" \
   "line"
+run_risk_comment_test "risk-bad-degraded-no-markup" \
+  "${RISK_BAD_DEGRADED}" \
+  "<b>" \
+  "absent"
 
 # A result that is not degraded keeps the plain header line, with no meta
 # appended.
