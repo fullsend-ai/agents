@@ -42,8 +42,9 @@ Observable script behavior when tiers are missing or unknown:
 
 ## Tier 2: Git History Signals
 
-Run these git log commands in a `while IFS= read -r f` loop over
-`"${pr_files_list}"` (or step 2's sample), never typing a name, and aggregate the per-file results into
+Run these git log commands in a
+`while IFS= read -r f; do ...; done < "${PR_FILES_FILE}"` loop
+(`< "${SAMPLE_FILE}.paths"` when step 2 sampled), never typing a name, and aggregate the per-file results into
 the measurements written to the tier2 input file. Each row's canonical
 dimension identifier is in parentheses — use it as the `DIMENSION=`
 key.
@@ -59,14 +60,14 @@ key.
 | **Commit message sentiment** (`sentiment_commits_90d`) | `git log --since="90 days ago" --oneline -- "$f" \| grep -iE "workaround\|hack\|temporary\|todo\|fixme"` | Number of matching commits (output lines) |
 
 **Change coupling:** the number of files in at least 3 of `"$f"`'s
-commits from the last 90 days, excluding `"$f"` and `pr_files_list`:
+commits from the last 90 days, excluding `"$f"` and `PR_FILES_FILE`:
 
 ```bash
 git log --since="90 days ago" --format="%H" -- "$f" \
   | xargs -I{} git show --name-only --format="" {} \
   | sort | uniq -c \
   | awk -v self="$f" '{ n = $1; sub(/^ *[0-9]+ /, ""); if (n >= 3 && $0 != self) print }' \
-  | grep -vxF -f "${pr_files_list}" \
+  | grep -vxF -f "${PR_FILES_FILE}" \
   | wc -l
 ```
 
@@ -168,19 +169,20 @@ The examples use Claude's config directory. On Pi, replace
 `CLAUDE_CONFIG_DIR` with `PI_CODING_AGENT_DIR`; on Codex, with
 `CODEX_HOME` — in every invocation below.
 
-1. **Capture Tier 1 signals to a file:**
+1. **Capture Tier 1 signals and the file lists** (always; step 2 and
+   Tier 2 read them):
    ```bash
    TIER1_FILE="$(mktemp /tmp/risk-tier1.XXXXXX.input)"
    bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-tier1.sh" > "${TIER1_FILE}"
+   SAMPLE_FILE="$(mktemp /tmp/risk-score-sample.XXXXXX.input)"
+   PR_FILES_FILE="$(mktemp /tmp/risk-pr-files.XXXXXX.input)"
+   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-files.sh" "${SAMPLE_FILE}" "${PR_FILES_FILE}"
    ```
    Create every other input file the same way — per-run-unique `mktemp`
    paths, never fixed predictable paths:
    ```bash
    TIER2_FILE="$(mktemp /tmp/risk-tier2.XXXXXX.input)"
    TIER3_FILE="$(mktemp /tmp/risk-tier3.XXXXXX.input)"
-   SAMPLE_FILE="$(mktemp /tmp/risk-score-sample.XXXXXX.input)"
-   pr_files_list="$(mktemp /tmp/risk-pr-files.XXXXXX.input)"
-   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-files.sh" "${SAMPLE_FILE}" "${pr_files_list}"
    ```
    Create each only when its tier's input will be produced. Pass the
    tier1 file to `risk-score.sh` unmodified, including any `UNKNOWN`
@@ -189,7 +191,7 @@ The examples use Claude's config directory. On Pi, replace
 
 2. **Select the Tier 2 file set when the PR exceeds the per-file cap:**
    for PRs with more than 20 changed files, run the sampler on step 1's
-   `path=lines_changed` file; the paths it prints are the loop input:
+   `path=lines_changed` file:
    ```bash
    bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-score.sh" --sample "${SAMPLE_FILE}" > "${SAMPLE_FILE}.paths"
    ```

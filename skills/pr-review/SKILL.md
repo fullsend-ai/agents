@@ -197,8 +197,8 @@ never contents—sub-agents Read the tree.
 Run the forge's available **"Commit messages"** commands; failure is unavailable.
 Collect bare `#N` and same-repository issue URLs from the title, body
 file (`pr-body.txt` GitHub, `mr-body.txt` GitLab), and commits; match
-host/repository to PR, normalize/deduplicate to `#N`, write the numbers as digits only (no `#`),
-one per line, with your file-writing tool to
+host/repository to PR, extract and deduplicate the issue numbers; write them as
+digits only (no `#`), one per line, with your file-writing tool to
 `/sandbox/workspace/issue-numbers.txt`, then run forge
 **"Issue context"** commands.
 

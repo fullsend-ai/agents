@@ -341,7 +341,7 @@ assert_contains "issue context collects title body and available commit referenc
 assert_contains "issue context accepts same-repository URLs" "${SKILL}" \
   'same-repository issue URLs'
 assert_contains "issue context normalizes and deduplicates URLs" "${SKILL}" \
-  'normalize/deduplicate to `#N`'
+  'extract and deduplicate the issue numbers; write them as'
 assert_contains "issue context rejects other repositories" "${SKILL}" \
   'host/repository to PR'
 assert_contains "step heading describes context collection" "${SKILL}" \
