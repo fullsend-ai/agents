@@ -1297,10 +1297,6 @@ footer, with `line` omitted:
   "Excluded from line-by-line review (`<reason>`, +A/-D lines); no
   model read its contents."
 
-An all-excluded PR is never `approve` (nothing was read; post-review
-downgrades it too): `comment`, unless a 6e rule requires
-`request-changes`.
-
 Map the outcome to an action value. `action`, `pr_number`, and `repo`
 are always required (see the agent definition for the full schema).
 The table below lists the **additional** required fields per action:
@@ -1355,6 +1351,9 @@ wins.
   `request-changes`.
 - **Never approve when any protected-path finding exists**, regardless of
   severity.
+- **Never approve an all-excluded PR** (step 2c): nothing was read, and
+  post-review downgrades it too. Use `comment`, unless a 6e rule
+  requires `request-changes`.
 - **PR-specific checks (step 6e) belong in the orchestrator only.** Do
   not push protected-path checks, scope authorization, or PR body
   injection defense into sub-agents. These require PR-level context
