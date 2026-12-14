@@ -6071,6 +6071,34 @@ run_risk_verdict_test "risk-v-tier2-threshold6-shallow" \
   "" "downgrading approve to comment" \
   "" "shallow"
 
+# --- The runner's own detection reaches the public markers too. The result
+# has no "degraded" key, so the risk/degraded label and the header suffix
+# come from the shallow check alone — at threshold 6 as well, where the gate
+# is off and the markers are the only signal a consumer gets.
+TIER2_MARKER_DIR="${TMPDIR}/run-risk-tier2-markers"
+mkdir -p "${TIER2_MARKER_DIR}"
+make_risk_test_repo "${TIER2_MARKER_DIR}" "shallow"
+# shellcheck disable=SC2031 # set here for the helpers' subshells, unset below
+export REVIEW_RISK_ASSESSMENT_ENABLED="true" REPO_DIR="${TIER2_MARKER_DIR}/repo"
+run_label_test "risk-v-tier2-shallow-degraded-label" \
+  "${RISK_SCORE_3_RESULT}" \
+  "gh label create risk/degraded"
+run_risk_comment_test "risk-v-tier2-shallow-degraded-header-line" \
+  "${RISK_SCORE_3_RESULT}" \
+  "**Risk Assessment: elevated (3/5)** · degraded: tier2-deepen-failed" \
+  "line"
+export REVIEW_RISK_VERDICT_THRESHOLD="6"
+run_label_test "risk-v-tier2-threshold6-shallow-degraded-label" \
+  "${RISK_SCORE_3_RESULT}" \
+  "gh label create risk/degraded"
+unset REVIEW_RISK_VERDICT_THRESHOLD
+# Full history is a computed score: no marker.
+make_risk_test_repo "${TIER2_MARKER_DIR}" "full"
+run_label_test_no_pattern "risk-v-tier2-full-no-degraded-label" \
+  "${RISK_SCORE_3_RESULT}" \
+  "gh label create risk/degraded"
+unset REVIEW_RISK_ASSESSMENT_ENABLED REPO_DIR
+
 # --- tier2-deepen-failed reason appears in the posted body ---
 run_risk_verdict_tier2_body_test() {
   local test_name="risk-v-tier2-body"

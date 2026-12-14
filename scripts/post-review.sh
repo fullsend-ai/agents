@@ -2654,6 +2654,24 @@ if [ "${REVIEW_RISK_ASSESSMENT_ENABLED_RAW}" = "true" ]; then
     fi
   fi
 
+  # Detect a failed Tier 2 deepen independently of the sub-agent, which
+  # cannot see REVIEW_GIT_FETCH_DEPTH. Unset-only default (not `:-`),
+  # mirroring pre-review.src.sh: an explicit empty value skips deepening.
+  # Checked at every threshold: the gate uses it only when it is on, but the
+  # risk label and sticky comment mark the score as degraded either way.
+  TIER2_DEEPEN_FAILED=false
+  if [ "${REVIEW_GIT_FETCH_DEPTH-0}" = "0" ]; then
+    RISK_TARGET_DIR="${REPO_DIR:-${GITHUB_WORKSPACE:-.}/target-repo}"
+    if [ -d "${RISK_TARGET_DIR}" ]; then
+      RISK_SHALLOW_STATUS=0
+      RISK_SHALLOW_OUTPUT=$(git -C "${RISK_TARGET_DIR}" rev-parse --is-shallow-repository 2>/dev/null) || RISK_SHALLOW_STATUS=$?
+      # Only exit 0 with exactly "false" proves full history; fail closed.
+      if [ "${RISK_SHALLOW_STATUS}" -ne 0 ] || [ "${RISK_SHALLOW_OUTPUT}" != "false" ]; then
+        TIER2_DEEPEN_FAILED=true
+      fi
+    fi
+  fi
+
   # Threshold=6 disables the verdict gate entirely (informational scoring only).
   # Missing, degraded, invalid, and high scores all pass through as-is when
   # disabled — risk labels and comments still apply but do not gate the verdict.
@@ -2672,22 +2690,6 @@ if [ "${REVIEW_RISK_ASSESSMENT_ENABLED_RAW}" = "true" ]; then
       RISK_NOTICE+=$'> **Risk assessment missing** — risk assessment is enabled but no score was\n'
       RISK_NOTICE+=$'> produced. A human reviewer must evaluate this PR.\n'
     else
-      # Detect a failed Tier 2 deepen independently of the sub-agent, which
-      # cannot see REVIEW_GIT_FETCH_DEPTH. Unset-only default (not `:-`),
-      # mirroring pre-review.src.sh: an explicit empty value skips deepening.
-      TIER2_DEEPEN_FAILED=false
-      if [ "${REVIEW_GIT_FETCH_DEPTH-0}" = "0" ]; then
-        RISK_TARGET_DIR="${REPO_DIR:-${GITHUB_WORKSPACE:-.}/target-repo}"
-        if [ -d "${RISK_TARGET_DIR}" ]; then
-          RISK_SHALLOW_STATUS=0
-          RISK_SHALLOW_OUTPUT=$(git -C "${RISK_TARGET_DIR}" rev-parse --is-shallow-repository 2>/dev/null) || RISK_SHALLOW_STATUS=$?
-          # Only exit 0 with exactly "false" proves full history; fail closed.
-          if [ "${RISK_SHALLOW_STATUS}" -ne 0 ] || [ "${RISK_SHALLOW_OUTPUT}" != "false" ]; then
-            TIER2_DEEPEN_FAILED=true
-          fi
-        fi
-      fi
-
       RISK_HAS_DEGRADED=$(jq '.risk_assessment | has("degraded")' "${RESULT_FILE}")
       RISK_HAS_SCORE=$(jq '.risk_assessment | has("score")' "${RESULT_FILE}")
 
@@ -2907,11 +2909,14 @@ if [[ "${HAS_RISK}" == "true" ]]; then
       ;;
   esac
 
-  # Degraded follows the field being present, as the verdict gate's
-  # has("degraded") does. The reason is never interpolated raw: it is shown
-  # only when it is a plain slug, and replaced by a fixed one otherwise.
+  # Degraded has the verdict gate's two sources, in the gate's order: the
+  # runner's own failed Tier 2 deepen, then the field being present
+  # (has("degraded")). The sub-agent's reason is never interpolated raw: it is
+  # shown only when it is a plain slug, and replaced by a fixed one otherwise.
   RISK_DEGRADED=""
-  if jq -e '.risk_assessment | has("degraded")' "${RESULT_FILE}" >/dev/null 2>&1; then
+  if [[ "${TIER2_DEEPEN_FAILED:-false}" == "true" ]]; then
+    RISK_DEGRADED="tier2-deepen-failed"
+  elif jq -e '.risk_assessment | has("degraded")' "${RESULT_FILE}" >/dev/null 2>&1; then
     RISK_DEGRADED=$(jq -r '.risk_assessment.degraded' "${RESULT_FILE}")
     [[ "${RISK_DEGRADED}" =~ ^[a-z0-9-]{1,32}$ ]] || RISK_DEGRADED="unspecified"
   fi

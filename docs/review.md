@@ -88,7 +88,7 @@ post-script applies a `risk/*` label reflecting the composite risk score:
 | `risk/elevated` | 3 | Touches sensitive areas or has notable blast radius |
 | `risk/high` | 4 | Security-sensitive, large, or cross-cutting change |
 | `risk/critical` | 5 | Highest risk — auth, RBAC, or critical infrastructure |
-| `risk/degraded` | — | Added beside the level label when the risk result carries a `degraded` reason (a fallback or partial score); treat it as no score |
+| `risk/degraded` | — | Added beside the level label when the score is degraded (a fallback or partial score); treat it as no score |
 
 Risk score gates the review outcome when risk assessment is enabled:
 - **Score ≥ threshold** (default threshold `4` = high/critical) — the review verdict is downgraded from `approve`
@@ -107,8 +107,11 @@ The post-script holds the score at `moderate` or above whenever the PR
 touches a security-sensitive path (or the changed-file list cannot be
 fetched, so nothing was measured). When the risk sub-agent is unavailable,
 the score comes from Tier 1 alone and the sticky risk comment carries a
-`degraded: tier1-only` marker. Anything that routes or gates on the score
-must treat `degraded` as "no score".
+`degraded: tier1-only` marker. When the checkout is still shallow after
+the pre-script's deepen (`REVIEW_GIT_FETCH_DEPTH` unset or `0`), the
+post-script marks the score `degraded: tier2-deepen-failed` itself,
+whatever the sub-agent reported. Anything that routes or gates on the
+score must treat `degraded` as "no score".
 
 The `issue-labels` skill may also apply contextual labels (e.g., `area/api`,
 `priority/high`) but these are informational — they do not control agent
