@@ -15,10 +15,10 @@
 # The agent writes its decision to output/agent-result.json (relative to
 # the iteration directory). This script finds the most recent iteration's output.
 #
-# Issue creation and label changes go through `fullsend issues create`,
-# `add-label` and `remove-label`, which enforce the effective allowed_targets
-# policy (see lib/issues-cli.lib.sh). A refused destination is reported and
-# the run continues; other failures stay visible.
+# Issue creation, moves and label changes go through `fullsend issues
+# create`, `move`, `add-label` and `remove-label`, which enforce the effective
+# allowed_targets policy (see lib/issues-cli.lib.sh). A refused destination is
+# reported and the run continues; other failures stay visible.
 #
 # IMPORTANT: Label changes must not use issue edit commands. On GitHub,
 # gh issue edit uses PATCH /issues/{number} which fires issues.edited,
@@ -657,6 +657,69 @@ ${FAILED_DISPATCHES}"
     # Only clear workflow labels when the split really happened; otherwise the
     # issue keeps its current state. Clear both legacy and canonical spellings.
     if [[ -n "${CREATED_URLS}" ]]; then
+      triage_remove_control_label "blocked"
+      triage_remove_control_label "needs-info"
+      triage_remove_control_label "ready-to-code"
+      triage_remove_control_label "pr-open"
+    fi
+    ;;
+
+  move)
+    if [[ -z "${COMMENT}" ]]; then
+      echo "ERROR: action is 'move' but no comment provided" >&2
+      exit 1
+    fi
+
+    # `fullsend issues move` supports GitHub and GitLab only.
+    if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+      echo "ERROR: action is 'move' but moving issues is not supported on the jira tracker (GitHub and GitLab only)" >&2
+      exit 1
+    fi
+
+    # move_to.target is untrusted agent output. Destination policy is the
+    # CLI's allowed_targets; this only rejects values that cannot be a move
+    # to another repository on this tracker (a Jira project key included).
+    MOVE_TARGET=$(jq -r '.move_to.target // empty' "${RESULT_FILE}")
+    if [[ -z "${MOVE_TARGET}" ]]; then
+      echo "ERROR: action is 'move' but no move_to.target provided" >&2
+      exit 1
+    fi
+    if [[ ! "${MOVE_TARGET}" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$ ]] \
+        || [[ "${MOVE_TARGET}" =~ (^|/)\.{1,2}(/|$) ]]; then
+      echo "ERROR: move_to.target '$(_gha_sanitize "${MOVE_TARGET}")' is not a GitHub owner/repo or GitLab project path" >&2
+      exit 1
+    fi
+    if [[ "$(printf '%s' "${MOVE_TARGET}" | tr '[:upper:]' '[:lower:]')" \
+        == "$(printf '%s' "${REPO}" | tr '[:upper:]' '[:lower:]')" ]]; then
+      echo "ERROR: move_to.target is the issue's own repository (${REPO})" >&2
+      exit 1
+    fi
+
+    echo "Moving issue to $(_gha_sanitize "${MOVE_TARGET}")..."
+    MOVE_RC=0
+    MOVED_JSON=$(tracker_move_issue "${MOVE_TARGET}") || MOVE_RC=$?
+    if [[ ${MOVE_RC} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
+      echo "::warning::Did not move issue to '$(_gha_sanitize "${MOVE_TARGET}")' — destination not allowed (see stderr for details)"
+      COMMENT="${COMMENT}
+
+**Not moved: destination \`${MOVE_TARGET}\` not allowed** (move the issue manually, or add the destination to the \`allowed_targets\` of the tracker connection in config.yaml). The issue stays open."
+    elif [[ ${MOVE_RC} -ne 0 ]]; then
+      # Do not fall back to another move strategy: a retry must call
+      # `fullsend issues move` again, which resumes a partly finished move.
+      echo "ERROR: failed to move issue to '$(_gha_sanitize "${MOVE_TARGET}")' (fullsend issues move exited ${MOVE_RC})" >&2
+      if ! tracker_post_comment "${COMMENT}
+
+**Move failed:** the move to \`${MOVE_TARGET}\` did not complete (see the post-triage logs for the error). Run \`/fs-triage\` to retry; the move resumes where it stopped instead of opening a second issue."; then
+        echo "::warning::Failed to post the move failure comment"
+      fi
+      exit 1
+    else
+      MOVED_URL=$(jq -r '.dest_url' <<<"${MOVED_JSON}")
+      echo "Moved: ${MOVED_URL}"
+      COMMENT="${COMMENT}
+
+**Moved to:** ${MOVED_URL}"
+      # The CLI closed the source issue; clear its workflow labels.
       triage_remove_control_label "blocked"
       triage_remove_control_label "needs-info"
       triage_remove_control_label "ready-to-code"

@@ -419,6 +419,39 @@ Each sub-issue must have a clear, self-contained title and body. Write sub-issue
 }
 ```
 
+### Action: `move`
+
+The issue was filed in the wrong repository: all of the requested work belongs in a different repository on the same tracker, for example because the code it concerns lives there. The post-script moves the issue there by creating a copy in the destination and closing this issue with a cross-link. GitHub and GitLab only.
+
+Use `move` only when the destination is certain:
+
+- Every part of the issue belongs in one other repository, and nothing remains to do in this one.
+- You confirmed the destination with your forge skill, and `evidence` cites the files, packages, or docs that show the work lives there.
+- `move_to.target` is the destination's exact canonical path: `owner/repo` on GitHub, the full project path including subgroups (`group/subgroup/project`) on GitLab. Do not guess or abbreviate it.
+
+Do NOT move when:
+
+- Ownership is ambiguous, or you cannot identify the destination.
+- The work spans several repositories (use `split`), or this repository also needs a change, such as bumping a pinned reference (use `prerequisites`).
+- The reporter filed the issue here on purpose, for example to track this repository's side of the work.
+- The tracker is Jira, or the destination is on a different tracker. Do not invent a cross-tracker destination.
+
+`move` is terminal. Do not combine it with `triage_summary`, `duplicate_of`, `sub_issues`, or a `ready-to-code` recommendation. The destination must be allowed by the tracker connection's `allowed_targets` in config.yaml; a move to a destination it refuses is reported in the comment, and the issue stays open.
+
+```json
+{
+  "action": "move",
+  "reasoning": "Brief explanation of why the issue belongs in the destination repository",
+  "move_to": {
+    "target": "org/other-repo",
+    "evidence": [
+      "The function named in the issue is defined in org/other-repo (path/to/file.go); this repository only calls it."
+    ]
+  },
+  "comment": "A professional comment explaining why the issue belongs in the destination repository. Do not include the destination issue URL yourself, the post-script appends a 'Moved to:' link automatically."
+}
+```
+
 ### Action: `in-progress`
 
 An open PR already addresses this issue. The work is in flight — the issue is not blocked, it is being resolved. Use this instead of `prerequisites` when the PR directly fixes the reported problem. If every addressing PR/MR is already merged and the described work is finished, use `completed` instead.
