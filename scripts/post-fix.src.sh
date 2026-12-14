@@ -30,6 +30,8 @@
 #   - Post a summary comment on the PR documenting fixes and disagreements
 #   - Apply a proposed pr_title / pr_body (after schema validation and the
 #     result-file secret scan pass; skipped on a concurrent edit; non-fatal)
+#   - Reply to and resolve the review-bot finding threads the agent gave a
+#     disposition, and resolve outdated review-bot threads (GitHub; non-fatal)
 #   - Apply labels (needs-human) if the iteration cap is approaching
 #
 # Required environment variables:
@@ -55,6 +57,10 @@
 #                       forge-reported merge conflict the agent reconciled
 #   POST_FAILURE_DETAIL_MAX_LINES
 #                     — max lines of failure detail in issue/PR comments (default: 30)
+#   RUNNER_TEMP       — GitHub: directory holding the finding-thread manifest
+#                       pre-fix wrote for the agent
+#   FULLSEND_APP_SET  — GitHub: app-set prefix whose -review bot is also
+#                       trusted as a finding-thread author
 #
 # Exit codes:
 #   0  — branch pushed, PR updated
@@ -1190,12 +1196,17 @@ ${REBASE_OUTPUT}"
   # or reset — the agent rewrote history so the remote branch diverged.
   # force-with-lease is safe: it still rejects if someone else pushed in
   # the meantime.
+  #
+  # Finding threads (issue #2195) need the commit the push published and the
+  # PR head it replaced: GitHub moves the PR head some seconds after a push.
+  FIX_PRE_PUSH_HEAD_SHA="$(git rev-parse -q --verify "refs/remotes/origin/${BRANCH}" 2>/dev/null || true)"
+  FORGE_PUSHED_SHA_FILE="$(mktemp)"
   echo "Pushing branch ${BRANCH}..."
   PUSH_OUTPUT="$(forge_push_branch "${BRANCH}" 2>&1)" && PUSH_RC=0 || PUSH_RC=$?
   print_sanitized_gha_log "${PUSH_OUTPUT}"
 
   if [ "${PUSH_RC}" -ne 0 ]; then
-    if echo "${PUSH_OUTPUT}" | grep -qi "non-fast-forward\|rejected\|fetch first\|not a fast forward"; then
+    if echo "${PUSH_OUTPUT}" | "${_POST_FAILURE_GREP}" -qi "non-fast-forward\|rejected\|fetch first\|not a fast forward"; then
       gha_echo warning "Plain push failed (non-fast-forward) — retrying with --force-with-lease"
       FORCE_PUSH_OUTPUT=""
       if ! FORCE_PUSH_OUTPUT="$(forge_push_branch "${BRANCH}" --force-with-lease 2>&1)"; then
@@ -1263,9 +1274,11 @@ else
   # and passed (FIX_RESULT_SECRET_SCAN=passed). gitleaks is only installed on
   # push runs, so install it for a metadata-only (no-push) run that proposes
   # metadata; if that fails the summary is still posted without the update.
+  # Finding-thread replies (issue #2187) carry agent text too, so a run that
+  # recorded finding dispositions needs the scan as well.
   if ! command -v gitleaks >/dev/null 2>&1 \
-    && jq -e '(.pr_title // "") != "" or (.pr_body // "") != ""' "${RESULT_FILE}" >/dev/null 2>&1; then
-    install_gitleaks || gha_echo warning "Could not install gitleaks — proposed PR metadata will not be applied"
+    && jq -e '(.pr_title // "") != "" or (.pr_body // "") != "" or any(.actions[]?; (.disposition // "") != "")' "${RESULT_FILE}" >/dev/null 2>&1; then
+    install_gitleaks || gha_echo warning "Could not install gitleaks — proposed PR metadata and finding-thread replies will not be applied"
   fi
   FIX_RESULT_SECRET_SCAN=skipped
   if command -v gitleaks >/dev/null 2>&1; then
@@ -1276,6 +1289,9 @@ else
     # too: a secret written with \uXXXX escapes does not match in the raw file.
     jq -r '(.pr_title // "") | strings' "${RESULT_FILE}" > "${SCAN_DIR}/pr_title.txt" 2>/dev/null || true
     jq -r '(.pr_body // "") | strings' "${RESULT_FILE}" > "${SCAN_DIR}/pr_body.txt" 2>/dev/null || true
+    # Finding-thread replies post the decoded action text the same way.
+    jq -r '.actions[]? | (.description // ""), (.reason // "") | strings' "${RESULT_FILE}" \
+      > "${SCAN_DIR}/actions.txt" 2>/dev/null || true
     if ! gitleaks detect --source "${SCAN_DIR}" --no-git --redact 2>/dev/null; then
       rm -rf "${SCAN_DIR}"
       post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
@@ -1284,10 +1300,33 @@ else
     FIX_RESULT_SECRET_SCAN=passed
   fi
 
+  # Finding threads (GitHub, issue #2187): the processor replies to and
+  # resolves review-bot finding threads only while the live PR head is the
+  # commit this run left behind, and compares thread replies with the
+  # manifest pre-fix gave the agent. After a push that is the commit the push
+  # published (issue #2195), not HEAD: a signed push can leave the local
+  # branch on the unsigned commits.
+  FIX_PUBLISHED_HEAD_SHA=""
+  FIX_FINDING_THREADS_MANIFEST=""
+  if [ "${FULLSEND_FORGE}" = "github" ]; then
+    if [ "${NO_PUSH}" = "true" ]; then
+      FIX_PUBLISHED_HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
+    else
+      FIX_PUBLISHED_HEAD_SHA="$(cat "${FORGE_PUSHED_SHA_FILE}" 2>/dev/null || true)"
+      rm -f "${FORGE_PUSHED_SHA_FILE}"
+      [ -n "${FIX_PUBLISHED_HEAD_SHA}" ] \
+        || gha_echo warning "Could not tell which commit the push published — finding threads are not reconciled"
+    fi
+    FIX_FINDING_THREADS_MANIFEST="$(finding_threads_manifest_path || true)"
+  fi
+
   echo "Processing agent-result.json: ${RESULT_FILE}"
   PROCESS_EXIT=0
   SIGNOFF_STRIPPED_COUNT="${SIGNOFF_STRIPPED_COUNT}" \
   FIX_RESULT_SECRET_SCAN="${FIX_RESULT_SECRET_SCAN}" \
+  FIX_PUBLISHED_HEAD_SHA="${FIX_PUBLISHED_HEAD_SHA}" \
+  FIX_PRE_PUSH_HEAD_SHA="${FIX_PRE_PUSH_HEAD_SHA:-}" \
+  FIX_FINDING_THREADS_MANIFEST="${FIX_FINDING_THREADS_MANIFEST}" \
     python3 "${PROCESS_SCRIPT}" "${RESULT_FILE}" "${REPO_FULL_NAME}" "${PR_NUMBER}" || PROCESS_EXIT=$?
   if [ "${PROCESS_EXIT}" -eq 1 ]; then
     post_fail_to_pr process-output-failed \

@@ -4,6 +4,8 @@ description: >-
   Code review orchestrator. Triages the change, dispatches specialized
   sub-agents in parallel across the staged review dimensions, synthesizes
   findings, and produces a structured result.
+# Headless run: deny wake-up and scheduling tools that keep the process idle.
+disallowedTools: ScheduleWakeup, CronCreate, CronDelete, CronList, Monitor, RemoteTrigger, PushNotification
 model: opus
 skills:
   - code-review
@@ -11,6 +13,7 @@ skills:
   - pr-risk-assessment
   - docs-review
   - issue-labels
+  - finding-ids
 ---
 
 # Review Agent
@@ -25,8 +28,9 @@ and pi, through `spawn_agent` on Codex as the runtime note directs.
 
 When the note says `Dispatch follows collaboration V2.`, these rules
 replace the `pr-review` skill's Codex rules (step 3c-1 item 4, step 4
-item 2 and its waves, the Codex lines of step 6d) and the `close_agent`
-final-state rule under Constraints:
+and its waves, the Codex lines of step 6d, and the composer's Codex
+dispatch rows) and the `close_agent` final-state rule under
+Constraints:
 
 - **Spawn:** `spawn_agent` with a `task_name` unique in the run (Codex
   accepts only lowercase letters, digits and `_`; for example the
@@ -131,6 +135,8 @@ JSON at the end of this list is a file, not a variable.
   verifies any `dismissed_by_human` status produced during this run and
   records anything else as open. Copy an open id onto the same finding; do
   not mint a new one and do not derive one from the path or the text.
+  The `finding-ids` skill explains the stamp and why an id is not a
+  per-run finding number.
   The file is empty on first review or when provenance, projection, category,
   or path validation fails.
 
