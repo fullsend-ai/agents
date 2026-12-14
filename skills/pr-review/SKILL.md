@@ -243,15 +243,18 @@ else
   : > "$S"; echo "Filter failed — diffs left as fetched; review them unfiltered"
 fi
 if ! test -s "$W/pr-diff.txt"; then
-  if test -s "$S"; then echo "All excluded — skip steps 3–6d; run 6e onward, then step 7"
-  else echo "EMPTY DIFF after filtering — produce a failure result (reason tool-failure)"; fi
+  if ! test -s "$S"; then echo "EMPTY DIFF after filtering — produce a failure result (reason tool-failure)"
+  elif test -s "$W/pr-full-diff.txt"; then echo "Own commits all excluded — dispatch only the security reviewers, on pr-full-diff.txt"
+  else echo "All excluded — skip steps 3–6d; run 6e onward, then step 7"; fi
 fi
 ```
 
 It fails open: any failure leaves every diff as fetched and the review
 unfiltered, never a lost diff. "All excluded" skips dispatch only: 6e
 (injection, metadata, scope, protected paths) still runs, with the
-disclosures as the adjudicated set. What it strips (lockfiles,
+disclosures as the adjudicated set. "Own commits all excluded" is not
+that: the full diff still has reviewable dependency code, so the
+security reviewers keep it. What it strips (lockfiles,
 minified/sourcemap, vendored, generated; migrations exempt) and its
 residual risk are in `filter-review-diff.sh`'s header.
 

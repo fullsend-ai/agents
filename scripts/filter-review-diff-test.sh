@@ -928,6 +928,39 @@ QUOTED_PREFIX_OUT=$("${FILTER}" "${TMPDIR}/quoted-prefix.summary" < "${TMPDIR}/q
 run_test "quoted-prefix-fails-open" "$(/bin/cat "${TMPDIR}/quoted-prefix.in")" "${QUOTED_PREFIX_OUT}"
 run_test "quoted-prefix-empty-summary" "" "$(/bin/cat "${TMPDIR}/quoted-prefix.summary")"
 
+# --- 31. SKILL.md step 2c, run as written (only the workspace path is
+#         swapped for a temp dir). "All excluded" skips every sub-agent, so
+#         it must mean the whole PR: after dependency scoping, own commits
+#         that are lockfile-only leave pr-diff.txt empty while
+#         pr-full-diff.txt still holds dependency code the security
+#         reviewers must read. ---
+
+STEP2C="$(awk '/^### 2c\. /{s=1; next} s && /^```bash$/{f=1; next} f && /^```$/{exit} f' \
+  "${REPO_ROOT}/skills/pr-review/SKILL.md")"
+run_test_contains "step2c-snippet-extracted" 'filter-review-diff.sh' "${STEP2C}"
+
+# $1 = workspace dir standing in for /sandbox/workspace.
+run_step2c() {
+  CLAUDE_CONFIG_DIR="${REPO_ROOT}" PI_CODING_AGENT_DIR="" CODEX_HOME="" \
+    bash -c "${STEP2C//\/sandbox\/workspace/$1}"
+}
+
+WS="${TMPDIR}/ws-scoped"
+mkdir -p "${WS}"
+printf '%s\n%s\n' "${CODE_SECTION}" "${LOCKFILE_SECTION}" > "${WS}/pr-full-diff.txt"
+printf '%s\n' "${LOCKFILE_SECTION}" > "${WS}/pr-diff.txt"
+STEP2C_OUT=$(run_step2c "${WS}")
+run_test_contains "step2c-scoped-own-lockfile-keeps-security-dispatch" "Own commits all excluded" "${STEP2C_OUT}"
+run_test_not_contains "step2c-scoped-own-lockfile-not-all-excluded" "All excluded" "${STEP2C_OUT}"
+run_test "step2c-scoped-full-diff-keeps-code" "${CODE_SECTION}" "$(cat "${WS}/pr-full-diff.txt")"
+run_test "step2c-scoped-summary" "package-lock.json  +1/-1  lockfile" "$(cat "${WS}/pr-excluded.txt")"
+
+WS="${TMPDIR}/ws-all-excluded"
+mkdir -p "${WS}"
+printf '%s\n' "${LOCKFILE_SECTION}" > "${WS}/pr-diff.txt"
+STEP2C_OUT=$(run_step2c "${WS}")
+run_test_contains "step2c-unscoped-lockfile-only-is-all-excluded" "All excluded" "${STEP2C_OUT}"
+
 # --- Wrap up ---
 
 echo ""
