@@ -712,7 +712,9 @@ if jq -e '.findings' "${RESULT_FILE}" >/dev/null 2>&1; then
   # "approve") so the PR gets requires-manual-review, not
   # ready-for-merge. An entirely empty findings array is deleted
   # (minItems: 1 in the schema); a disclosure-only array is kept — the
-  # disclosures must still reach the review.
+  # disclosures must still reach the review. An approve is left alone
+  # here: whether its excluded-content disclosures cover the whole PR is
+  # decided by the all-excluded hold below, against the changed-file list.
   if [ "${blocking_count}" -eq 0 ]; then
     original_action=$(jq -r '.action' "${RESULT_FILE}")
     DOWNGRADE_RESULT=$(mktemp)
@@ -720,13 +722,6 @@ if jq -e '.findings' "${RESULT_FILE}" >/dev/null 2>&1; then
     if [ "${original_action}" = "request-changes" ] || [ "${original_action}" = "reject" ]; then
       echo "No blocking findings after severity filter — downgrading '${original_action}' to 'comment'"
       jq 'if (.findings | length) == 0 then del(.findings) else . end | .action = "comment"' "${RESULT_FILE}" > "${DOWNGRADE_RESULT}"
-    elif [ "${original_action}" = "approve" ] && jq -e 'any(.findings[]?; .category == "excluded-content")' "${RESULT_FILE}" >/dev/null; then
-      # Approve whose only findings are excluded-content disclosures:
-      # excluded content was not reviewed (all of it, on an all-excluded
-      # PR). Downgrade to comment so it gets requires-manual-review, not
-      # ready-for-merge. A provenance-warning alone keeps the approve.
-      echo "Approve with only disclosure findings — downgrading 'approve' to 'comment'"
-      jq '.action = "comment"' "${RESULT_FILE}" > "${DOWNGRADE_RESULT}"
     else
       jq 'if (.findings | length) == 0 then del(.findings) else . end' "${RESULT_FILE}" > "${DOWNGRADE_RESULT}"
     fi
@@ -938,6 +933,35 @@ if [ "${ACTION}" = "approve" ]; then
       RESULT_FILE="${MODIFIED_RESULT}"
       DOWNGRADED=true
     fi
+  fi
+
+  # All-excluded hold: when excluded-content disclosures name every changed
+  # file, pr-review step 2c stripped the whole diff and no model read any
+  # of it, so the agent must not approve. Running here covers a direct
+  # approve and a re-review promotion candidate alike, and DOWNGRADED
+  # keeps the promotion below from undoing it. A PR with at least one
+  # reviewed file keeps its approve: its disclosures name what was not
+  # read. The test is the changed-file list, not "only disclosure
+  # findings": that also matched every clean PR that touches a lockfile,
+  # and missed an all-excluded PR that carries any other finding.
+  if [[ "${REREVIEW_SAFETY_CHECK_READY}" = "true" ]] \
+      && jq -e --arg files "${PR_FILES}" '
+           [.findings[]? | select(.category == "excluded-content") | .file] as $excluded
+           | ($files | split("\n") | map(select(length > 0))) as $changed
+           | ($changed | length) > 0 and ($changed - $excluded | length) == 0
+         ' "${UNFILTERED_RESULT_FILE}" >/dev/null; then
+    echo "Every changed file is excluded from review — downgrading approve to comment"
+    EXCLUDED_NOTICE=$'\n\n---\n\n'
+    EXCLUDED_NOTICE+=$'> **Nothing was reviewed** — every file this PR changes was excluded from\n'
+    EXCLUDED_NOTICE+=$'> review (see the `excluded-content` findings), so the review agent cannot\n'
+    EXCLUDED_NOTICE+=$'> approve it. A human reviewer must approve this PR.\n'
+    EXCLUDED_RESULT=$(mktemp)
+    CLEANUP_FILES+=("${EXCLUDED_RESULT}")
+    jq --arg notice "${EXCLUDED_NOTICE}" \
+      '.action = "comment" | .body = ((.body // "") + $notice)' \
+      "${RESULT_FILE}" > "${EXCLUDED_RESULT}"
+    RESULT_FILE="${EXCLUDED_RESULT}"
+    DOWNGRADED=true
   fi
 fi
 
