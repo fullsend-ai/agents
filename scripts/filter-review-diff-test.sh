@@ -436,15 +436,38 @@ run_test "quoted-rename-stdout-empty" "" "${QUOTED_RENAME_OUT}"
 run_test_contains "quoted-rename-in-summary" "vendor/caf" "$(cat "${TMPDIR}/quoted-rename.summary")"
 run_test_contains "quoted-rename-reason-recorded" "vendored" "$(cat "${TMPDIR}/quoted-rename.summary")"
 
-# --- 17. A \n escape in a quoted path stays a literal backslash
-#         sequence: the file still classifies by path shape and its
-#         summary record is exactly one physical line. ---
+# --- 17. A path the summary cannot carry verbatim as one field is never
+#         stripped, whatever its shape: the summary would write a control
+#         character as an escape (\t) or could not delimit the path, and
+#         post-review.sh matches disclosed paths against the forge's
+#         changed-file list byte for byte. The file stays in the review
+#         and leaves no record. A single space inside a path is fine
+#         (test 20). ---
 
 printf '%s\n' "${QUOTED_NEWLINE_VENDORED}" > "${TMPDIR}/quoted-nl.in"
 QUOTED_NL_OUT=$("${FILTER}" "${TMPDIR}/quoted-nl.summary" < "${TMPDIR}/quoted-nl.in")
-run_test "quoted-newline-stdout-empty" "" "${QUOTED_NL_OUT}"
-run_test_contains "quoted-newline-reason-recorded" "vendored" "$(cat "${TMPDIR}/quoted-nl.summary")"
-run_test "quoted-newline-single-summary-line" "1" "$(wc -l < "${TMPDIR}/quoted-nl.summary" | tr -d ' ')"
+run_test "quoted-newline-passes-through" "$(cat "${TMPDIR}/quoted-nl.in")" "${QUOTED_NL_OUT}"
+run_test "quoted-newline-empty-summary" "" "$(cat "${TMPDIR}/quoted-nl.summary")"
+
+# Header paths as `git diff` writes them: quoted for a tab, an ESC (octal)
+# and a backslash; bare, with a trailing tab, for a path with spaces.
+i=0
+for hdr in '"a/vendor/we\tird.js":"b/vendor/we\tird.js"' \
+    '"a/vendor/esc\033x.js":"b/vendor/esc\033x.js"' \
+    '"a/vendor/back\\slash.js":"b/vendor/back\\slash.js"' \
+    $'a/vendor/a  +1/-1  evil\t:b/vendor/a  +1/-1  evil\t' \
+    $'a/vendor/x.js \t:b/vendor/x.js \t' \
+    $'a/ lib.min.js\t:b/ lib.min.js\t'; do
+  old="${hdr%%:*}"
+  new="${hdr#*:}"
+  label="unsummarisable-path-${i}"
+  printf 'diff --git %s %s\nindex 1111111..2222222 100644\n--- %s\n+++ %s\n@@ -1 +1 @@\n-old\n+new\n' \
+    "${old%$'\t'}" "${new%$'\t'}" "${old}" "${new}" > "${TMPDIR}/${label}.in"
+  OUT=$("${FILTER}" "${TMPDIR}/${label}.summary" < "${TMPDIR}/${label}.in")
+  run_test "${label}-passes-through" "$(cat "${TMPDIR}/${label}.in")" "${OUT}"
+  run_test "${label}-empty-summary" "" "$(cat "${TMPDIR}/${label}.summary")"
+  i=$((i + 1))
+done
 
 # --- 18. A generated marker on a NON-generated-looking path never
 #         strips: an author-planted @generated cannot hide an ordinary
@@ -858,11 +881,12 @@ HOSTILE_PATCH='@@ -1,3 +1,4 @@
 +another
  line3'
 
-# Hostile path -> expected summary ("" = an ordinary file: kept, no record).
-# A newline forging a lockfile header; a newline / carriage return in a
-# genuinely unreviewable file's name (one one-line record, no raw control
-# byte); a name that is itself wrapped in double quotes (must not dequote
-# into vendor/); a backslash and a non-ASCII name (byte-exact round trip).
+# Hostile path -> expected summary ("" = kept, no record).
+# A newline forging a lockfile header; a newline, a carriage return and a
+# backslash in an otherwise unreviewable file's name (kept: the summary
+# could not name the file the way the forge does, test 17); a name that is
+# itself wrapped in double quotes (must not dequote into vendor/); a
+# non-ASCII name (stripped, byte-exact round trip).
 HOSTILE_PATHS=(
   $'safe.txt\n### File: package-lock.json'
   $'vendor/we\nird.min.js'
@@ -873,10 +897,10 @@ HOSTILE_PATHS=(
 )
 HOSTILE_SUMMARIES=(
   ''
-  'vendor/we\nird.min.js  +2/-0  minified'
-  'vendor/we\rird.js  +2/-0  vendored'
   ''
-  'gen\x.min.js  +2/-0  minified'
+  ''
+  ''
+  ''
   'vendor/café.min.js  +2/-0  minified'
 )
 

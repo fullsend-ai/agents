@@ -14,9 +14,11 @@
 #
 #   $1 (optional) — path to write the exclusion summary to. One line per
 #                   stripped file: "<path>  +<adds>/-<dels>  <reason>".
-#                   Defaults to /dev/null (summary discarded). The summary
-#                   is NEVER written to stdout — callers that need it must
-#                   pass a real file.
+#                   <path> is the file's name byte for byte: a path that
+#                   could not be written that way is never stripped
+#                   (rule 1). Defaults to /dev/null (summary discarded).
+#                   The summary is NEVER written to stdout — callers
+#                   that need it must pass a real file.
 #   $2 (optional) — root of the materialised PR-head tree (SKILL.md step
 #                   2b, /sandbox/workspace/pr-head). When given, the first
 #                   HEAD_MARKER_LINES (20) lines of <root>/<path> are read
@@ -30,7 +32,13 @@
 # Every path rule, the exemption included, matches the lowercased path:
 # Migrations/ is as exempt as migrations/, Vendor/ as vendored as vendor/.
 #   1. EXEMPT (always kept, beats every rule below): path has a
-#      "migrations" or "migrate" directory component.
+#      "migrations" or "migrate" directory component, or cannot be
+#      written verbatim as one summary field: it holds a control
+#      character, a backslash or two consecutive spaces, or starts or
+#      ends with a space. post-review.sh matches each disclosed path
+#      against the forge's changed-file list to decide whether anything
+#      was reviewed, so a path the summary would write in another form
+#      (a tab as \t) or could not delimit is reviewed, not disclosed.
 #   2. STRIP: path is a well-known dependency lockfile (self-contained
 #      list in classify_path below), or is `*.min.js` / `*.min.css` /
 #      `*.js.map` / `*.css.map`, or sits under a `vendor/`,
@@ -146,9 +154,9 @@ function quote_end(s,   i, c) {
 # Undoes git path quoting: strips the surrounding double quotes, the \"
 # and \\ escapes, and decodes octal escapes (\303\251 -> the raw UTF-8
 # bytes) so summary paths match the changed-file list byte-for-byte.
-# Control escapes (\t \n \r) stay literal backslash sequences — the
-# exclusion summary must remain one physical line per record, so a \n
-# in a filename must never become a real newline.
+# Control escapes (\t \n \r) stay literal backslash sequences, so a \n
+# in a filename never becomes a real newline here; classify_path()
+# keeps every such path, so none of them reaches the summary.
 # A JSON-quoted `### File:` path (written by the forge skills) decodes
 # the same way: JSON shares \" and \\, writes non-ASCII raw, and its
 # control escapes (\n, \u001b) stay literal here too.
@@ -314,6 +322,14 @@ function head_has_marker(p,   f, line, n, hit) {
 # generated — still need the bounded content-marker check before a
 # final call can be made.
 function classify_path(   lp) {
+  # Never strip a path the summary cannot carry verbatim as one field
+  # (header rule 1). After dequote() a control character is a backslash
+  # escape or, from an octal escape, the raw byte, and a real backslash
+  # reads the same as an escape; two spaces are the field separator.
+  if (path ~ /[\\\001-\037\177]|  |^ | $/) {
+    phase = "keep"
+    return
+  }
   # Every rule below matches lp, never the raw path: one rule left
   # case-sensitive either loses the exemption (Migrations/ stripped and
   # hidden) or dodges a strip (Vendor/ kept).
@@ -357,7 +373,8 @@ function flush_buf(   i) {
 }
 
 # Emits the one-line exclusion-summary record for the section that just
-# finished being classified "strip". Never touches stdout.
+# finished being classified "strip". Never touches stdout. The fields are
+# separated by two spaces, which classify_path() keeps out of the path.
 function emit_summary() {
   print path "  +" sec_adds "/-" sec_dels "  " reason > summary_file
 }

@@ -456,7 +456,9 @@ model can usefully review: dependency lockfiles, `*.min.js` and `*.min.css`,
 `*.js.map` and `*.css.map`, anything under `vendor/`, `node_modules/` or
 `third_party/`, and generated files (a generated-looking path that also
 carries a generated-content marker). Paths under `migrations/` or `migrate/`
-are never stripped. The rules are in
+are never stripped. Neither is a file whose name holds a control character, a
+backslash or two consecutive spaces, or starts or ends with a space: its
+finding could not name it the way the forge does. The rules are in
 `skills/pr-review/scripts/filter-review-diff.sh`. If the filter fails, the
 review runs on the unfiltered diff.
 
