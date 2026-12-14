@@ -1303,9 +1303,14 @@ if [[ "${HAS_RISK}" == "true" ]]; then
       ;;
   esac
 
-  # Optional and validated, never interpolated raw.
-  RISK_DEGRADED=$(jq -r '.risk_assessment.degraded // empty' "${RESULT_FILE}")
-  [[ "${RISK_DEGRADED}" =~ ^[a-z0-9-]{1,32}$ ]] || RISK_DEGRADED=""
+  # Degraded follows the field being present, as the verdict gate's
+  # has("degraded") does. The reason is never interpolated raw: it is shown
+  # only when it is a plain slug, and replaced by a fixed one otherwise.
+  RISK_DEGRADED=""
+  if jq -e '.risk_assessment | has("degraded")' "${RESULT_FILE}" >/dev/null 2>&1; then
+    RISK_DEGRADED=$(jq -r '.risk_assessment.degraded' "${RESULT_FILE}")
+    [[ "${RISK_DEGRADED}" =~ ^[a-z0-9-]{1,32}$ ]] || RISK_DEGRADED="unspecified"
+  fi
 
   if [[ -n "${RISK_LEVEL}" ]]; then
     remove_stale_risk_labels "${RISK_LEVEL}"
@@ -1323,10 +1328,9 @@ if [[ "${HAS_RISK}" == "true" ]]; then
     forge_create_label "risk/${RISK_LEVEL}" "PR risk: ${RISK_LEVEL}" "${RISK_COLOR}"
     forge_add_label_edit "risk/${RISK_LEVEL}"
 
-    # A degraded (tier-1-only fallback) score is not a computed score.
-    # Mark it so consumers that route or gate on risk can treat it as
-    # "no score" — the level label alone is byte-identical to a fully
-    # computed one.
+    # A degraded score is not a fully computed score. Mark it so consumers
+    # that route or gate on risk can treat it as "no score" — the level
+    # label alone is byte-identical to a fully computed one.
     if [[ -n "${RISK_DEGRADED}" ]]; then
       echo "Applying risk/degraded marker (${RISK_DEGRADED})"
       forge_create_label "risk/degraded" "PR risk score is degraded (fallback)" "EDEDED"

@@ -4800,14 +4800,22 @@ run_label_test_no_pattern "risk-computed-no-degraded-marker" \
   "${RISK_LOW_RESULT}" \
   "gh label create risk/degraded"
 
-# The degraded reason is validated, not trusted: garbage is dropped
+# Degraded follows the field being present; the reason is validated, not
+# trusted. A schema-valid free-form reason keeps the marker label and the
+# header marker, with a fixed reason in place of its text.
+RISK_DEGRADED_FREE_FORM='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"LGTM","risk_assessment":{"score":2,"level":"moderate","rationale":"Partial.","degraded":"Tier 2 history unavailable"}}'
+run_label_test "risk-degraded-free-form-reason-marker-label" \
+  "${RISK_DEGRADED_FREE_FORM}" \
+  "gh label create risk/degraded"
+run_risk_comment_test "risk-degraded-free-form-reason-header-line" \
+  "${RISK_DEGRADED_FREE_FORM}" \
+  "**Risk Assessment: moderate (2/5)** · degraded: unspecified" \
+  "line"
+# Markup in the reason never reaches the comment.
 RISK_BAD_DEGRADED='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"LGTM","risk_assessment":{"score":1,"level":"low","rationale":"Typo.","degraded":"<b>x</b>"}}'
-run_label_test "risk-bad-degraded-ignored" \
-  "${RISK_BAD_DEGRADED}" \
-  "gh label create risk/low"
 run_risk_comment_test "risk-bad-degraded-header-line" \
   "${RISK_BAD_DEGRADED}" \
-  "**Risk Assessment: low (1/5)**" \
+  "**Risk Assessment: low (1/5)** · degraded: unspecified" \
   "line"
 
 # A result that is not degraded keeps the plain header line, with no meta
