@@ -48,7 +48,7 @@
 #                   "full". Any other value is an error.
 #   EVAL_TIMEOUT  — per-case runner timeout in seconds, honoured only when
 #                   the agent's eval.yaml execution.env does not set it
-#                   (code, review and fix pin 1700, retro 540; triage uses
+#                   (review and fix pin 1700, code 1100, retro 540; triage uses
 #                   the environment, default 1800)
 #   EVAL_FORGE    — forge passed as fullsend run --forge (default github)
 #   EVAL_SANDBOX_BINARY — a specific Linux fullsend binary to copy into the
