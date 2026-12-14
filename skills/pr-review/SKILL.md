@@ -1287,6 +1287,7 @@ info-level finding in the review output:
 - **[provenance-warning]** — Prior review context discarded:
   provenance validation failed (`PRIOR_REVIEW_PROVENANCE` value).
   This review treats all findings as first-time assessments.
+  It is PR-wide: `file` is `N/A`, `line` omitted.
 
 For each line of a non-empty `/sandbox/workspace/pr-excluded.txt`
 (step 2c), emit one info-level finding, threshold-exempt and not a
