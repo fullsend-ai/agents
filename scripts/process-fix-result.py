@@ -85,7 +85,7 @@ def _live_math_ends(text, masked):
 # A Markdown link destination in angle brackets, which may contain spaces:
 # [report](<https://example.com/build report>). Group 1 is the opening "<".
 # The match covers the "](", the destination, an optional title and the ")";
-# the caller checks that the "]" closes a link label (_has_link_label_open).
+# the caller checks that the "]" closes a link label (_is_link_label_in_paragraph).
 _ANGLE_DEST = r"(<(?:\\.|[^<>\n\\])*>)"
 _ANGLE_TITLE = r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\)"
 _ANGLE_DEST_RE = re.compile(rf"\]\([ \t\n]*{_ANGLE_DEST}(?:[ \t\n]+(?:{_ANGLE_TITLE}))?[ \t\n]*\)")
@@ -109,36 +109,71 @@ _BARE_URL_RE = re.compile(r"(?:^|(?<=[\s*_~(]))(?:https?://|www\.)[^\s<]+")
 _BARE_URL_TRAILING = "?!.,:*_~'\";"
 
 
-def _has_link_label_open(text, masked, close):
-    """True when the "]" at text[close] closes a link label: an unescaped,
-    live "[" opens it in the same paragraph, skipping balanced "[...]" pairs.
-    A "]" that is itself backslash-escaped closes nothing."""
+def _odd_backslashes_before(text, pos):
+    """True when the character at text[pos] is backslash-escaped: it follows an
+    odd run of backslashes."""
     slashes = 0
-    while close - slashes - 1 >= 0 and text[close - slashes - 1] == "\\":
+    while pos - slashes - 1 >= 0 and text[pos - slashes - 1] == "\\":
         slashes += 1
-    if slashes % 2:
-        return False
+    return bool(slashes % 2)
+
+
+def _link_label_open(text, masked, close):
+    """Return the position of the "[" that opens the link label the "]" at
+    text[close] closes, or -1: an unescaped, live "[" with no blank line in
+    between, skipping balanced "[...]" pairs. A "]" that is itself
+    backslash-escaped closes nothing."""
+    if _odd_backslashes_before(text, close):
+        return -1
     depth = 0
     for j in range(close - 1, -1, -1):
         if masked[j] == _MASK_CHAR:
             continue
         c = text[j]
         if c == "\n" and _BLANK_LINE_RE.match(text, j):
-            return False
-        if c not in "[]":
-            continue
-        slashes = 0
-        while j - slashes - 1 >= 0 and text[j - slashes - 1] == "\\":
-            slashes += 1
-        if slashes % 2:
+            return -1
+        if c not in "[]" or _odd_backslashes_before(text, j):
             continue
         if c == "]":
             depth += 1
         elif depth:
             depth -= 1
         else:
-            return True
-    return False
+            return j
+    return -1
+
+
+def _paragraph_start_offsets(text):
+    """Return the offsets of the lines that begin a new Markdown block (see
+    _paragraph_starts): an ATX heading, thematic break, fence, list item and so
+    on. A link cannot span one. A blank line is not listed; it is checked
+    separately."""
+    offsets = []
+    pos = 0
+    lines = text.split("\n")
+    starts = _paragraph_starts(lines)
+    for i, line in enumerate(lines):
+        if i in starts:
+            offsets.append(pos)
+        pos += len(line) + 1
+    return offsets
+
+
+def _is_link_label_in_paragraph(text, masked, match, boundaries):
+    """True when the "](" at match.start() closes a link label whose opening
+    "[" is in the same paragraph as the end of the link: no blank line and no
+    block boundary (heading, list item, ...) lies between them."""
+    opener = _link_label_open(text, masked, match.start())
+    if opener < 0:
+        return False
+    return not any(opener < b < match.end() for b in boundaries)
+
+
+def _ref_label_escaped(line):
+    """True when the "]" that ends the label of the link reference definition
+    in line is backslash-escaped: an escaped "]" does not close a label, so the
+    line is no definition."""
+    return _odd_backslashes_before(line, line.index("]"))
 
 
 def _starts_paragraph_or_definition(text, start):
@@ -149,7 +184,10 @@ def _starts_paragraph_or_definition(text, start):
         return True
     prev_start = text.rfind("\n", 0, start - 1) + 1
     prev = text[prev_start : start - 1]
-    return not prev.strip() or bool(_ANGLE_REF_RE.fullmatch(prev) or _ANY_REF_RE.fullmatch(prev))
+    if not prev.strip():
+        return True
+    is_def = bool(_ANGLE_REF_RE.fullmatch(prev) or _ANY_REF_RE.fullmatch(prev))
+    return is_def and not _ref_label_escaped(prev)
 
 
 def _bare_url_end(url):
@@ -189,17 +227,22 @@ def _escape_live_html(text):
         for m in _AUTOLINK_RE.finditer(text):
             if masked[m.start() : m.end()] == text[m.start() : m.end()]:
                 keep.update(range(m.start(), m.end()))
+        boundaries = _paragraph_start_offsets(text)
         for m in _ANGLE_DEST_RE.finditer(text):
-            # A blank line inside the "](...)" span ends the paragraph, so it is no link.
+            # A blank line inside the "](...)" span ends the paragraph, and a
+            # block boundary between the label and the destination ends it too,
+            # so it is no link.
             if (
                 masked[m.start() : m.end()] == text[m.start() : m.end()]
                 and not _BLANK_LINE_RE.search(text, m.start(), m.end())
-                and _has_link_label_open(text, masked, m.start())
+                and _is_link_label_in_paragraph(text, masked, m, boundaries)
             ):
                 keep.add(m.start(1))
         for m in _ANGLE_REF_RE.finditer(text):
-            if masked[m.start() : m.end()] == text[m.start() : m.end()] and _starts_paragraph_or_definition(
-                text, m.start()
+            if (
+                masked[m.start() : m.end()] == text[m.start() : m.end()]
+                and not _ref_label_escaped(m.group(0))
+                and _starts_paragraph_or_definition(text, m.start())
             ):
                 keep.add(m.start(1))
         for m in _BARE_URL_RE.finditer(text):

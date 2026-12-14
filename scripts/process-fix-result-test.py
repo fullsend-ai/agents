@@ -392,6 +392,13 @@ class TestBuildSummaryBody(unittest.TestCase):
         self.assertEqual(escape("```\n[r]: <a b>\n```"), "```\n[r]: <a b>\n```")
         # Trailing text after the destination makes it no definition.
         self.assertEqual(escape("[r]: <a b> junk <b>"), "[r]: &lt;a b> junk &lt;b>")
+        # An escaped "]" does not close the label, so the "<" is live HTML.
+        self.assertEqual(escape("[r\\]: <h2>"), "[r\\]: &lt;h2>")
+        self.assertEqual(escape("[r\\\\\\]: <h2>"), "[r\\\\\\]: &lt;h2>")
+        # An even run of backslashes escapes the backslash, so "]" still closes.
+        self.assertEqual(escape("[r\\\\]: <a b>"), "[r\\\\]: <a b>")
+        # A line that is no definition does not let a later one follow it.
+        self.assertEqual(escape("[r\\]: <a b>\n[s]: <h2>"), "[r\\]: &lt;a b>\n[s]: &lt;h2>")
 
     def test_escape_angle_bracket_destination_needs_link_label(self):
         escape = mod._escape_live_html
@@ -408,6 +415,15 @@ class TestBuildSummaryBody(unittest.TestCase):
             self.assertEqual(escape(text), text)
         # A blank line ends the paragraph, so the label cannot span it.
         self.assertEqual(escape("[a\n\nb](<x y>)"), "[a\n\nb](&lt;x y>)")
+        # So does any other block boundary: the heading starts a new block, so
+        # the "[" cannot open the label and the "<" is live HTML.
+        self.assertEqual(escape("[start\n# Heading\nend](<h2>)"), "[start\n# Heading\nend](&lt;h2>)")
+        self.assertEqual(escape("[x\n# heading](<h2>)"), "[x\n# heading](&lt;h2>)")
+        self.assertEqual(escape("[x\n- item](<h2>)"), "[x\n- item](&lt;h2>)")
+        self.assertEqual(escape("[x](\n# heading\n<h2>)"), "[x](\n# heading\n&lt;h2>)")
+        # A line that is no block boundary still continues the paragraph.
+        for text in ("[a\nb](<x y>)", "[a\n#hashtag\nb](<x y>)"):
+            self.assertEqual(escape(text), text)
 
     def test_escape_angle_bracket_destination_rejects_malformed_links(self):
         escape = mod._escape_live_html
