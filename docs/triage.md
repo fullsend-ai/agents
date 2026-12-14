@@ -353,11 +353,14 @@ own, and not to child issues meant for implementation.
 ### Comments and closing
 
 The post-script posts its comment with `fullsend issues post-comment` on
-every tracker. Every run adds a new comment and nothing is edited in place.
-On GitLab, earlier releases instead updated the `sufficient` and
-`in-progress` notes and kept the previous text in a collapsed "Previous run"
-section. The `sufficient` and `in-progress` comments carry fixed markers;
-other comments carry a marker scoped to the CI run.
+every tracker. Every run adds a new comment and nothing is edited in place,
+except before fullsend-ai/fullsend#9399: those releases, including
+the v0.56.1-rc.1 pinned in go.mod, edit the marked comment in place, and
+every run posts a new comment only from #9399 on. On GitLab, earlier
+releases likewise updated the `sufficient` and `in-progress` notes and kept
+the previous text in a collapsed "Previous run" section. The `sufficient`
+and `in-progress` comments carry fixed markers; other comments carry a
+marker scoped to the CI run.
 
 GitLab issues are closed with `fullsend issues transition --state closed`.
 GitHub issues are still closed with `gh issue close`, because the CLI cannot
@@ -655,7 +658,9 @@ somewhere else.
 
 - **Retries:** every run, including a re-run of the same workflow or
   pipeline, posts a new comment (see
-  [Comments and closing](#comments-and-closing)).
+  [Comments and closing](#comments-and-closing)); in fullsend releases
+  before fullsend-ai/fullsend#9399, including the pinned v0.56.1-rc.1, a
+  retry instead edits the marked comment in place.
 - **Write failures:** a failed Jira write fails the step. This covers label
   adds and removals, component updates, comments and transitions.
 - **Updates that cannot be applied:** these are listed under **Not applied in
