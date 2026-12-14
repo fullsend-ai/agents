@@ -106,11 +106,11 @@ CHANGES=/sandbox/workspace/mr-changes.json; CURLRC=/tmp/pr-head.curlrc
 API="https://<GITLAB_HOST>/api/v4/projects/<REPO_ENCODED>/repository/files"
 mkdir -p "$PR_HEAD" "$WORK"; : > "$MANIFEST"; : > "$WORK/failed"; FETCH_START=$(date +%s)
 OLDMASK=$(umask); umask 077; printf 'header = "PRIVATE-TOKEN: %s"\nfail\nsilent\n' "$GITLAB_TOKEN" > "$CURLRC"; umask "$OLDMASK"
-jq -r '.changes[] | select(.deleted_file) | "removed \(.new_path | if test("\n") then @json else . end)"' "$CHANGES" >> "$MANIFEST"
+jq -r '.changes[] | select(.deleted_file) | "removed \(.new_path | if test("[[:cntrl:]]") then @json else . end)"' "$CHANGES" >> "$MANIFEST"
 jq -r '.changes[] | select(.deleted_file | not) | .new_path
-  | select(test("\n") or startswith("/") or test("(^|/)\\.\\.(/|$)")) | "unsafe \(. | @json)"' "$CHANGES" >> "$MANIFEST"
+  | select(test("[[:cntrl:]]") or startswith("/") or test("(^|/)\\.\\.(/|$)")) | "unsafe \(. | @json)"' "$CHANGES" >> "$MANIFEST"
 jq -r '.changes[] | select(.deleted_file | not) | .new_path
-  | select((test("\n") or startswith("/") or test("(^|/)\\.\\.(/|$)")) | not) | "\(@uri) \(.)"' "$CHANGES" > "$WORK/files"
+  | select((test("[[:cntrl:]]") or startswith("/") or test("(^|/)\\.\\.(/|$)")) | not) | "\(@uri) \(.)"' "$CHANGES" > "$WORK/files"
 n=0
 while IFS=' ' read -r enc f; do
   mkdir -p "$PR_HEAD/$(dirname -- "$f")"

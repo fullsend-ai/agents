@@ -92,19 +92,58 @@ FILES=(
   agents/review.md
   skills/pr-risk-assessment/SKILL.md
   skills/docs-review/SKILL.md
+  skills/pr-review/meta-prompt.md
 )
+for ref in "${REPO_ROOT}"/skills/pr-review/sub-agents/*.md; do
+  FILES+=("skills/pr-review/sub-agents/$(basename "${ref}")")
+done
 for ref in "${REPO_ROOT}"/skills/pr-review/references/*.md; do
   FILES+=("skills/pr-review/references/$(basename "${ref}")")
 done
 
+# Findings that are not PR text, matched on "file|line text" (line numbers
+# vary). user-experience.md: <path> is one of the three fixed public paths
+# listed under the command, never a PR file name.
+ALLOWED_FINDINGS=(
+  'skills/pr-review/sub-agents/user-experience.md|  "https://raw.githubusercontent.com/rh-uxd/ai-helpers/a609774f6adbc9ca406acb97d3ea1a2c13479dca/<path>"'
+)
+# drop_allowed — read lint findings on stdin, print those not allowlisted.
+drop_allowed() {
+  local line file text entry keep
+  while IFS= read -r line; do
+    file="${line%%:*}"
+    text="${line#*: *: }"
+    keep=1
+    for entry in "${ALLOWED_FINDINGS[@]}"; do
+      if [ "${file}|${text}" = "${entry}" ]; then keep=0; fi
+    done
+    if [ "${keep}" -eq 1 ]; then printf '%s\n' "${line}"; fi
+  done
+}
+
 # --- The checked files are clean --------------------------------------------
 for f in "${FILES[@]}"; do
-  found="$(cd "${REPO_ROOT}" && lint "${f}")"
+  found="$(cd "${REPO_ROOT}" && lint "${f}" | drop_allowed)"
   if [ -z "${found}" ]; then
     pass "${f}: no PR text typed into shell recipes"
   else
     fail "${f}: recipes put PR text into a shell command"
     printf '  %s\n' "${found}" | head -20
+  fi
+done
+
+# --- Forge head-tree recipes quote every control character -------------------
+# The composer shows names with any control character JSON-quoted; the
+# materialise recipes must quote the same names, or security-critical tagging
+# cannot find a file whose name holds a tab or carriage return.
+for forge in github gitlab; do
+  skill="${REPO_ROOT}/skills/pr-review/${forge}/SKILL.md"
+  if grep -qF 'test("\n")' "${skill}"; then
+    fail "${forge}: head-tree recipe quotes only newlines"
+  elif [ "$(grep -cF 'test("[[:cntrl:]]")' "${skill}")" -ge 3 ]; then
+    pass "${forge}: head-tree recipe quotes any control character"
+  else
+    fail "${forge}: head-tree recipe quoting gate not found"
   fi
 done
 

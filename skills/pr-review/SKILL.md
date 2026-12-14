@@ -190,7 +190,7 @@ blocks hand-rolled `[ ]` and one-line `if` fetches.
 
 It writes `/sandbox/workspace/pr-head.manifest` beside the tree, one
 `<status> <path>` per line: `ok`, `too-large` (>2 MB), `binary`, `failed`,
-`removed`, or `unsafe` (JSON-quoted paths with newline, leading `/`, or `..`;
+`removed`, or `unsafe` (JSON-quoted paths with a control character, leading `/`, or `..`;
 never fetch). Only `ok` files are verifiable; contexts carry manifest lines,
 never contents—sub-agents Read the tree.
 
@@ -931,7 +931,8 @@ wait: under 240, close it; with no `completed` message, apply item 4.
    triggers, the `low` and `info` findings. The composer adds the
    full-PR context sections (`diff_path`, the full `pr_head_manifest`,
    the full `changed_files` list, `pr_metadata`) from the workspace;
-   pass `--dependency-scope` as in step 4 when it applies. The
+   after `SCOPED`, pass `--dep-scope full` and `--dependency-scope` as in
+   step 4. The
    composer renders the challenged findings exactly as supplied,
    adds no scope-constraint block, linked skill, or untrusted
    fence for this variant, and puts the dispatch guard flag last.

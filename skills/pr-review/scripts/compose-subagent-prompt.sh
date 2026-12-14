@@ -86,9 +86,10 @@
 #       reason) and standard, and renders the classification summary
 #     --dependency-scope: the dependency-scope paragraph (text)
 #     --prior-risk: {score, level, rationale}
-#   The prompt fence marker in any of these values (either form, any case) is
-#   rewritten to a visibly altered text before rendering; the fence-count check
-#   stays as the backstop.
+#   A value that spells the prompt fence marker (any case, look-alike brackets,
+#   entities, zero-width or punctuation inside) has its zero-width characters
+#   removed and its angle brackets turned into [ ] before rendering; the
+#   fence-count check stays as the backstop.
 #   File names that contain control characters (a newline, for example) are
 #   shown JSON-quoted, as pr-head.manifest already does, so one name stays on
 #   one line of the prompt. A missing or malformed required file fails closed.
@@ -2174,12 +2175,22 @@ and (.files | type == "array" and all(.[]; (.file | type == "string" and length 
      and (.patch | type == "string")))'
 
 # Maps the normalized object plus caller choices onto a version-1 manifest.
-# Every string in the result passes through neutral: the prompt fence marker
-# (either form, any case, with or without spaces) becomes a visibly altered
-# text, so PR or issue text cannot collide with the real fence. The
-# fence-count check after rendering stays as the backstop.
+# Every string in the result passes through neutral, so PR or issue text
+# cannot imitate the prompt fence. A string whose letters and digits
+# (lowercased, zero-width characters dropped, &lt; &gt; &#47; decoded)
+# contain "untrustedpriorreviewdata" gets its zero-width characters removed
+# and every angle bracket (ASCII, fullwidth and look-alikes, and the &lt;
+# &gt; entities) replaced with [ or ]. Each replacement is the same length
+# or shorter, so the length caps checked later never trip because of it.
+# Other strings are unchanged. The fence-count check stays as the backstop.
 WS_MANIFEST_FILTER='
-def neutral: gsub("<\\s*(?<c>/?)\\s*untrusted-prior-review-data\\s*>"; "[\(.c)untrusted-prior-review-data (marker text from the PR)]"; "i");
+def zero_width: "[\u200b-\u200d\u2060\ufeff]";
+def has_marker: ascii_downcase | gsub(zero_width; "") | gsub("&lt;"; "<") | gsub("&gt;"; ">")
+  | gsub("&#47;"; "/") | gsub("[^a-z0-9]"; "") | contains("untrustedpriorreviewdata");
+def neutral: if has_marker then
+    gsub(zero_width; "") | gsub("&lt;"; "["; "i") | gsub("&gt;"; "]"; "i")
+    | gsub("[<\uff1c\u2039\u2329\u3008\u27e8\ufe64]"; "[") | gsub("[>\uff1e\u203a\u232a\u3009\u27e9\ufe65]"; "]")
+  else . end;
 def shown: if test("[[:cntrl:]]") then @json else . end;
 def lines: split("\n") | map(select(length > 0));
 def oneline: gsub("[[:cntrl:]]"; " ");
@@ -2203,7 +2214,7 @@ def oneline: gsub("[[:cntrl:]]"; " ");
        elif $t == null then {pr_head_manifest: $p.head}
        else
          ([$t.security_critical_files[]
-           | {key: .file, value: ((.reason // "") | tostring | oneline | .[0:200])}]
+           | {key: (.file | shown), value: ((.reason // "") | tostring | oneline | .[0:200])}]
           | from_entries) as $crit
          | [$p.head[] | {line: ., path: ((capture("^[^ ]+ (?<p>.*)$") // {p: ""}).p)}] as $hl
          | { pr_head_security_critical:

@@ -118,7 +118,7 @@ Only after `SCOPED`:
     case "$f" in /*|*..*) echo "unsafe path skipped" >&2; continue ;; esac
     mkdir -p "/sandbox/workspace/pr-head/$(dirname -- "$f")"
     gh api -H "Accept: application/vnd.github.raw+json" "repos/$REPO_FULL_NAME/contents/$f?ref=$HEAD_SHA" < /dev/null > "/sandbox/workspace/pr-head/$f" \
-      && printf 'ok %s\n' "$f" >> /sandbox/workspace/pr-head.manifest
+      && test -s "/sandbox/workspace/pr-head/$f" && printf 'ok %s\n' "$f" >> /sandbox/workspace/pr-head.manifest
   done < /sandbox/workspace/dep-scope/files
   ```
 

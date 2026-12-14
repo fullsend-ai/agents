@@ -73,11 +73,11 @@ test -s /sandbox/workspace/pr-diff.txt || echo "EMPTY DIFF — produce a failure
 PR_HEAD=/sandbox/workspace/pr-head; WORK=/sandbox/workspace/pr-head.work; MANIFEST=/sandbox/workspace/pr-head.manifest
 FILES=/sandbox/workspace/pr-files.json
 mkdir -p "$PR_HEAD" "$WORK"; : > "$MANIFEST"; : > "$WORK/failed"; FETCH_START=$(date +%s)
-jq -r '.[] | select(.status == "removed") | "removed \(.filename | if test("\n") then @json else . end)"' "$FILES" >> "$MANIFEST"
+jq -r '.[] | select(.status == "removed") | "removed \(.filename | if test("[[:cntrl:]]") then @json else . end)"' "$FILES" >> "$MANIFEST"
 jq -r '.[] | select(.status != "removed") | .filename
-  | select(test("\n") or startswith("/") or test("(^|/)\\.\\.(/|$)")) | "unsafe \(. | @json)"' "$FILES" >> "$MANIFEST"
+  | select(test("[[:cntrl:]]") or startswith("/") or test("(^|/)\\.\\.(/|$)")) | "unsafe \(. | @json)"' "$FILES" >> "$MANIFEST"
 jq -r '.[] | select(.status != "removed") | .filename
-  | select((test("\n") or startswith("/") or test("(^|/)\\.\\.(/|$)")) | not)' "$FILES" > "$WORK/files"
+  | select((test("[[:cntrl:]]") or startswith("/") or test("(^|/)\\.\\.(/|$)")) | not)' "$FILES" > "$WORK/files"
 n=0
 while IFS= read -r f; do
   mkdir -p "$PR_HEAD/$(dirname -- "$f")"
