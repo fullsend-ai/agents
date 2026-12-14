@@ -2335,6 +2335,69 @@ run_push_rebase_fresh_branch_test() {
   echo "PASS: ${test_name}"
 }
 
+# A checkout whose config names a promisor remote (here only through
+# remote.<name>.partialclonefilter) is refused at setup with a setup error,
+# before the first repository Git read: the logging git below records every
+# Git call, and only config reads may appear. The file:// remote's
+# uploadpack program must never run.
+run_partial_clone_refused_before_repo_read_test() {
+  local test_name="partial-clone-refused-before-repo-read"
+  local base="${PUSH_REBASE_TMPDIR}/${test_name}"
+  mkdir -p "${base}"
+
+  git init -q --bare -b main "${base}/remote.git"
+  git init -q -b main "${base}/seed"
+  push_rebase_ident "${base}/seed"
+  echo "base" > "${base}/seed/file.txt"
+  git -C "${base}/seed" add file.txt
+  git -C "${base}/seed" commit -q -m "init"
+  git -C "${base}/seed" remote add origin "${base}/remote.git"
+  git -C "${base}/seed" push -q -u origin main
+
+  git clone -q "${base}/remote.git" "${base}/repo"
+  push_rebase_ident "${base}/repo"
+  git -C "${base}/repo" checkout -q -b agent/99-test-fix
+  echo "fixed" > "${base}/repo/file.txt"
+  git -C "${base}/repo" add file.txt
+  git -C "${base}/repo" commit -q -m "fix: agent change"
+  git -C "${base}/repo" config remote.lazy.url "file://${base}/remote.git"
+  git -C "${base}/repo" config remote.lazy.partialclonefilter blob:none
+  git -C "${base}/repo" config remote.lazy.uploadpack "touch ${base}/uploadpack-ran;"
+
+  local bin="${base}/bin"
+  mkdir -p "${bin}"
+  ln -s "${PUSH_REBASE_MOCK_BIN}/gh" "${bin}/gh"
+  cat > "${bin}/git" <<MOCKEOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${base}/git-calls.log"
+exec "${PUSH_REBASE_MOCK_BIN}/git" "\$@"
+MOCKEOF
+  chmod +x "${bin}/git"
+
+  local stdout_log="${PUSH_REBASE_TMPDIR}/stdout-${test_name}.log"
+  local exit_code=0
+  # Set here so the harness's own default lookup adds no Git call to the log.
+  PRE_AGENT_HEAD="$(git -C "${base}/repo" rev-parse HEAD~1)" \
+    run_push_rebase_postfix "${base}" "${stdout_log}" "${bin}" || exit_code=$?
+
+  local reads
+  reads="$(grep -vE '(^| )config( |$)' "${base}/git-calls.log" 2>/dev/null || true)"
+  if [ "${exit_code}" -eq 0 ] \
+     || [ -e "${base}/uploadpack-ran" ] \
+     || ! grep -q 'The checkout declares a partial clone; the target pin needs a full object store.' "${stdout_log}" \
+     || grep -q 'Fetching target branch' "${stdout_log}" \
+     || [ -n "${reads}" ]; then
+    echo "FAIL: ${test_name}"
+    echo "  exit code: ${exit_code}"
+    echo "  Git calls other than config reads:"
+    printf '    %s\n' "${reads}"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  echo "PASS: ${test_name}"
+}
+
 # Remote has a new commit that textually conflicts with the agent's fix.
 # Rebase must fail closed with an actionable message; nothing is pushed.
 run_push_rebase_conflict_test() {
@@ -4887,6 +4950,7 @@ run_fix_push_retry_test "push-unexpected-error" \
 run_push_rebase_reconstructed_test
 run_push_rebase_matching_history_test
 run_push_rebase_fresh_branch_test
+run_partial_clone_refused_before_repo_read_test
 run_push_preserves_unflagged_target_merge_test clean
 run_push_preserves_unflagged_target_merge_test conflict
 run_push_rebase_conflict_test

@@ -516,6 +516,12 @@ if [ "${FULLSEND_FORGE}" = "gitlab" ]; then
   GITLAB_HOST="${_url_host}"
 fi
 
+# A partial clone fetches missing objects on demand through the transport
+# its config names. Refuse one before the first repository Git read, on
+# every path, and turn lazy fetch off for the rest of the run. Placed after
+# the GitLab block so the failure comment has its API host.
+trusted_target_require_full_object_store post_fail_to_issue
+
 # ---------------------------------------------------------------------------
 # Resolve target branch (ADR 0053)
 #

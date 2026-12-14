@@ -2354,13 +2354,17 @@ _pin_cleanup_temps() {
 }
 
 # _pin_declares_partial_clone <git -c args...> — succeed when the checkout's
-# config names a promisor remote (extensions.partialClone, or any
+# config names a promisor remote (extensions.partialClone, any
+# remote.<name>.partialclonefilter with any value, or any
 # remote.<name>.promisor set to true), the config Git reads to decide on an
 # on-demand object fetch. A config read that fails for any other reason
 # counts as a partial clone. Reading config runs nothing.
 _pin_declares_partial_clone() {
   local rc=0 values line
   git "$@" config --get extensions.partialClone >/dev/null 2>&1 || rc=$?
+  [ "${rc}" -ne 1 ] && return 0
+  rc=0
+  git "$@" config --get-regexp '^remote\..+\.partialclonefilter$' >/dev/null 2>&1 || rc=$?
   [ "${rc}" -ne 1 ] && return 0
   rc=0
   values="$(git "$@" config --bool --get-regexp '^remote\..+\.promisor$' 2>/dev/null)" || rc=$?
@@ -2370,6 +2374,29 @@ _pin_declares_partial_clone() {
     [ "${line##* }" = "true" ] && return 0
   done <<< "${values}"
   return 1
+}
+
+_PIN_PARTIAL_CLONE_DETAIL="The checkout declares a partial clone; the target pin needs a full object store."
+
+# trusted_target_require_full_object_store <fail_fn>
+#
+# Stop the run through <fail_fn> (`<fail_fn> setup-error <detail>`, must not
+# return) when the checkout declares a partial clone, then export
+# GIT_NO_LAZY_FETCH=1 for the rest of the run. Call it once, before the first
+# repository Git read, on every path: every later Git command, gitleaks
+# included, needs a full object store. Git releases that ignore
+# GIT_NO_LAZY_FETCH rely on the refusal alone.
+trusted_target_require_full_object_store() {
+  local fail_fn="${1:-}"
+  if [ -z "${fail_fn}" ]; then
+    echo "trusted_target_require_full_object_store: missing <fail_fn> argument" >&2
+    exit 2
+  fi
+  if _pin_declares_partial_clone; then
+    "${fail_fn}" setup-error "${_PIN_PARTIAL_CLONE_DETAIL}"
+    exit 1
+  fi
+  export GIT_NO_LAZY_FETCH=1
 }
 
 trusted_target_fetch_pin() {
@@ -2388,7 +2415,8 @@ trusted_target_fetch_pin() {
   # overrides repo config). Uses the same hook/fsmonitor keys as
   # uncommitted_work_status in post-code. The in-repo cat-file and update-ref
   # calls also set GIT_NO_LAZY_FETCH=1, plus GIT_ALLOW_PROTOCOL=file for Git
-  # older than 2.44, so a missing object never triggers a partial-clone fetch.
+  # that ignores it (before 2.44.1/2.45.0 and the April 2024 maintenance
+  # releases), so a missing object never triggers a partial-clone fetch.
   # A checkout that declares a partial clone is refused before either call
   # runs, since older Git can still fetch from a file:// promisor remote.
   local pin_cfg=(-c core.hooksPath=/dev/null -c core.fsmonitor=false
@@ -2408,9 +2436,10 @@ trusted_target_fetch_pin() {
       "Target branch name is not valid for refs/heads/."
     exit 1
   fi
+  # The post-scripts already ran trusted_target_require_full_object_store at
+  # setup; this repeat keeps the pin safe for any caller that did not.
   if _pin_declares_partial_clone "${pin_cfg[@]}"; then
-    "${fail_fn}" setup-error \
-      "The checkout declares a partial clone; the target pin needs a full object store."
+    "${fail_fn}" setup-error "${_PIN_PARTIAL_CLONE_DETAIL}"
     exit 1
   fi
   echo "Fetching target branch ${_safe_branch}..."
@@ -4509,6 +4538,12 @@ if [ "${FULLSEND_FORGE}" = "gitlab" ]; then
   fi
   GITLAB_HOST="${_url_host}"
 fi
+
+# A partial clone fetches missing objects on demand through the transport
+# its config names. Refuse one before the first repository Git read, on
+# every path, and turn lazy fetch off for the rest of the run. Placed after
+# the GitLab block so the failure comment has its API host.
+trusted_target_require_full_object_store post_fail_to_issue
 
 # ---------------------------------------------------------------------------
 # Resolve target branch (ADR 0053)

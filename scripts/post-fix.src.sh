@@ -164,6 +164,12 @@ if [ "${FULLSEND_FORGE:-}" = "gitlab" ]; then
   export GITLAB_HOST REPO_ENCODED
 fi
 
+# A partial clone fetches missing objects on demand through the transport
+# its config names. Refuse one before the first repository Git read, on
+# every path, and turn lazy fetch off for the rest of the run. Placed after
+# the GitLab block so the failure comment has its API host.
+trusted_target_require_full_object_store post_fail_to_pr
+
 # Prefer the change request's actual base branch over a hardcoded default,
 # but only while reconciling a real forge-reported conflict (issue #1518).
 # TARGET_BRANCH otherwise feeds unrelated pre-existing logic (merge-base

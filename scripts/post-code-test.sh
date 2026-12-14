@@ -2872,6 +2872,75 @@ _pin_lazyf_rc="$(run_target_pin_post_code "${_pin_lazyf_dir}" "${_pin_lazyf_log}
 check_target_pin_partial_clone_refused "target-pin-no-lazy-fetch-file-promisor" \
   "${_pin_lazyf_dir}" "${_pin_lazyf_log}" "${_pin_lazyf_rc}" "${_pin_lazyf_dir}/uploadpack-ran"
 
+# Each config key Git reads to find a promisor remote is refused on its own:
+# remote.<name>.partialclonefilter with any value, and extensions.partialClone.
+# The run must stop at setup, before the first repository Git read: the
+# logging git below records every Git call, and only config reads may appear.
+for _pin_pc_case in partialclonefilter extension; do
+  _pin_pc_dir="${SEC_CODE_TMPDIR}/run-target-pin-partial-clone-${_pin_pc_case}"
+  setup_target_pin_repo "${_pin_pc_dir}"
+  _pin_pc_repo="${_pin_pc_dir}/repo"
+  ${REAL_GIT} -C "${_pin_pc_repo}" config remote.lazy.url "file://${_pin_pc_dir}/remote.git"
+  ${REAL_GIT} -C "${_pin_pc_repo}" config remote.lazy.uploadpack "touch ${_pin_pc_dir}/uploadpack-ran;"
+  case "${_pin_pc_case}" in
+    partialclonefilter)
+      ${REAL_GIT} -C "${_pin_pc_repo}" config remote.lazy.partialclonefilter blob:none
+      ;;
+    extension)
+      ${REAL_GIT} -C "${_pin_pc_repo}" config core.repositoryformatversion 1
+      ${REAL_GIT} -C "${_pin_pc_repo}" config extensions.partialClone lazy
+      ;;
+  esac
+  _pin_pc_bin="${_pin_pc_dir}/bin"
+  mkdir -p "${_pin_pc_bin}"
+  cat > "${_pin_pc_bin}/git" <<MOCKEOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${_pin_pc_dir}/git-calls.log"
+exec "${SEC_CODE_MOCK_BIN}/git" "\$@"
+MOCKEOF
+  chmod +x "${_pin_pc_bin}/git"
+  _pin_pc_log="${SEC_CODE_TMPDIR}/stdout-target-pin-partial-clone-${_pin_pc_case}.log"
+  _pin_pc_rc="$(run_target_pin_post_code "${_pin_pc_dir}" "${_pin_pc_log}" "${_pin_pc_bin}")"
+  check_target_pin_partial_clone_refused "target-pin-partial-clone-${_pin_pc_case}-refused" \
+    "${_pin_pc_dir}" "${_pin_pc_log}" "${_pin_pc_rc}" "${_pin_pc_dir}/uploadpack-ran"
+  _pin_pc_reads="$(grep -vE '(^| )config( |$)' "${_pin_pc_dir}/git-calls.log" 2>/dev/null || true)"
+  if [ -z "${_pin_pc_reads}" ] \
+     && ! grep -q 'Fetching target branch' "${_pin_pc_log}" \
+     && ! grep -q 'Changed files' "${_pin_pc_log}"; then
+    echo "PASS: target-pin-partial-clone-${_pin_pc_case}-refused-before-repo-read"
+  else
+    echo "FAIL: target-pin-partial-clone-${_pin_pc_case}-refused-before-repo-read"
+    echo "  Git calls other than config reads:"
+    printf '    %s\n' "${_pin_pc_reads}"
+    cat "${_pin_pc_log}"
+    FAILURES=$((FAILURES + 1))
+  fi
+done
+
+# remote.<name>.promisor=false does not name a promisor remote, so the run is
+# not refused: it pins the real tip, the secret still blocks the push, and
+# the remote's uploadpack program never runs.
+_pin_pf_dir="${SEC_CODE_TMPDIR}/run-target-pin-promisor-false"
+setup_target_pin_repo "${_pin_pf_dir}"
+_pin_pf_repo="${_pin_pf_dir}/repo"
+_pin_pf_main="$(${REAL_GIT} -C "${_pin_pf_dir}/remote.git" rev-parse refs/heads/main)"
+${REAL_GIT} -C "${_pin_pf_repo}" config remote.lazy.url "file://${_pin_pf_dir}/remote.git"
+${REAL_GIT} -C "${_pin_pf_repo}" config remote.lazy.promisor false
+${REAL_GIT} -C "${_pin_pf_repo}" config remote.lazy.uploadpack "touch ${_pin_pf_dir}/uploadpack-ran;"
+_pin_pf_log="${SEC_CODE_TMPDIR}/stdout-target-pin-promisor-false.log"
+_pin_pf_rc="$(run_target_pin_post_code "${_pin_pf_dir}" "${_pin_pf_log}")"
+if [ -e "${_pin_pf_dir}/uploadpack-ran" ] \
+   || grep -q 'declares a partial clone' "${_pin_pf_log}" \
+   || ! grep -q "Target branch main pinned at ${_pin_pf_main}" "${_pin_pf_log}"; then
+  echo "FAIL: target-pin-promisor-false-not-refused"
+  echo "  exit code:  ${_pin_pf_rc}"
+  cat "${_pin_pf_log}"
+  FAILURES=$((FAILURES + 1))
+else
+  check_target_pin_secret_blocked "target-pin-promisor-false-not-refused" \
+    "${_pin_pf_dir}" "${_pin_pf_log}" "${_pin_pf_rc}"
+fi
+
 # The isolated pin probe runs outside the repository, but the checkout's
 # restored config is what tells Git which CA to trust. Only the config's
 # CA keys are carried into the probe's environment; nothing else moves.
