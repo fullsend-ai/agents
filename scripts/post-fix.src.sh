@@ -240,11 +240,10 @@ fi
 # SCAN_RANGE), the squash fork point, and the squash single-commit publish
 # bound. A locally-moved ref (e.g. via a stray `git update-ref`) could
 # silently shrink the scan range or satisfy the squash bound without the
-# per-commit preservation check ever running (PR #1335). Fetch it fresh —
-# via the same authenticated remote used for the origin/${BRANCH} fetch
-# below (the extracted repo's origin has no working credentials until
-# forge_set_push_remote runs) — and pin the resulting SHA once, then reuse
-# that pinned value everywhere below instead of re-reading the mutable ref.
+# per-commit preservation check ever running (PR #1335). Fetch it fresh
+# outside the repository (see lib/trusted-target.lib.sh) and pin the
+# resulting SHA once, then reuse that pinned value everywhere below instead
+# of re-reading the mutable ref.
 # Every publishing run fetches and pins the target before the authoritative
 # secret scan. Subsequent calls reuse the pinned SHA without fetching again.
 # ---------------------------------------------------------------------------
