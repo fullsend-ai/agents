@@ -33,8 +33,8 @@
 #      "migrations" or "migrate" directory component.
 #   2. STRIP: path is a well-known dependency lockfile (self-contained
 #      list in classify_path below), or is `*.min.js` / `*.min.css` /
-#      `*.map`, or sits under a `vendor/`, `node_modules/`, or
-#      `third_party/` path segment.
+#      `*.js.map` / `*.css.map`, or sits under a `vendor/`,
+#      `node_modules/`, or `third_party/` path segment.
 #   3. STRIP: the path looks generated (protobuf/codegen suffixes, or a
 #      generated/, dist/, or build/ path segment — see classify_path)
 #      AND a generated-content marker (`@generated`, the Go
@@ -320,7 +320,9 @@ function classify_path(   lp) {
   if (lp ~ /\.min\.(js|css)$/) {
     phase = "strip"; reason = "minified"; return
   }
-  if (lp ~ /\.map$/) {
+  # Only JS/CSS sourcemaps: a bare *.map would also take a hand-written
+  # assets/world.map or a linker map out of the review.
+  if (lp ~ /\.(js|css)\.map$/) {
     phase = "strip"; reason = "sourcemap"; return
   }
   if (lp ~ /(^|\/)(vendor|node_modules|third_party)\//) {

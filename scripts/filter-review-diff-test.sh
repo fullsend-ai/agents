@@ -274,7 +274,7 @@ else
 fi
 run_test "migration-not-in-summary" "" "$(cat "${TMPDIR}/migration.summary" 2>/dev/null || true)"
 
-# --- 5. *.min.js, *.map, vendor/ stripped. ---
+# --- 5. *.min.js, *.js.map, vendor/ stripped. ---
 
 for case in "MINJS:minjs:bundle.min.js:minified" "SOURCEMAP:sourcemap:bundle.js.map:sourcemap" "VENDORED:vendored:vendor/lib/thing.go:vendored"; do
   fixture_var="${case%%:*}"
@@ -805,7 +805,7 @@ run_test "gitlab-quoted-path-summary" "vendor/café.min.js  +1/-1  minified" "$(
 #         "kept" is the exemption: EF Core's Migrations/ must keep even a
 #         lockfile name, pass through unchanged, and leave no record. ---
 
-for case in "Cargo.lock:lockfile" "assets/Bundle.MIN.JS:minified" "assets/styles.MAP:sourcemap" \
+for case in "Cargo.lock:lockfile" "assets/Bundle.MIN.JS:minified" "assets/styles.CSS.MAP:sourcemap" \
     "Vendor/lib.go:vendored" "Api/Service.PB.GO:generated-marker" \
     "Src/Migrations/package-lock.json:kept"; do
   upper_path="${case%%:*}"
@@ -822,6 +822,14 @@ for case in "Cargo.lock:lockfile" "assets/Bundle.MIN.JS:minified" "assets/styles
     run_test "${label}-summary" "${upper_path}  +1/-1  ${reason}" "$(cat "${TMPDIR}/${label}.summary")"
   fi
 done
+
+# The sourcemap rule is *.js.map / *.css.map only: any other *.map (map
+# data, a linker map) is ordinary content and stays in the review.
+printf 'diff --git a/assets/world.map b/assets/world.map\n--- a/assets/world.map\n+++ b/assets/world.map\n@@ -1,1 +1,1 @@\n-x\n+y\n' \
+  > "${TMPDIR}/plain-map.in"
+PLAIN_MAP_OUT=$("${FILTER}" "${TMPDIR}/plain-map.summary" < "${TMPDIR}/plain-map.in")
+run_test "plain-map-passes-through" "$(cat "${TMPDIR}/plain-map.in")" "${PLAIN_MAP_OUT}"
+run_test "plain-map-empty-summary" "" "$(cat "${TMPDIR}/plain-map.summary")"
 
 # --- 30. A forge-supplied path cannot forge a `### File:` boundary. Both
 #         forge skills emit a path holding a control character, a double
