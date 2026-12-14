@@ -308,7 +308,9 @@ fi
 # /fs-code runs (TestCodeStartedByLabelOverlay checks the overlay). Line
 # breaks are folded, so any wrapping passes and any reordering fails.
 code_skill_flat="$(tr -s '[:space:]' ' ' < "${CODE_SKILL}")"
-if [[ "${code_skill_flat}" == *'If the sandbox env var `CODE_STARTED_BY_LABEL` is `true`, triage is already complete; go on to step 2. Otherwise, if the issue does not have a `ready-to-code` label (or equivalent signal that triage is complete), follow'* ]]; then
+# Dual-read may name the canonical alias next to ready-to-code; keep the
+# CODE_STARTED_BY_LABEL-first order and the triage-complete qualifier.
+if [[ "${code_skill_flat}" == *'If the sandbox env var `CODE_STARTED_BY_LABEL` is `true`, triage is already complete; go on to step 2. Otherwise, if the issue does not have a `ready-to-code'*'label (or equivalent signal that triage is complete), follow'* ]]; then
   assert_pass "code-skill-started-by-label-signal"
 else
   assert_fail "code-skill-started-by-label-signal" "code-implementation stop rule must check CODE_STARTED_BY_LABEL before the label rule and keep its triage-complete qualifier"
