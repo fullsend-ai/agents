@@ -288,16 +288,76 @@ run_skip_test() {
   echo "PASS: ${test_name}"
 }
 
+# check_skip_reason NAME REASON — the last skip wrote exactly this reason.
+check_skip_reason() {
+  if grep -qxF "reason=$2" "${PRESCRIPT_OUT}"; then
+    echo "PASS: $1"
+  else
+    echo "FAIL: $1 — expected reason '$2'"
+    cat "${PRESCRIPT_OUT}"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+
 JIRA_TEST_URL="https://test.atlassian.net/browse/TESTPROJ-42"
 
 echo '["skip-triage"]' > "${MOCK_LABELS_FILE}"
 run_skip_test "jira-skip-triage-label-skips" "${JIRA_TEST_URL}" skip "--request PUT"
+check_skip_reason "jira-skip-reason-asks-for-labels" \
+  "issue carries a skip label; to triage it, remove it (and ready-for-triage if present), then add ready-for-triage. Skip label: 'skip-triage'"
 
 echo '["area/api","needs-design"]' > "${MOCK_LABELS_FILE}"
 export TRIAGE_SKIP_LABELS=" other-label , needs-design"
 run_skip_test "jira-configured-skip-label-skips" "${JIRA_TEST_URL}" skip "--request PUT"
+check_skip_reason "jira-configured-skip-reason-asks-for-labels" \
+  "issue carries a skip label; to triage it, remove it (and ready-for-triage if present), then add ready-for-triage. Skip label: 'needs-design'"
 unset TRIAGE_SKIP_LABELS
 run_skip_test "jira-unconfigured-label-runs" "${JIRA_TEST_URL}" run '"remove":"needs-info"'
+
+# On Jira the reason names every skip label: removing only the first leaves
+# the issue skipped, so adding ready-for-triage again would start nothing.
+echo '["needs-design","area/api","skip-triage"]' > "${MOCK_LABELS_FILE}"
+export TRIAGE_SKIP_LABELS="needs-design"
+run_skip_test "jira-two-skip-labels-skip" "${JIRA_TEST_URL}" skip "--request PUT"
+check_skip_reason "jira-skip-reason-names-every-label" \
+  "issue carries skip labels; to triage it, remove all of them (and ready-for-triage if present), then add ready-for-triage. Skip labels: 'needs-design', 'skip-triage'"
+# The Jira reason names the labels as they are on the issue: the person
+# removes them by name, and nothing decodes the GitHub-log escaping.
+echo '["team::review","50%done"]' > "${MOCK_LABELS_FILE}"
+export TRIAGE_SKIP_LABELS="team::review,50%done"
+run_skip_test "jira-skip-labels-with-symbols-skip" "${JIRA_TEST_URL}" skip "--request PUT"
+check_skip_reason "jira-skip-reason-names-labels-as-set" \
+  "issue carries skip labels; to triage it, remove all of them (and ready-for-triage if present), then add ready-for-triage. Skip labels: 'team::review', '50%done'"
+echo '["team::review"]' > "${MOCK_LABELS_FILE}"
+run_skip_test "jira-skip-label-with-symbols-skips" "${JIRA_TEST_URL}" skip "--request PUT"
+check_skip_reason "jira-skip-reason-names-label-as-set" \
+  "issue carries a skip label; to triage it, remove it (and ready-for-triage if present), then add ready-for-triage. Skip label: 'team::review'"
+# fullsend turns the reason from Markdown into Jira's ADF, so \ ` * _ & get
+# a backslash; [ and < none, since fullsend escapes them itself.
+printf '%s\n' '["_wip_","*urgent*","R&D","a\\b","a`b","[wip]","<x>"]' > "${MOCK_LABELS_FILE}"
+export TRIAGE_SKIP_LABELS='_wip_,*urgent*,R&D,a\b,a`b,[wip],<x>'
+run_skip_test "jira-skip-labels-with-markdown-skip" "${JIRA_TEST_URL}" skip "--request PUT"
+check_skip_reason "jira-skip-reason-escapes-markdown" \
+  "issue carries skip labels; to triage it, remove all of them (and ready-for-triage if present), then add ready-for-triage. Skip labels: '\\_wip\\_', '\\*urgent\\*', 'R\\&D', 'a\\\\b', 'a\\\`b', '[wip]', '<x>'"
+echo '["_wip_"]' > "${MOCK_LABELS_FILE}"
+run_skip_test "jira-skip-label-with-markdown-skips" "${JIRA_TEST_URL}" skip "--request PUT"
+check_skip_reason "jira-skip-reason-escapes-markdown-label" \
+  "issue carries a skip label; to triage it, remove it (and ready-for-triage if present), then add ready-for-triage. Skip label: '\\_wip\\_'"
+# Only the Jira reason gets the backslashes: the log line keeps the name.
+if grep -qF "::notice::Issue carries skip label '_wip_'" "${TMPDIR}/stdout.log"; then
+  echo "PASS: jira-skip-notice-keeps-label"
+else
+  echo "FAIL: jira-skip-notice-keeps-label"
+  cat "${TMPDIR}/stdout.log"
+  FAILURES=$((FAILURES + 1))
+fi
+# A skip label listed twice is still one label on the issue.
+echo '["skip-triage"]' > "${MOCK_LABELS_FILE}"
+export TRIAGE_SKIP_LABELS="skip-triage"
+run_skip_test "jira-repeated-skip-label-skips" "${JIRA_TEST_URL}" skip "--request PUT"
+check_skip_reason "jira-skip-reason-names-repeated-label-once" \
+  "issue carries a skip label; to triage it, remove it (and ready-for-triage if present), then add ready-for-triage. Skip label: 'skip-triage'"
+unset TRIAGE_SKIP_LABELS
 
 echo '["skip-triage"]' > "${MOCK_LABELS_FILE}"
 export TRIAGE_SKIP_LABEL_OVERRIDE="true"
@@ -845,6 +905,8 @@ exit 0
 CURLMOCK
 run_skip_test "gitlab-skip-triage-label-skips" \
   "https://gitlab.com/group/project/-/issues/42" skip "remove_labels="
+check_skip_reason "gitlab-skip-reason-keeps-fs-triage" \
+  "issue carries skip label 'skip-triage'; comment /fs-triage to triage it anyway"
 export TRIAGE_SKIP_LABEL_OVERRIDE="true"
 run_skip_test "gitlab-fs-triage-override-runs" \
   "https://gitlab.com/group/project/-/issues/42" run "remove_labels=needs-info"
@@ -931,6 +993,17 @@ chmod +x "${MOCK_BIN}/gh"
 printf '%s\n' "kind/feature" "skip-triage" > "${MOCK_GH_ISSUE_LABELS}"
 run_skip_test "github-skip-triage-label-skips" \
   "https://github.com/test-org/test-repo/issues/42" skip "-X DELETE"
+check_skip_reason "github-skip-reason-keeps-fs-triage" \
+  "issue carries skip label 'skip-triage'; comment /fs-triage to triage it anyway"
+
+# With three skip labels the GitHub reason still names the first only.
+printf '%s\n' "needs-design" "on-hold" "skip-triage" > "${MOCK_GH_ISSUE_LABELS}"
+export TRIAGE_SKIP_LABELS="needs-design,on-hold"
+run_skip_test "github-three-skip-labels-skip" \
+  "https://github.com/test-org/test-repo/issues/42" skip "-X DELETE"
+check_skip_reason "github-skip-reason-names-first-label" \
+  "issue carries skip label 'needs-design'; comment /fs-triage to triage it anyway"
+unset TRIAGE_SKIP_LABELS
 
 printf '%s\n' "needs-design" > "${MOCK_GH_ISSUE_LABELS}"
 export TRIAGE_SKIP_LABELS="needs-design"

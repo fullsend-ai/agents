@@ -16,9 +16,9 @@ No additional setup is required beyond the standard fullsend configuration.
 
 ## Triggers
 
-The code agent is triggered when the `ready-to-code` label is applied to an issue, or via the `/fs-code` command.
+The code agent is triggered when the `ready-to-code` label is applied to an issue, or via the `/fs-code` command. On a Jira issue only the label starts it when your fullsend includes [fullsend-ai/fullsend#10095](https://github.com/fullsend-ai/fullsend/pull/10095), which stops comments from starting agents on Jira ([fullsend ADR 0096](https://github.com/fullsend-ai/fullsend/blob/main/docs/ADRs/0096-request-agents-on-jira-by-label-only.md)). To run it again there, add the label again, removing it first if it is still on the issue. GitHub and GitLab issues accept both.
 
-The harness also declares a CEL `trigger:` for fullsend's harness dispatch: the `ready-to-code` label added to a work item (by a human or a bot), or `/fs-code` from a human on a work item. Work items can be GitHub issues, GitLab issues or Jira issues, so a Jira poller that dispatches the code agent matches the same events; PR and MR comments do not match. Dispatch does not evaluate it for the built-in code agent on GitHub or GitLab yet, so the routing above is what runs there today.
+The harness also declares a CEL `trigger:` for fullsend's harness dispatch: the `ready-to-code` label added to a work item (by a human or a bot), or `/fs-code` from a human on a work item. Work items can be GitHub issues, GitLab issues or Jira issues, so a Jira poller that dispatches the code agent matches the same label events when a person adds the label. Before matching, the poller drops the events of bot accounts, its own included, so the `ready-to-code` that triage adds when it promotes a Jira issue never matches: to start the code agent there, a person removes that label and adds it back. When your fullsend includes fullsend-ai/fullsend#10095, it also drops Jira comments (ADR 0096), so `/fs-code` never matches on Jira. PR and MR comments do not match. Dispatch does not evaluate it for the built-in code agent on GitHub or GitLab yet, so the routing above is what runs there today.
 
 ## Commands
 
@@ -33,11 +33,19 @@ on issues (not PRs). `--force` bypasses the existing-PR check and the
 tracking-issue check (issues that have GitHub sub-issues or GitLab child
 work items).
 
+On Jira issues `--force` bypasses nothing, and `/fs-code` does not work when
+your fullsend includes fullsend-ai/fullsend#10095 (see [Triggers](#triggers)).
+When the code agent skips a Jira issue because open pull requests already
+address it, close every pull request its comment lists, then add the
+`ready-to-code` label again, removing it first if it is still on the issue.
+When it skips because the issue has child issues, add the label to the child
+issues instead, removing it first from any child that still has it.
+
 ## Control labels
 
 | Label | Meaning |
 |-------|---------|
-| `ready-to-code` | Triggers the code agent. Applied by the [triage](triage.md) agent for low-risk categories (bug, documentation, performance), or manually by a human for feature work after prioritization. Not applied when the triage result sets `requires_workflow_changes`, since the code agent cannot modify workflow files. Auto-promotion is also subject to `TRIAGE_AUTO_CODE` — see [Ready-to-code promotion](triage.md#ready-to-code-promotion) — and never happens while the issue carries a [skip label](triage.md#skip-labels). |
+| `ready-to-code` | Triggers the code agent (on Jira, only when a person adds it; see [Triggers](#triggers)). Applied by the [triage](triage.md) agent for low-risk categories (bug, documentation, performance), or manually by a human for feature work after prioritization. Not applied when the triage result sets `requires_workflow_changes`, since the code agent cannot modify workflow files. Auto-promotion is also subject to `TRIAGE_AUTO_CODE` — see [Ready-to-code promotion](triage.md#ready-to-code-promotion) — and never happens while the issue carries a [skip label](triage.md#skip-labels). |
 | `ready-for-review` | Applied by the code agent after pushing a PR. In per-repo installs, triggers the [review agent](review.md) when applied to a PR. Also marks workflow state for humans and the [retro agent](retro.md). |
 | `code-agent-failed` | Last-resort fallback applied to the issue when the post-code script fails and cannot post a failure comment even after retrying transient forge errors. Does not trigger or block the agent — it exists purely so the failure stays discoverable when the forge outage also swallows the comment. |
 
@@ -55,6 +63,7 @@ See [Customizing with AGENTS.md](https://fullsend.sh/docs/guides/user/customizin
 | `CODE_ALLOWED_TARGET_BRANCHES` | Restricts which branches the code agent can target when pushing. The post-code script reads it from the runner when present and validates the agent's chosen target branch before pushing. It is never injected into the sandbox. | Repo default branch (auto-detected via forge API; falls back to `main`) | Comma-separated branch names (e.g. `main,develop`) or `*` for any branch |
 | `FULLSEND_FORGE` | Forge platform. Set automatically by the harness overlay `env` section (matched via `when: 'runtime.forge == "<platform>"'`). | (set by harness) | `"github"`, `"gitlab"` |
 | `FULLSEND_TRACKER` | Source tracker for the work item (matches triage convention). When set to `"jira"`, the code agent reads the Jira work item directly via provider-backed Jira API access (fullsend's builtin `jira` provider handles credential injection at the network layer). Set by the Jira-source overlay in `harness/code.yaml`. | (unset — forge-native) | `"jira"` |
+| `CODE_STARTED_BY_LABEL` | `"true"` when a label added on a Jira issue started the run. fullsend removes that label as the run starts (fullsend ADR 0096), so the code agent does not stop for the missing `ready-to-code` label. Set by an overlay in `harness/code.yaml`; a `/fs-code` run never sets it. | (unset) | `"true"` |
 | `ISSUE_NUMBER` | Numeric source issue identifier used when the source tracker is the target forge. It is optional for external-tracker runs because that work-item key is not a target-forge issue number. | (set by forge-native workflows) | Positive integer |
 | `CODE_AUTO_MERGE` | Set to `"true"` to enable auto-merge on PRs/MRs created by the code agent. On GitHub, uses `gh pr merge --auto`; on GitLab, uses `merge_when_pipeline_succeeds`. Requires branch protection with required reviews or status checks on the target branch. Read directly from the runner environment (not declared in `env.runner`). | `""` (disabled) | `"true"` to enable |
 | `CODE_AUTO_MERGE_METHOD` | Merge method for auto-merge: `"squash"`, `"rebase"`, or `"merge"`. When unset, auto-detected from the repo's allowed merge methods (prefers squash). Omitted automatically when the target branch uses a merge queue. Ignored unless `CODE_AUTO_MERGE` is `"true"`. | Auto-detected (prefers squash) | `"squash"`, `"rebase"`, `"merge"` |
@@ -65,7 +74,7 @@ See [Customizing with AGENTS.md](https://fullsend.sh/docs/guides/user/customizin
 
 The code agent follows a three-phase pipeline: pre-script, sandbox execution, post-script.
 
-1. **Pre-script** validates inputs on the runner before sandbox creation. It also checks for open PRs linked to the issue, and skips tracking issues that have sub-issues (GitHub sub-issues or GitLab work-item children). `/fs-code --force` bypasses both checks.
+1. **Pre-script** validates inputs on the runner before sandbox creation. It also checks for open PRs linked to the issue, and skips tracking issues that have sub-issues (GitHub sub-issues or GitLab work-item children). `/fs-code --force` bypasses both checks; it is not available on Jira (see [Commands](#commands)).
 2. **Sandbox** — the agent reads the issue, explores the codebase, writes code, runs tests and linters, and commits locally. It has restricted network access (enforced by OpenShell).
 3. **Post-script** runs on the runner: it performs protected path checks, secret scanning, pre-commit checks, publishes the branch, creates the PR, and best-effort assigns the PR to a human owner (latest `/fs-code` invoker, else issue assignee, else issue author).
 

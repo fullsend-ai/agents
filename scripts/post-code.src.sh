@@ -630,6 +630,7 @@ scan_public_text() (
 post_noop_comment() {
   local reason="$1"
   local issue_ref
+  local retry_hint="Retry with \`/fs-code\` if appropriate."
 
   if [ "${EXTERNAL_WORK_ITEM}" = "true" ]; then
     gha_echo notice "No PR created for ${WORK_ITEM_KEY}: ${reason}"
@@ -637,6 +638,8 @@ post_noop_comment() {
       return 0
     fi
     issue_ref="${WORK_ITEM_KEY}"
+    # On Jira a label is how to ask for the code agent (fullsend ADR 0096).
+    retry_hint="If appropriate, retry by adding the \`ready-to-code\` label again, removing it first if it is still on the issue."
   else
     issue_ref="issue #$(_sanitize_workflow_value "${ISSUE_NUMBER}")"
     _post_failure_ensure_token
@@ -684,7 +687,7 @@ ${detail_block}
 
 **Workflow run:** ${run_url}
 
-Retry with \`/fs-code\` if appropriate."
+${retry_hint}"
 
   if [ "${EXTERNAL_WORK_ITEM}" = "true" ]; then
     if ! post_jira_code_comment "${JIRA_OUTCOME_MARKER}" "${body}"; then
@@ -1381,6 +1384,18 @@ elif echo "${COMMIT_SUBJECT}" | grep -qE '^[a-z]+: '; then
 else
   # Non-conventional title — leave as-is
   PR_TITLE="${COMMIT_SUBJECT}"
+fi
+
+# Injecting the scope runs after the agent validated its subject with gitlint,
+# so it can push a compliant subject past T1 (fullsend-ai/fullsend#1626). Keep the subject then.
+if [ "${PR_TITLE}" != "${COMMIT_SUBJECT}" ] && [ -f .gitlint ]; then
+  TITLE_MAX="$(awk -F= '/^\[/ { s = ($0 == "[title-max-length]") }
+    s && $1 ~ /^[[:space:]]*line-length[[:space:]]*$/ { gsub(/[[:space:]]/, "", $2); print $2; exit }' .gitlint)"
+  [[ "${TITLE_MAX}" =~ ^[0-9]+$ ]] || TITLE_MAX=72 # gitlint's T1 default
+  if [ "$(LC_ALL=C.UTF-8 bash -c 'echo "${#1}"' _ "${PR_TITLE}")" -gt "${TITLE_MAX}" ]; then
+    gha_echo warning "PR title would exceed .gitlint title-max-length (${TITLE_MAX}) with the injected scope; using the commit subject"
+    PR_TITLE="${COMMIT_SUBJECT}"
+  fi
 fi
 
 if [ -z "${COMMIT_BODY}" ]; then

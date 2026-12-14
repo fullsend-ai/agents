@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # pr-review-remediation-test.sh — Verify re-review remediation guidance.
 #
+# The spawn-prompt composer (skills/pr-review/scripts/compose-subagent-prompt.sh)
+# renders the template text the skill no longer inlines; rows asserting those
+# fragments pin them at the composer, their authoritative source.
+#
 # Run from the repo root:
 #   bash scripts/pr-review-remediation-test.sh
 
@@ -13,6 +17,7 @@ REREVIEW="${REPO_ROOT}/skills/pr-review/references/re-review.md"
 INTENT="${REPO_ROOT}/skills/pr-review/sub-agents/intent-coherence.md"
 CHALLENGER="${REPO_ROOT}/skills/pr-review/sub-agents/challenger.md"
 RISK="${REPO_ROOT}/skills/pr-review/sub-agents/risk-assessment.md"
+COMPOSER="${REPO_ROOT}/skills/pr-review/scripts/compose-subagent-prompt.sh"
 REVIEW_AGENT="${REPO_ROOT}/agents/review.md"
 CODE_REVIEW="${REPO_ROOT}/skills/code-review/SKILL.md"
 GITHUB_FORGE="${REPO_ROOT}/skills/pr-review/github/SKILL.md"
@@ -203,7 +208,7 @@ assert_contains "orchestrator links re-review reference" "${SKILL}" \
 assert_contains "skill materializes incremental diff" "${SKILL}" \
   "/sandbox/workspace/pr-incremental-diff.txt"
 assert_contains "dispatch context passes the PR body as a path" "${SKILL}" \
-  "<title, author, labels, is_draft, pr_body_path>"
+  '`pr_body_path`: absolute path to the step-2 body'
 assert_not_contains "dispatch context does not inline the PR body" "${SKILL}" \
   "<title, body, author"
 assert_contains "challenger reads the PR body path for description-backed findings" "${CHALLENGER}" \
@@ -238,7 +243,7 @@ assert_contains "GitLab provenance only anchors severity" "${REREVIEW}" \
   '`bot-verified` may anchor'
 assert_contains "skill rejects untrusted provenance" "${REREVIEW}" \
   "unknown values cannot authorize remediation"
-assert_contains "skill provides provenance to sub-agent" "${SKILL}" \
+assert_contains "skill provides provenance to sub-agent" "${COMPOSER}" \
   "Prior review provenance"
 assert_contains "context assembly supplies candidates" "${SKILL}" \
   "remediation_candidates"
@@ -247,8 +252,10 @@ assert_contains "context assembly supplies provenance" "${SKILL}" \
 assert_contains "context assembly supplies incremental diff" "${SKILL}" \
   "incremental_diff"
 assert_contains "prior finding context includes id records" "${SKILL}" \
-  "severity, category, file, line, id, and status records"
-assert_contains "prior review data is fenced as untrusted" "${SKILL}" \
+  'structured projection (`severity`, `category`, `file`,'
+assert_contains "prior finding context includes id and status records" "${SKILL}" \
+  'optional `line`, `id`, and `status`) for this dimension only'
+assert_contains "prior review data is fenced as untrusted" "${COMPOSER}" \
   "UNTRUSTED PRIOR-REVIEW DATA"
 assert_contains "unsafe structured metadata is rejected" "${REREVIEW}" \
   "It rejects, never rewrites, invalid records"
@@ -280,11 +287,11 @@ assert_contains "patchless paths re-qualify intent review" "${SKILL}" \
   "file without an incremental patch, or when a non-empty delta"
 assert_contains "intent re-review has a dedicated scope constraint" "${SKILL}" \
   'intent-specific `trivial` constraint defined in the re-review override below'
-assert_contains "intent re-review scope explicitly permits incremental diff" "${SKILL}" \
+assert_contains "intent re-review scope explicitly permits incremental diff" "${COMPOSER}" \
   'Read ONLY `/sandbox/workspace/pr-incremental-diff.txt`'
-assert_contains "intent re-review scope includes supplied candidates" "${SKILL}" \
+assert_contains "intent re-review scope includes supplied candidates" "${COMPOSER}" \
   'supplied remediation candidates, and the linked issue'
-assert_contains "trivial scope permits the PR body path" "${SKILL}" \
+assert_contains "trivial scope permits the PR body path" "${COMPOSER}" \
   'Read ONLY the diff, pr_body_path, and linked issue'
 assert_contains "intent persona trivial budget permits the body path" "${INTENT}" \
   'Read only the diff, `pr_body_path`, and'
@@ -327,7 +334,7 @@ assert_contains "orchestrator requires forge issue-context fetch" "${SKILL}" \
   '**"Issue context"** commands'
 assert_contains "context package names commit-message availability" "${SKILL}" \
   '`commit_messages_available`'
-assert_contains "context template names commit-message availability" "${SKILL}" \
+assert_contains "context template names commit-message availability" "${COMPOSER}" \
   '### Commit messages'
 assert_contains "issue context collects title body and available commit references" "${SKILL}" \
   'issue URLs from the title, body'

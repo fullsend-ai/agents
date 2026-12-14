@@ -182,6 +182,49 @@ run_fix_failure_comment_test "fix-failure-comment-has-fs-fix-retry" \
 run_fix_failure_comment_test "fix-failure-comment-has-workflow-link" \
   "push-rejected" "push failed" "/actions/runs/" "yes"
 
+# check_retry_line NAME EXPECTED_LINE ARGS... — the comment built from ARGS
+# has EXPECTED_LINE as a whole line. With a retry label (Jira, fullsend
+# ADR 0096) it must not name the retry command at all.
+check_retry_line() {
+  local test_name="$1" expected_line="$2"
+  shift 2
+  local actual
+  actual="$(build_post_failure_comment "$@")"
+  if ! printf '%s\n' "${actual}" | grep -qxF -- "${expected_line}"; then
+    echo "FAIL: ${test_name}"
+    echo "  expected line: '${expected_line}'"
+    FAILURES=$((FAILURES + 1))
+  elif [ -n "${7:-}" ] && printf '%s\n' "${actual}" | grep -qF -- "$6"; then
+    echo "FAIL: ${test_name}"
+    echo "  label retry still names '$6'"
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "PASS: ${test_name}"
+  fi
+}
+
+JIRA_RETRY_HINT='If appropriate, retry by adding the `ready-to-code` label again, removing it first if it is still on the issue.'
+
+check_retry_line "failure-comment-forge-retry-line" \
+  'Please check the workflow logs for full details and retry with `/fs-code` if appropriate.' \
+  code 1 push-rejected "push failed" my-org/my-repo /fs-code ""
+
+check_retry_line "failure-comment-uncommitted-work-forge-retry-line" \
+  'Retry with `/fs-code` if appropriate.' \
+  code 1 uncommitted-work "M  src/foo.go" my-org/my-repo /fs-code ""
+
+check_retry_line "fix-failure-comment-forge-retry-line" \
+  'Please check the workflow logs for full details and retry with `/fs-fix` if appropriate.' \
+  fix 1 push-rejected "push failed" my-org/my-repo /fs-fix
+
+check_retry_line "failure-comment-label-retry-line" \
+  "Please check the workflow logs for full details. ${JIRA_RETRY_HINT}" \
+  code 1 push-rejected "push failed" my-org/my-repo /fs-code ready-to-code
+
+check_retry_line "failure-comment-uncommitted-work-label-retry-line" \
+  "${JIRA_RETRY_HINT}" \
+  code 1 uncommitted-work "M  src/foo.go" my-org/my-repo /fs-code ready-to-code
+
 run_sanitize_test() {
   local test_name="$1"
   local input="$2"
@@ -1250,7 +1293,8 @@ run_last_resort_warning_escapes_number_test \
   "last-resort-warning-escapes-crafted-number"
 
 # External reporting works without a hook and keeps the fixed secret-scan
-# body. A second report in the same process must not invoke the hook again.
+# body, which asks for the ready-to-code label instead of /fs-code. A second
+# report in the same process must not invoke the hook again.
 for hook_mode in absent success failure; do
   # The sourced reporter reads these globals and invokes the hook indirectly.
   # shellcheck disable=SC2030,SC2031,SC2034,SC2317
@@ -1279,6 +1323,11 @@ for hook_mode in absent success failure; do
   elif [ "${hook_mode}" != absent ] \
        && ! printf '%s' "${hook_output}" | grep -qF "${POST_FAILURE_SECRET_SCAN_MESSAGE}"; then
     echo "FAIL: external-failure-hook-${hook_mode}-safe-body"
+    FAILURES=$((FAILURES + 1))
+  elif [ "${hook_mode}" != absent ] \
+       && { ! printf '%s\n' "${hook_output}" | grep -qxF "Please check the workflow logs for full details. ${JIRA_RETRY_HINT}" \
+            || printf '%s' "${hook_output}" | grep -qF '/fs-code'; }; then
+    echo "FAIL: external-failure-hook-${hook_mode}-label-retry"
     FAILURES=$((FAILURES + 1))
   else
     echo "PASS: external-failure-hook-${hook_mode}"
