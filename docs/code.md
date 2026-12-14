@@ -604,17 +604,19 @@ GitLab job script defaults `RUNNER_TEMP` to `/tmp`. A local run must
 export `RUNNER_TEMP` and a job identifier such as `GITHUB_RUN_ID`
 itself. When the run has no Jira credentials, either variable is
 unset, or staging fails, nothing is staged. Attachment problems never
-fail the run, but a missing or failed handoff is reported as
-unavailable context whenever the work item or its parent carries
-attachments.
+fail the run, except when a previous handoff cannot be cleared: the two
+mounts would then deliver it, so the run stops before the sandbox is
+created. A missing or failed handoff is reported as unavailable context
+whenever the work item or its parent carries attachments.
 
 The per-job directory isolates CI jobs that share a temp root: another
 job never mounts this job's directory, and each job's stale directory
 is removed before it stages. That isolation is hygiene, not a security
 guarantee — when the stale directory cannot be deleted, it is renamed
 off the mount path so the previous run's files cannot be delivered;
-when even that fails, staging stops and publishes nothing for that
-job. On a persistent GitLab runner the finished job's directory is left
+when even that fails, the run stops before the sandbox is created,
+because the mounts would otherwise deliver it. On a persistent GitLab
+runner the finished job's directory is left
 behind until external cleanup, because the pre-script only removes its
 own job's directory
 ([#2468](https://github.com/fullsend-ai/agents/issues/2468)). The

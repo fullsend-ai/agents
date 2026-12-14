@@ -1536,22 +1536,26 @@ attachment_check cleanup-move-no-warning test \
 attachment_check cleanup-move-no-token-or-raw-stderr test \
   "$(grep -acF -e 'fake-jira-token' -e 'raw-cleanup-stderr' -e 'raw-move-stderr' "${TMPDIR}/stdout.log")" = 0
 
-# When even the rename fails, staging stays fail-closed.
+# When even the rename fails, the run stops before the sandbox is created: a
+# stale or planted manifest and archive would otherwise be mounted.
 reset_attachment_stage
 mkdir -p "${ATTACHMENT_DIR}" "${CI_ATTACHMENT_DIR}"
 touch "${ATTACHMENT_DIR}/blocked"
+printf '{"issue_key":"PROJ-42","stale":true}\n' > "${ATTACHMENT_MANIFEST}"
+printf 'stale archive\n' > "${ATTACHMENT_ARCHIVE}"
 printf 'other job manifest\n' > "${CI_ATTACHMENT_DIR}/manifest.json"
 printf 'other job archive\n' > "${CI_ATTACHMENT_DIR}/attachments.tar"
 MOCK_ATTACHMENT_CLEANUP_BLOCK_DIR="${ATTACHMENT_DIR}" \
   MOCK_ATTACHMENT_CLEANUP_BLOCK_MOVE=1 run_attachment_case one
-attachment_check cleanup-blocked-exit test "${RUN_EXIT}" -eq 0
+attachment_check cleanup-blocked-exit test "${RUN_EXIT}" -ne 0
 attachment_check cleanup-blocked-blocker-retained test -f "${ATTACHMENT_DIR}/blocked"
-attachment_check cleanup-blocked-no-manifest test ! -e "${ATTACHMENT_MANIFEST}"
-attachment_check cleanup-blocked-no-archive test ! -e "${ATTACHMENT_ARCHIVE}"
+attachment_check cleanup-blocked-stale-manifest-retained jq -e '.stale == true' "${ATTACHMENT_MANIFEST}"
 attachment_check cleanup-blocked-no-attachment-requests attachment_requests 'issue|attachment'
 attachment_check cleanup-blocked-keeps-other-job diff -r "${TMPDIR}/cleanup-other-job.expected" "${CI_ATTACHMENT_DIR}"
-attachment_check cleanup-blocked-phase grep -Fxq \
+attachment_check cleanup-blocked-warning grep -Fxq \
   '::warning::Could not stage Jira attachments (cleanup)' "${TMPDIR}/stdout.log"
+attachment_check cleanup-blocked-error grep -Fq \
+  '::error::Previous Jira attachment handoff could not be cleared' "${TMPDIR}/stdout.log"
 attachment_check cleanup-blocked-no-token-or-raw-stderr test \
   "$(grep -acF -e 'fake-jira-token' -e 'raw-move-stderr' -e 'raw-cleanup-stderr' "${TMPDIR}/stdout.log")" = 0
 

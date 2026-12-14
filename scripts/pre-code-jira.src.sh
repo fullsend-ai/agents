@@ -353,7 +353,16 @@ The code agent implements leaf work items. Add the \`ready-to-code\` label to th
   fi
 fi
 
-if [[ "${JIRA_CREDS_OK}" -eq 1 && "${JIRA_ATTACHMENT_CLEANUP_OK}" -eq 1 ]]; then
+if [[ "${JIRA_ATTACHMENT_CLEANUP_OK}" -eq 0 ]]; then
+  # The mounts are static optional host_files: if a previous handoff cannot be
+  # cleared, anything left at the per-job path is copied into the sandbox and
+  # the manifest's issue_key check accepts a same-issue stale or planted file.
+  # Refusing to continue is the only way to guarantee the mounts stay empty.
+  echo "::error::Previous Jira attachment handoff could not be cleared; refusing to create the sandbox with a stale manifest and archive still mounted"
+  exit 1
+fi
+
+if [[ "${JIRA_CREDS_OK}" -eq 1 ]]; then
   code_stage_jira_attachments "${ISSUE_KEY}"
 fi
 
