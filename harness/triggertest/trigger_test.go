@@ -196,26 +196,31 @@ func useCanonicalLabels(t *testing.T, ev map[string]any, mixed bool) {
 		"fullsend-no-fix":  "fs:fix:no-fix",
 		"fullsend-fix":     "fs:fix:opt-in",
 	}
-	state := sub(t, ev, "state")
-	if labels, ok := state["labels"].([]any); ok {
-		converted := make([]any, 0, len(labels)*2)
-		for _, label := range labels {
-			name, _ := label.(string)
-			if canonical, exists := aliases[name]; exists {
-				if mixed {
-					converted = append(converted, name)
+	// empty-event cases clear(ev); there is nothing to dual-read.
+	state, _ := ev["state"].(map[string]any)
+	if state != nil {
+		if labels, ok := state["labels"].([]any); ok {
+			converted := make([]any, 0, len(labels)*2)
+			for _, label := range labels {
+				name, _ := label.(string)
+				if canonical, exists := aliases[name]; exists {
+					if mixed {
+						converted = append(converted, name)
+					}
+					converted = append(converted, canonical)
+				} else {
+					converted = append(converted, label)
 				}
-				converted = append(converted, canonical)
-			} else {
-				converted = append(converted, label)
 			}
+			state["labels"] = converted
 		}
-		state["labels"] = converted
 	}
-	if label, ok := sub(t, ev, "transition")["label"].(map[string]any); ok {
-		if name, ok := label["name"].(string); ok {
-			if canonical, exists := aliases[name]; exists {
-				label["name"] = canonical
+	if transition, _ := ev["transition"].(map[string]any); transition != nil {
+		if label, ok := transition["label"].(map[string]any); ok {
+			if name, ok := label["name"].(string); ok {
+				if canonical, exists := aliases[name]; exists {
+					label["name"] = canonical
+				}
 			}
 		}
 	}
