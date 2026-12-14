@@ -10,8 +10,9 @@ diff is reviewed.
 
 ## 1. Find declared dependencies
 
-Candidates come only from the PR author: the PR body and the author's
-own comments on the PR (forge skill "Issue context" comments command
+Candidates come only from the PR author: the PR body (`pr-body.txt`
+GitHub, `mr-body.txt` GitLab) and the author's own comments on the PR
+(forge skill "Issue context" comments command
 with the PR number and `--paginate --slurp` so every page is read, then
 filtered to the PR author's login). A candidate is
 another PR **in the same repository** that the text names as a

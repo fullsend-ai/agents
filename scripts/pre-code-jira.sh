@@ -29,8 +29,6 @@
 #                         instead of JIRA_TOKEN (needs JIRA_API_URL)
 #   GH_TOKEN / GITLAB_TOKEN — target forge token for the existing-PR check;
 #                         the check is skipped when unset
-#   COMMENT_BODY       — trigger comment; when unset, read from the dispatch
-#                         event payload (${FULLSEND_DIR}/dispatch/event-payload.json)
 #   CODE_JIRA_STARTED_TRANSITION — optional Jira transition after preflight; "off"
 #                         (default) disables it; not proof the sandbox started
 #   CODE_FORCE         — "true" bypasses the existing-PR and child-issue checks
@@ -1782,8 +1780,8 @@ fi
 #   - an issue with child issues (JQL "parent = KEY", subtasks excluded,
 #     so a story split into subtasks still runs) skips the run;
 #     a failed child query logs a warning and proceeds (fail open);
-#   - `/fs-code --force` on the trigger comment's first line, or
-#     CODE_FORCE=true, bypasses both checks.
+#   - CODE_FORCE=true bypasses both checks. Unlike pre-code.src.sh there is
+#     no `/fs-code --force` (fullsend ADR 0096).
 # A skip writes skipped=true through prescript_output and posts one sticky
 # comment on the Jira issue; a failed Jira write still skips. A missing
 # forge token skips the PR check; missing Jira credentials skip the child
@@ -1795,9 +1793,6 @@ fi
 # With client credentials, REST calls send a minted Bearer token to
 # JIRA_API_URL only (#1926).
 #
-# On a GitLab target, the trigger comment reaches neither COMMENT_BODY nor
-# the dispatch payload file, so `/fs-code --force` has no effect there until
-# fullsend exports COMMENT_BODY for Jira jobs (fullsend-ai/fullsend#9187).
 # The GitHub check reads the newest 500 open PRs.
 
 # jira-triage-ops.lib.sh exits at load time without Jira credentials, so
@@ -1822,11 +1817,8 @@ if (( _jira_creds_set )); then
 #
 # Bundled into pre-triage.sh and post-triage.sh via triage-ops.lib.sh.
 # Label reads and transitions use curl against the Jira Cloud REST API v3.
-# Comment posting shells out to
-# `fullsend issues post-comment --tracker jira`, which handles Jira's
-# markdown-to-ADF conversion and marker-based find-and-update semantics
-# that raw REST calls would otherwise have to reimplement. Issue creation,
-# label and component changes go through the fullsend CLI (triage-ops.lib.sh).
+# Issue creation, comments, label and component changes go through the
+# fullsend CLI (triage-ops.lib.sh).
 #
 # Jira Cloud only (v1): the issue host must match *.atlassian.net. Jira
 # Server/Data Center is not supported.
@@ -1865,7 +1857,7 @@ if (( _jira_creds_set )); then
 # gateway from tracker.jira in --fullsend-dir. jira_auth_fullsend passes
 # the same token and email to it, or the client credentials, so one set of
 # credentials covers both the raw REST calls in this file and the
-# `fullsend` shell-outs below.
+# `fullsend` shell-outs in triage-ops.lib.sh.
 #
 # Optional env vars:
 #   JIRA_DUPLICATE_TRANSITION   — transition name for the "duplicate" action
@@ -2312,7 +2304,9 @@ tracker_parse_issue_url() {
   fi
   JIRA_BASE_URL="${parsed_base_url}"
   ISSUE_NUMBER=$(echo "${ISSUE_URL}" | sed -E 's|.*/browse/||')
+  # shellcheck disable=SC2034 # REPO consumed by triage-ops.lib.sh
   REPO="${ISSUE_NUMBER%-*}"
+  # shellcheck disable=SC2034 # JIRA_ISSUE_NUM consumed by triage-ops.lib.sh
   JIRA_ISSUE_NUM="${ISSUE_NUMBER##*-}"
 }
 
@@ -2372,59 +2366,6 @@ tracker_list_issue_labels() {
   printf '%s' "${issue}" | jq -r '.fields.labels[]'
 }
 
-# --- Comments ---
-
-tracker_post_comment() {
-  local body="$1"
-  _jira_require_vars || return 1
-  # `fullsend issues post-comment` always does marker-based find-and-update;
-  # there is no "always create new" mode. Each triage run gets a new comment,
-  # matching tracker_post_comment's always-new contract on GitHub/GitLab.
-  # The marker is scoped to the CI run (GITHUB_RUN_ID survives a workflow
-  # re-run, CI_PIPELINE_ID a GitLab job retry), so a retried run edits its
-  # own earlier comment instead of posting a duplicate.
-  local marker stamp
-  local run_id="${GITHUB_RUN_ID:-${CI_PIPELINE_ID:-}}"
-  if [[ "${run_id}" =~ ^[0-9]+$ ]]; then
-    marker="<!-- fullsend:triage-run-${run_id} -->"
-  else
-    # No CI run ID: a marker unique to this invocation guarantees no prior
-    # comment matches it.
-    stamp=$(date +%s%N)
-    # BSD date without %N support leaves the literal "N" in place, which would
-    # make the marker identical for every invocation within the same second and
-    # break the always-create-new contract. Fall back to a random suffix.
-    if [[ "${stamp}" == *N* ]]; then
-      stamp="$(date +%s)${RANDOM}${RANDOM}"
-    fi
-    marker="<!-- fullsend:triage-${stamp} -->"
-  fi
-  _jira_post_comment "${body}" "${marker}"
-}
-
-tracker_post_sticky_comment() {
-  local body="$1"
-  local marker="$2"
-  _jira_require_vars || return 1
-  _jira_post_comment "${body}" "${marker}"
-}
-
-# Post or update the comment carrying <marker> through the fullsend CLI,
-# which takes the Jira site and API gateway from tracker.jira in
-# FULLSEND_DIR's config.yaml and the credentials from its environment.
-_jira_post_comment() {
-  local body="$1"
-  local marker="$2"
-  if [[ -z "${FULLSEND_DIR:-}" ]]; then
-    echo "ERROR: FULLSEND_DIR is not set; the fullsend CLI needs it for the tracker.jira settings" >&2
-    return 1
-  fi
-  printf '%s' "${body}" | jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
-    issues post-comment --tracker jira --fullsend-dir "${FULLSEND_DIR}" \
-    --project "${REPO}" --number "${JIRA_ISSUE_NUM}" \
-    --marker "${marker}" --result -
-}
-
 # --- Issues ---
 
 tracker_close_issue() {
@@ -2469,7 +2410,7 @@ tracker_close_issue() {
   (( _jira_load_xtrace )) && set -x
   unset _jira_load_xtrace
   JIRA_CREDS_OK=1
-  # Globals tracker_post_sticky_comment reads.
+  # Project and issue number for the skip comment.
   # shellcheck disable=SC2034
   REPO="${PROJECT_KEY}"
   # shellcheck disable=SC2034
@@ -2480,16 +2421,10 @@ fi
 
 SKIP_COMMENT_MARKER="<!-- fullsend:pre-code-jira-skip -->"
 
-# _jira_first_line_token TEXT N — print the Nth whitespace-separated token of
-# the first line of TEXT. Parameter expansion instead of `head -1` avoids
-# SIGPIPE on a large TEXT under pipefail.
-_jira_first_line_token() {
-  local first_line="${1%%$'\n'*}"
-  printf '%s' "${first_line}" | tr -d '\r' | awk -v n="$2" '{print $n}'
-}
-
-# _jira_post_skip_comment BODY — post or update the sticky skip comment.
-# Never fails: a skip must stay a skip when the Jira write fails.
+# _jira_post_skip_comment BODY — post the skip comment through
+# `fullsend issues post-comment`, which takes the Jira site and API gateway
+# from tracker.jira in FULLSEND_DIR's config.yaml. Never fails: a skip must
+# stay a skip when the Jira write fails.
 _jira_post_skip_comment() {
   if [[ "${JIRA_CREDS_OK}" -ne 1 ]]; then
     echo "No Jira credentials set — not commenting on ${ISSUE_KEY}"
@@ -2498,7 +2433,13 @@ _jira_post_skip_comment() {
   local skip_xtrace=0
   [[ $- == *x* ]] && skip_xtrace=1
   set +x
-  if ! tracker_post_sticky_comment "$1" "${SKIP_COMMENT_MARKER}" > /dev/null; then
+  if [[ -z "${FULLSEND_DIR:-}" ]]; then
+    echo "ERROR: FULLSEND_DIR is not set; the fullsend CLI needs it for the tracker.jira settings" >&2
+    echo "::warning::Failed to post the skip comment on Jira issue ${ISSUE_KEY} — skipping the run anyway"
+  elif ! printf '%s' "$1" | jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
+      issues post-comment --tracker jira --fullsend-dir "${FULLSEND_DIR}" \
+      --project "${REPO}" --number "${JIRA_ISSUE_NUM}" \
+      --marker "${SKIP_COMMENT_MARKER}" --result - > /dev/null; then
     echo "::warning::Failed to post the skip comment on Jira issue ${ISSUE_KEY} — skipping the run anyway"
   fi
   (( skip_xtrace )) && set -x
@@ -2571,38 +2512,8 @@ _jira_child_count() {
   printf '%s' "${resp}" | jq -er '.issues | length' 2>/dev/null
 }
 
-# --force counts only as the command's flag token on the trigger comment's
-# first line, the same tokenization as pre-code.src.sh. COMMENT_BODY wins
-# when set; otherwise read the dispatch event payload. A label-triggered run
-# has no comment and therefore no --force.
-FORCE_WORD=""
-if [[ -n "${COMMENT_BODY:-}" ]]; then
-  FORCE_WORD="$(_jira_first_line_token "${COMMENT_BODY}" 2)"
-else
-  EVENT_PAYLOAD_FILE=""
-  for _payload_candidate in \
-    "${FULLSEND_DIR:+${FULLSEND_DIR}/dispatch/event-payload.json}" \
-    "${GITHUB_WORKSPACE:-.}/.fullsend/dispatch/event-payload.json"; do
-    if [[ -n "${_payload_candidate}" && -f "${_payload_candidate}" ]]; then
-      EVENT_PAYLOAD_FILE="${_payload_candidate}"
-      break
-    fi
-  done
-  if [[ -n "${EVENT_PAYLOAD_FILE}" ]]; then
-    # .comment.body is the full comment ("/fs-code --force ..."); the
-    # normalized instruction is the rest of line 1 after the command.
-    _trigger_line="$(jq -r '(.comment.body // "") | (split("\n")[0] // "")' "${EVENT_PAYLOAD_FILE}" 2>/dev/null)" || _trigger_line=""
-    if [[ -n "${_trigger_line}" ]]; then
-      FORCE_WORD="$(_jira_first_line_token "${_trigger_line}" 2)"
-    else
-      _trigger_line="$(jq -r '(._normalized_event.transition.comment.instruction // "") | (split("\n")[0] // "")' "${EVENT_PAYLOAD_FILE}" 2>/dev/null)" || _trigger_line=""
-      FORCE_WORD="$(_jira_first_line_token "${_trigger_line}" 1)"
-    fi
-  fi
-fi
-
 SKIP_EXISTING_CHECKS=0
-if [[ "${CODE_FORCE:-}" == "true" ]] || [[ "${FORCE_WORD}" == "--force" ]]; then
+if [[ "${CODE_FORCE:-}" == "true" ]]; then
   echo "Force override — skipping existing-PR and child-issue checks"
   SKIP_EXISTING_CHECKS=1
 fi
@@ -2634,7 +2545,7 @@ if [[ "${SKIP_EXISTING_CHECKS}" -eq 0 ]]; then
       _jira_post_skip_comment "An open pull request already addresses ${ISSUE_KEY} — skipping automated implementation.
 ${PR_LIST_MD}
 
-To override, comment \`/fs-code --force\` on this issue."
+To run the code agent anyway, close every pull request listed above, then add the \`ready-to-code\` label again. If the label is still on the issue, remove it first."
 
       echo "Skipping code agent — existing PR(s) found for ${ISSUE_KEY}"
       prescript_output "skipped" "true"
@@ -2653,7 +2564,7 @@ To override, comment \`/fs-code --force\` on this issue."
 
       _jira_post_skip_comment "${ISSUE_KEY} has child issues — skipping automated implementation.
 
-The code agent implements leaf work items. Use the child issues for implementation, or comment \`/fs-code --force\` to implement this parent issue anyway."
+The code agent implements leaf work items. Add the \`ready-to-code\` label to the child issues instead. If a child already has it, remove it first."
 
       prescript_output "skipped" "true"
       prescript_output "reason" "${ISSUE_KEY} has child issue(s); implement the child issues instead"

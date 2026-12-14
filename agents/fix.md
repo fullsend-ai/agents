@@ -5,6 +5,8 @@ description: >-
   reviewers, implements targeted fixes on the existing PR branch, runs tests
   and linters, and commits the result. Use when the review agent requests
   changes or a human issues a /fs-fix command on a PR.
+# Headless run: deny wake-up and scheduling tools that keep the process idle.
+disallowedTools: ScheduleWakeup, CronCreate, CronDelete, CronList, Monitor, RemoteTrigger, PushNotification
 model: opus
 skills:
   - fix-review

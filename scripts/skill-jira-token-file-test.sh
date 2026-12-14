@@ -30,7 +30,6 @@ AUTH_LINE='JIRA_AUTH="${JIRA_EMAIL:+${JIRA_EMAIL}:}${JIRA_TOKEN_NOW}"'
 
 SKILL_FILES=(
   skills/jira-forge/SKILL.md
-  skills/jira-components/SKILL.md
   skills/issue-labels/jira/SKILL.md
   skills/code-implementation/SKILL.md
 )

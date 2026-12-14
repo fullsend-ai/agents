@@ -345,12 +345,12 @@ reset_data
 printf 'bug\nfullsend-fix-budget/2\n' > "${DATA}/labels.txt"
 
 run_pre_fix "budget-label-lowers-bot-cap" 0 FIX_ITERATION=2
-expect_out "Label fullsend-fix-budget/2 lowers the automatic fix cap from 5 to 2"
+expect_out "Label budget 2 lowers the automatic fix cap from 5 to 2"
 expect_out "FIX_ITERATION=2 of 2"
 finish
 
 run_pre_fix "budget-label-blocks-bot-run" 1 FIX_ITERATION=3
-expect_out "Fix iteration 3 exceeds the per-PR automatic fix budget of 2 set by label fullsend-fix-budget/2."
+expect_out "Fix iteration 3 exceeds the per-PR automatic fix budget of 2 set by budget labels: 2."
 expect_log "${GH_LOG}" "--json labels"
 finish
 
@@ -365,6 +365,23 @@ expect_out "exceeds bot cap of 5"
 expect_no_out "lowers the automatic fix cap"
 finish
 
+rm -f "${DATA}/labels.txt"
+for labels in 'fs:fix:budget/2' 'fullsend-fix-budget/4\nfs:fix:budget/2' \
+  'fs:fix:budget/4\nfullsend-fix-budget/2' 'fs:fix:budget/2\nfullsend-fix-budget/2'; do
+  printf '%b\n' "${labels}" > "${DATA}/labels.txt"
+  run_pre_fix "canonical-or-mixed-budget-blocks-bot-run" 1 FIX_ITERATION=3
+  expect_out "per-PR automatic fix budget of 2"
+  finish
+  run_pre_fix "canonical-or-mixed-budget-ignored-for-human" 0 TRIGGER_SOURCE=alice FIX_ITERATION=3
+  expect_out "FIX_ITERATION=3 of 10"
+  finish
+done
+printf '%s\n' 'fs:fix:budget/0' 'fs:fix:budget/02' 'fs:fix:budget/-1' \
+  'fs:fix:budget/1000000000' 'fs:fix:budget/5' 'fs:fix:budget/9' > "${DATA}/labels.txt"
+run_pre_fix "canonical-invalid-and-non-tightening-budgets-ignored" 0 FIX_ITERATION=3
+expect_out "FIX_ITERATION=3 of 5"
+expect_no_out "lowers the automatic fix cap"
+finish
 rm -f "${DATA}/labels.txt"
 touch "${DATA}/labels.fail"
 run_pre_fix "label-read-failure-uses-bot-cap" 0 FIX_ITERATION=5
@@ -573,12 +590,12 @@ finish
 
 printf '{"target_branch":"main","detailed_merge_status":"mergeable","labels":["fullsend-fix-budget/1"]}' > "${DATA}/mr.json"
 run_pre_fix "gitlab-budget-label-blocks-bot-run" 1 "${GL_ENV[@]}" FIX_ITERATION=2
-expect_out "per-PR automatic fix budget of 1 set by label fullsend-fix-budget/1"
+expect_out "per-PR automatic fix budget of 1 set by budget labels: 1"
 finish
 
 run_pre_fix "gitlab-budget-label-blocks-service-account-run" 1 "${GL_ENV[@]}" \
   TRIGGER_SOURCE="${GL_SA_USER}" FIX_ITERATION=2
-expect_out "per-PR automatic fix budget of 1 set by label fullsend-fix-budget/1"
+expect_out "per-PR automatic fix budget of 1 set by budget labels: 1"
 finish
 
 printf '{"target_branch":"release-2","detailed_merge_status":"conflict","labels":[]}' > "${DATA}/mr.json"
@@ -679,6 +696,34 @@ reset_data
 thread_page true "" "[${open_bot}]" > "${DATA}/graphql-1.json"
 run_pre_fix "github-finding-thread-manifest-missing-cursor" 0 RUNNER_TEMP="${RUNNER_TEMP_DIR}"
 jq -e '.complete == false and (.threads | length) == 1' "${MANIFEST}" >/dev/null || fail "truncated pagination should mark the manifest incomplete"
+finish
+
+# big_thread_page HAS_NEXT CURSOR FIRST COUNT — a reviewThreads page of COUNT
+# open, stamped review-bot threads with long bodies, built inside jq so the
+# payload never goes through argv. Each page is far above the 128 KiB
+# single-argument limit (issue #2321).
+big_thread_page() {
+  jq -n --argjson next "$1" --arg cursor "$2" --argjson first "$3" --argjson count "$4" '{data: {repository: {pullRequest: {
+    headRefOid: "abc123",
+    reviewThreads: {pageInfo: {hasNextPage: $next, endCursor: (if $cursor == "" then null else $cursor end)},
+      nodes: [range($first; $first + $count) | {
+        isResolved: false, isOutdated: false, path: "big.sh", line: .,
+        comments: {pageInfo: {hasNextPage: false}, nodes: [
+          {databaseId: ., url: ("u" + tostring), createdAt: "2026-01-01T00:00:00Z",
+           body: (("x" * 2000) + "\n<!-- finding:f_big" + tostring + " -->"),
+           author: {__typename: "Bot", login: "test-org-review"}}
+        ]}
+      }]}}}}}'
+}
+
+reset_data
+big_thread_page true 1 1 100 > "${DATA}/graphql-1.json"
+big_thread_page false "" 101 100 > "${DATA}/graphql-2.json"
+run_pre_fix "github-finding-thread-manifest-large-payload" 0 RUNNER_TEMP="${RUNNER_TEMP_DIR}"
+expect_no_out "Argument list too long"
+expect_out "Wrote finding-thread manifest: 200 open thread(s), complete=true"
+jq -e '[.threads[].finding_id] == [range(1; 201) | "f_big\(.)"]' "${MANIFEST}" >/dev/null \
+  || fail "large manifest should list every thread in order"
 finish
 
 reset_data

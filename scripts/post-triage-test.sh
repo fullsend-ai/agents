@@ -41,7 +41,7 @@ if [[ "\$1" == "api" ]] && [[ "\$2" == *"/issues/"*"/labels" ]] && [[ "\$*" == *
   cat "${MOCK_ISSUE_LABELS_FILE}"
   exit 0
 fi
-# Capture stdin when --body-file - is used (e.g., gh issue comment).
+# Capture stdin when --body-file - is used.
 if echo "\$*" | grep -q -- "--body-file -"; then
   BODY=\$(cat)
   echo "gh \$* <<BODY:\${BODY}:BODY>>" >> "${GH_LOG}"
@@ -71,7 +71,12 @@ chmod +x "${MOCK_BIN}/gh"
 #     MOCK_CLI_CREATE_NO_URL (env) returns a result without a URL;
 #   - mock-dispatch-fail-remaining fails the first N ready-for-triage adds;
 #   - MOCK_ISSUE_LABELS_PERSIST appends added labels to MOCK_ISSUE_LABELS_FILE;
-#   - MOCK_FULLSEND_FAIL (env) fails comment posting.
+#   - MOCK_FULLSEND_FAIL (env) fails comment posting;
+#   - `issues move` logs "fullsend-move <source> -> <target>", refuses a
+#     "disallowed*" target with exit 12, fails with exit 1 under
+#     MOCK_CLI_MOVE_FAIL (env), and returns no dest_url under
+#     MOCK_CLI_MOVE_NO_URL (env);
+#   - MOCK_CLI_TRANSITION_FAIL (env) fails `issues transition`.
 # `issues list-components`, `get`, `add-component` and `remove-component`
 # model Jira components: the issue's components are listed in
 # MOCK_CLI_ISSUE_COMPONENTS (one per line). Changes log a canonical line:
@@ -98,11 +103,14 @@ cat > "${MOCK_BIN}/fullsend" <<MOCKEOF
 #!/usr/bin/env bash
 echo "token=\${FULLSEND_JIRA_TOKEN-unset} email=\${FULLSEND_JIRA_EMAIL-unset} client-id=\${FULLSEND_JIRA_CLIENT_ID-unset} client-secret=\${FULLSEND_JIRA_CLIENT_SECRET:+set} source-github=\${GITHUB_REPOSITORY-unset} source-gitlab=\${CI_PROJECT_PATH-unset}" >> "${FULLSEND_ENV_LOG}"
 TRACKER="" PROJECT="" NUMBER="" LABEL="" COMPONENT="" TITLE="" BODY="" PREV=""
+SOURCE="" TARGET=""
 ONLY_IF_EXISTS=false HAS_LABEL_META=false
 for arg in "\$@"; do
   case "\${PREV}" in
     --tracker) TRACKER="\${arg}" ;;
     --project) PROJECT="\${arg}" ;;
+    --source) SOURCE="\${arg}" ;;
+    --target) TARGET="\${arg}" ;;
     --number) NUMBER="\${arg}" ;;
     --label) LABEL="\${arg}" ;;
     --component) COMPONENT="\${arg}" ;;
@@ -176,6 +184,30 @@ if [[ "\$1" == "issues" ]] && [[ "\$2" == "create" ]]; then
   esac
   exit 0
 fi
+if [[ "\$1" == "issues" ]] && [[ "\$2" == "move" ]]; then
+  echo "fullsend \$*" >> "${GH_LOG}"
+  echo "fullsend-move \${SOURCE} -> \${TARGET}" >> "${GH_LOG}"
+  PROJECT="\${TARGET}"
+  if deny_project; then
+    echo "Error: \${TARGET} is not allowed: add it to tracker.\${TRACKER}.allowed_targets" >&2
+    exit 12
+  fi
+  if [[ -n "\${MOCK_CLI_MOVE_FAIL:-}" ]]; then
+    echo "Error: closing source issue: API returned 500" >&2
+    exit 1
+  fi
+  if [[ -n "\${MOCK_CLI_MOVE_NO_URL:-}" ]]; then
+    echo '{"dest_number":7,"method":"close-and-recreate"}'
+    exit 0
+  fi
+  case "\${TRACKER}" in
+    gitlab) DEST_URL="https://gitlab.com/\${TARGET}/-/issues/7" ;;
+    *) DEST_URL="https://github.com/\${TARGET}/issues/7" ;;
+  esac
+  jq -cn --arg s "\${SOURCE%#*}" --arg d "\${TARGET}" --arg u "\${DEST_URL}" \
+    '{source_project:\$s,source_number:42,dest_project:\$d,dest_number:7,dest_url:\$u,method:"close-and-recreate"}'
+  exit 0
+fi
 if [[ "\$1" == "issues" ]] && [[ "\$2" == "list-components" || "\$2" == "add-component" || "\$2" == "remove-component" ]]; then
   echo "fullsend \$*" >> "${GH_LOG}"
   if [[ "\${TRACKER}" != "jira" ]]; then
@@ -222,6 +254,10 @@ else
 fi
 if [[ -n "\${MOCK_FULLSEND_FAIL:-}" ]]; then
   echo "Error: Jira API returned 401" >&2
+  exit 1
+fi
+if [[ "\$2" == "transition" ]] && [[ -n "\${MOCK_CLI_TRANSITION_FAIL:-}" ]]; then
+  echo "Error: transitioning issue: API returned 403" >&2
   exit 1
 fi
 MOCKEOF
@@ -323,7 +359,7 @@ run_test_stdout() {
 
 run_test "insufficient-uses-plain-comment" \
   '{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Could you share the exact steps to reproduce this?"}' \
-  "gh issue comment 42 --repo test-org/test-repo --body-file -"
+  "fullsend issues post-comment --tracker github --project test-org/test-repo --number 42 --marker <!-- fullsend:triage-"
 
 run_test "insufficient-posts-comment-and-labels" \
   '{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Could you share the exact steps to reproduce this?"}' \
@@ -431,7 +467,7 @@ run_test "duplicate-self-reference-fails" \
 
 run_test "prerequisites-posts-comment-and-labels" \
   '{"action":"prerequisites","reasoning":"needs upstream fix","prerequisites":{"existing":[{"url":"https://github.com/other-org/other-repo/issues/99"}],"create":[]},"comment":"This issue is blocked on an upstream dependency."}' \
-  "gh issue comment 42 --repo test-org/test-repo --body-file -"
+  "fullsend issues post-comment --tracker github --project test-org/test-repo --number 42 --marker <!-- fullsend:triage-"
 
 run_test "prerequisites-applies-blocked-label" \
   '{"action":"prerequisites","reasoning":"needs upstream fix","prerequisites":{"existing":[{"url":"https://github.com/other-org/other-repo/issues/99"}],"create":[]},"comment":"This issue is blocked on an upstream dependency."}' \
@@ -460,12 +496,12 @@ run_test_stdout "prerequisites-skips-disallowed-target" \
 unset GITHUB_WORKSPACE
 run_test "prerequisites-no-github-workspace-fallback" \
   '{"action":"prerequisites","reasoning":"needs upstream fix","prerequisites":{"existing":[{"url":"https://github.com/other-org/other-repo/issues/99"}],"create":[]},"comment":"This issue is blocked on an upstream dependency."}' \
-  "gh issue comment 42 --repo test-org/test-repo --body-file -"
+  "fullsend issues post-comment --tracker github --project test-org/test-repo --number 42 --marker <!-- fullsend:triage-"
 export GITHUB_WORKSPACE="${WORKSPACE}"
 
 run_test "in-progress-posts-sticky-comment" \
   '{"action":"in-progress","reasoning":"PR #50 fixes the reported bug","pull_requests":[{"url":"https://github.com/test-org/test-repo/pull/50"}],"comment":"An open PR is already addressing this issue."}' \
-  "fullsend post-comment --repo test-org/test-repo --number 42 --marker <!-- fullsend:triage-in-progress -->"
+  "fullsend issues post-comment --tracker github --project test-org/test-repo --number 42 --marker <!-- fullsend:triage-in-progress -->"
 
 run_test "in-progress-applies-pr-open-label" \
   '{"action":"in-progress","reasoning":"PR #50 fixes the reported bug","pull_requests":[{"url":"https://github.com/test-org/test-repo/pull/50"}],"comment":"An open PR is already addressing this issue."}' \
@@ -534,7 +570,7 @@ run_test_stdout "in-progress-control-label-refused" \
 
 run_test "question-posts-comment" \
   '{"action":"question","reasoning":"issue is asking a question","comment":"Based on the repository docs, Python 4 is not currently supported.\n\nDid this answer your question, or would you like to open a feature request for Python 4 support?"}' \
-  "gh issue comment 42 --repo test-org/test-repo --body-file -"
+  "fullsend issues post-comment --tracker github --project test-org/test-repo --number 42 --marker <!-- fullsend:triage-"
 
 run_test "question-applies-question-label" \
   '{"action":"question","reasoning":"issue is asking a question","comment":"Based on the repository docs, Python 4 is not currently supported.\n\nDid this answer your question, or would you like to open a feature request for Python 4 support?"}' \
@@ -559,7 +595,7 @@ run_test "question-missing-comment-fails" \
 
 run_test "not-planned-posts-comment" \
   '{"action":"not-planned","reasoning":"out of scope","comment":"This request is out of scope for the project goals. See docs/scope.md for more details."}' \
-  "gh issue comment 42 --repo test-org/test-repo --body-file -"
+  "fullsend issues post-comment --tracker github --project test-org/test-repo --number 42 --marker <!-- fullsend:triage-"
 
 run_test "not-planned-applies-label" \
   '{"action":"not-planned","reasoning":"out of scope","comment":"This request is out of scope for the project goals."}' \
@@ -588,7 +624,7 @@ run_test "not-planned-missing-comment-fails" \
 
 run_test "completed-posts-comment" \
   '{"action":"completed","reasoning":"all child issues are closed","comment":"All tracked work is done. Child issues #1, #2, and #3 are closed."}' \
-  "gh issue comment 42 --repo test-org/test-repo --body-file -"
+  "fullsend issues post-comment --tracker github --project test-org/test-repo --number 42 --marker <!-- fullsend:triage-"
 
 run_test "completed-applies-label" \
   '{"action":"completed","reasoning":"all child issues are closed","comment":"All tracked work is done."}' \
@@ -667,7 +703,7 @@ run_test_stdout "label-actions-ready-for-triage-remove-refused" \
 
 run_test "label-actions-absent-still-posts-comment" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
-  "fullsend post-comment --repo test-org/test-repo --number 42 --marker <!-- fullsend:triage-agent -->"
+  "fullsend issues post-comment --tracker github --project test-org/test-repo --number 42 --marker <!-- fullsend:triage-agent -->"
 
 run_test "label-actions-with-insufficient" \
   '{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Could you share the exact steps to reproduce this?","label_actions":{"reason":"Component label applies regardless of triage outcome.","actions":[{"action":"add","label":"component/parser"}]}}' \
@@ -761,6 +797,30 @@ for pair in "bug:${CATEGORY_BUG_FIXTURE}" "documentation:${CATEGORY_DOCS_FIXTURE
       run_test "sufficient-${category}-clears-stale-${label}-label" \
         "${fixture}" \
         "${CATEGORY_LABEL_DELETE} [${label}]"
+    fi
+  done
+done
+
+# Canonical spellings participate in the same cleanup, without changing #1725.
+for stale in documentation feature; do
+  run_test "canonical-stale-${stale}-category-cleaned" "${CATEGORY_BUG_FIXTURE}" \
+    "fullsend-label-remove test-org/test-repo#42 [fs:triage:category/${stale}]"
+done
+run_test "canonical-triaged-state-cleaned" "${CATEGORY_BUG_FIXTURE}" \
+  "fullsend-label-remove test-org/test-repo#42 [fs:triage:triaged]"
+run_test "canonical-blocked-state-cleaned" "${CATEGORY_BUG_FIXTURE}" \
+  "fullsend-label-remove test-org/test-repo#42 [fs:triage:blocked]"
+run_test_no_pattern "compatibility-writer-keeps-legacy-category" "${CATEGORY_BUG_FIXTURE}" \
+  "fullsend-label-add test-org/test-repo#42 [fs:"
+
+for guarded_label in 'fs:future:state' 'FS:Fix:Opt-In' 'skip-triage' ' ready-to-code' 'ready-to-code ' 'triage::run'; do
+  for guarded_action in add remove; do
+    fixture=$(jq -c --arg label "${guarded_label}" --arg action "${guarded_action}" \
+      '.label_actions = {reason: "Untrusted recommendation", actions: [{action: $action, label: $label}]}' <<< "${CATEGORY_BUG_FIXTURE}")
+    run_test_stdout "guard-${guarded_action}-${guarded_label//[ :]/_}" "${fixture}" "::warning::Refused"
+    if grep -qF -- "fullsend-label-${guarded_action} test-org/test-repo#42 [${guarded_label}]" "${GH_LOG}"; then
+      echo "FAIL: untrusted ${guarded_action} reached the labels API: ${guarded_label}"
+      FAILURES=$((FAILURES + 1))
     fi
   done
 done
@@ -1468,6 +1528,12 @@ run_test_stdout "skip-label-bug-logs-notice" \
   "Issue carries skip label 'skip-triage' — not promoting to ready-to-code"
 
 printf '%s\n' "needs-design" > "${MOCK_ISSUE_LABELS_FILE}"
+for skip_state in 'fs:triage:skip' $'skip-triage\nfs:triage:skip'; do
+  printf '%s\n' "${skip_state}" > "${MOCK_ISSUE_LABELS_FILE}"
+  run_test_no_pattern "canonical-or-mixed-skip-prevents-promotion" \
+    "${AUTO_CODE_BUG_FIXTURE}" "fullsend-label-add test-org/test-repo#42 [ready-to-code"
+done
+printf '%s\n' "needs-design" > "${MOCK_ISSUE_LABELS_FILE}"
 run_test_no_pattern_with_env "configured-skip-label-bug-no-ready-to-code" \
   "${AUTO_CODE_BUG_FIXTURE}" \
   "fullsend-label-add test-org/test-repo#42 [ready-to-code" \
@@ -1475,6 +1541,13 @@ run_test_no_pattern_with_env "configured-skip-label-bug-no-ready-to-code" \
 run_test "unconfigured-label-bug-gets-ready-to-code" \
   "${AUTO_CODE_BUG_FIXTURE}" \
   "fullsend-label-add test-org/test-repo#42 [ready-to-code]"
+
+# With three skip labels the notice still names the first only.
+printf '%s\n' "needs-design" "on-hold" "skip-triage" > "${MOCK_ISSUE_LABELS_FILE}"
+run_test_stdout_with_env "three-skip-labels-bug-logs-first" \
+  "${AUTO_CODE_BUG_FIXTURE}" \
+  "Issue carries skip label 'needs-design' — not promoting to ready-to-code" \
+  "TRIAGE_SKIP_LABELS=needs-design,on-hold"
 
 # Labels that cannot be read withhold promotion.
 touch "${MOCK_ISSUE_LABELS_FAIL}"
@@ -1516,7 +1589,7 @@ SPLIT_FIXTURE='{"action":"split","reasoning":"issue bundles independent concerns
 
 run_test "split-posts-comment" \
   "${SPLIT_FIXTURE}" \
-  "gh issue comment 42 --repo test-org/test-repo --body-file -"
+  "fullsend issues post-comment --tracker github --project test-org/test-repo --number 42 --marker <!-- fullsend:triage-"
 
 run_test "split-creates-first-sub-issue" \
   "${SPLIT_FIXTURE}" \
@@ -1533,6 +1606,13 @@ run_test "split-closes-original" \
 run_test "split-appends-sub-issue-links" \
   "${SPLIT_FIXTURE}" \
   "Split into:"
+
+# Only a Jira split comment asks for the label on every sub-issue
+# (#2437; the GitLab and Jira tests are below).
+SPLIT_JIRA_NOTE='These issues are not triaged on their own: add the `ready-for-triage` label to each; if an issue already has it, remove it first.'
+run_test_no_pattern "split-comment-has-no-jira-triage-note" \
+  "${SPLIT_FIXTURE}" \
+  "${SPLIT_JIRA_NOTE}"
 
 run_test "split-removes-blocked-label" \
   "${SPLIT_FIXTURE}" \
@@ -1649,7 +1729,7 @@ else
     echo "FAIL: ${DISPATCH_FAIL_NAME} — expected 2 dispatch attempts, got ${DISPATCH_COUNT}"
     DISPATCH_FAIL_FAILURES=$((DISPATCH_FAIL_FAILURES + 1))
   fi
-  if ! grep -qF "Triage dispatch failed" "${GH_LOG}"; then
+  if ! grep -qF '**Triage dispatch failed** (run `/fs-triage` manually on these issues):' "${GH_LOG}"; then
     echo "FAIL: ${DISPATCH_FAIL_NAME} — dispatch failure not disclosed in comment"
     DISPATCH_FAIL_FAILURES=$((DISPATCH_FAIL_FAILURES + 1))
   fi
@@ -1700,7 +1780,7 @@ else
   fi
 
   # 2. Comment is posted on the original issue.
-  if ! grep -qF "gh issue comment 42 --repo test-org/test-repo --body-file -" "${GH_LOG}"; then
+  if ! grep -qF "fullsend issues post-comment --tracker github --project test-org/test-repo --number 42 --marker <!-- fullsend:triage-" "${GH_LOG}"; then
     echo "FAIL: ${FUNC_TEST_NAME} — comment not posted"
     FUNC_FAILURES=$((FUNC_FAILURES + 1))
   fi
@@ -1732,7 +1812,7 @@ else
   # 6. Sub-issues are created BEFORE the comment is posted (order matters:
   #    URLs must be collected before the comment is assembled and posted).
   CREATE_LINE=$(grep -nF "fullsend-create " "${GH_LOG}" | head -1 | cut -d: -f1)
-  COMMENT_LINE=$(grep -nF "gh issue comment" "${GH_LOG}" | head -1 | cut -d: -f1)
+  COMMENT_LINE=$(grep -nF "fullsend issues post-comment" "${GH_LOG}" | head -1 | cut -d: -f1)
   if [[ -n "${CREATE_LINE}" ]] && [[ -n "${COMMENT_LINE}" ]] && [[ "${CREATE_LINE}" -ge "${COMMENT_LINE}" ]]; then
     echo "FAIL: ${FUNC_TEST_NAME} — sub-issue creation should precede comment posting"
     FUNC_FAILURES=$((FUNC_FAILURES + 1))
@@ -1985,6 +2065,149 @@ fi
 cli_case_result "cli-create-without-url-fails" "${failure}"
 
 # ---------------------------------------------------------------------------
+# Move action (#2462)
+# `move` goes through `fullsend issues move`, which checks allowed_targets,
+# creates the destination and closes the source. The post-script rejects
+# targets that cannot be a move on this tracker before calling the CLI,
+# never closes the source itself, and never applies ready-to-code.
+# ---------------------------------------------------------------------------
+
+# move_fixture TARGET — a move result for TARGET.
+move_fixture() {
+  jq -cn --arg t "$1" '{action:"move",reasoning:"The code lives elsewhere.",move_to:{target:$t,evidence:["internal/cli is in the other repo."]},comment:"This belongs in another repository."}'
+}
+
+# move_common_failure — print why a move run broke an invariant that holds
+# on every path: the post-script closes nothing, applies no ready-to-code,
+# and calls the CLI at most once with no other move strategy.
+move_common_failure() {
+  if grep -qF "gh issue close" "${GH_LOG}"; then
+    echo "post-script closed the source issue"
+  elif grep -qF "fullsend-label-add test-org/test-repo#42 [ready-to-code]" "${GH_LOG}" \
+      || grep -qF "fullsend-label-add test-org/test-repo#42 [fs:code:ready]" "${GH_LOG}"; then
+    echo "ready-to-code was applied"
+  elif [[ "$(grep -c "^fullsend-move " "${GH_LOG}")" -gt 1 ]]; then
+    echo "fullsend issues move called more than once"
+  elif grep -qF "fullsend-create " "${GH_LOG}" || grep -qF "gh api" "${GH_LOG}"; then
+    echo "another move strategy was used"
+  elif grep -qF "unknown action" "${TMPDIR}/stdout.log"; then
+    echo "move reported as an unknown action"
+  fi
+}
+
+run_cli_case "move-success" "$(move_fixture "allowed-org/allowed-repo")"
+failure="$(move_common_failure)"
+if [[ ${CLI_CASE_RC} -ne 0 ]]; then
+  failure="exit code ${CLI_CASE_RC}"
+elif [[ -n "${failure}" ]]; then
+  :
+elif ! grep -qF "fullsend issues move --tracker github --source test-org/test-repo#42 --target allowed-org/allowed-repo --fullsend-dir ${WORKSPACE}" "${GH_LOG}"; then
+  failure="fullsend issues move not called with the source, target and config dir"
+elif ! grep -qF "source-github=test-org/test-repo " "${FULLSEND_ENV_LOG}"; then
+  failure="triaged repo not passed as the CLI source repository"
+elif ! grep -qF "**Moved to:** https://github.com/allowed-org/allowed-repo/issues/7" "${GH_LOG}"; then
+  failure="comment does not link the destination issue"
+elif ! grep -qF "This belongs in another repository." "${GH_LOG}"; then
+  failure="agent comment not posted"
+elif ! grep -qF "fullsend-label-remove test-org/test-repo#42 [ready-to-code]" "${GH_LOG}"; then
+  failure="stale ready-to-code not cleared on the moved issue"
+fi
+cli_case_result "move-success" "${failure}"
+
+# A destination the CLI refuses (exit 12) is reported; the source stays open
+# and the rest of the post-processing finishes.
+run_cli_case "move-denied-keeps-issue-open" "$(move_fixture "disallowed-org/other-repo")"
+failure="$(move_common_failure)"
+if [[ ${CLI_CASE_RC} -ne 0 ]]; then
+  failure="exit code ${CLI_CASE_RC}"
+elif [[ -n "${failure}" ]]; then
+  :
+elif ! grep -qF "fullsend-move test-org/test-repo#42 -> disallowed-org/other-repo" "${GH_LOG}"; then
+  failure="fullsend issues move not called"
+elif ! grep -qF "**Not moved: destination \`disallowed-org/other-repo\` not allowed**" "${GH_LOG}"; then
+  failure="refused move not reported in the comment"
+elif grep -qF "**Moved to:**" "${GH_LOG}"; then
+  failure="comment claims the issue was moved"
+elif grep -qF "fullsend-label-remove test-org/test-repo#42 [ready-to-code]" "${GH_LOG}"; then
+  failure="labels were cleared although nothing was moved"
+elif ! grep -qF "::warning::Did not move issue to 'disallowed-org/other-repo'" "${TMPDIR}/stdout.log"; then
+  failure="refused move not logged"
+fi
+cli_case_result "move-denied-keeps-issue-open" "${failure}"
+
+# Any other CLI failure posts an error comment and fails the step, with no
+# fallback to another move strategy.
+MOCK_CLI_MOVE_FAIL=1 run_cli_case "move-failure-fails-step" "$(move_fixture "allowed-org/allowed-repo")"
+failure="$(move_common_failure)"
+if [[ ${CLI_CASE_RC} -eq 0 ]]; then
+  failure="expected failure but got success"
+elif [[ -n "${failure}" ]]; then
+  :
+elif ! grep -qF "fullsend-move test-org/test-repo#42 -> allowed-org/allowed-repo" "${GH_LOG}"; then
+  failure="fullsend issues move not called"
+elif ! grep -qF "**Move failed:** the move to \`allowed-org/allowed-repo\` did not complete" "${GH_LOG}"; then
+  failure="no error comment posted"
+elif ! grep -qF "fullsend issues move exited 1" "${TMPDIR}/stdout.log"; then
+  failure="move failure not logged"
+fi
+cli_case_result "move-failure-fails-step" "${failure}"
+
+# A move result without a destination URL is a failed move.
+MOCK_CLI_MOVE_NO_URL=1 run_cli_case "move-without-url-fails" "$(move_fixture "allowed-org/allowed-repo")"
+failure="$(move_common_failure)"
+if [[ ${CLI_CASE_RC} -eq 0 ]]; then
+  failure="expected failure but got success"
+elif [[ -n "${failure}" ]]; then
+  :
+elif ! grep -qF "**Move failed:**" "${GH_LOG}"; then
+  failure="no error comment posted"
+fi
+cli_case_result "move-without-url-fails" "${failure}"
+
+# Untrusted targets that cannot be a move on this tracker are rejected
+# before the CLI is called, and nothing is posted.
+for move_case in "empty|" "same-as-source|test-org/test-repo" "same-as-source-case|Test-Org/Test-Repo" \
+    "jira-key|OTHERPROJ" "dot-segment|test-org/.." "url|https://github.com/a/b" "space|test-org/other repo"; do
+  move_name="move-rejects-target-${move_case%%|*}"
+  run_cli_case "${move_name}" "$(move_fixture "${move_case#*|}")"
+  failure=""
+  if [[ ${CLI_CASE_RC} -eq 0 ]]; then
+    failure="expected failure but got success"
+  elif grep -qF "fullsend-move " "${GH_LOG}"; then
+    failure="fullsend issues move was called"
+  elif grep -qF "issues post-comment" "${GH_LOG}"; then
+    failure="a comment was posted"
+  elif ! grep -qE "ERROR: (move_to.target|action is 'move' but no move_to.target)" "${TMPDIR}/stdout.log"; then
+    failure="target not rejected by the move handler"
+  fi
+  cli_case_result "${move_name}" "${failure}"
+done
+
+run_cli_case "move-rejects-missing-move-to" \
+  '{"action":"move","reasoning":"elsewhere","comment":"This belongs elsewhere."}'
+failure=""
+if [[ ${CLI_CASE_RC} -eq 0 ]]; then
+  failure="expected failure but got success"
+elif grep -qF "fullsend-move " "${GH_LOG}"; then
+  failure="fullsend issues move was called"
+elif ! grep -qF "action is 'move' but no move_to.target provided" "${TMPDIR}/stdout.log"; then
+  failure="missing move_to not rejected by the move handler"
+fi
+cli_case_result "move-rejects-missing-move-to" "${failure}"
+
+run_cli_case "move-missing-comment-fails" \
+  '{"action":"move","reasoning":"elsewhere","move_to":{"target":"allowed-org/allowed-repo"}}'
+failure=""
+if [[ ${CLI_CASE_RC} -eq 0 ]]; then
+  failure="expected failure but got success"
+elif grep -qF "fullsend-move " "${GH_LOG}"; then
+  failure="fullsend issues move was called"
+elif ! grep -qF "action is 'move' but no comment provided" "${TMPDIR}/stdout.log"; then
+  failure="missing comment not rejected by the move handler"
+fi
+cli_case_result "move-missing-comment-fails" "${failure}"
+
+# ---------------------------------------------------------------------------
 # FULLSEND_FORGE backward-compat fallback test
 # Verify that post-triage.sh still dispatches correctly when only the legacy
 # FULLSEND_FORGE is set (FULLSEND_TRACKER unset).
@@ -1994,7 +2217,7 @@ unset FULLSEND_TRACKER
 export FULLSEND_FORGE="github"
 run_test "fullsend-forge-fallback-still-dispatches-github" \
   '{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Could you share the exact steps to reproduce this?"}' \
-  "gh issue comment 42 --repo test-org/test-repo --body-file -"
+  "fullsend issues post-comment --tracker github --project test-org/test-repo --number 42 --marker <!-- fullsend:triage-"
 unset FULLSEND_FORGE
 export FULLSEND_TRACKER="github"
 
@@ -2012,22 +2235,17 @@ unset GH_TOKEN
 
 # GitLab mock curl: record calls and return appropriate responses.
 CURL_LOG="${TMPDIR}/curl-calls.log"
-MOCK_NOTES_FILE="${TMPDIR}/mock-notes-override.json"
-MOCK_CURL_CLOSE_FAIL="${TMPDIR}/mock-curl-close-fail"
-printf '#!/usr/bin/env bash\necho "curl $*" >> %s\nMOCK_NOTES_FILE=%s\nMOCK_CURL_CLOSE_FAIL=%s\n' "${CURL_LOG}" "${MOCK_NOTES_FILE}" "${MOCK_CURL_CLOSE_FAIL}" > "${MOCK_BIN}/curl"
+printf '#!/usr/bin/env bash\necho "curl $*" >> %s\n' "${CURL_LOG}" > "${MOCK_BIN}/curl"
 cat >> "${MOCK_BIN}/curl" <<'CURLMOCK'
 
 # Parse the URL from args (last non-flag argument or after --request METHOD).
 URL=""
 METHOD="GET"
 WRITE_OUT=""
-HAS_FAIL=""
-HAS_CLOSE_DATA=""
 for arg in "$@"; do
   case "${arg}" in
     --request) shift_next=method ;;
-    --fail) HAS_FAIL=1 ;;
-    --silent|--show-error) ;;
+    --fail|--silent|--show-error) ;;
     --header|--connect-timeout|--max-time) shift_next=skip ;;
     --data-urlencode) shift_next=data ;;
     --write-out) shift_next=writeout ;;
@@ -2038,9 +2256,6 @@ for arg in "$@"; do
       elif [[ "${shift_next:-}" == "skip" ]]; then
         shift_next=""
       elif [[ "${shift_next:-}" == "data" ]]; then
-        if [[ "${arg}" =~ ^state_event=close ]]; then
-          HAS_CLOSE_DATA=1
-        fi
         shift_next=""
       elif [[ "${shift_next:-}" == "writeout" ]]; then
         WRITE_OUT="${arg}"
@@ -2052,36 +2267,10 @@ for arg in "$@"; do
   esac
 done
 
-# Return bot user identity.
-if [[ "${URL}" =~ /user$ ]] && [[ "${METHOD}" == "GET" ]]; then
-  echo '{"username":"fullsend-bot","id":12345,"name":"Fullsend Bot"}'
-  exit 0
-fi
-
 # Return labels for the issue when queried.
 if [[ "${URL}" =~ /issues/42$ ]] && [[ "${METHOD}" == "GET" ]]; then
   echo '{"iid":42,"title":"Test issue","labels":["area/api","old-label"],"state":"opened"}'
   exit 0
-fi
-
-# Return notes list — check for test-specific override file (page 1 only).
-if [[ "${URL}" =~ /notes\? ]] && [[ "${METHOD}" == "GET" ]]; then
-  if [[ "${URL}" =~ page=1(&|$) ]] || [[ ! "${URL}" =~ page=[0-9] ]]; then
-    if [[ -f "${MOCK_NOTES_FILE}" ]]; then
-      cat "${MOCK_NOTES_FILE}"
-    else
-      echo '[]'
-    fi
-  else
-    echo '[]'
-  fi
-  exit 0
-fi
-
-# Simulate close API failure when flagged.
-if [[ -n "${HAS_CLOSE_DATA}" ]] && [[ -f "${MOCK_CURL_CLOSE_FAIL}" ]] && [[ -n "${HAS_FAIL}" ]]; then
-  echo "curl: (22) The requested URL returned error: 403" >&2
-  exit 22
 fi
 
 # Accept PUT/POST calls silently.
@@ -2211,10 +2400,10 @@ run_gitlab_test_no_gh() {
 run_gitlab_test_no_gh "gitlab-no-gh-calls" \
   '{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Could you share the exact steps to reproduce this?"}'
 
-# GitLab insufficient action posts a comment via curl.
+# GitLab insufficient action posts a comment through the CLI.
 run_gitlab_test "gitlab-insufficient-posts-comment" \
   '{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Could you share the exact steps to reproduce this?"}' \
-  "api/v4/projects/test-group%2Ftest-project/issues/42/notes"
+  "fullsend issues post-comment --tracker gitlab --project test-group/test-project --number 42 --marker <!-- fullsend:triage-"
 
 # GitLab insufficient action adds needs-info label through the CLI.
 run_gitlab_test "gitlab-insufficient-adds-needs-info" \
@@ -2225,6 +2414,14 @@ run_gitlab_test "gitlab-insufficient-adds-needs-info" \
 run_gitlab_test "gitlab-sufficient-applies-labels" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
   "fullsend-label-add test-group/test-project#42 [ready-to-code]"
+
+# GitLab keeps both "Next steps" footers; only Jira asks for the label.
+run_gitlab_test "gitlab-promoted-footer-keeps-dispatch-note" \
+  '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
+  'The `ready-to-code` label was applied and a code agent was dispatched'
+run_gitlab_test "gitlab-triaged-footer-keeps-fs-code" \
+  '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Add dark mode","severity":"medium","category":"feature","problem":"No dark mode","root_cause_hypothesis":"Not implemented","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Add theme toggle","proposed_test_case":"test_dark_mode"},"comment":"## Triage Summary\n\nThis is a feature."}' \
+  '`/fs-code` — agent creates a PR'
 
 # The CLI sees the triaged project as its source repository, not the
 # config repository the job runs in.
@@ -2243,22 +2440,22 @@ fi
 # GitLab duplicate action closes the issue.
 run_gitlab_test "gitlab-duplicate-closes-issue" \
   '{"action":"duplicate","reasoning":"same as #10","duplicate_of":10,"comment":"This appears to be a duplicate of #10."}' \
-  "state_event=close"
+  "fullsend issues transition --tracker gitlab --project test-group/test-project --number 42 --state closed"
 
 # GitLab question action posts a comment.
 run_gitlab_test "gitlab-question-posts-comment" \
   '{"action":"question","reasoning":"issue is asking a question","comment":"Based on the docs, this is not currently supported."}' \
-  "api/v4/projects/test-group%2Ftest-project/issues/42/notes"
+  "fullsend issues post-comment --tracker gitlab --project test-group/test-project --number 42 --marker <!-- fullsend:triage-"
 
 # GitLab not-planned action closes the issue.
 run_gitlab_test "gitlab-not-planned-closes-issue" \
   '{"action":"not-planned","reasoning":"out of scope","comment":"This request is out of scope."}' \
-  "state_event=close"
+  "fullsend issues transition --tracker gitlab --project test-group/test-project --number 42 --state closed"
 
 # GitLab completed action closes the issue.
 run_gitlab_test "gitlab-completed-closes-issue" \
   '{"action":"completed","reasoning":"all child issues are closed","comment":"All tracked work is done."}' \
-  "state_event=close"
+  "fullsend issues transition --tracker gitlab --project test-group/test-project --number 42 --state closed"
 
 # GitLab label_actions are processed.
 run_gitlab_test "gitlab-label-actions-applied" \
@@ -2278,36 +2475,24 @@ run_gitlab_test_stdout "gitlab-ready-for-triage-refused" \
 # GitLab in-progress action.
 run_gitlab_test "gitlab-in-progress-posts-sticky-comment" \
   '{"action":"in-progress","reasoning":"MR !50 fixes the reported bug","pull_requests":[{"url":"https://gitlab.com/test-group/test-project/-/merge_requests/50"}],"comment":"An open MR is already addressing this issue."}' \
-  "api/v4/projects/test-group%2Ftest-project/issues/42/notes"
+  "fullsend issues post-comment --tracker gitlab --project test-group/test-project --number 42 --marker <!-- fullsend:triage-"
 
-# --- GitLab sticky-comment author filtering ---
-
-# Test: sticky comment ignores notes from other users (spoofing protection).
-# Set up notes with a spoofed marker from a non-bot user.
-printf '%s' '[{"id":100,"body":"<!-- fullsend:triage-in-progress -->\nSpoofed content","author":{"username":"attacker"}}]' > "${MOCK_NOTES_FILE}"
-run_gitlab_test "gitlab-sticky-comment-ignores-spoofed-notes" \
+# A repeat in-progress run posts a new note; nothing is edited in place.
+run_gitlab_test "gitlab-in-progress-repeat-posts-new-note" \
   '{"action":"in-progress","reasoning":"MR !50 fixes the reported bug","pull_requests":[{"url":"https://gitlab.com/test-group/test-project/-/merge_requests/50"}],"comment":"An open MR is already addressing this issue."}' \
-  "POST"
-rm -f "${MOCK_NOTES_FILE}"
+  "fullsend issues post-comment --tracker gitlab --project test-group/test-project --number 42 --marker <!-- fullsend:triage-in-progress -->"
+if grep -qE "notes/[0-9]+|/user" "${CURL_LOG}"; then
+  echo "FAIL: gitlab-in-progress-no-note-lookup — curl looked up or edited notes"
+  cat "${CURL_LOG}"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: gitlab-in-progress-no-note-lookup"
+fi
 
-# Test: sticky comment updates own note when bot-authored note exists.
-printf '%s' '[{"id":200,"body":"<!-- fullsend:triage-in-progress -->\nOld triage content","author":{"username":"fullsend-bot"}}]' > "${MOCK_NOTES_FILE}"
-run_gitlab_test "gitlab-sticky-comment-updates-own-note" \
-  '{"action":"in-progress","reasoning":"MR !50 fixes the reported bug","pull_requests":[{"url":"https://gitlab.com/test-group/test-project/-/merge_requests/50"}],"comment":"An open MR is already addressing this issue."}' \
-  "notes/200"
-rm -f "${MOCK_NOTES_FILE}"
-
-# Test: sticky comment preserves history in <details> block.
-printf '%s' '[{"id":300,"body":"<!-- fullsend:triage-in-progress -->\nPrevious triage summary here","author":{"username":"fullsend-bot"}}]' > "${MOCK_NOTES_FILE}"
-run_gitlab_test "gitlab-sticky-comment-preserves-history" \
-  '{"action":"in-progress","reasoning":"MR !50 fixes the reported bug","pull_requests":[{"url":"https://gitlab.com/test-group/test-project/-/merge_requests/50"}],"comment":"An open MR is already addressing this issue."}' \
-  "Previous run"
-rm -f "${MOCK_NOTES_FILE}"
-
-# Test: curl timeout flags are present in API calls.
+# Test: curl timeout flags are present in API calls (the skip-label read).
 : > "${CURL_LOG}"
 run_gitlab_test "gitlab-curl-has-timeout-flags" \
-  '{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Could you share the exact steps to reproduce this?"}' \
+  '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
   "--connect-timeout 10 --max-time 30"
 
 run_gitlab_test "gitlab-prerequisites-creates-issue" \
@@ -2345,13 +2530,52 @@ run_gitlab_test "gitlab-split-dispatches-triage" \
 run_gitlab_test_stdout "gitlab-split-dispatch-logged" \
   '{"action":"split","reasoning":"bundles two concerns","sub_issues":[{"title":"Fix A","body":"a"},{"title":"Fix B","body":"b"}],"comment":"Splitting."}' \
   "Dispatching triage for sub-issue:"
+# The split comment of that run has no Jira triage note (#2437).
+if ! grep -qF -- "Split into:" "${GH_LOG}" || grep -qF -- "${SPLIT_JIRA_NOTE}" "${GH_LOG}"; then
+  echo "FAIL: gitlab-split-comment-has-no-jira-triage-note — expected a split comment without the Jira note"
+  cat "${GH_LOG}"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: gitlab-split-comment-has-no-jira-triage-note"
+fi
 
-touch "${MOCK_CURL_CLOSE_FAIL}"
-run_gitlab_test "gitlab-close-issue-api-error-fails" \
+# GitLab split: a failed triage dispatch keeps the /fs-triage hint; only
+# Jira asks for the label.
+echo "1" > "${TMPDIR}/mock-dispatch-fail-remaining"
+run_gitlab_test "gitlab-split-dispatch-failure-keeps-fs-triage" \
+  '{"action":"split","reasoning":"bundles two concerns","sub_issues":[{"title":"Fix A","body":"a"},{"title":"Fix B","body":"b"}],"comment":"Splitting."}' \
+  '**Triage dispatch failed** (run `/fs-triage` manually on these issues):'
+rm -f "${TMPDIR}/mock-dispatch-fail-remaining"
+
+MOCK_CLI_TRANSITION_FAIL=1 run_gitlab_test "gitlab-close-issue-api-error-fails" \
   '{"action":"duplicate","reasoning":"same as #10","duplicate_of":10,"comment":"This appears to be a duplicate of #10."}' \
   "" \
   "true"
-rm -f "${MOCK_CURL_CLOSE_FAIL}"
+if ! grep -qF "failed to close issue #42 in test-group/test-project" "${TMPDIR}/stdout.log"; then
+  echo "FAIL: gitlab-close-issue-api-error-reported — missing close error"
+  cat "${TMPDIR}/stdout.log"
+  FAILURES=$((FAILURES + 1))
+fi
+
+# GitLab move (#2462): the full project path, subgroups included, is the
+# source and the target; the CLI closes the source, the post-script does not.
+: > "${CURL_LOG}"
+run_cli_case "gitlab-move-success" "$(move_fixture "test-group/sub/other-project")"
+failure="$(move_common_failure)"
+if [[ ${CLI_CASE_RC} -ne 0 ]]; then
+  failure="exit code ${CLI_CASE_RC}"
+elif [[ -n "${failure}" ]]; then
+  :
+elif ! grep -qF "fullsend issues move --tracker gitlab --source test-group/test-project#42 --target test-group/sub/other-project" "${GH_LOG}"; then
+  failure="fullsend issues move not called with the GitLab source and target"
+elif ! grep -qF "source-gitlab=test-group/test-project" "${FULLSEND_ENV_LOG}"; then
+  failure="triaged project not passed as the CLI source repository"
+elif grep -qF "issues transition" "${GH_LOG}"; then
+  failure="post-script closed the source issue"
+elif ! grep -qF "**Moved to:** https://gitlab.com/test-group/sub/other-project/-/issues/7" "${GH_LOG}"; then
+  failure="comment does not link the destination issue"
+fi
+cli_case_result "gitlab-move-success" "${failure}"
 
 # --- GitLab self-managed origin with a non-default HTTPS port (#1732) ---
 
@@ -2359,8 +2583,8 @@ export CI_SERVER_URL="https://ce.example.test:34881"
 export CI_SERVER_HOST="ce.example.test"
 export ISSUE_URL="https://ce.example.test:34881/test-group/test-project/-/issues/42"
 run_gitlab_test "gitlab-custom-port-api-url-keeps-port" \
-  '{"action":"question","reasoning":"issue is asking a question","comment":"Based on the docs, this is not currently supported."}' \
-  "https://ce.example.test:34881/api/v4/projects/test-group%2Ftest-project/issues/42/notes"
+  '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
+  "https://ce.example.test:34881/api/v4/projects/test-group%2Ftest-project/issues/42"
 
 gitlab_origin_rejected() {
   local test_name="$1" issue_url="$2" expected_error="$3"
@@ -2601,6 +2825,36 @@ run_jira_test_stdout "jira-split-dispatch-logged" \
   '{"action":"split","reasoning":"bundles two independent features","sub_issues":[{"title":"Feature A","body":"Do A"},{"title":"Feature B","body":"Do B"}],"comment":"Splitting into two sub-issues."}' \
   "Dispatching triage for sub-issue:"
 
+# Jira split: every dispatch worked, but the poller ignores fullsend's own
+# events, so the comment asks a person to add the label (#2437).
+run_jira_test "jira-split-asks-for-label-on-every-sub-issue" \
+  '{"action":"split","reasoning":"bundles two independent features","sub_issues":[{"title":"Feature A","body":"Do A"},{"title":"Feature B","body":"Do B"}],"comment":"Splitting into two sub-issues."}' \
+  "${SPLIT_JIRA_NOTE}"
+
+# Jira split: a failed triage dispatch asks for the ready-for-triage label,
+# since on Jira a label is how to ask for triage (fullsend ADR 0096).
+echo "2" > "${TMPDIR}/mock-dispatch-fail-remaining"
+run_jira_test "jira-split-dispatch-failure-asks-for-label" \
+  '{"action":"split","reasoning":"bundles two independent features","sub_issues":[{"title":"Feature A","body":"Do A"},{"title":"Feature B","body":"Do B"}],"comment":"Splitting into two sub-issues."}' \
+  '**Triage dispatch failed** (add the `ready-for-triage` label to these issues; if an issue already has it, remove it first):'
+rm -f "${TMPDIR}/mock-dispatch-fail-remaining"
+if grep -qF -- "/fs-triage" "${GH_LOG}"; then
+  echo "FAIL: jira-split-dispatch-failure-omits-fs-triage — /fs-triage found in Jira comment"
+  cat "${GH_LOG}"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: jira-split-dispatch-failure-omits-fs-triage"
+fi
+# A failed dispatch keeps the note, which asks for the label on every
+# sub-issue (#2437).
+if ! grep -qF -- "${SPLIT_JIRA_NOTE}" "${GH_LOG}"; then
+  echo "FAIL: jira-split-dispatch-failure-keeps-note — Jira triage note missing"
+  cat "${GH_LOG}"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: jira-split-dispatch-failure-keeps-note"
+fi
+
 # Jira split: a multi-paragraph sub-issue body reaches the CLI unchanged on
 # stdin (the CLI converts the Markdown to ADF), with the Jira issue type.
 jira_multiline_run_dir="${TMPDIR}/run-jira-split-multiline-body"
@@ -2627,6 +2881,25 @@ elif [[ "$(head -4 "${CLI_BODY_LOG}")" != $'line1\nline2\n\nparagraph two' ]]; t
 else
   echo "PASS: jira-split-multiline-body"
 fi
+
+# Jira move (#2462): `fullsend issues move` is GitHub/GitLab only, so a move
+# fails clearly without calling the CLI or Jira REST.
+for jira_move_target in "OTHERPROJ" "other-org/other-repo"; do
+  jira_move_name="jira-move-fails-${jira_move_target//\//-}"
+  : > "${JIRA_CURL_LOG}"
+  run_cli_case "${jira_move_name}" "$(move_fixture "${jira_move_target}")"
+  failure=""
+  if [[ ${CLI_CASE_RC} -eq 0 ]]; then
+    failure="expected failure but got success"
+  elif grep -qF "fullsend-move " "${GH_LOG}" || grep -qF "issues post-comment" "${GH_LOG}"; then
+    failure="move attempted or comment posted"
+  elif grep -qE -- "--request (POST|PUT)" "${JIRA_CURL_LOG}"; then
+    failure="Jira REST write sent"
+  elif ! grep -qF "moving issues is not supported on the jira tracker" "${TMPDIR}/stdout.log"; then
+    failure="no clear unsupported-tracker error"
+  fi
+  cli_case_result "${jira_move_name}" "${failure}"
+done
 
 # JIRA_CREATE_ISSUE_TYPE selects the issue type of created issues.
 JIRA_CREATE_ISSUE_TYPE="Story" run_jira_test "jira-create-issue-type-override" \
@@ -2784,6 +3057,31 @@ fi
 run_jira_test "jira-sufficient-feature-gets-triaged" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Add dark mode","severity":"medium","category":"feature","problem":"No dark mode","root_cause_hypothesis":"Not implemented","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Add theme toggle","proposed_test_case":"test_dark_mode"},"comment":"## Triage Summary\n\nThis is a feature."}' \
   'fullsend-label-add TESTPROJ#42 [triaged]'
+
+# Jira: the sufficient footer asks for the ready-to-code label instead of
+# /fs-code, also when triage promoted the issue, because the poller ignores
+# the label triage adds (fullsend ADR 0096).
+JIRA_NEXT_STEP='- Add the `ready-to-code` label to have the code agent open a pull request for this issue. If the issue already has the label, remove it and add it again.'
+# check_jira_footer NAME LABEL — the last Jira run applied LABEL, and its
+# comment names no /fs-code and claims no dispatch.
+check_jira_footer() {
+  if ! grep -qF -- "fullsend-label-add TESTPROJ#42 [$2]" "${GH_LOG}" \
+     || grep -qF -- "/fs-code" "${GH_LOG}" || grep -qF -- "was dispatched" "${GH_LOG}"; then
+    echo "FAIL: $1 — expected the $2 label, and no /fs-code or dispatch claim"
+    cat "${GH_LOG}"
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "PASS: $1"
+  fi
+}
+run_jira_test "jira-promoted-footer-asks-for-label" \
+  '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
+  "${JIRA_NEXT_STEP}"
+check_jira_footer "jira-promoted-footer-omits-fs-code" "ready-to-code"
+run_jira_test "jira-triaged-footer-asks-for-label" \
+  '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Add dark mode","severity":"medium","category":"feature","problem":"No dark mode","root_cause_hypothesis":"Not implemented","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Add theme toggle","proposed_test_case":"test_dark_mode"},"comment":"## Triage Summary\n\nThis is a feature."}' \
+  "${JIRA_NEXT_STEP}"
+check_jira_footer "jira-triaged-footer-omits-fs-code" "triaged"
 
 # Jira in-progress action posts a sticky comment via fullsend.
 run_jira_test "jira-in-progress-posts-sticky-comment" \
@@ -3011,12 +3309,12 @@ fi
 unset FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET JIRA_API_URL
 mv "${TMPDIR}/curl-before-client" "${MOCK_BIN}/curl"
 
-# The config-backed CLI needs FULLSEND_DIR for tracker.jira.
+# Without FULLSEND_DIR, the comment, like the label changes, uses the config
+# checkout in the CI workspace for tracker.jira.
 unset FULLSEND_DIR
-run_jira_test "jira-missing-fullsend-dir-fails" \
+run_jira_test "jira-missing-fullsend-dir-uses-workspace-config" \
   '{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Could you share the exact steps to reproduce this?"}' \
-  "" \
-  "true"
+  "--result - --fullsend-dir ${WORKSPACE}"
 export FULLSEND_DIR="${TMPDIR}/dot-fullsend"
 
 # --- Jira work-item output tests (#1841) ---
@@ -3071,7 +3369,8 @@ WI_URL="https://test.atlassian.net/browse/TESTPROJ-42"
   run_jira_case "jira-work-item-source-routes-to-jira" "${JIRA_INSUFFICIENT_JSON}"
   if [[ ${JIRA_CASE_RC} -ne 0 ]]; then
     jira_case_fail "jira-work-item-source-routes-to-jira" "exit code ${JIRA_CASE_RC}"
-  elif ! grep -qF -- "--tracker jira --fullsend-dir ${FULLSEND_DIR} --project TESTPROJ --number 42" "${GH_LOG}" \
+  elif ! grep -qF -- "issues post-comment --tracker jira --project TESTPROJ --number 42" "${GH_LOG}" \
+       || ! grep -qF -- "--fullsend-dir ${FULLSEND_DIR}" "${GH_LOG}" \
        || grep -q "^gh " "${GH_LOG}"; then
     jira_case_fail "jira-work-item-source-routes-to-jira" "comment not posted to TESTPROJ-42 via the Jira tracker"
   else
@@ -3110,9 +3409,8 @@ jira_comment_marker() {
   grep -o -- '--marker <!-- fullsend:[^ ]* -->' "${GH_LOG}"
 }
 
-# Retry idempotency: re-running the same CI run reuses the run-scoped marker,
-# so `fullsend issues post-comment` edits the earlier comment instead of
-# posting a duplicate.
+# Retry marker: re-running the same CI run reuses the run-scoped marker, so
+# it matches no other run's comment.
 (
   export GITHUB_RUN_ID=424242
   unset CI_PIPELINE_ID
@@ -3391,6 +3689,74 @@ for lm_tracker in github gitlab jira; do
 done
 
 FAILURES=$((FAILURES + $(wc -l < "${LABEL_MODES_FAILURES}")))
+
+# --- Comment modes per tracker (#2315) ---
+# The same comment orchestration runs for GitHub, GitLab and Jira: every
+# comment goes through `fullsend issues post-comment` with a marker, and a
+# repeat run posts a new comment instead of looking up or editing an earlier
+# one. No gh, GitLab notes or Jira comment REST call is made.
+
+COMMENT_MODES_FAILURES="${TMPDIR}/comment-modes-failures"
+: > "${COMMENT_MODES_FAILURES}"
+
+comment_modes_fail() {
+  echo "FAIL: comment-modes-${LM_NAME} — $1"
+  echo "stdout:"; cat "${TMPDIR}/stdout.log"
+  echo "calls:"; printf '%s\n' "${LM_CALLS}"
+  echo "${LM_NAME}" >> "${COMMENT_MODES_FAILURES}"
+}
+
+# Fails when a comment was read or written outside the CLI.
+comment_modes_cli_only() {
+  if grep -qE 'gh issue comment|gh api [^ ]*/comments|/notes|/rest/api/3/issue/[^ ]*/comment' <<<"${LM_CALLS}"; then
+    comment_modes_fail "comment read or written outside the fullsend CLI"
+    return 1
+  fi
+}
+
+CM_INSUFFICIENT_JSON='{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Could you share the exact steps to reproduce this?"}'
+CM_SUFFICIENT_JSON='{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}'
+
+for lm_tracker in github gitlab jira; do
+  (
+    # Plain comment: a run-scoped triage marker.
+    label_modes_case "${lm_tracker}" "plain-comment" "${CM_INSUFFICIENT_JSON}"
+    if [[ ${LM_RC} -ne 0 ]]; then
+      comment_modes_fail "exit code ${LM_RC}"
+    elif ! grep -qF -- "fullsend issues post-comment --tracker ${lm_tracker} --project ${LM_PROJECT} --number 42 --marker <!-- fullsend:triage-" <<<"${LM_CALLS}"; then
+      comment_modes_fail "comment not posted through the CLI"
+    elif ! grep -qF -- "Could you share the exact steps to reproduce this?" <<<"${LM_CALLS}"; then
+      comment_modes_fail "comment body not passed to the CLI"
+    elif comment_modes_cli_only; then
+      echo "PASS: comment-modes-${LM_NAME}"
+    fi
+
+    # Triage summary: the triage-agent marker.
+    label_modes_case "${lm_tracker}" "summary-comment" "${CM_SUFFICIENT_JSON}"
+    if [[ ${LM_RC} -ne 0 ]]; then
+      comment_modes_fail "exit code ${LM_RC}"
+    elif ! grep -qF -- "fullsend issues post-comment --tracker ${lm_tracker} --project ${LM_PROJECT} --number 42 --marker <!-- fullsend:triage-agent -->" <<<"${LM_CALLS}"; then
+      comment_modes_fail "summary not posted with the triage-agent marker"
+    elif comment_modes_cli_only; then
+      echo "PASS: comment-modes-${LM_NAME}"
+    fi
+
+    # In progress, run twice: each run posts its own comment.
+    label_modes_case "${lm_tracker}" "in-progress-first" "${LM_IN_PROGRESS_JSON}"
+    first_calls="${LM_CALLS}" first_rc=${LM_RC}
+    label_modes_case "${lm_tracker}" "in-progress-repeat" "${LM_IN_PROGRESS_JSON}"
+    expected="fullsend issues post-comment --tracker ${lm_tracker} --project ${LM_PROJECT} --number 42 --marker <!-- fullsend:triage-in-progress -->"
+    if [[ ${first_rc} -ne 0 || ${LM_RC} -ne 0 ]]; then
+      comment_modes_fail "exit code ${first_rc}/${LM_RC}"
+    elif ! grep -qF -- "${expected}" <<<"${first_calls}" || ! grep -qF -- "${expected}" <<<"${LM_CALLS}"; then
+      comment_modes_fail "a run did not post its in-progress comment through the CLI"
+    elif comment_modes_cli_only; then
+      echo "PASS: comment-modes-${LM_NAME}"
+    fi
+  )
+done
+
+FAILURES=$((FAILURES + $(wc -l < "${COMMENT_MODES_FAILURES}")))
 
 # --- Component modes per tracker (#2350) ---
 # The same component orchestration runs for GitHub, GitLab and Jira through

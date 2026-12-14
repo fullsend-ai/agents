@@ -14,6 +14,8 @@ First-class agents for the [fullsend](https://github.com/fullsend-ai/fullsend) p
 | **Retro** | Analyzes completed workflows and proposes improvements | PR close, `/fs-retro` | claude, pi, codex (experimental, [local runs only](docs/retro.md#runtime-support)) |
 | **Scribe** | Maps meeting notes to issue backlog updates and new issues | Schedule | claude, pi |
 
+On a Jira issue, comments do not start agents when your fullsend includes [fullsend-ai/fullsend#10095](https://github.com/fullsend-ai/fullsend/pull/10095) ([fullsend ADR 0096](https://github.com/fullsend-ai/fullsend/blob/main/docs/ADRs/0096-request-agents-on-jira-by-label-only.md)): add the `ready-for-triage` or `ready-to-code` label instead of commenting `/fs-triage` or `/fs-code`.
+
 Claude Code (`claude`) is the stable default every repo gets; `pi` is in its enablement (experimental) phase and is selected per repo with `runtime: pi`; `codex` is experimental, is selected with `runtime: codex`, and needs an OpenAI or `gateway/` model set for it, since every harness here names `opus` — see fullsend's [Runtimes](https://github.com/fullsend-ai/fullsend/blob/main/docs/runtimes.md). Every harness sets `effort: high` explicitly.
 
 Review and Retro dispatch native Codex children only when the runtime note lists registered sub-agent roles ([fullsend #6970](https://github.com/fullsend-ai/fullsend/issues/6970)); each agent's row lists `codex` once a live run of that agent is linked from its doc.
@@ -118,7 +120,7 @@ This repository is versioned in lockstep with [fullsend](https://github.com/full
 | File | Managed by | Purpose |
 |------|-----------|---------|
 | `fullsend.yaml` | fullsend (centrally managed) | Routes GitHub events to agent dispatch workflows |
-| `release.yml` | This repo | Creates GitHub Releases and moves the `v0` tag on version tag push |
+| `release.yml` | This repo | On version tag push, lints every published harness with `fullsend lint` (error-level findings block the release), then creates the GitHub Release and moves the `v0` tag |
 | `notify-agent-sync.yml` | This repo | Dispatches `agents-updated` event to `.fullsend` for cross-repo digest sync |
-| `lint.yml` | This repo | Runs pre-commit checks, commit-message linting, and skillsaw on PRs and main branch pushes |
+| `lint.yml` | This repo | Runs pre-commit checks, commit-message linting, skillsaw, and harness linting (`scripts/lint-harnesses.sh`: `fullsend lint` over the repo-root config and every published `harness/*.yaml`) on PRs and main branch pushes |
 | `script-test.yml` | This repo | Runs agent shell script tests on PRs and main branch pushes |

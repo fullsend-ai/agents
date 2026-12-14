@@ -18,7 +18,7 @@ model: opus
 # effort is unset (internal/runtime/pi_run.go piDefaultThinking). Revisit
 # when the model: above moves to a generation with a different default.
 effort: high
-image: ghcr.io/fullsend-ai/fullsend-code@sha256:0548bcd89b448bfa00ccaba9e63700791b22d2e57b9f86da9bb310ee9e8087ef
+image: ghcr.io/fullsend-ai/fullsend-code@sha256:e07459c35db3fca76eb88a07371623d17d4a9371089bf8da8ffa7f706af2819c
 policy: policies/base.yaml
 providers:
   - vertex-ai
@@ -35,9 +35,13 @@ slug: fullsend-ai-coder
 # the ready-to-code label added to a work item, by a human or a bot (triage
 # applies it on promotion). Work items come from GitHub issues, GitLab
 # issues or Jira, so a Jira poller that dispatches code matches the same
-# events. A GitHub PR comment arrives as a work_item with
-# entity.linked_change_proposal set, and a GitLab MR note as a
-# change_proposal; neither matches, as /fs-code is for issues only.
+# label events, but only a person's: the poller drops the events of bot
+# accounts, its own included, before matching, so triage's promotion starts
+# nothing on Jira. A fullsend that includes fullsend-ai/fullsend#10095 also
+# drops Jira comments (fullsend ADR 0096). A GitHub PR
+# comment arrives as a work_item with entity.linked_change_proposal set,
+# and a GitLab MR note as a change_proposal; neither matches, as /fs-code
+# is for issues only.
 # Authorization stays with the platform gate and its per-harness threshold,
 # so this expression has no role checks.
 # harness/triggertest/trigger_test.go evaluates this against the
@@ -51,7 +55,7 @@ trigger: >
         && event.transition.comment.command == "/fs-code"
         && event.actor.kind == "human")
       || (event.transition.kind == "label_changed"
-        && event.transition.label.name == "ready-to-code"
+        && event.transition.label.name in ["ready-to-code", "fs:code:ready"]
         && event.transition.label.action == "added"))
 
 host_files:
@@ -266,3 +270,16 @@ overlays:
         ISSUE_NUMBER: ""
         ISSUE_URL: "${FULLSEND_WORK_ITEM_URL}"
         JIRA_BASE_URL: "${JIRA_BASE_URL}"
+  # A label added on Jira started this run. fullsend removes that label as
+  # the run starts (fullsend ADR 0096), so the code-implementation skill
+  # must not stop for the missing ready-to-code label. The condition is the
+  # one fullsend removes the label under; a /fs-code comment never sets it.
+  # Kept after the Jira overlay: scripts/harness-jira-test.sh reads every
+  # overlay whose when names jira and expects the Jira overlay first.
+  - when: >-
+      has(event.source) && event.source.system == "jira"
+      && has(event.transition) && event.transition.kind == "label_changed"
+      && has(event.transition.label) && event.transition.label.action == "added"
+    env:
+      sandbox:
+        CODE_STARTED_BY_LABEL: "true"

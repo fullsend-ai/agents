@@ -9,7 +9,7 @@ model: opus
 # effort is unset (internal/runtime/pi_run.go piDefaultThinking). Revisit
 # when the model: above moves to a generation with a different default.
 effort: high
-image: ghcr.io/fullsend-ai/fullsend-sandbox@sha256:bbad1fb38a2345a232bf49b6edb24ac63c4210780ea63ea89f820ba328e0dea4
+image: ghcr.io/fullsend-ai/fullsend-sandbox@sha256:a01746dd46e63c05bf83781c60d49674d046d96126d085477e13f459acf7c97e
 policy: policies/base.yaml
 providers:
   - vertex-ai
@@ -59,6 +59,8 @@ host_files:
   # (resolveBaseHostFiles -> validateBaseRelPath), and the documented overlay
   # is exactly that. An unset value skips the mount, so a forge-originated run
   # uploads nothing and pre-retro refuses a Jira-originated run without it.
+  # The issue is named by ORIGINATING_URL, and the key, project and URL in the
+  # file are the ones the fullsend CLI returned for it.
   - src: ${RETRO_JIRA_CONTEXT_FILE}
     dest: /sandbox/workspace/jira-origin.json
     optional: true
@@ -76,6 +78,10 @@ post_script: scripts/post-retro.sh
 
 env:
   runner:
+    # The PR, MR or issue URL. For a Jira-originated run (FULLSEND_TRACKER=jira
+    # with a URL that is not a GitHub or GitLab one) it is the Jira issue's
+    # browse URL; the fullsend CLI resolves it and refuses a URL that is not on
+    # the Jira instance configured under FULLSEND_DIR.
     ORIGINATING_URL: "${ORIGINATING_URL}"
     REPO_FULL_NAME: "${REPO_FULL_NAME}"
     # Keep overrides identical in runner and sandbox: the agent discovers
