@@ -94,7 +94,7 @@ fetch_pr_diff() {
   # when the API may still be replicating. Poll a little longer before giving
   # up: removed_symbols runs at min_pass_rate 1.0, so a transient miss here
   # fails an otherwise-correct fix. Mirrors resolve_head_sha's readiness poll;
-  # worst case ~10s more, well inside the 60s after_each timeout.
+  # worst case ~10s more, well inside eval/code's 180s after_each timeout.
   echo "WARNING: gh pr diff not ready for PR #${num}; polling..." >&2
   for attempt in 1 2 3 4; do
     sleep $((attempt))
@@ -149,8 +149,11 @@ run_go_checks() {
   # it — every test in the cloned head, fixture-supplied ones included.
   # This is the one place that output executes outside the podman sandbox,
   # on a runner whose environment carries live credentials (EVAL_GH_TOKEN,
-  # GOOGLE_APPLICATION_CREDENTIALS, OIDC id-token) under
-  # pull_request_target.
+  # GOOGLE_APPLICATION_CREDENTIALS, OIDC id-token). The job runs on
+  # pull_request, merge_group, workflow_dispatch, workflow_call and the
+  # nightly (.github/workflows/functional-tests.yml); 003, the only
+  # removed_symbols case, is full-tier only, so in practice this gate runs
+  # in the merge queue, the nightly and on PRs labelled eval-full.
   #
   # What the scrub below actually does: env -i drops every runner secret
   # carried IN THE ENVIRONMENT, GOTOOLCHAIN=local pins the toolchain,
@@ -166,11 +169,13 @@ run_go_checks() {
   # -mod=readonly only stop the GO TOOL from fetching modules, while a
   # test binary's own net/http, or /usr/bin/curl on the PATH below, is
   # unrestricted. A hostile test can therefore read and exfiltrate that
-  # credential material. The residual is accepted because the job runs
-  # only behind the maintainer-applied ok-to-test label and the fixture
-  # repo contents are reviewed; moving the gate into the podman sandbox
-  # the job already installs, run with --network none and a read-only
-  # mount, is the fix if that stops being enough.
+  # credential material. No human gate covers this: /ok-to-test (fork PRs
+  # only) approves the PR author's commits, not the code the model writes
+  # during the run, and merge-queue and nightly runs have no gate at all.
+  # What limits the exposure is the agent's input: a fixture issue and
+  # repo reviewed in this repository. Moving the gate into the podman the
+  # job already installs, run with --network none and a read-only mount,
+  # is the fix.
   #
   # Each invocation gets its own timeout so an agent-written test that
   # blocks records exit 124 instead of overrunning the hook budget (see
