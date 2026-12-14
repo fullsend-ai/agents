@@ -62,4 +62,7 @@ code_expectations: |
   removal — tracing symbol references across multiple files to determine what
   to change, not just fixing a single line. The raw YAML literal in TestLoad
   (verbose_logging: true) must also be removed — SetField rejects unknown keys,
-  so leaving it breaks Load().
+  so leaving it breaks Load(). The issue says no config file sets
+  verbose_logging, so the key goes outright: keeping a deprecated no-op
+  `case "verbose_logging"` for old configs is not the expected fix, and the
+  removed_symbols judge fails it.

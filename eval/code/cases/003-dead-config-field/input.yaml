@@ -23,6 +23,8 @@ fixture:
     - The field exists in `config/config.go`
     - YAML key is `verbose_logging`
     - I see tests for it, but those might just be testing the config parsing itself
+    - None of our config files set `verbose_logging`, so if the field goes there's no
+      need to keep accepting the key
     - Haven't found where the runner actually checks this value, but I might be wrong
 
     Can someone verify whether this is actually used? If not, please clean it up.
