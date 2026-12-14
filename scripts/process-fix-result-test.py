@@ -358,6 +358,56 @@ class TestBuildSummaryBody(unittest.TestCase):
         # An autolink-looking opener inside code is code, and a tag stays escaped.
         self.assertEqual(escape("`<https://example.com>` <h2>"), "`<https://example.com>` &lt;h2>")
 
+    def test_escape_angle_bracket_link_destination(self):
+        escape = mod._escape_live_html
+        for text in (
+            "see [report](<https://example.com/build report>) now",
+            "![img](<https://example.com/a b.png>)",
+            '[t](<https://example.com/a b> "title")',
+            "[t]( <https://example.com/a b>)",
+        ):
+            self.assertEqual(escape(text), text)
+        # Only the destination's "<" is kept: a "$" in it and later tags are escaped.
+        self.assertEqual(
+            escape("[r](<https://example.com/a b?$x>) <b>"),
+            "[r](<https://example.com/a b?\\$x>) &lt;b>",
+        )
+        # "<" that does not open a link destination is still escaped.
+        self.assertEqual(escape("[r](<b>x"), "[r](&lt;b>x")
+        self.assertEqual(escape("a <https is not (<a b> link"), "a &lt;https is not (&lt;a b> link")
+        # In code it is code.
+        self.assertEqual(escape("`[r](<a b>)`"), "`[r](<a b>)`")
+
+    def test_escape_bare_url_with_dollar(self):
+        escape = mod._escape_live_html
+        for text in (
+            "https://example.com/?$var=abc",
+            "see https://example.com/?$var=abc now",
+            "(https://example.com/a?$v=1) and www.example.com/?$v=1",
+            "**https://example.com/?$v=1**",
+        ):
+            self.assertEqual(escape(text), text)
+        # Trailing punctuation is not part of the link but needs no escaping.
+        self.assertEqual(escape("see https://example.com/?$v=1."), "see https://example.com/?$v=1.")
+        self.assertEqual(escape("see https://example.com/?$v=1),"), "see https://example.com/?$v=1),")
+        # Dollar signs around the URL are escaped, so they cannot pair with its "$".
+        self.assertEqual(
+            escape("$a https://example.com/?$v=1 $b"),
+            "\\$a https://example.com/?$v=1 \\$b",
+        )
+        # Two "$" in one URL could start math, so they stay escaped.
+        self.assertEqual(
+            escape("https://example.com/?$a=1&$b=2"),
+            "https://example.com/?\\$a=1&\\$b=2",
+        )
+        # A URL not at a word start, or in code, is not a bare autolink.
+        self.assertEqual(escape("xhttps://example.com/?$v=1"), "xhttps://example.com/?\\$v=1")
+        self.assertEqual(escape("`https://example.com/?$v=1`"), "`https://example.com/?$v=1`")
+        # A tag next to a URL is still escaped, and the output is stable.
+        self.assertEqual(escape("https://example.com/?$v=1<b>"), "https://example.com/?$v=1&lt;b>")
+        once = escape("see https://example.com/?$v=1 and $x")
+        self.assertEqual(escape(once), once)
+
     def test_escape_code_with_backticks_unchanged(self):
         escape = mod._escape_live_html
         for text in (

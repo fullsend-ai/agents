@@ -82,16 +82,43 @@ def _live_math_ends(text, masked):
     return ends
 
 
+# A Markdown link destination in angle brackets, which may contain spaces:
+# [report](<https://example.com/build report>). Group 1 is the opening "<".
+_ANGLE_DEST_RE = re.compile(r"\]\([ \t]*(<(?:\\.|[^<>\n\\])*>)(?=[ \t\n]*[)\"'(])")
+# A GFM extended "bare" autolink: http(s):// or www. at the start of the text,
+# after whitespace, or after one of * _ ~ (, running to whitespace or "<".
+_BARE_URL_RE = re.compile(r"(?:^|(?<=[\s*_~(]))(?:https?://|www\.)[^\s<]+")
+_BARE_URL_TRAILING = "?!.,:*_~'\";"
+
+
+def _bare_url_end(url):
+    """Return the length of the part of a bare URL token that GFM links: it
+    drops trailing punctuation and any unbalanced closing ")"."""
+    end = len(url)
+    while end:
+        c = url[end - 1]
+        if c in _BARE_URL_TRAILING:
+            end -= 1
+        elif c == ")" and url[:end].count(")") > url[:end].count("("):
+            end -= 1
+        else:
+            break
+    return end
+
+
 def _escape_live_html(text):
     """Make agent prose safe to render as Markdown, outside Markdown code.
 
     "<" becomes "&lt;" so prose that names a tag (<h2>, <th>) or opens an HTML
     comment shows as text instead of live HTML. "$" becomes "\\$" so a pair of
     dollar signs in shell text (${a}-${b}) cannot start inline math. Left as
-    they are: autolinks (<scheme:...>, <user@host>), explicit math ($`...`$),
-    a "$" that is already backslash-escaped, and everything inside code. Code
-    is found with _mask_code. Escaping can change how backticks pair up, so it
-    repeats until the text is stable.
+    they are: autolinks (<scheme:...>, <user@host>), the "<" of an
+    angle-bracket link destination ([x](<a b>)), a bare GFM URL with a single
+    "$" (https://example.com/?$v=1; with two or more it could start math, so
+    they are escaped), explicit math ($`...`$), a "$" that is already
+    backslash-escaped, and everything inside code. Code is found with
+    _mask_code. Escaping can change how backticks pair up, so it repeats until
+    the text is stable.
     """
     text = _normalize_newlines(text)
     while True:
@@ -100,6 +127,14 @@ def _escape_live_html(text):
         for m in _AUTOLINK_RE.finditer(text):
             if masked[m.start() : m.end()] == text[m.start() : m.end()]:
                 keep.update(range(m.start(), m.end()))
+        for m in _ANGLE_DEST_RE.finditer(text):
+            if masked[m.start() : m.end()] == text[m.start() : m.end()]:
+                keep.add(m.start(1))
+        for m in _BARE_URL_RE.finditer(text):
+            end = m.start() + _bare_url_end(m.group(0))
+            url = text[m.start() : end]
+            if masked[m.start() : end] == url and url.count("$") == 1:
+                keep.update(range(m.start(), end))
         out = []
         backslashes = 0
         for i, c in enumerate(text):
