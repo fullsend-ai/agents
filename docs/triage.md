@@ -8,6 +8,21 @@ Inspects an issue, assesses information sufficiency, asks clarifying questions w
 
 No additional setup is required beyond the standard fullsend configuration.
 
+### Label naming compatibility
+
+This release continues to write legacy labels. The harness also accepts
+`fs:triage:ready` for `ready-for-triage`, and recognizes `fs:triage:skip`
+alongside `skip-triage` and configured `TRIAGE_SKIP_LABELS`. Both built-in skip
+spellings have the same behavior: a human `/fs-triage` can request triage, but
+the issue is still withheld from automatic code promotion. Existing label
+reset operations clear both naming generations; category selection and
+promotion policy are unchanged. Labels suggested through `label_actions`
+cannot modify the reserved `fs:*` namespace or legacy agent control labels.
+
+Deploy compatible readers in fullsend and any custom consumers before
+switching label writers. Updating this agents version alone does not update
+the platform's built-in dispatch workflows.
+
 ## How it helps
 
 - New issues get a response within minutes instead of waiting for a human to notice them.

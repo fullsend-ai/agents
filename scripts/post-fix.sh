@@ -1218,7 +1218,7 @@ is_human_history_rewrite_request() {
 }
 
 # fix_budget_from_labels LABELS BOT_CAP — prints the per-PR automatic fix
-# budget N from a maintainer-set `fullsend-fix-budget/N` label when it
+# budget N from a maintainer-set `fullsend-fix-budget/N` or `fs:fix:budget/N` label when it
 # lowers BOT_CAP, or nothing when no label applies (issue #1680). LABELS is
 # newline-separated (forge_get_pr_labels output). A label is ignored when N
 # is not a positive integer without leading zeros, is oversized (more than
@@ -1229,8 +1229,8 @@ fix_budget_from_labels() {
   local labels="${1:-}" bot_cap="${2:-}" label n best=""
   [[ "${bot_cap}" =~ ^[0-9]{1,9}$ ]] || return 0
   while IFS= read -r label; do
-    [[ "${label}" =~ ^fullsend-fix-budget/([1-9][0-9]{0,8})$ ]] || continue
-    n="${BASH_REMATCH[1]}"
+    [[ "${label}" =~ ^(fullsend-fix-budget|fs:fix:budget)/([1-9][0-9]{0,8})$ ]] || continue
+    n="${BASH_REMATCH[2]}"
     [ "${n}" -lt "${bot_cap}" ] || continue
     if [ -z "${best}" ] || [ "${n}" -lt "${best}" ]; then
       best="${n}"
@@ -2141,8 +2141,8 @@ install_gitleaks() {
 #   source "${SCRIPT_DIR}/lib/precommit-gate.lib.sh"
 #
 # Provides:
-#   precommit_install_deps  — Auto-install pre-commit tool dependencies
-#   precommit_run_gate      — Run pre-commit with optional auto-fix retry
+#   precommit_install_deps     — Auto-install pre-commit tool dependencies
+#   precommit_run_gate         — Run pre-commit with optional auto-fix retry
 #
 # Output contract (set by precommit_run_gate, read by callers):
 #   PRECOMMIT_GATE_RESULT       — "pass" | "fail" | "skip"
@@ -2402,6 +2402,158 @@ precommit_install_deps() {
 }
 
 # ---------------------------------------------------------------------------
+# _precommit_cached_python
+#
+# pre-commit resolves a hook's language_version through PATH: when
+# default_language_version is set, it asks virtualenv for that interpreter
+# before it can build any language:python hook environment. The GitHub runner
+# images put only the OS python on PATH (3.12 on ubuntu-24.04) and keep newer
+# interpreters in the tool cache, which reaches PATH only after
+# actions/setup-python or astral-sh/setup-uv has run. Neither runs in a
+# harness post-script, so a repo that pins a newer interpreter fails to build
+# its hook environments and the gate fails — even for a docs-only change,
+# because the text-file hooks (trailing-whitespace, end-of-file-fixer) live in
+# a language:python repository.
+#
+# Prints the cached executable for the explicit pre-commit default Python
+# declaration. Exact patch pins must match the executable's version. Project
+# metadata does not select pre-commit's hook interpreter.
+#
+# Uses an interpreter already in the runner's tool cache, on hosted or
+# self-hosted runners. Warns rather than downloading one in a post-script.
+#
+# Never fails the run: no declaration, or an interpreter already on PATH, is a
+# silent no-op. An unsatisfiable one warns and leaves the gate to report the
+# failure as it does today.
+#
+# PRECOMMIT_PYTHON_TOOLCACHE_DIR overrides the tool-cache root (tests).
+# ---------------------------------------------------------------------------
+_precommit_cached_python() {
+  local raw="" spec minor arch candidate version version_dir
+  local -a version_dirs
+  local cache_dir="${PRECOMMIT_PYTHON_TOOLCACHE_DIR:-${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}/Python}"
+
+  if [ -f .pre-commit-config.yaml ]; then
+    if ! raw="$(
+      if [[ "$(yq --version 2>/dev/null)" == *mikefarah/yq*" version v4."* ]]; then
+        yq -r '.default_language_version.python | select(tag == "!!str")' .pre-commit-config.yaml 2>/dev/null
+      elif python3 -P -c 'import yaml' >/dev/null 2>&1; then
+        python3 -P - 2>/dev/null <<'PY'
+import yaml
+
+with open(".pre-commit-config.yaml", encoding="utf-8") as config_file:
+    config = yaml.safe_load(config_file)
+if isinstance(config, dict):
+    versions = config.get("default_language_version")
+    if isinstance(versions, dict) and isinstance(versions.get("python"), str):
+        print(versions["python"])
+PY
+      else
+        # Without a YAML parser, recognize only literal block and single-entry
+        # flow mappings. Aliases and other YAML forms need a proper parser.
+        awk '
+          function print_pin(value, quote) {
+            sub(/^[[:space:]]+/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            quote = substr(value, 1, 1)
+            if ((quote == "\"" || quote == "\047") && substr(value, length(value), 1) == quote)
+              value = substr(value, 2, length(value) - 2)
+            if (value ~ /^(python|cpython-)?[0-9]+\.[0-9]+(\.[0-9]+)?$/)
+              print value
+          }
+          { sub(/[[:space:]]+#.*/, ""); sub(/[[:space:]]+$/, "") }
+          /^default_language_version:([[:space:]]|$)/ {
+            sub(/^default_language_version:[[:space:]]*/, "")
+            if ($0 == "") { in_block = 1; next }
+            if (sub(/^\{[[:space:]]*python:[[:space:]]+/, "") && sub(/\}$/, ""))
+              print_pin($0)
+            exit
+          }
+          in_block && /^(#|$)/ { next }
+          in_block && /^[^[:space:]]/ { exit }
+          in_block {
+            match($0, /^ +/)
+            if (!child_indent) child_indent = RLENGTH
+            if (RLENGTH == child_indent && sub(/^ +python:[[:space:]]+/, "")) {
+              print_pin($0)
+              exit
+            }
+          }
+        ' .pre-commit-config.yaml
+      fi
+)"; then
+      gha_echo warning "Could not read the Python declaration in .pre-commit-config.yaml" >&2
+      return 0
+    fi
+  fi
+  spec="$(printf '%s' "${raw}" | tr -d '[:space:]')"
+  spec="${spec//\"/}"
+  spec="${spec//\'/}"
+  spec="${spec#cpython-}"
+  spec="${spec#python}"
+  [[ "${spec}" =~ ^([0-9]+\.[0-9]+)(\.[0-9]+)?$ ]] || return 0
+  minor="${BASH_REMATCH[1]}"
+
+  [[ "${cache_dir}" == /* ]] || cache_dir="${PWD}/${cache_dir}"
+  if [ "${spec}" = "${minor}" ]; then
+    if command -v "python${minor}" >/dev/null 2>&1; then
+      return 0
+    fi
+    version_dirs=("${cache_dir}/${minor}".*)
+  else
+    for candidate in "python${spec}" "python${minor}"; do
+      if version="$(command "${candidate}" --version 2>/dev/null)" &&
+           [ "${version}" = "Python ${spec}" ]; then
+        return 0
+      fi
+    done
+    version_dirs=("${cache_dir}/${spec}")
+  fi
+
+  case "${RUNNER_ARCH:-$(uname -m)}" in
+    X64|x64|x86_64|amd64) arch=x64 ;;
+    ARM64|arm64|aarch64) arch=arm64 ;;
+    *)
+      gha_echo warning "Pre-commit pins Python ${spec}, but the runner architecture has no supported Python tool-cache layout" >&2
+      return 0
+      ;;
+  esac
+
+  for version_dir in "${version_dirs[@]}"; do
+    candidate="${version_dir}/${arch}/bin/python${minor}"
+    [ -x "${candidate}" ] || continue
+    version="$("${candidate}" --version 2>/dev/null)" || continue
+    if [[ "${version}" == "Python ${spec}" ||
+          ( "${spec}" == "${minor}" && "${version}" == "Python ${minor}."* ) ]]; then
+      printf '%s\n' "${candidate}"
+      return 0
+    fi
+  done
+
+  gha_echo warning "Pre-commit pins Python ${spec}, but no matching interpreter was found on PATH or in the ${arch} tool cache" >&2
+  return 0
+}
+
+# Give virtualenv the versioned executable without shadowing the runner's
+# python or pip. The subshell owns both PATH and the temporary directory.
+_precommit_run_with_python() (
+  local interpreter="$1" link_dir="" hook_path="${PATH}"
+  shift
+  if [ -n "${interpreter}" ]; then
+    if link_dir="$(mktemp -d)"; then
+      trap 'rm -rf -- "${link_dir}"' EXIT
+    fi
+    if [ -n "${link_dir}" ] && ln -s "${interpreter}" "${link_dir}/${interpreter##*/}"; then
+      echo "Pre-commit interpreter: using ${interpreter}"
+      hook_path="${link_dir}:${PATH}"
+    else
+      gha_echo warning "Could not expose ${interpreter} to pre-commit"
+    fi
+  fi
+  PATH="${hook_path}" pre-commit run --files "$@"
+)
+
+# ---------------------------------------------------------------------------
 # precommit_run_gate <changed_files_var> <scan_range> <target_branch> <merge_base>
 #
 # Run pre-commit on changed files with optional auto-fix retry.
@@ -2465,8 +2617,9 @@ precommit_run_gate() {
   fi
 
   echo "Running pre-commit on changed files..."
-  local _pg_output=""
-  if _pg_output="$(pre-commit run --files "${_pg_files[@]}" 2>&1)"; then
+  local _pg_output="" _pg_python
+  _pg_python="$(_precommit_cached_python)"
+  if _pg_output="$(_precommit_run_with_python "${_pg_python}" "${_pg_files[@]}" 2>&1)"; then
     print_sanitized_gha_log "${_pg_output}"
     echo "Pre-commit passed — all hooks clean"
     # shellcheck disable=SC2034
@@ -2574,7 +2727,7 @@ precommit_run_gate() {
 
     # Single retry.
     local _pg_retry_output=""
-    if _pg_retry_output="$(pre-commit run --files "${_pg_files[@]}" 2>&1)"; then
+    if _pg_retry_output="$(_precommit_run_with_python "${_pg_python}" "${_pg_files[@]}" 2>&1)"; then
       print_sanitized_gha_log "${_pg_retry_output}"
       if git diff --name-only -- "${_pg_files[@]}" | grep -q .; then
         # shellcheck disable=SC2034
@@ -3928,7 +4081,7 @@ if is_bot_user "${TRIGGER_SOURCE}"; then
   if PR_LABELS_LIVE="$(forge_get_pr_labels "${PR_NUMBER}")"; then
     FIX_BUDGET="$(fix_budget_from_labels "${PR_LABELS_LIVE}" "${BOT_CAP}")"
   else
-    gha_echo warning "Could not read PR labels — any fullsend-fix-budget/N label is ignored for this run"
+    gha_echo warning "Could not read PR labels — any per-PR fix budget label is ignored for this run"
   fi
 fi
 BOT_CAP="${FIX_BUDGET:-${BOT_CAP}}"
@@ -3939,7 +4092,7 @@ WARN_THRESHOLD=$(( BOT_CAP - 1 ))
 # runs have a separate, higher cap (ITERATION_CAP_HUMAN).
 if [ "${ITERATION}" -ge "${WARN_THRESHOLD}" ] && is_bot_user "${TRIGGER_SOURCE}"; then
   if [ -n "${FIX_BUDGET}" ]; then
-    gha_echo warning "Fix iteration ${ITERATION} is approaching the per-PR automatic fix budget of ${BOT_CAP} set by label fullsend-fix-budget/${FIX_BUDGET}"
+    gha_echo warning "Fix iteration ${ITERATION} is approaching the per-PR automatic fix budget of ${BOT_CAP} set by budget labels: ${FIX_BUDGET}"
   else
     gha_echo warning "Fix iteration ${ITERATION} is approaching bot cap of ${BOT_CAP}"
   fi
@@ -3958,7 +4111,7 @@ echo "  PR: #${PR_NUMBER}"
 if [ "${NO_PUSH}" = "true" ]; then echo "  Pushed: no"; else echo "  Pushed: yes"; fi
 echo "  Trigger: ${TRIGGER_SOURCE}"
 if is_bot_user "${TRIGGER_SOURCE}" && [ -n "${FIX_BUDGET}" ]; then
-  echo "  Iteration: ${ITERATION} of ${BOT_CAP} (bot cap, lowered by label fullsend-fix-budget/${FIX_BUDGET})"
+  echo "  Iteration: ${ITERATION} of ${BOT_CAP} (bot cap, lowered by budget labels: ${FIX_BUDGET})"
 elif is_bot_user "${TRIGGER_SOURCE}"; then
   echo "  Iteration: ${ITERATION} of ${BOT_CAP} (bot cap)"
 else
