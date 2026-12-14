@@ -35,7 +35,7 @@ The harness also declares a CEL `trigger:` for fullsend's harness dispatch that 
 |---------|-------|--------|
 | `/fs-review` | PR comment | Triggers a review on the PR (per-repo installs only; standalone issues are ignored) |
 
-Requires triage-level repository permission or higher (triage, write, maintain, or admin).
+Requires triage-level repository permission or higher (triage, write, maintain, or admin). On GitLab, the commenter needs the Developer role or higher.
 
 The `/fs-review` command does not accept arguments.
 
