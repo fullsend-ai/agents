@@ -157,7 +157,7 @@ attachment_response() {
         attachment="$(jq -c --arg header "$(printf '%s%s %s %s-----' '-----' "BEGIN ${pem_variant}" 'PRIVATE' 'KEY')" \
           '.mock_body = ((.mock_body_prefix // "") + $header + "\n")' <<< "${attachment}")" || return "${curl_http_error}"
       fi
-      size="$(jq -er '(.mock_body | strings | utf8bytelength) // .size' <<< "${attachment}")" || return "${curl_http_error}"
+      size="$(jq -er 'if (.mock_body | type) == "string" then (.mock_body | utf8bytelength) else .size end' <<< "${attachment}")" || return "${curl_http_error}"
       if ! jq -e '.mock_ignore_max_filesize == true' <<< "${attachment}" > /dev/null &&
          [[ "${max_file_size}" =~ ^[0-9]+$ ]] && (( size > max_file_size )); then
         return "${curl_size_exceeded}"
@@ -172,7 +172,13 @@ attachment_response() {
         sleep "${delay}"
       fi
       # Decode directly to stdout: storing the decoded body in Bash would drop NUL bytes.
-      jq -ej '.mock_body | strings' <<< "${attachment}" || return "${curl_http_error}"
+      # mock_body_hex supplies raw bytes JSON cannot carry (e.g. invalid UTF-8).
+      body_hex="$(jq -r '.mock_body_hex // empty' <<< "${attachment}")"
+      if [[ -n "${body_hex}" ]]; then
+        printf '%b' "$(printf '%s' "${body_hex}" | sed 's/../\\x&/g')"
+      else
+        jq -ej '.mock_body | strings' <<< "${attachment}" || return "${curl_http_error}"
+      fi
       ;;
   esac
 }
@@ -1125,6 +1131,22 @@ attachment_check epic-downloads attachment_requests attachment \
   '/attachment/content/103?redirect=false' '/attachment/content/104?redirect=false' \
   '/attachment/content/201?redirect=false'
 
+# Fullsend's Jira identity contract allows underscores in a project key, so a
+# parent key with one must still be requested.
+reset_attachment_stage
+run_attachment_case parent-underscore
+attachment_check parent-underscore-exit test "${RUN_EXIT}" -eq 0
+attachment_check parent-underscore-members attachment_members issue/notes.md parent/FEAT_1-8/parent-notes.md
+attachment_check parent-underscore-request attachment_requests issue \
+  "${ATTACHMENT_ISSUE_QUERY}" '/issue/FEAT_1-8?fields=attachment'
+attachment_check parent-underscore-manifest attachment_manifest_matches '
+  .parent_key == "FEAT_1-8" and .lookup_errors == [] and
+  (.documents | sort_by(.path) | map([.source, .key, .path])) == [
+    ["issue", "PROJ-42", "issue/notes.md"],
+    ["parent", "FEAT_1-8", "parent/FEAT_1-8/parent-notes.md"]
+  ]
+'
+
 reset_attachment_stage
 run_attachment_case formats
 attachment_check formats-exit test "${RUN_EXIT}" -eq 0
@@ -1149,6 +1171,21 @@ for id in 41 42 43 44 45 53 57; do
   format_downloads+=("/attachment/content/${id}?redirect=false")
 done
 attachment_check formats-downloads attachment_requests attachment "${format_downloads[@]}"
+
+# NUL-free is not enough: bytes that are not valid UTF-8 are not text.
+reset_attachment_stage
+run_attachment_case utf8-invalid
+attachment_check utf8-invalid-exit test "${RUN_EXIT}" -eq 0
+attachment_check utf8-invalid-keeps-valid-file attachment_members issue/good.md
+attachment_check utf8-invalid-valid-content attachment_content issue/good.md $'valid é\n'
+attachment_check utf8-invalid-manifest attachment_manifest_matches '
+  (.documents | map(.filename)) == ["good.md"] and .lookup_errors == [] and
+  (.unavailable | sort_by(.filename)) == [
+    {source: "issue", key: "PROJ-42", filename: "bad-utf8.md", reason: "not text"}
+  ]
+'
+attachment_check utf8-invalid-downloads attachment_requests attachment \
+  '/attachment/content/401?redirect=false' '/attachment/content/402?redirect=false'
 
 reset_attachment_stage
 run_attachment_case versions

@@ -279,7 +279,7 @@ _jira_code_stage_attachments() (
       if [[ "${source}" == issue ]] && ! parent="$(jq -er '
         .fields.parent
         | if . == null then ""
-          elif type == "object" then .key | strings | select(test("\\A[A-Z][A-Z0-9]*-[0-9]+\\z"))
+          elif type == "object" then .key | strings | select(test("\\A[A-Z][A-Z0-9_]*-[0-9]+\\z"))
           else empty end
       ' "${response}")"; then
         parent=""
@@ -348,6 +348,11 @@ _jira_code_stage_attachments() (
           if [[ "${reason}" == "-" ]]; then
             without_nuls="$(env LC_ALL=C tr -d '\000' < "${download}" | wc -c)" || return 1
             if (( without_nuls != size )); then
+              reason="not text"
+            elif command -v iconv >/dev/null 2>&1 &&
+                 ! env LC_ALL=C iconv -f UTF-8 -t UTF-8 "${download}" >/dev/null 2>&1; then
+              # NUL-free is not enough: a binary or mis-encoded file would reach
+              # the agent as mojibake. Skip the check when iconv is absent.
               reason="not text"
             elif (( SECONDS >= deadline )); then
               reason="time limit"

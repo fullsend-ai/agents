@@ -614,13 +614,17 @@ is removed before it stages. That isolation is hygiene, not a security
 guarantee — when the stale directory cannot be deleted, it is renamed
 off the mount path so the previous run's files cannot be delivered;
 when even that fails, staging stops and publishes nothing for that
-job. The manifest identity check (`issue_key` must equal
+job. On a persistent GitLab runner the finished job's directory is left
+behind until external cleanup, because the pre-script only removes its
+own job's directory
+([#2468](https://github.com/fullsend-ai/agents/issues/2468)). The
+manifest identity check (`issue_key` must equal
 the current work item) is the defense in depth that decides whether
 staged files are usable.
 
 Selection picks `.md`, `.txt`, `.yaml` and `.yml` attachments
-(case-insensitive) whose bytes pass a text check with no NUL bytes; the
-Jira `mimeType` is ignored. Same-name copies resolve to the newest by
+(case-insensitive) whose bytes pass a text check: valid UTF-8 with no NUL
+bytes; the Jira `mimeType` is ignored. Same-name copies resolve to the newest by
 Jira `created`, then numeric attachment id, then the `content` URL, and
 older copies are only counted as skipped — a front-matter timestamp
 rule from an earlier design was replaced because the producing
