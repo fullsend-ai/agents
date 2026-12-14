@@ -30,6 +30,12 @@
           "filename": "z-remaining.md",
           "size": 10,
           "mock_body": "remaining\n"
+        },
+        {
+          "id": "314",
+          "filename": "not-supported.docx",
+          "size": 4,
+          "mock_body": ""
         }
       ]
     }

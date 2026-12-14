@@ -611,9 +611,10 @@ attachments.
 The per-job directory isolates CI jobs that share a temp root: another
 job never mounts this job's directory, and each job's stale directory
 is removed before it stages. That isolation is hygiene, not a security
-guarantee — if the per-job cleanup fails, staging stops and publishes
-nothing for that job, but the cleanup cannot remove files the job
-could not delete. The manifest identity check (`issue_key` must equal
+guarantee — when the stale directory cannot be deleted, it is renamed
+off the mount path so the previous run's files cannot be delivered;
+when even that fails, staging stops and publishes nothing for that
+job. The manifest identity check (`issue_key` must equal
 the current work item) is the defense in depth that decides whether
 staged files are usable.
 

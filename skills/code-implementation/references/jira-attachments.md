@@ -12,9 +12,11 @@ step in step 2:
 
 ```bash
 if test -f /tmp/jira-attachments/manifest.json; then
-  ISSUE_KEY="${ISSUE_URL##*/browse/}"
+  ISSUE_KEY="$(printf '%s\n' "${ISSUE_URL}" | sed 's|.*/browse/||')"
   if jq -e --arg key "${ISSUE_KEY}" '.issue_key == $key' /tmp/jira-attachments/manifest.json >/dev/null; then
-    if tar -xf /tmp/jira-attachments/attachments.tar -C /tmp/jira-attachments/ --no-same-owner --no-same-permissions; then
+    if tar -tf /tmp/jira-attachments/attachments.tar | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+      echo "::warning::Jira attachment archive has an unsafe member — attachment context unavailable"
+    elif tar -xf /tmp/jira-attachments/attachments.tar -C /tmp/jira-attachments/ --no-same-owner --no-same-permissions; then
       jq '{issue_key, parent_key, documents, unavailable, lookup_errors}' /tmp/jira-attachments/manifest.json
     else
       echo "::warning::Jira attachment unpack failed — attachment context unavailable"
@@ -145,6 +147,9 @@ context, not a reason to stop.
 
 - Issue attachments listed in `unavailable` are named in `pr_body` (or
   in `no_pr_reason` when stopping without a commit), with their reason.
+- When naming every entry would push `no_pr_reason` past its length
+  limit, keep the reason and the next step first and summarize the
+  remaining issue files by count and reason.
 - Parent attachments in `unavailable` are only counted, like other
   parent context.
 - A non-empty `lookup_errors` means that side's attachment context is

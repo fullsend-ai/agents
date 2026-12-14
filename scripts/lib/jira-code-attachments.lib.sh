@@ -28,14 +28,19 @@ _jira_code_attachments_dir() {
 # code_clear_jira_attachments — remove this job's staging directory so a
 # rerun cannot deliver an earlier run's files. Needs RUNNER_TEMP and a job
 # identifier; returns 0 when either is unset (nothing can have been staged)
-# and 1 when the directory cannot be removed, which makes the caller skip
-# staging.
+# and 1 when the directory can neither be removed nor moved aside, which
+# makes the caller skip staging.
 code_clear_jira_attachments() {
   local dir
   dir=$(_jira_code_attachments_dir) || return 0
   if ! rm -rf -- "${dir}" >/dev/null 2>&1; then
-    _jira_code_attachment_warning cleanup
-    return 1
+    # A directory that cannot be deleted can often still be renamed, and the
+    # harness mounts this exact path: moving it aside keeps the previous
+    # run's files out of reach even when they cannot be removed.
+    mv -- "${dir}" "${dir}.stale.$$-${RANDOM}" 2>/dev/null || {
+      _jira_code_attachment_warning cleanup
+      return 1
+    }
   fi
 }
 
@@ -120,7 +125,11 @@ _jira_code_api() {
   )
 
   if [[ -n "${_jira_code_pinned_token}" ]]; then
-    curl --oauth2-bearer "${_jira_code_pinned_token}" "${args[@]}"
+    # Hand the pinned token to curl through a config file on a file
+    # descriptor: argv is readable by other users on a shared runner through
+    # ps and /proc/<pid>/cmdline.
+    curl --config \
+      <(printf 'oauth2-bearer = "%s"\n' "${_jira_code_pinned_token}") "${args[@]}"
   else
     jira_auth_curl "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" "${args[@]}"
   fi
@@ -132,6 +141,10 @@ _jira_code_api() {
 _jira_code_download_attachment() {
   local id="$1" file="$2" limit="$3" size
   local pipe_status=(0 0)
+  # The pipeline below needs pipefail: without it head's exit hides a curl
+  # failure and a truncated file would stage as valid. Assert the option
+  # instead of setting it, which would leak into the caller's shell.
+  [[ -o pipefail ]] || return 1
   _jira_code_api GET "/attachment/content/${id}?redirect=false" --max-filesize "$((limit > 0 ? limit : 1))" |
     head -c "$((limit + 1))" > "${file}" || pipe_status=("${PIPESTATUS[@]}")
   [[ "${pipe_status[1]}" -eq 0 ]] || return 1
@@ -150,6 +163,9 @@ _jira_code_contains_private_key() {
 }
 
 # Pass literal patterns on an fd rather than in an external command's argv.
+# Reads the caller's secrets (JIRA_TOKEN, _jira_code_pinned_token,
+# _JIRA_AUTH_CLIENT_SECRET, preflight_token) from the calling scope;
+# _jira_code_stage_attachments sets all four.
 _jira_code_contains_credential() {
   local secret
   env LC_ALL=C grep -aFq -f <(
@@ -276,7 +292,7 @@ _jira_code_stage_attachments() (
 
     mkdir -p -- "${work}/files/${prefix}" || return 1
     while IFS=$'\t' read -r name reason id metadata_size duplicates filename; do
-      if (( SECONDS >= deadline )); then
+      if [[ "${reason}" == "-" ]] && (( SECONDS >= deadline )); then
         reason="time limit"
       elif [[ "${reason}" == "-" ]]; then
         path="${prefix}/${name}"
@@ -361,9 +377,18 @@ _jira_code_stage_attachments() (
     fi
   done
 
-  # Fail closed on a stale output directory that could not be cleared.
+  # Publish only into a parent this user owns and that is not a symlink: the
+  # harness mounts this path, so a swapped parent would deliver foreign files.
   phase=publish
-  mkdir -p -- "${dir%/*}" || return 1
+  local parent="${dir%/*}"
+  # A shared temp root lets another local user own or symlink the staging
+  # parent; the per-job leaf protects nothing if its parent is theirs.
+  # The chmod below sets the mode on an existing parent too; -m with -p only
+  # applies to the deepest directory it creates.
+  mkdir -p -- "${parent}" || return 1
+  [[ -d "${parent}" && ! -L "${parent}" && -O "${parent}" ]] || return 1
+  # BSD chmod has no `--` terminator; the path is absolute and ours.
+  chmod 700 "${parent}" || return 1
   mkdir -m 700 -- "${dir}" || return 1
   if ! mv -- "${work}/attachments.tar" "${work}/manifest.json" "${dir}/"; then
     rm -rf -- "${dir}"

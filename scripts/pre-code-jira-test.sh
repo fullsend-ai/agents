@@ -38,6 +38,7 @@ trap 'rm -rf "${TMPDIR}"' EXIT
 PRESCRIPT_OUT="${TMPDIR}/prescript.out"
 FULLSEND_CALLS="${TMPDIR}/fullsend-calls.log"
 CURL_ARGV_LOG="${TMPDIR}/curl-argv.log"
+CURL_CONFIG_LOG="${TMPDIR}/curl-config.log"
 PAYLOAD_DIR="${TMPDIR}/fullsend-dir/dispatch"
 
 # --- Helpers ---
@@ -75,6 +76,22 @@ RMEOF
     chmod +x "${mock_bin}/rm"
   fi
 
+  # Mock mv: fail only the requested staging cleanup rename, including when
+  # tests run as root.
+  if [[ -n "${MOCK_ATTACHMENT_CLEANUP_BLOCK_MOVE:-}" ]]; then
+    cat > "${mock_bin}/mv" <<'MVEOF'
+#!/usr/bin/env bash
+for arg in "$@"; do
+  if [[ "${arg%/}" == "${MOCK_ATTACHMENT_CLEANUP_BLOCK_DIR}" ]]; then
+    echo 'raw-move-stderr-fake-jira-token' >&2
+    exit 1
+  fi
+done
+exec /bin/mv "$@"
+MVEOF
+    chmod +x "${mock_bin}/mv"
+  fi
+
   # Mock curl: Jira search, issue metadata and attachment downloads; GitLab MRs.
   cat > "${mock_bin}/curl" <<'CURLEOF'
 #!/usr/bin/env bash
@@ -84,6 +101,7 @@ output=""
 method="GET"
 max_file_size=""
 max_time=""
+config_path=""
 prev=""
 for arg in "$@"; do
   case "${prev}" in
@@ -92,6 +110,7 @@ for arg in "$@"; do
     --request|-X) method="${arg}" ;;
     --max-filesize) max_file_size="${arg}" ;;
     --max-time|-m) max_time="${arg}" ;;
+    --config) config_path="${arg}" ;;
   esac
   case "${arg}" in
     --output=*) output="${arg#*=}" ;;
@@ -100,6 +119,17 @@ for arg in "$@"; do
   esac
   prev="${arg}"
 done
+
+# A token handed over through --config is not in argv; record it separately so
+# the tests can still assert which credential authenticated the request.
+auth_args="$*"
+if [[ -n "${config_path}" ]]; then
+  config_auth="$(sed -n 's/^oauth2-bearer = "\(.*\)"$/\1/p' "${config_path}" 2>/dev/null || true)"
+  if [[ -n "${config_auth}" ]]; then
+    printf '%s %s\n' "${config_auth}" "$*" >> "${CURL_CONFIG_LOG:-/dev/null}"
+    auth_args+=" --oauth2-bearer ${config_auth}"
+  fi
+fi
 
 curl_http_error=22       # CURLE_HTTP_RETURNED_ERROR
 curl_timed_out=28        # CURLE_OPERATION_TIMEDOUT
@@ -184,7 +214,7 @@ for arg in "$@"; do
     */rest/api/3/issue/PROJ-42\?fields=attachment,parent|*/rest/api/3/issue/*\?fields=attachment|*/rest/api/3/attachment/content/[0-9]*\?redirect=false)
       [[ -n "${MOCK_ATTACHMENT_FIXTURE:-}" && "${method}" == GET ]] || exit "${curl_http_error}"
       [[ "${arg}" == "${MOCK_ATTACHMENT_BASE:-https://acme.atlassian.net}/rest/api/3/"* ]] || exit "${curl_http_error}"
-      [[ " $* " == *" ${MOCK_ATTACHMENT_AUTH:---user bot@acme.com:fake-jira-token} "* ]] || exit "${curl_http_error}"
+      [[ " ${auth_args} " == *" ${MOCK_ATTACHMENT_AUTH:---user bot@acme.com:fake-jira-token} "* ]] || exit "${curl_http_error}"
       if [[ -n "${output}" && "${output}" != "-" ]]; then
         attachment_response "${arg}" > "${output}"
       else
@@ -265,6 +295,7 @@ base_env() {
   echo "FULLSEND_PRESCRIPT_OUTPUT=${PRESCRIPT_OUT}"
   echo "FULLSEND_CALLS=${FULLSEND_CALLS}"
   echo "CURL_ARGV_LOG=${CURL_ARGV_LOG}"
+  echo "CURL_CONFIG_LOG=${CURL_CONFIG_LOG}"
   echo "COMMENT_BODY="
   echo "CODE_FORCE="
   echo "CODE_JIRA_STARTED_TRANSITION=off"
@@ -285,7 +316,7 @@ run_script() {
 
   local mock_bin
   mock_bin="$(build_mock)"
-  rm -f "${PRESCRIPT_OUT}" "${FULLSEND_CALLS}" "${CURL_ARGV_LOG}" "${TMPDIR}/tool-calls.log"
+  rm -f "${PRESCRIPT_OUT}" "${FULLSEND_CALLS}" "${CURL_ARGV_LOG}" "${CURL_CONFIG_LOG}" "${TMPDIR}/tool-calls.log"
   rm -rf "${TMPDIR}/workspace" "${TMPDIR}/test-home"
   if [[ "${TEST_TOOL_INSTALL:-}" == 1 ]]; then
     mkdir -p "${TMPDIR}/workspace/scripts" "${TMPDIR}/workspace/target-repo"
@@ -1056,6 +1087,20 @@ attachment_requests() {
   )
 }
 
+# The download pipeline needs the caller's pipefail: without it head's exit
+# hides a curl failure and a truncated file would stage as valid.
+if bash -c '
+  set +o pipefail
+  source "$1"
+  _jira_code_api() { printf partial; return 22; }
+  _jira_code_download_attachment 1 "$2" 100 > /dev/null
+' _ "${SCRIPT_DIR}/lib/jira-code-attachments.lib.sh" "${TMPDIR}/pipefail-probe"; then
+  echo "FAIL: attachments-pipefail-required"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: attachments-pipefail-required"
+fi
+
 reset_attachment_stage
 TEST_TOOL_INSTALL=1 run_attachment_case epic 'MOCK_TOOL_SETUP=1
 MOCK_ATTACHMENT_ORDER=1'
@@ -1232,8 +1277,12 @@ attachment_check deadline-manifest attachment_manifest_matches '
   (.documents | map(.filename)) == ["first.md"] and .lookup_errors == [] and
   (.unavailable | sort_by(.filename)) == [
     {source: "parent", key: "FEAT-8", filename: "a-slow.md", reason: "time limit"},
+    {source: "parent", key: "FEAT-8", filename: "not-supported.docx", reason: "unsupported format"},
     {source: "parent", key: "FEAT-8", filename: "z-remaining.md", reason: "time limit"}
   ]
+'
+attachment_check deadline-keeps-own-classification attachment_manifest_matches '
+  any(.unavailable[]; .filename == "not-supported.docx" and .reason == "unsupported format")
 '
 attachment_check deadline-no-download-after-expiry attachment_requests attachment \
   '/attachment/content/311?redirect=false' '/attachment/content/312?redirect=false'
@@ -1319,6 +1368,11 @@ ${auth_env}"
     "$(grep -alF -e "${expected_token}" -e "${XTRACE_SECRET_VALUE}" \
       "${TMPDIR}/stdout.log" "${ATTACHMENT_MANIFEST}" "${ATTACHMENT_ARCHIVE}" 2>/dev/null || true)" = ""
   if [[ "${mode}" == client ]]; then
+    # The staging requests must not carry the token in argv; the child-issue
+    # check still uses jira_auth_curl, which is out of this library's scope.
+    attachment_check "${mode}-token-not-in-argv" test \
+      "$(awk -v t="${expected_token}" 'index($0, t) && /attachment/ { n++ } END { print n + 0 }' "${CURL_ARGV_LOG}")" = 0
+    attachment_check "${mode}-token-in-config" grep -qF -- "${expected_token}" "${CURL_CONFIG_LOG}"
     reset_attachment_stage
     RUN_XTRACE=1 run_attachment_case oauth-echo "GITHUB_ACTIONS=false
 CODE_FORCE=true
@@ -1326,8 +1380,8 @@ MOCK_ATTACHMENT_OAUTH_REFRESH=1
 ${auth_env}"
     attachment_check oauth-echo-exit test "${RUN_EXIT}" -eq 0
     attachment_check oauth-echo-download-uses-refreshed-token grep -Eq -- \
-      '--oauth2-bearer minted-access-token .*https://[^ ]*/attachment/content/331\?redirect=false( |$)' \
-      "${CURL_ARGV_LOG}"
+      'minted-access-token .*https://[^ ]*/attachment/content/331\?redirect=false( |$)' \
+      "${CURL_CONFIG_LOG}"
     attachment_check oauth-echo-token-not-logged test \
       "$(grep -acF -e "${expected_token}" -e 'bootstrap-access-token' "${TMPDIR}/stdout.log")" = 0
     attachment_check oauth-echo-manifest attachment_manifest_matches '
@@ -1396,22 +1450,55 @@ attachment_check shared-temp-job-b-skip-clears-own-dir test ! -e "${CI_ATTACHMEN
 attachment_check shared-temp-job-b-skip-keeps-job-a diff -r "${TMPDIR}/job-a.expected" "${ATTACHMENT_DIR}"
 
 reset_attachment_stage
+# A staging parent that is a symlink we do not own is not trusted; nothing is
+# published through it.
+mkdir -p "${TMPDIR}/attacker-dir"
+ln -s "${TMPDIR}/attacker-dir" "${ATTACHMENT_ROOT}"
+run_attachment_case one
+attachment_check symlinked-parent-exit test "${RUN_EXIT}" -eq 0
+attachment_check symlinked-parent-no-manifest test -z \
+  "$(find "${TMPDIR}/attacker-dir" -name manifest.json -print -quit)"
+attachment_check symlinked-parent-warning grep -qF 'Could not stage Jira attachments' "${TMPDIR}/stdout.log"
+
+# A cleanup that cannot delete the directory renames it off the mount path, so
+# the previous run's files are not delivered and staging proceeds.
+reset_attachment_stage
 mkdir -p "${ATTACHMENT_DIR}" "${CI_ATTACHMENT_DIR}"
 touch "${ATTACHMENT_DIR}/blocked"
 printf 'other job manifest\n' > "${CI_ATTACHMENT_DIR}/manifest.json"
 printf 'other job archive\n' > "${CI_ATTACHMENT_DIR}/attachments.tar"
 cp -R "${CI_ATTACHMENT_DIR}" "${TMPDIR}/cleanup-other-job.expected"
 MOCK_ATTACHMENT_CLEANUP_BLOCK_DIR="${ATTACHMENT_DIR}" run_attachment_case one
-attachment_check cleanup-failure-exit test "${RUN_EXIT}" -eq 0
-attachment_check cleanup-failure-blocker-retained test -f "${ATTACHMENT_DIR}/blocked"
-attachment_check cleanup-failure-no-manifest test ! -e "${ATTACHMENT_MANIFEST}"
-attachment_check cleanup-failure-no-archive test ! -e "${ATTACHMENT_ARCHIVE}"
-attachment_check cleanup-failure-no-attachment-requests attachment_requests 'issue|attachment'
-attachment_check cleanup-failure-keeps-other-job diff -r "${TMPDIR}/cleanup-other-job.expected" "${CI_ATTACHMENT_DIR}"
-attachment_check cleanup-failure-phase grep -Fxq \
+attachment_check cleanup-move-exit test "${RUN_EXIT}" -eq 0
+attachment_check cleanup-move-off-mount-path test ! -e "${ATTACHMENT_DIR}/blocked"
+attachment_check cleanup-move-published-manifest test -f "${ATTACHMENT_MANIFEST}"
+attachment_check cleanup-move-published-archive test -s "${ATTACHMENT_ARCHIVE}"
+attachment_check cleanup-move-blocker-preserved test -n \
+  "$(find "${ATTACHMENT_ROOT}" -path '*.stale.*' -name blocked -print -quit)"
+attachment_check cleanup-move-keeps-other-job diff -r "${TMPDIR}/cleanup-other-job.expected" "${CI_ATTACHMENT_DIR}"
+attachment_check cleanup-move-no-warning test \
+  "$(grep -acF 'Could not stage Jira attachments (cleanup)' "${TMPDIR}/stdout.log")" = 0
+attachment_check cleanup-move-no-token-or-raw-stderr test \
+  "$(grep -acF -e 'fake-jira-token' -e 'raw-cleanup-stderr' -e 'raw-move-stderr' "${TMPDIR}/stdout.log")" = 0
+
+# When even the rename fails, staging stays fail-closed.
+reset_attachment_stage
+mkdir -p "${ATTACHMENT_DIR}" "${CI_ATTACHMENT_DIR}"
+touch "${ATTACHMENT_DIR}/blocked"
+printf 'other job manifest\n' > "${CI_ATTACHMENT_DIR}/manifest.json"
+printf 'other job archive\n' > "${CI_ATTACHMENT_DIR}/attachments.tar"
+MOCK_ATTACHMENT_CLEANUP_BLOCK_DIR="${ATTACHMENT_DIR}" \
+  MOCK_ATTACHMENT_CLEANUP_BLOCK_MOVE=1 run_attachment_case one
+attachment_check cleanup-blocked-exit test "${RUN_EXIT}" -eq 0
+attachment_check cleanup-blocked-blocker-retained test -f "${ATTACHMENT_DIR}/blocked"
+attachment_check cleanup-blocked-no-manifest test ! -e "${ATTACHMENT_MANIFEST}"
+attachment_check cleanup-blocked-no-archive test ! -e "${ATTACHMENT_ARCHIVE}"
+attachment_check cleanup-blocked-no-attachment-requests attachment_requests 'issue|attachment'
+attachment_check cleanup-blocked-keeps-other-job diff -r "${TMPDIR}/cleanup-other-job.expected" "${CI_ATTACHMENT_DIR}"
+attachment_check cleanup-blocked-phase grep -Fxq \
   '::warning::Could not stage Jira attachments (cleanup)' "${TMPDIR}/stdout.log"
-attachment_check cleanup-failure-no-token-or-raw-stderr test \
-  "$(grep -acF -e 'fake-jira-token' -e 'raw-cleanup-stderr' "${TMPDIR}/stdout.log")" = 0
+attachment_check cleanup-blocked-no-token-or-raw-stderr test \
+  "$(grep -acF -e 'fake-jira-token' -e 'raw-move-stderr' -e 'raw-cleanup-stderr' "${TMPDIR}/stdout.log")" = 0
 
 for skip in existing-pr child-issue; do
   seed_stale_attachments
