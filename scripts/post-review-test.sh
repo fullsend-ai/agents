@@ -4703,7 +4703,7 @@ run_label_test_no_pattern "risk-floor-no-low-label" \
   "gh label create risk/low"
 run_label_test_stdout "risk-floor-logged" \
   "${RISK_LOW_RESULT}" \
-  "Risk score 1 floored to 2"
+  "Risk raised to the security floor"
 run_risk_comment_test "risk-floor-comment-header" \
   "${RISK_LOW_RESULT}" \
   "**Risk Assessment: moderate (2/5)**" \
@@ -5176,6 +5176,7 @@ run_risk_verdict_test() {
   local expect_no_pattern="${7:-}"
   local fetch_depth="${8:-}"
   local repo_mode="${9:-}"
+  local mock_files="${10:-README.md}"
 
   local run_dir="${TMPDIR}/run-risk-${test_name}"
   mkdir -p "${run_dir}/iteration-1/output"
@@ -5199,7 +5200,7 @@ run_risk_verdict_test() {
     export REVIEW_FINDING_SEVERITY_THRESHOLD="low"
     export REVIEW_RISK_ASSESSMENT_ENABLED="${risk_enabled}"
     export REVIEW_RISK_VERDICT_THRESHOLD="${threshold}"
-    export MOCK_PR_FILES="README.md"
+    export MOCK_PR_FILES="${mock_files}"
     if [[ "${fetch_depth}" == "EMPTY" ]]; then
       # Sentinel for an explicitly empty value ("" means leave unset).
       export REVIEW_GIT_FETCH_DEPTH=""
@@ -5273,6 +5274,16 @@ RISK_SCORE_3_RESULT='{"action":"approve","pr_number":99,"repo":"test-org/test-re
 run_risk_verdict_test "risk-verdict-score-below-threshold-passes" \
   "${RISK_SCORE_3_RESULT}" "true" "4" "false" \
   "" "downgrading approve to comment"
+
+# --- The security floor applies before the gate: a score of 1 on a
+# security-sensitive path outside the protected paths is gated as 2 ---
+run_risk_verdict_test "risk-verdict-security-floor-gates-at-threshold-2" \
+  "${RISK_LOW_RESULT}" "true" "2" "true" \
+  "Risk gate triggered (high)" "" "" "" "internal/auth/token.go"
+# The same result on a plain path is not floored and passes the gate.
+run_risk_verdict_test "risk-verdict-plain-path-passes-at-threshold-2" \
+  "${RISK_LOW_RESULT}" "true" "2" "false" \
+  "" "downgrading approve to comment" "" "" "src/main.go"
 
 # --- Missing risk_assessment triggers downgrade (fail-closed) ---
 APPROVE_NO_RISK='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2","body":"LGTM"}'

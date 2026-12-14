@@ -916,6 +916,62 @@ if [ "${ACTION}" = "approve" ]; then
 fi
 
 # ---------------------------------------------------------------------------
+# Security floor: a PR that touches a security-sensitive path never scores
+# below 2 (moderate). The floor is computed here from the changed files, so
+# it does not depend on the sub-agent, and is written into the result before
+# the risk verdict gate, so the gate, the risk label and the sticky comment
+# all use the same score. Same list and match as risk-tier1.sh
+# (post-review-test.sh pins the two lists equal). PR_FILES is already
+# fetched on the approve path; other actions fetch it here, with the same
+# single retry for the transient empty list (#2093).
+# ---------------------------------------------------------------------------
+if jq -e '.risk_assessment | type == "object"' "${RESULT_FILE}" >/dev/null 2>&1; then
+  RISK_FLOOR=1
+  SECURITY_PATTERNS=(
+    "mint/" "auth/" "oidc/" "rbac/" "permissions/"
+    "secrets/" "crypto/" "token/" "tokens/" "trust/"
+    "policies/"
+  )
+  if [ -z "${PR_FILES:-}" ]; then
+    PR_FILES=$(forge_get_pr_files) || PR_FILES=""
+    if [ -z "${PR_FILES}" ]; then
+      echo "::notice::PR files came back empty; retrying once in case of a transient forge data race (forge_get_pr_files)" >&2
+      sleep 10
+      PR_FILES=$(forge_get_pr_files) || PR_FILES=""
+    fi
+  fi
+  if [ -z "${PR_FILES}" ]; then
+    # Fail closed, as risk-tier1.sh does: no file list means nothing was
+    # measured, never a PR with zero risky files. The review is still
+    # posted — only the score is held at the security floor.
+    echo "::warning::Could not fetch PR files — treating the change as security-sensitive (risk floor 2)"
+    RISK_FLOOR=2
+  else
+    while IFS= read -r file; do
+      [ -z "${file}" ] && continue
+      for pattern in "${SECURITY_PATTERNS[@]}"; do
+        if [[ "/${file}" == *"/${pattern}"* ]]; then
+          RISK_FLOOR=2
+          break 2
+        fi
+      done
+    done <<< "${PR_FILES}"
+  fi
+  # The level is held as well as the score: the label follows the level, and
+  # this script also runs on results the schema did not validate, where
+  # "low" can sit beside an invalid score or one already at the floor.
+  if [[ "${RISK_FLOOR}" -eq 2 ]] \
+      && jq -e '.risk_assessment | .score == 1 or .level == "low"' "${RESULT_FILE}" >/dev/null; then
+    echo "Risk raised to the security floor: moderate (2/5)"
+    FLOORED_RESULT=$(mktemp)
+    CLEANUP_FILES+=("${FLOORED_RESULT}")
+    jq '.risk_assessment |= ((if .score == 1 then .score = 2 else . end) | .level = "moderate")' \
+      "${RESULT_FILE}" > "${FLOORED_RESULT}"
+    RESULT_FILE="${FLOORED_RESULT}"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
 # Risk verdict gate: when risk assessment is enabled, downgrade approve to
 # comment if the risk score exceeds the threshold, the score is missing,
 # or the assessment is degraded. Runs after protected-path check so both
@@ -1250,57 +1306,6 @@ if [[ "${HAS_RISK}" == "true" ]]; then
   # Optional and validated, never interpolated raw.
   RISK_DEGRADED=$(jq -r '.risk_assessment.degraded // empty' "${RESULT_FILE}")
   [[ "${RISK_DEGRADED}" =~ ^[a-z0-9-]{1,32}$ ]] || RISK_DEGRADED=""
-
-  # Security floor, computed here from the changed files so that it does
-  # not depend on the sub-agent: a security-sensitive path never labels
-  # low. Same list and match as risk-tier1.sh (post-review-test.sh pins the
-  # two lists equal). PR_FILES is already fetched on the approve path;
-  # other actions fetch it here, with the same single retry for the
-  # transient empty list (#2093).
-  RISK_FLOOR=1
-  SECURITY_PATTERNS=(
-    "mint/" "auth/" "oidc/" "rbac/" "permissions/"
-    "secrets/" "crypto/" "token/" "tokens/" "trust/"
-    "policies/"
-  )
-  if [ -z "${PR_FILES:-}" ]; then
-    PR_FILES=$(forge_get_pr_files) || PR_FILES=""
-    if [ -z "${PR_FILES}" ]; then
-      echo "::notice::PR files came back empty; retrying once in case of a transient forge data race (forge_get_pr_files)" >&2
-      sleep 10
-      PR_FILES=$(forge_get_pr_files) || PR_FILES=""
-    fi
-  fi
-  if [ -z "${PR_FILES}" ]; then
-    # Fail closed, as risk-tier1.sh does: no file list means nothing was
-    # measured, never a PR with zero risky files. The review is still
-    # posted — only the label is held at the security floor.
-    echo "::warning::Could not fetch PR files — treating the change as security-sensitive (risk floor 2)"
-    RISK_FLOOR=2
-  else
-    while IFS= read -r file; do
-      [ -z "${file}" ] && continue
-      for pattern in "${SECURITY_PATTERNS[@]}"; do
-        if [[ "/${file}" == *"/${pattern}"* ]]; then
-          RISK_FLOOR=2
-          break 2
-        fi
-      done
-    done <<< "${PR_FILES}"
-  fi
-  if [[ "${RISK_FLOOR}" -eq 2 && "${RISK_SCORE}" == "1" ]]; then
-    echo "Risk score 1 floored to 2 (security-sensitive path)"
-    RISK_SCORE=2
-    RISK_LEVEL="moderate"
-  fi
-  # The label follows RISK_LEVEL, so hold the floor on the level too: this
-  # script also runs on results the schema did not validate, where "low"
-  # beside an invalid score, or beside a score already at the floor, would
-  # otherwise still label low.
-  if [[ "${RISK_FLOOR}" -eq 2 && "${RISK_LEVEL}" == "low" ]]; then
-    echo "Risk level low raised to moderate (security floor)"
-    RISK_LEVEL="moderate"
-  fi
 
   if [[ -n "${RISK_LEVEL}" ]]; then
     remove_stale_risk_labels "${RISK_LEVEL}"
