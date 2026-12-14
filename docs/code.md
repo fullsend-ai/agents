@@ -632,6 +632,15 @@ archive may finish after it. A document
 whose content matches a private key or a Jira credential is never
 staged.
 
+Selection cannot tell a superseded document from a current one. When a
+refinement moves requirements back into the description and leaves the
+old attachment in place, that attachment is still staged and read. The
+description wins where the two disagree, but nothing marks the file as
+obsolete — deleting or re-attaching it in Jira is the only way to change
+what is staged. Flagging documents older than the last description edit
+is tracked in
+[#2464](https://github.com/fullsend-ai/agents/issues/2464).
+
 Anything skipped or failed is recorded in the manifest as unavailable
 with a fixed reason (`unsupported format`, `not text`, `too large`,
 `over total limit`, `over limit`, `download failed`,
