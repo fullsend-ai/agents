@@ -1052,7 +1052,7 @@ echo '{}'
 CURLMOCK
 chmod +x "${MOCK_BIN}/curl"
 
-SET_FIELDS_PREFIX="fullsend issues set-fields --tracker jira --fullsend-dir ${FULLSEND_DIR} --project AISDLC --number 8"
+SET_FIELDS_PREFIX="fullsend issues set-fields --tracker jira --fullsend-dir ${FULLSEND_DIR} --from-url ${ISSUE_URL}"
 
 run_jira_test() {
   local test_name="$1"
@@ -1155,6 +1155,17 @@ if grep -qxF -- "${EXPECTED_SET_FIELDS}" "${GH_LOG}"; then
   echo "PASS: jira-writes-five-rice-fields-cli"
 else
   echo "FAIL: jira-writes-five-rice-fields-cli — expected: ${EXPECTED_SET_FIELDS}"
+  cat "${GH_LOG}"
+  FAILURES=$((FAILURES + 1))
+fi
+# The original issue URL reaches the CLI, which validates its tenant against
+# the connection it resolves from --fullsend-dir; the library must not
+# substitute a project/number pair that drops the site.
+if grep -F 'issues set-fields' "${GH_LOG}" | grep -qF -- "--from-url ${ISSUE_URL} " \
+  && ! grep -F 'issues set-fields' "${GH_LOG}" | grep -qE -- '--(project|number) '; then
+  echo "PASS: jira-set-fields-receives-original-issue-url"
+else
+  echo "FAIL: jira-set-fields-receives-original-issue-url — expected --from-url ${ISSUE_URL} and no --project/--number"
   cat "${GH_LOG}"
   FAILURES=$((FAILURES + 1))
 fi

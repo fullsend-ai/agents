@@ -802,9 +802,15 @@ ${body}"
 # Confidence is requested as `string/select`, so the CLI itself refuses a
 # Confidence field that is not a Jira select (exit 16) and writes nothing.
 #
+# The write passes the original ISSUE_URL as --from-url, so the CLI itself
+# checks that the issue is on the site of the connection it loads from
+# --fullsend-dir and refuses another tenant (exit 12).
+#
 # Needs the fullsend CLI release after v0.59.0, the first with
-# `issues set-fields`, and a build that includes fullsend-ai/fullsend#10461
-# (the `string/select` field type).
+# `issues set-fields`, and a build that includes fullsend-ai/fullsend#10456
+# (typed field disambiguation: Impact is written by name, and a same-named
+# field of another type must not make it ambiguous) and
+# fullsend-ai/fullsend#10461 (the `string/select` field type).
 #
 # Jira Cloud only (v1): the issue host must match *.atlassian.net.
 #
@@ -1255,7 +1261,7 @@ forge_update_project_scores() {
   local rc=0
   jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
     issues set-fields --tracker jira --fullsend-dir "${FULLSEND_DIR}" \
-    --project "${REPO}" --number "${JIRA_ISSUE_NUM}" \
+    --from-url "${ISSUE_URL}" \
     --field "Reach:number=${reach}" \
     --field "Impact:number=${impact}" \
     --field "Effort:number=${effort}" \
