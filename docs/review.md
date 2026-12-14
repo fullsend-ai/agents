@@ -23,7 +23,7 @@ The review agent runs automatically when:
 
 In per-repo installs, it also triggers when the `ready-for-review` label is applied to a PR/MR.
 
-All automatic triggers require the actor to have triage-level repository permission or higher (triage, write, maintain, or admin). On GitLab, the actor needs the Developer role or higher.
+On GitHub, automatic review on open, push, and un-draft requires the PR author, not the user who pushed or un-drafted, to have triage-level repository permission or higher (triage, write, maintain, or admin). For a same-repository PR whose author is a bot account (a login ending in `[bot]`), this check is skipped. Dispatch does not check who applied the `ready-for-review` label; GitHub itself requires triage access or higher to apply a label. On GitLab, the actor needs the Developer role or higher.
 
 It can also be triggered manually with the `/fs-review` command.
 
