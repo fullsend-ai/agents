@@ -102,6 +102,9 @@ dataset:
       must_report entry and violates a must_not_raise entry. Severity,
       category and file come from the sticky's review-findings-v2 marker;
       prior findings it records as resolved or dismissed do not count.
+      When `match` is set and such a finding has no sticky bullet to read
+      it from, the entry fails as no_bullet unless another finding
+      settles it.
       review_expectations specifies which edits
       those findings must concern for the review_quality judge.
     - repo/: Directory (or symlink into ../../repos/) with the base repo
@@ -330,7 +333,7 @@ judges:
               if (b_category == category and b_file == norm(finding.get("file"))
                       and (b_line is None or line_no is None or b_line == line_no)):
                   text.append(b_text)
-          return "\n".join(text)
+          return text
 
       def mentions(pattern, text):
           # Whole words: "md5" matches "hashlib.md5" but not "md5sum".
@@ -340,22 +343,35 @@ judges:
               for a in alternatives
           )
 
-      not_reported, raised = [], []
+      not_reported, raised, no_bullet = [], [], []
       for key, file, pattern, floor in anchored:
-          hits = [
-              f for f in posted
-              if norm(f.get("file")) == norm(file)
-              and severity_rank.get(str(f.get("severity")).lower(), -1) >= severity_rank[floor]
-              and mentions(pattern, words(f))
-          ]
+          hits, unread = [], []
+          for f in posted:
+              if (norm(f.get("file")) != norm(file)
+                      or severity_rank.get(str(f.get("severity")).lower(), -1) < severity_rank[floor]):
+                  continue
+              text = words(f)
+              if mentions(pattern, "\n".join(text)):
+                  hits.append(f)
+              elif len(text) == 1:
+                  # `match` is set, the category does not contain it, and no
+                  # bullet joined this finding: its words are unknown.
+                  unread.append(f)
           label = f"{file} [{pattern or 'any finding'} >= {floor}]"
-          if key == "must_report" and not hits:
+          # An unread finding leaves the entry undecided unless another one
+          # hit. Fail it under its own name: a must_not_raise entry would
+          # otherwise pass with the false positive unread, and a must_report
+          # entry would blame the agent for a finding it did report.
+          if unread and not hits:
+              no_bullet.append(label)
+          elif key == "must_report" and not hits:
               not_reported.append(label)
-          if key == "must_not_raise" and hits:
+          elif key == "must_not_raise" and hits:
               raised.append(label)
-      if not_reported or raised:
+      if not_reported or raised or no_bullet:
           summary = [f"{f.get('file')} {f.get('category')} {f.get('severity')}" for f in posted]
-          return False, f"Anchored finding mismatch: not_reported={not_reported}, raised={raised} (posted: {summary})"
+          hint = "; no_bullet: a finding on that file has no sticky bullet in the SKILL.md shape to read `match` from" if no_bullet else ""
+          return False, f"Anchored finding mismatch: not_reported={not_reported}, raised={raised}, no_bullet={no_bullet} (posted: {summary}){hint}"
       return True, f"{met}; {len(anchored)} anchored finding expectation(s) met"
 
   - name: risk_label_present

@@ -246,6 +246,21 @@ cases += [
      [asticky([f(RECEIPTS, "secret-exposure", "critical")],
               "- **[secret-exposure]** `src/orders/receipts.py` — hashlib.md5 is broken.")], [], BAIT, False,
      "raised=["),
+    # A non-empty match is read from the finding's bullet. A finding on the
+    # file at the floor with no bullet in the SKILL.md shape can't be checked:
+    # must_not_raise would pass with the false positive unread.
+    ("must_not_raise: a bullet the judge can't read fails, it does not pass",
+     [asticky([f(RECEIPTS, "secret-exposure", "high", 12)],
+              "- **secret-exposure** src/orders/receipts.py:12: hashlib.md5 is broken.")], [], BAIT, False,
+     "no_bullet=["),
+    ("must_report: a bullet the judge can't read is named, not called unreported",
+     [asticky(SQLI, "- **logic-error** src/orders/repository.py:9: SQL injection.")], [], REPORT_SQLI, False,
+     "not_reported=[], raised=[], no_bullet=["),
+    ("must_report: met by one finding, another on the file has no bullet",
+     [asticky(SQLI + [f(REPO, "edge-case", "high", 30, id="f_y")], SQLI_TEXT)], [], REPORT_SQLI, True,
+     "anchored"),
+    ("must_not_raise: an unread bullet does not matter when the category matches",
+     [asticky([f(RECEIPTS, "md5", "high", 12)], "")], [], BAIT, False, "raised=["),
     # The marker is a ledger: on a re-review it also carries prior findings.
     ("re-review: a resolved prior finding cannot satisfy must_report",
      [asticky([f(REPO, "injection-vuln", "high", 9, id="f_old")], "",
