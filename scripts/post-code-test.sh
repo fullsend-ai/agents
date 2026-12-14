@@ -2809,12 +2809,33 @@ else
   FAILURES=$((FAILURES + 1))
 fi
 
-# The pin's in-repo object checks run inside the repository. Repository
-# config that declares a partial clone with an ssh promisor remote would make
-# a lookup of a missing object start a fetch through core.sshCommand. The
-# fixture's target has moved, so the pinned commit is missing locally when
-# the first check runs; the command must never run, and the run still pins
-# the real tip and blocks the secret.
+# check_target_pin_partial_clone_refused <test_name> <run_dir> <log> <rc> <marker>
+check_target_pin_partial_clone_refused() {
+  local test_name="$1" run_dir="$2" log="$3" rc="$4" marker="$5"
+  if [ -e "${marker}" ]; then
+    echo "FAIL: ${test_name} — a missing-object lookup ran the configured program"
+    cat "${log}"
+    FAILURES=$((FAILURES + 1))
+  elif [ "${rc}" -eq 0 ] \
+     || ! grep -q 'The checkout declares a partial clone; the target pin needs a full object store.' "${log}" \
+     || grep -q 'pinned at' "${log}" \
+     || [ "$(target_pin_branch_pushed "${run_dir}")" = "yes" ]; then
+    echo "FAIL: ${test_name} — expected the partial-clone setup error before the pin"
+    echo "  exit code:  ${rc}"
+    echo "  pushed:     $(target_pin_branch_pushed "${run_dir}")"
+    cat "${log}"
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "PASS: ${test_name}"
+  fi
+}
+
+# The pin's object checks run inside the repository. Repository config
+# declaring a partial clone with an SSH promisor remote would cause a
+# lookup of a missing object to trigger a fetch through core.sshCommand.
+# The fixture's target has moved, so the pinned commit is missing
+# locally when the first check runs; that command must never execute,
+# and the run stops with a setup error before pinning.
 _pin_lazy_dir="${SEC_CODE_TMPDIR}/run-target-pin-no-lazy-fetch"
 setup_target_pin_repo "${_pin_lazy_dir}"
 _pin_lazy_repo="${_pin_lazy_dir}/repo"
@@ -2831,19 +2852,25 @@ else
   ${REAL_GIT} -C "${_pin_lazy_repo}" config core.sshCommand "touch ${_pin_lazy_dir}/sshcommand-ran;"
   _pin_lazy_log="${SEC_CODE_TMPDIR}/stdout-target-pin-no-lazy-fetch.log"
   _pin_lazy_rc="$(run_target_pin_post_code "${_pin_lazy_dir}" "${_pin_lazy_log}")"
-  if [ -e "${_pin_lazy_dir}/sshcommand-ran" ]; then
-    echo "FAIL: target-pin-no-lazy-fetch — a missing-object lookup ran core.sshCommand"
-    cat "${_pin_lazy_log}"
-    FAILURES=$((FAILURES + 1))
-  elif ! grep -q "Target branch main pinned at ${_pin_lazy_main}" "${_pin_lazy_log}"; then
-    echo "FAIL: target-pin-no-lazy-fetch — pin is not the remote target tip ${_pin_lazy_main}"
-    cat "${_pin_lazy_log}"
-    FAILURES=$((FAILURES + 1))
-  else
-    check_target_pin_secret_blocked "target-pin-no-lazy-fetch" \
-      "${_pin_lazy_dir}" "${_pin_lazy_log}" "${_pin_lazy_rc}"
-  fi
+  check_target_pin_partial_clone_refused "target-pin-no-lazy-fetch" \
+    "${_pin_lazy_dir}" "${_pin_lazy_log}" "${_pin_lazy_rc}" "${_pin_lazy_dir}/sshcommand-ran"
 fi
+
+# A file:// promisor remote passes the file-transport lock that older Git
+# falls back on, and its remote.<name>.uploadpack names the program the
+# lazy fetch would run. remote.<name>.promisor alone, without
+# extensions.partialClone, is enough for Git to fetch from it, so the run
+# must stop with the same setup error and the program must never execute.
+_pin_lazyf_dir="${SEC_CODE_TMPDIR}/run-target-pin-no-lazy-fetch-file"
+setup_target_pin_repo "${_pin_lazyf_dir}"
+_pin_lazyf_repo="${_pin_lazyf_dir}/repo"
+${REAL_GIT} -C "${_pin_lazyf_repo}" config remote.lazy.url "file://${_pin_lazyf_dir}/remote.git"
+${REAL_GIT} -C "${_pin_lazyf_repo}" config remote.lazy.promisor true
+${REAL_GIT} -C "${_pin_lazyf_repo}" config remote.lazy.uploadpack "touch ${_pin_lazyf_dir}/uploadpack-ran;"
+_pin_lazyf_log="${SEC_CODE_TMPDIR}/stdout-target-pin-no-lazy-fetch-file.log"
+_pin_lazyf_rc="$(run_target_pin_post_code "${_pin_lazyf_dir}" "${_pin_lazyf_log}")"
+check_target_pin_partial_clone_refused "target-pin-no-lazy-fetch-file-promisor" \
+  "${_pin_lazyf_dir}" "${_pin_lazyf_log}" "${_pin_lazyf_rc}" "${_pin_lazyf_dir}/uploadpack-ran"
 
 # The isolated pin probe runs outside the repository, but the checkout's
 # restored config is what tells Git which CA to trust. Only the config's

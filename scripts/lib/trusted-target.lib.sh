@@ -96,6 +96,25 @@ _pin_cleanup_temps() {
   return 0
 }
 
+# _pin_declares_partial_clone <git -c args...> — succeed when the checkout's
+# config names a promisor remote (extensions.partialClone, or any
+# remote.<name>.promisor set to true), the config Git reads to decide on an
+# on-demand object fetch. A config read that fails for any other reason
+# counts as a partial clone. Reading config runs nothing.
+_pin_declares_partial_clone() {
+  local rc=0 values line
+  git "$@" config --get extensions.partialClone >/dev/null 2>&1 || rc=$?
+  [ "${rc}" -ne 1 ] && return 0
+  rc=0
+  values="$(git "$@" config --bool --get-regexp '^remote\..+\.promisor$' 2>/dev/null)" || rc=$?
+  [ "${rc}" -eq 1 ] && return 1
+  [ "${rc}" -ne 0 ] && return 0
+  while IFS= read -r line; do
+    [ "${line##* }" = "true" ] && return 0
+  done <<< "${values}"
+  return 1
+}
+
 trusted_target_fetch_pin() {
   local fail_fn="${1:-}"
   if [ -z "${fail_fn}" ]; then
@@ -107,12 +126,14 @@ trusted_target_fetch_pin() {
   local remote_url ls_dir ls_output ls_err_file ls_err ls_rc fetch_output fetch_rc
   local fetch_dir bare
   local line sha ref pinned="" matches=0
-  # The repository's own hooks, fsmonitor, alternate-refs command and ext::
-  # transport commands must not run during these commands (command-line -c
-  # wins over repo config). Same hook/fsmonitor keys as uncommitted_work_status
-  # in post-code. The in-repo cat-file and update-ref calls also set
-  # GIT_NO_LAZY_FETCH=1, plus GIT_ALLOW_PROTOCOL=file for Git older than 2.44,
-  # so a missing object never starts a partial-clone fetch.
+  # The repository's own hooks, fsmonitor, alternate-refs command, and ext::
+  # transport commands must not run during these operations (command-line -c
+  # overrides repo config). Uses the same hook/fsmonitor keys as
+  # uncommitted_work_status in post-code. The in-repo cat-file and update-ref
+  # calls also set GIT_NO_LAZY_FETCH=1, plus GIT_ALLOW_PROTOCOL=file for Git
+  # older than 2.44, so a missing object never triggers a partial-clone fetch.
+  # A checkout that declares a partial clone is refused before either call
+  # runs, since older Git can still fetch from a file:// promisor remote.
   local pin_cfg=(-c core.hooksPath=/dev/null -c core.fsmonitor=false
     -c core.useBuiltinFSMonitor=false -c core.alternateRefsCommand=
     -c protocol.ext.allow=never)
@@ -128,6 +149,11 @@ trusted_target_fetch_pin() {
   if ! git check-ref-format --branch "${TARGET_BRANCH}" >/dev/null 2>&1; then
     "${fail_fn}" setup-error \
       "Target branch name is not valid for refs/heads/."
+    exit 1
+  fi
+  if _pin_declares_partial_clone "${pin_cfg[@]}"; then
+    "${fail_fn}" setup-error \
+      "The checkout declares a partial clone; the target pin needs a full object store."
     exit 1
   fi
   echo "Fetching target branch ${_safe_branch}..."
