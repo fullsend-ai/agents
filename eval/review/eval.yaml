@@ -201,6 +201,10 @@ judges:
           return False, "fixture-state.json not found"
       state = json.loads(raw)
       expected = outputs.get("annotations", {}).get("findings", {})
+      # A misspelled key (must_reports) would otherwise read as no expectations.
+      unknown = set(expected) - {"required", "required_any", "forbidden", "must_report", "must_not_raise"}
+      if unknown:
+          return False, f"Unknown findings keys: {sorted(map(str, unknown))}"
       required = [finding.lower() for finding in expected.get("required", [])]
       required_any = [finding.lower() for finding in expected.get("required_any", [])]
       forbidden = [finding.lower() for finding in expected.get("forbidden", [])]
@@ -210,7 +214,7 @@ judges:
       severity_rank = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
       anchored = []
       for key, default_floor in (("must_report", "info"), ("must_not_raise", "high")):
-          entries = expected.get(key) or []
+          entries = expected.get(key, [])
           if not isinstance(entries, list):
               return False, f"findings.{key} must be a list"
           for i, entry in enumerate(entries):

@@ -254,12 +254,20 @@ cases += [
      [asticky([], "")], [], {"must_report": [{"match": "injection"}]}, False, "Malformed"),
     ("anchored: a non-list fails",
      [asticky([], "")], [], {"must_report": {"file": REPO}}, False, "must be a list"),
+    ("a misspelled findings key fails",
+     [asticky([], "")], [], {"must_reports": [{"file": REPO}]}, False,
+     "Unknown findings keys: ['must_reports']"),
     # A run whose review write-up never posted leaves only the risk-assessment
     # comment (post-review posts it before the review). That is not a clean
     # review: no sticky, no verdict.
     ("risk-assessment comment alone fails closed",
      {"comments": [comment("<!-- fullsend:risk-assessment -->\n## Risk assessment\n\nLow (1/5)")],
       "reviews": [], "review_decision": ""}, None, BAIT, False, "found 0"),
+]
+# A falsey value of the wrong type is malformed too, not "no expectations".
+cases += [
+    (f"anchored: {key} set to {bad!r} fails", [asticky([], "")], [], {key: bad}, False, "must be a list")
+    for key in ("must_report", "must_not_raise") for bad in ({}, "", False, 0, None)
 ]
 
 failures = 0
