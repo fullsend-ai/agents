@@ -508,7 +508,7 @@ be absent from the result JSON.
 
    ```
    <!-- fullsend:risk-assessment -->
-   **Risk Assessment: <level> (<score>/5)**
+   **Risk Assessment: <level> (<score>/5)**[ · degraded: <reason>]
 
    <details>
    <summary>Details</summary>
@@ -519,8 +519,9 @@ be absent from the result JSON.
    ```
 
    Parse these into `prior_risk_score`, `prior_risk_level`, and
-   `prior_risk_rationale`. If no prior risk comment exists, skip — the
-   sub-agent operates without anchoring.
+   `prior_risk_rationale`. If no prior risk comment exists, or its
+   header line ends in `· degraded: <reason>` (a fallback score is not
+   an anchor), skip — the sub-agent operates without anchoring.
 
 4. Compose the spawn prompt with the composer script (`scripts/compose-subagent-prompt.sh`,
    invoked exactly as step 4 items 1–2 document — same manifest trio,

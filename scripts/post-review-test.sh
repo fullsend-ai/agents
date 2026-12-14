@@ -4790,6 +4790,16 @@ RISK_DEGRADED_RESULT='{"action":"approve","pr_number":99,"repo":"test-org/test-r
 run_risk_comment_test "risk-degraded-header" \
   "${RISK_DEGRADED_RESULT}" \
   "· degraded: tier1-only"
+# The orchestrator reads this header back as the prior assessment and must
+# not anchor on a degraded one (pr-review step 3c-2 item 3), so the skill
+# has to describe the suffix written here.
+if grep -qF '**Risk Assessment: <level> (<score>/5)**[ · degraded: <reason>]' "${SCRIPT_DIR}/../skills/pr-review/SKILL.md" \
+  && grep -qF 'header line ends in `· degraded: <reason>`' "${SCRIPT_DIR}/../skills/pr-review/SKILL.md"; then
+  echo "PASS: risk-degraded-header-described-in-pr-review-skill"
+else
+  echo "FAIL: risk-degraded-header-described-in-pr-review-skill — skills/pr-review/SKILL.md step 3c-2 does not describe the degraded suffix"
+  FAILURES=$((FAILURES + 1))
+fi
 
 # A degraded score carries a risk/degraded marker label so consumers that
 # gate on risk can treat it as "no score"; a computed score does not.
