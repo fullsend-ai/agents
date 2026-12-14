@@ -287,8 +287,15 @@ jira_source_filter='(.when // "" | contains(strenv(JIRA_SOURCE_WHEN)))'
 jira_attachment_filter="select(
   ((.dest // \"\") | test(\"^${jira_attachment_dest_dir}(/|$)\"))
   or ((.src // \"\") | test(\"(^|/)${jira_attachment_stage_dir}(/|$)\")))"
-jira_attachment_count="$(JIRA_SOURCE_WHEN="${jira_source_when}" jira_overlay_field "${CODE_HARNESS}" \
-  "select(${jira_source_filter}) | [.host_files[]? | ${jira_attachment_filter}] | length")"
+# Sum across every overlay that names the Jira source: the label_changed
+# overlay names it too and carries no host_files, so a per-overlay length
+# would emit one number per overlay.
+jira_attachment_count="$(JIRA_SOURCE_WHEN="${jira_source_when}" yq -r "
+  [.overlays[]
+   | select(${jira_source_filter})
+   | .host_files[]?
+   | ${jira_attachment_filter}]
+  | length" "${CODE_HARNESS}")"
 if [[ "${jira_attachment_count}" == "${#jira_attachment_names[@]}" ]]; then
   assert_pass "code-jira-attachment-mount-count"
 else

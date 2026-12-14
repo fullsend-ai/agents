@@ -1109,11 +1109,14 @@ reset_attachment_stage
 run_attachment_case versions
 attachment_check versions-exit test "${RUN_EXIT}" -eq 0
 attachment_check versions-members attachment_members issue/RHAISTRAT-3189-review.md issue/numeric-id.md \
-  issue/url.md issue/x.md 'issue/caf_ _ notes.md' issue/readme.md
+  issue/url.md issue/x.md 'issue/caf_ _ notes-26.md' 'issue/caf_ _ notes-27.md' issue/readme.md
 attachment_check created-winner attachment_content issue/RHAISTRAT-3189-review.md $'revised review\n'
 attachment_check numeric-id-winner attachment_content issue/numeric-id.md $'numeric winner\n'
 attachment_check basename-collision-winner attachment_content issue/x.md $'basename winner\n'
-attachment_check replaced-character-collision-winner attachment_content 'issue/caf_ _ notes.md' $'newer notes\n'
+# Distinct Jira filenames that sanitize to one archive name both survive; the
+# archive name gains the attachment id so neither is treated as a version.
+attachment_check replaced-character-collision-newer attachment_content 'issue/caf_ _ notes-26.md' $'newer notes\n'
+attachment_check replaced-character-collision-older attachment_content 'issue/caf_ _ notes-27.md' $'older notes\n'
 attachment_check case-only-collision-winner attachment_content issue/readme.md $'newer case variant\n'
 # The URL tie has the same numeric ID, hence the same download endpoint. Its
 # winning metadata is observable via the original filename in the manifest.
@@ -1121,7 +1124,8 @@ attachment_check versions-manifest attachment_manifest_matches '
   .unavailable == [] and .lookup_errors == [] and
   (.documents | sort_by(.path) | map([.path, .filename, .duplicates_skipped])) == [
     ["issue/RHAISTRAT-3189-review.md", "RHAISTRAT-3189-review.md", 1],
-    ["issue/caf_ _ notes.md", "café # notes.md", 1],
+    ["issue/caf_ _ notes-26.md", "café # notes.md", 0],
+    ["issue/caf_ _ notes-27.md", "café _ notes.md", 0],
     ["issue/numeric-id.md", "numeric-id.md", 1],
     ["issue/readme.md", "readme.md", 1],
     ["issue/url.md", "../url.md", 1],
@@ -1129,7 +1133,7 @@ attachment_check versions-manifest attachment_manifest_matches '
   ]
 '
 version_downloads=()
-for id in 1317730 10 23 25 26 28; do
+for id in 1317730 10 23 25 26 27 28; do
   version_downloads+=("/attachment/content/${id}?redirect=false")
 done
 attachment_check versions-only-download-winners attachment_requests attachment "${version_downloads[@]}"

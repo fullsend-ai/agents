@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # shellcheck shell=bash
-# Stage Jira documents before repository-controlled tools run. Relies on
-# jira-auth.lib.sh and jira-triage-ops.lib.sh (jira_auth_curl, jira_auth_mint,
-# _jira_require_vars, _jira_api_base) when credentials are available.
+# jira-code-attachments.lib.sh — Stage Jira documents before
+# repository-controlled tools run. Relies on jira-auth.lib.sh and
+# jira-triage-ops.lib.sh (jira_auth_curl, jira_auth_mint, _jira_require_vars,
+# _jira_api_base) when credentials are available.
+
+[[ -n "${JIRA_CODE_ATTACHMENTS_SH_LOADED:-}" ]] && return 0
+JIRA_CODE_ATTACHMENTS_SH_LOADED=1
 
 # curl exit codes for a timed-out transfer and an exceeded filesize.
 readonly _JIRA_CODE_CURL_TIMED_OUT=28
@@ -21,6 +25,11 @@ _jira_code_attachments_dir() {
     "${GITHUB_RUN_ID:-}" "${GITHUB_RUN_ATTEMPT:-}" "${GITHUB_JOB:-}" "${CI_JOB_ID:-}"
 }
 
+# code_clear_jira_attachments — remove this job's staging directory so a
+# rerun cannot deliver an earlier run's files. Needs RUNNER_TEMP and a job
+# identifier; returns 0 when either is unset (nothing can have been staged)
+# and 1 when the directory cannot be removed, which makes the caller skip
+# staging.
 code_clear_jira_attachments() {
   local dir
   dir=$(_jira_code_attachments_dir) || return 0
@@ -32,27 +41,56 @@ code_clear_jira_attachments() {
 
 # Print tab-separated candidates. The original filename is JSON-encoded
 # because Jira filenames can contain tab, newline and other control bytes.
-# Use ASCII-only archive names to avoid filesystem Unicode normalization.
+# Versions of one document are grouped by the original Jira filename; the
+# archive name is ASCII-only (to avoid filesystem Unicode normalization) and
+# gains the attachment id when two selected documents sanitize to it.
 _jira_code_attachment_candidates() {
   jq -r --argjson ceiling "$2" '
     def filename: (.filename | strings // "");
+    def basename: (filename | split("/") | last // "");
+    def sanitize:
+      basename
+      | gsub("[^A-Za-z0-9_.() -]"; "_")
+      | if . == "" or . == "." or . == ".." then "unnamed" else . end;
     def metadata_size:
       ((.size | tonumber?) // 0) | floor
       | if . < 0 then 0 elif . > $ceiling then $ceiling else . end;
+    def version_key: [(.created // ""), ((.id | tonumber?) // -1), (.content // "")];
+    def numeric_id: (.id | tostring | if test("\\A[0-9]+\\z") then . else "-" end);
+    def unique_name($name; $id):
+      $name
+      | if test("\\.[^./]+$") then
+          capture("(?<stem>.*)(?<ext>\\.[^./]+)$") as $m
+          | $m.stem + "-" + $id + $m.ext
+        else
+          . + "-" + $id
+        end;
     (.fields.attachment | if type == "array" then . else error("invalid attachments") end) as $attachments
     | (
-        ($attachments[:200]
-         | map(.name = (filename | split("/") | last // ""
-                         | gsub("[^A-Za-z0-9_.() -]"; "_")
-                        | if . == "" or . == "." or . == ".." then "unnamed" else . end))
-         | group_by(.name | ascii_downcase)
-         | map((length - 1) as $duplicates
-               | max_by([(.created // ""), ((.id | tonumber?) // -1), (.content // "")])
-               | [.name,
-                  (if (.name | test("\\.(md|txt|yaml|yml)\\z"; "i")) then "-" else "unsupported format" end),
-                  (.id | tostring | if test("\\A[0-9]+\\z") then . else "-" end),
-                  metadata_size, $duplicates, (filename | @json)])
-         | sort_by(.[0])[]),
+        (
+          $attachments[:200]
+          | map(. + {original: basename})
+          | group_by(.original | ascii_downcase)
+          | map((length - 1) as $duplicates
+                | max_by(version_key)
+                | {name: sanitize,
+                   reason: (if (sanitize | test("\\.(md|txt|yaml|yml)\\z"; "i")) then "-" else "unsupported format" end),
+                   id: numeric_id,
+                   size: metadata_size,
+                   duplicates: $duplicates,
+                   filename: (filename | @json)})
+          | . as $documents
+          | ($documents | group_by(.name | ascii_downcase)) as $groups
+          | [ $groups[]
+              | if length == 1 then .[0]
+                else (to_entries[]
+                      | .key as $index
+                      | .value
+                      | .name = unique_name(.name; (if .id == "-" then "x\($index)" else .id end)))
+                end ]
+          | sort_by(.name)[]
+          | [.name, .reason, .id, .size, .duplicates, .filename]
+        ),
         ($attachments[200:][] | ["unnamed", "over limit", "-", 0, 0, (filename | @json)])
       )
     | join("\t")
@@ -115,7 +153,7 @@ _jira_code_contains_private_key() {
 _jira_code_contains_credential() {
   local secret
   env LC_ALL=C grep -aFq -f <(
-    for secret in "${JIRA_TOKEN:-}" "${_jira_code_pinned_token}" "${_JIRA_AUTH_CLIENT_SECRET:-}" "${preflight_token}"; do
+    for secret in "${JIRA_TOKEN:-}" "${_jira_code_pinned_token:-}" "${_JIRA_AUTH_CLIENT_SECRET:-}" "${preflight_token:-}"; do
       [[ -z "${secret}" ]] || printf '%s\n' "${secret}"
     done
   ) -- "$@"
@@ -225,7 +263,7 @@ _jira_code_stage_attachments() (
   phase=archive
   local prefix total=0
   local name reason id metadata_size duplicates filename path size lines limit cap_reason
-  local download="${work}/download" without_nuls
+  local download="${work}/download" without_nuls scan_status=0
   for source in issue parent; do
     if [[ "${source}" == issue ]]; then
       key="${issue_key}"
@@ -259,12 +297,15 @@ _jira_code_stage_attachments() (
           phase=credential-check
           if _jira_code_contains_private_key "${download}"; then
             reason="contains private key"
-          elif [[ "$?" -ne 1 ]]; then
-            return 1
-          elif _jira_code_contains_credential "${download}"; then
-            reason="contains Jira credential"
-          elif [[ "$?" -ne 1 ]]; then
-            return 1
+          else
+            scan_status=$?
+            [[ "${scan_status}" -eq 1 ]] || return 1
+            if _jira_code_contains_credential "${download}"; then
+              reason="contains Jira credential"
+            else
+              scan_status=$?
+              [[ "${scan_status}" -eq 1 ]] || return 1
+            fi
           fi
           phase=archive
           if [[ "${reason}" == "-" ]]; then
@@ -330,6 +371,10 @@ _jira_code_stage_attachments() (
   fi
 )
 
+# code_stage_jira_attachments ISSUE_KEY — fetch the issue's documents and its
+# immediate parent's, then publish manifest.json and attachments.tar for this
+# CI job under RUNNER_TEMP; harness/code.yaml mounts both into the sandbox.
+# Never fails the run: failures warn and leave no staging directory.
 code_stage_jira_attachments() {
   local dir
   if ! dir=$(_jira_code_attachments_dir); then
