@@ -12,9 +12,8 @@ diff is reviewed.
 
 Candidates come only from the PR author: the PR body (`pr-body.txt`
 GitHub, `mr-body.txt` GitLab) and the author's own comments on the PR
-(forge skill "Issue context" comments command
-with the PR number and `--paginate --slurp` so every page is read, then
-filtered to the PR author's login). A candidate is
+(GitHub forge skill "PR author comments" command, which reads every
+page with `--paginate --slurp` and writes `/sandbox/workspace/pr-author-comments.json`). A candidate is
 another PR **in the same repository** that the text names as a
 dependency, for example "depends on #N", "stacked on #N", "based on
 #N", "requires #N", "cherry-picked from #N", or the same wording with
@@ -33,7 +32,8 @@ matches that PR's commits (step 2).
 ## 2. Match commits
 
 GitHub: run the forge skill's "Dependency-PR scoping" command once,
-with `DEP_PRS` set to the candidate numbers and `PINNED_SHA` set to the
+with the candidate numbers in `/sandbox/workspace/dep-candidates.txt`
+and `PINNED_SHA` set to the
 step 1 head SHA (it refuses to scope if the PR head has moved). GitLab
 has no command: review the full diff.
 If the sandbox blocks the command before it runs, treat that as `SKIP`
@@ -103,15 +103,32 @@ Only after `SCOPED`:
   persona. Preserve step 3c's re-review gates.
 - **Security dispatch (3b–3c).** Select security reviewers from the full PR diff and full changed-file list, before applying the own-commit scope to other dimensions. When selected, give each security reviewer `pr-full-diff.txt` as its primary diff, the full changed-file list, and full manifest; a scoped own-commit diff cannot suppress inspection of code that this PR will merge.
 - **Context packages (3d).** `diff` already points at the own-commit
-  diff. Set `changed_files` from `dep-scope/files`; keep every
-  manifest line in `pr_head` so dependency files stay readable as
+  diff. The composer's `--dep-scope own` sets `changed_files` from
+  `dep-scope/files` (`--dep-scope full` for security reviewers); every
+  manifest line stays in `pr_head` so dependency files stay readable as
   context. A path in `dep-scope/files` that the manifest lacks (an own
   commit reverting a dependency change): fetch it at `HEAD_SHA` as step
-  2b does, not from `target-repo/`, which may have moved since. Step 2a's prior-review compare spans all
+  2b does, not from `target-repo/`, which may have moved since, with
+  this loop, which reads the names from the file:
+
+  ```bash
+  HEAD_SHA=$(jq -r '.head.sha' /sandbox/workspace/pr-data.json)
+  while IFS= read -r f; do
+    cut -d' ' -f2- /sandbox/workspace/pr-head.manifest | grep -qxF -e "$f" && continue
+    case "$f" in /*|*..*) echo "unsafe path skipped" >&2; continue ;; esac
+    mkdir -p "/sandbox/workspace/pr-head/$(dirname -- "$f")"
+    gh api -H "Accept: application/vnd.github.raw+json" "repos/$REPO_FULL_NAME/contents/$f?ref=$HEAD_SHA" < /dev/null > "/sandbox/workspace/pr-head/$f" \
+      && printf 'ok %s\n' "$f" >> /sandbox/workspace/pr-head.manifest
+  done < /sandbox/workspace/dep-scope/files
+  ```
+
+  Step 2a's prior-review compare spans all
   commits, so `changed_since_prior` may list dependency paths, and its
   `all` fallback uses the scoped `pr-diff.txt`; findings still follow
   the Synthesis rule below. Add this `dependency_scope` entry to every context package,
-  the challenger's included:
+  the challenger's included (write it with your file-writing tool to
+  `/sandbox/workspace/dependency-scope.md` and pass the composer's
+  `--dependency-scope /sandbox/workspace/dependency-scope.md`):
 
   > This PR carries commits `<short SHAs>` from open PR(s) `#<N>`,
   > whose complete matching changes have a verified approval at dependency

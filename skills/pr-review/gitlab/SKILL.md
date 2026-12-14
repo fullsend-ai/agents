@@ -106,7 +106,7 @@ CHANGES=/sandbox/workspace/mr-changes.json; CURLRC=/tmp/pr-head.curlrc
 API="https://<GITLAB_HOST>/api/v4/projects/<REPO_ENCODED>/repository/files"
 mkdir -p "$PR_HEAD" "$WORK"; : > "$MANIFEST"; : > "$WORK/failed"; FETCH_START=$(date +%s)
 OLDMASK=$(umask); umask 077; printf 'header = "PRIVATE-TOKEN: %s"\nfail\nsilent\n' "$GITLAB_TOKEN" > "$CURLRC"; umask "$OLDMASK"
-jq -r '.changes[] | select(.deleted_file) | "removed \(.new_path)"' "$CHANGES" >> "$MANIFEST"
+jq -r '.changes[] | select(.deleted_file) | "removed \(.new_path | if test("\n") then @json else . end)"' "$CHANGES" >> "$MANIFEST"
 jq -r '.changes[] | select(.deleted_file | not) | .new_path
   | select(test("\n") or startswith("/") or test("(^|/)\\.\\.(/|$)")) | "unsafe \(. | @json)"' "$CHANGES" >> "$MANIFEST"
 jq -r '.changes[] | select(.deleted_file | not) | .new_path
@@ -141,17 +141,22 @@ timed out — scrub the token: `: > /tmp/pr-head.curlrc`.
 # for why a stable path, not a mktemp variable, is used).
 OLDMASK=$(umask); umask 077; printf 'header = "PRIVATE-TOKEN: %s"\n' "${GITLAB_TOKEN}" > /tmp/gitlab-api.curlrc; umask "$OLDMASK"
 
-# Fetch linked issue metadata. Step 2b resolves bare `#N` and
-# same-repository issue URLs only.
-curl --fail --silent --show-error \
-  -K /tmp/gitlab-api.curlrc \
-  "https://<GITLAB_HOST>/api/v4/projects/<REPO_ENCODED>/issues/<issue-iid>" \
-  | jq '{title, description}'
-
-# Fetch issue notes (comments)
-curl --fail --silent --show-error \
-  -K /tmp/gitlab-api.curlrc \
-  "https://<GITLAB_HOST>/api/v4/projects/<REPO_ENCODED>/issues/<issue-iid>/notes"
+# Linked issues, written to issue-context.txt for the composer. Step 2b
+# resolves bare `#N` and same-repository issue URLs only and writes the
+# numbers to issue-numbers.txt.
+issue_context=/sandbox/workspace/issue-context.txt
+: > "$issue_context"
+while IFS= read -r n; do
+  printf '%s' "$n" | grep -Eqxz '[1-9][0-9]*' || { echo "skipping a non-numeric issue number" >&2; continue; }
+  curl --fail --silent --show-error \
+    -K /tmp/gitlab-api.curlrc \
+    "https://<GITLAB_HOST>/api/v4/projects/<REPO_ENCODED>/issues/${n}" < /dev/null \
+    | jq '{iid, title, description}' >> "$issue_context"
+  curl --fail --silent --show-error \
+    -K /tmp/gitlab-api.curlrc \
+    "https://<GITLAB_HOST>/api/v4/projects/<REPO_ENCODED>/issues/${n}/notes" < /dev/null \
+    | jq 'map({author: .author.username, body})' >> "$issue_context"
+done < /sandbox/workspace/issue-numbers.txt
 
 : > /tmp/gitlab-api.curlrc
 ```

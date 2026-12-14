@@ -73,7 +73,7 @@ test -s /sandbox/workspace/pr-diff.txt || echo "EMPTY DIFF — produce a failure
 PR_HEAD=/sandbox/workspace/pr-head; WORK=/sandbox/workspace/pr-head.work; MANIFEST=/sandbox/workspace/pr-head.manifest
 FILES=/sandbox/workspace/pr-files.json
 mkdir -p "$PR_HEAD" "$WORK"; : > "$MANIFEST"; : > "$WORK/failed"; FETCH_START=$(date +%s)
-jq -r '.[] | select(.status == "removed") | "removed \(.filename)"' "$FILES" >> "$MANIFEST"
+jq -r '.[] | select(.status == "removed") | "removed \(.filename | if test("\n") then @json else . end)"' "$FILES" >> "$MANIFEST"
 jq -r '.[] | select(.status != "removed") | .filename
   | select(test("\n") or startswith("/") or test("(^|/)\\.\\.(/|$)")) | "unsafe \(. | @json)"' "$FILES" >> "$MANIFEST"
 jq -r '.[] | select(.status != "removed") | .filename
@@ -101,12 +101,28 @@ echo "pr-head: $OK of $ALL files ok in $(( FETCH_END - FETCH_START ))s"
 ## Issue context
 
 ```bash
-# Fetch linked issue metadata from the PR repository. Step 2b resolves bare
-# `#N` and same-repository issue URLs; never fetch contributor-named repos.
-gh api "repos/${REPO_FULL_NAME}/issues/<issue-number>" --jq '{title, body}'
+# Linked issues from the PR repository, written to issue-context.txt for the
+# composer, from the numbers step 2b writes to issue-numbers.txt. Step 2b resolves
+# bare `#N` and same-repository issue URLs; never fetch contributor-named repos.
+issue_context=/sandbox/workspace/issue-context.txt
+: > "$issue_context"
+while IFS= read -r n; do
+  printf '%s' "$n" | grep -Eqxz '[1-9][0-9]*' || { echo "skipping a non-numeric issue number" >&2; continue; }
+  gh api "repos/${REPO_FULL_NAME}/issues/${n}" --jq '{number, title, body}' < /dev/null >> "$issue_context" \
+    && gh api --paginate "repos/${REPO_FULL_NAME}/issues/${n}/comments" \
+      --jq 'map({author: .user.login, body})' < /dev/null >> "$issue_context" \
+    || echo "issue ${n}: fetch failed" >&2
+done < /sandbox/workspace/issue-numbers.txt
+```
 
-# Fetch issue comments
-gh api "repos/${REPO_FULL_NAME}/issues/<issue-number>/comments"
+## PR author comments
+
+```bash
+# The PR author's own comments on the PR, for the dependency-scope procedure.
+gh api --paginate --slurp "repos/${REPO_FULL_NAME}/issues/${PR_NUMBER}/comments" \
+  | jq --slurpfile pr /sandbox/workspace/pr-data.json \
+    'add // [] | map(select(.user.login == $pr[0].user.login) | .body)' \
+  > /sandbox/workspace/pr-author-comments.json
 ```
 
 ## Commit messages
@@ -156,13 +172,15 @@ fi
 ## Dependency-PR scoping
 
 Run once, per the orchestrator's dependency-scope procedure.
-Set `DEP_PRS` to the normalized candidate numbers and `PINNED_SHA` to the
-step 1 head SHA. The example uses pi's config directory. On Claude or
-Codex, replace `PI_CODING_AGENT_DIR` with `CLAUDE_CONFIG_DIR` or
-`CODEX_HOME` respectively.
+Write the normalized candidate numbers, one per line, with your
+file-writing tool to `/sandbox/workspace/dep-candidates.txt`; `DEP_PRS`
+is read from it. Set `PINNED_SHA` to the step 1 head SHA. The example
+uses pi's config directory. On Claude or Codex, replace
+`PI_CODING_AGENT_DIR` with `CLAUDE_CONFIG_DIR` or `CODEX_HOME`
+respectively.
 
 ```bash
-DEP_PRS="<candidate PR numbers>" PINNED_SHA="<step 1 head SHA>" bash "${PI_CODING_AGENT_DIR}/skills/pr-review-github/scripts/dependency-scope.sh"
+DEP_PRS=$(tr '\n' ' ' < /sandbox/workspace/dep-candidates.txt) PINNED_SHA="<step 1 head SHA>" bash "${PI_CODING_AGENT_DIR}/skills/pr-review-github/scripts/dependency-scope.sh"
 ```
 
 ## Prior review comparison
@@ -209,14 +227,16 @@ CHANGED_FILES=$(cat /sandbox/workspace/pr-changed-files.txt)
 ## Interactive mode (non-pipeline)
 
 ```bash
+# Write the review comment to /tmp/review-body.md with your file-writing
+# tool first; it quotes PR content, so it never goes on the command line.
 # Approve
-gh pr review <number> --approve --body "<review comment>"
+gh pr review "${PR_NUMBER}" --repo "${REPO_FULL_NAME}" --approve --body-file /tmp/review-body.md
 
 # Request changes
-gh pr review <number> --request-changes --body "<review comment>"
+gh pr review "${PR_NUMBER}" --repo "${REPO_FULL_NAME}" --request-changes --body-file /tmp/review-body.md
 
 # Comment only
-gh pr review <number> --comment --body "<review comment>"
+gh pr review "${PR_NUMBER}" --repo "${REPO_FULL_NAME}" --comment --body-file /tmp/review-body.md
 ```
 
 ## GraphQL access

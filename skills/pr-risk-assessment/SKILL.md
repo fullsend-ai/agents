@@ -48,28 +48,28 @@ the measurements written to the tier2 input file. Each row's canonical
 dimension identifier is in parentheses — use it as the `DIMENSION=`
 key.
 
+Read names in a `while IFS= read -r f` loop. `pr_files_list`:
+`jq -r '.[].filename' /sandbox/workspace/pr-files.json`.
+
 | Dimension | Command | Per-file value |
 |-----------|---------|----------------|
-| **Churn hotspot** (`recent_commit_frequency_30d`) | `git log --since="30 days ago" --oneline -- <file>` | Number of commits (output lines) |
-| **Multi-author contention** (`distinct_authors_90d`) | `git log --since="90 days ago" --format="%ae" -- <file> \| sort -u \| wc -l` | Number of distinct author emails (the output) |
-| **Recent regression history** (`fix_revert_commits_90d`) | `git log --since="90 days ago" --oneline --grep="fix\|revert" --regexp-ignore-case -- <file>` | Number of fix/revert commits (output lines) |
-| **Code age/stability** (`code_age_days`) | `git log -1 --format="%ci" -- <file>` | Whole days from that commit date to now |
+| **Churn hotspot** (`recent_commit_frequency_30d`) | `git log --since="30 days ago" --oneline -- "$f"` | Number of commits (output lines) |
+| **Multi-author contention** (`distinct_authors_90d`) | `git log --since="90 days ago" --format="%ae" -- "$f" \| sort -u \| wc -l` | Number of distinct author emails (the output) |
+| **Recent regression history** (`fix_revert_commits_90d`) | `git log --since="90 days ago" --oneline --grep="fix\|revert" --regexp-ignore-case -- "$f"` | Number of fix/revert commits (output lines) |
+| **Code age/stability** (`code_age_days`) | `git log -1 --format="%ci" -- "$f"` | Whole days from that commit date to now |
 | **Change coupling** (`change_coupling_count`) | See the command below | Number of coupled files this PR leaves out (the command's output) |
-| **Revert frequency** (`revert_frequency`) | `git log --all --oneline --grep="revert.*<file>" --regexp-ignore-case` | Number of matching revert commits (output lines) |
-| **Commit message sentiment** (`sentiment_commits_90d`) | `git log --since="90 days ago" --oneline -- <file> \| grep -iE "workaround\|hack\|temporary\|todo\|fixme"` | Number of matching commits (output lines) |
+| **Revert frequency** (`revert_frequency`) | `git log --all --oneline --grep="revert.*$f" --regexp-ignore-case` | Number of matching revert commits (output lines) |
+| **Commit message sentiment** (`sentiment_commits_90d`) | `git log --since="90 days ago" --oneline -- "$f" \| grep -iE "workaround\|hack\|temporary\|todo\|fixme"` | Number of matching commits (output lines) |
 
-**Change coupling:** a file is coupled to `<file>` when it appears in at
-least 3 of `<file>`'s commits from the last 90 days. The per-file value
-is the number of coupled files, not counting `<file>` itself or any file
-this PR already changes. With `<pr-files>` a file that lists the PR's
-changed paths one per line, this prints that number:
+**Change coupling:** the number of files in at least 3 of `"$f"`'s
+commits from the last 90 days, excluding `"$f"` and `pr_files_list`:
 
 ```bash
-git log --since="90 days ago" --format="%H" -- <file> \
+git log --since="90 days ago" --format="%H" -- "$f" \
   | xargs -I{} git show --name-only --format="" {} \
   | sort | uniq -c \
-  | awk -v self='<file>' '{ n = $1; sub(/^ *[0-9]+ /, ""); if (n >= 3 && $0 != self) print }' \
-  | grep -vxF -f <pr-files> \
+  | awk -v self="$f" '{ n = $1; sub(/^ *[0-9]+ /, ""); if (n >= 3 && $0 != self) print }' \
+  | grep -vxF -f "${pr_files_list}" \
   | wc -l
 ```
 
@@ -191,9 +191,10 @@ The examples use Claude's config directory. On Pi, replace
 2. **Select the Tier 2 file set when the PR exceeds the per-file cap:**
    for PRs with more than 20 changed files, write one
    `path=lines_changed` line per changed file to a per-run-unique sample
-   file and run
+   file; the paths it prints are the loop input:
    ```bash
-   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-score.sh" --sample "${SAMPLE_FILE}"
+   jq -r '.[] | "\(.filename)=\(.changes)"' /sandbox/workspace/pr-files.json > "${SAMPLE_FILE}"
+   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-score.sh" --sample "${SAMPLE_FILE}" > "${SAMPLE_FILE}.paths"
    ```
    It prints at most 20 paths, sorted by lines changed descending with
    ties broken by path ascending; run the Tier 2 commands on those

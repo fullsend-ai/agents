@@ -351,7 +351,7 @@ assert_contains "issue context is fetched content rather than bare issue numbers
 assert_not_contains "issue context does not fetch contributor-named repositories" "${SKILL}" \
   'an `owner/repo#N` reference uses the named repository'
 assert_contains "issue context stays in the reviewed repository" "${GITHUB_FORGE}" \
-  'repos/${REPO_FULL_NAME}/issues/<issue-number>'
+  'repos/${REPO_FULL_NAME}/issues/${n}'
 assert_contains "GitHub issue context accepts same-repository URLs" "${GITHUB_FORGE}" \
   'same-repository issue URLs'
 assert_contains "GitLab issue context accepts same-repository URLs" "${GITLAB_FORGE}" \
