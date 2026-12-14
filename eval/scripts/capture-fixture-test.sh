@@ -6,7 +6,8 @@
 # Also runs eval/code/eval.yaml's pr_created and expected_files judges
 # against each captured state. Fully offline: `gh` is a stub on PATH.
 #
-# Second half: the PR-diff capture gate (case_wants_pr_diff) and the
+# Second half: the PR-diff capture gate (case_wants_pr_diff), fetch_pr_diff's
+# rejection of an empty diff, and the
 # run_go_checks build/test half of the fixture_checks evidence. Getting the
 # gate's fallback backwards is silent: cases that need output/pr-<num>.diff
 # would fail their content judge for a missing artifact. Wrong exit-code
@@ -70,6 +71,13 @@ case "$1 $2" in
     else
       echo '{"state":"OPEN","comments":[],"reviews":[],"files":[]}'
     fi
+    ;;
+  "pr diff")
+    case "${GH_STUB_PR_DIFF:-}" in
+      ok) echo 'diff --git a/calc.py b/calc.py' ;;
+      empty) ;;  # exits 0 with empty stdout
+      *) exit 1 ;;
+    esac
     ;;
   *) echo "unexpected gh call: $*" >&2; exit 1 ;;
 esac
@@ -246,6 +254,43 @@ mkdir -p "$commented"
 printf 'state: open\n# removed_symbols: not declared, just discussed\n' \
   > "${commented}/annotations.yaml"
 CASE_SOURCE_DIR="$commented" assert_gate skip "removed_symbols only mentioned in a comment"
+
+# --- fetch_pr_diff ----------------------------------------------------------
+
+# An exit-0 `gh pr diff` with an empty body must not be recorded as a healthy
+# diff: removed_symbols would then blame the agent for a capture gap.
+for fn in retry_cmd fetch_pr_diff; do
+  fn_src="$(sed -n "/^${fn}() {/,/^}/p" "$CAPTURE")"
+  if [[ -z "$fn_src" ]]; then
+    echo "ERROR: ${fn} not found in capture-fixture.sh" >&2
+    exit 1
+  fi
+  eval "$fn_src"
+done
+
+# try_diff <ok|empty> — fetch_pr_diff against the stubbed gh, backoff skipped.
+try_diff() (
+  # shellcheck disable=SC2317,SC2329 # invoked by fetch_pr_diff and retry_cmd
+  sleep() { :; }
+  export PATH="$TMP/bin:$PATH" GH_STUB_PR_DIFF="$1"
+  export OUTPUT_DIR="$TMP/diff-$1" EPHEMERAL_REPO="o/r"
+  mkdir -p "$OUTPUT_DIR"
+  fetch_pr_diff 7 2>/dev/null
+)
+
+if try_diff empty; then
+  fail "exit-0 empty gh pr diff is reported as a fetch failure"
+elif [[ -e "$TMP/diff-empty/pr-7.diff" ]]; then
+  fail "exit-0 empty gh pr diff leaves no pr-7.diff"
+else
+  pass "exit-0 empty gh pr diff is a fetch failure and leaves no pr-7.diff"
+fi
+
+if try_diff ok && [[ -s "$TMP/diff-ok/pr-7.diff" ]]; then
+  pass "non-empty gh pr diff is written to pr-7.diff"
+else
+  fail "non-empty gh pr diff is written to pr-7.diff"
+fi
 
 # --- run_go_checks ----------------------------------------------------------
 
