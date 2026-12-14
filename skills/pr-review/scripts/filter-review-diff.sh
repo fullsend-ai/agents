@@ -26,7 +26,10 @@
 #                   in a generated file is recognised even though the
 #                   file's header never appears in the diff. Absent root,
 #                   absent file, or an unsafe path (absolute, or with a
-#                   ".." component) falls back to the in-hunk window.
+#                   ".." component) falls back to the in-hunk window. So
+#                   does a root with a symbolic link anywhere in it: the
+#                   forge skills write the tree by shell redirect, regular
+#                   files only, and a link would take the read outside it.
 #
 # Classification (per `diff --git a/X b/X` section), in priority order.
 # Every path rule, the exemption included, matches the lowercased path:
@@ -123,6 +126,12 @@ HEAD_ROOT="${2:-}"
 # Truncate up front: a no-exclusions run must leave an empty summary, not
 # a previous run's stale one. Harmless no-op on /dev/null.
 : > "${SUMMARY_FILE}"
+
+# awk's getline follows symbolic links, so a head tree that holds one is
+# not read at all (see $2 above).
+if [ -n "${HEAD_ROOT}" ] && [ -n "$(find "${HEAD_ROOT}" -type l 2>/dev/null | head -n 1)" ]; then
+  HEAD_ROOT=""
+fi
 
 # LC_ALL=C pins byte semantics: sprintf("%c", n) in dequote() must emit
 # the raw byte (gawk in a UTF-8 locale would emit a multi-byte
