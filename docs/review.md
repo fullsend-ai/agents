@@ -75,6 +75,7 @@ post-script applies a `risk/*` label reflecting the composite risk score:
 | `risk/elevated` | 3 | Touches sensitive areas or has notable blast radius |
 | `risk/high` | 4 | Security-sensitive, large, or cross-cutting change |
 | `risk/critical` | 5 | Highest risk — auth, RBAC, or critical infrastructure |
+| `risk/degraded` | — | Added beside the level label when the risk result carries a `degraded` reason (a fallback or partial score); treat it as no score |
 
 Risk score gates the review outcome when risk assessment is enabled:
 - **Score ≥ threshold** (default threshold `4` = high/critical) — the review verdict is downgraded from `approve`
