@@ -69,7 +69,7 @@ NON_ENV_TOKENS=(
   # Git concepts
   HEAD SHA BRANCH COMMITS COMMIT MANIFEST
   # Review procedure output markers
-  SCOPED FAILURE APPROVED CHANGES_REQUESTED CLOSED MERGED OPEN GIT
+  SCOPED FAILURE WROTE APPROVED CHANGES_REQUESTED CLOSED MERGED OPEN GIT
   # File / directory / product names
   AGENTS CLAUDE CONTRIBUTING README SKILL TODO FILL STEP
   SYSTEM HARD CURLRC FILES WORK MESSAGES
@@ -79,6 +79,10 @@ NON_ENV_TOKENS=(
   IFS OLDMASK
   # Field names / parameter names in risk assessment
   AUTHOR_IS_BOT AUTHOR_IS_FIRST_TIME
+  # Tier-file format placeholders in the pr-risk-assessment procedure
+  DIMENSION ALL_FILES_NEW
+  # mktemp template suffix in pr-risk-assessment procedure snippets
+  XXXXXX
   # GitHub Actions env var name referenced in prose
   ACTIONS_ALLOW_UNSECURE_COMMANDS
   # Retry-limit env var referenced in prose only; harnesses whose skills
@@ -105,22 +109,23 @@ SKILL_LOCAL_VARS=(
   COMPARE_COMPLETE_FILTER COMPARE_FILE COMPARE_INCOMPLETE_FILE
   BASE_SHA DEFAULT_BRANCH DEP_BASE DEP_HEAD DEP_N DEPENDENCY_FILES_CHANGED
   DIFF_ACCEPT
-  DISPATCH_ENCODED DISPATCH_REPO DISPATCH_REPO_ENCODED
+  DISPATCH_FILE DISPATCH_ENCODED DISPATCH_REPO DISPATCH_REPO_ENCODED
   ELAPSED EXACT FEATURE_X_ENABLED
   FETCH_END FETCH_START FILE_COUNT FILES_CHANGED GITLAB_HOST
   HEAD_PIPELINE_ID HEAD_PIPELINE_SHA HEAD_SHA
   IID INCOMPLETE_COMPARE INCREMENTAL_DIFF
-  IS_DRAFT ISSUE_KEY
-  JIRA_AUTH JIRA_AUTH_FLAG JIRA_EMAIL
+  ISSUE_KEY
+  JIRA_AUTH JIRA_AUTH_FLAG JIRA_EMAIL JIRA_TOKEN_NOW
   JOB_ID LAST_DEP LINE_COUNT LINES_CHANGED LOGIN_SELECT
-  MERGE_BASE_FILE MR_DATA MR_IID MR_JSON MR_SHA
+  MANIFEST_FILE MERGE_BASE_FILE MR_DATA MR_IID MR_JSON MR_SHA
   NET_COMPLETE NET_N NOW NUMBER OLD_NAME ORG OTHER OTHER_PROJECT_ID OWN_N
   OTHERPROJ OWNER PIPELINE_ID PKG POLL_INTERVAL
-  PID PR_COMMIT_COUNT PR_COMMIT_COUNT_FILE PR_DATA PR_HEAD PRBODY
-  PR_NUMBER_OR_URL PROJECT_KEY PROTECTED_PATH_COUNT
+  PID PR_COMMIT_COUNT PR_COMMIT_COUNT_FILE PR_HEAD
+  PR_NUMBER_OR_URL PROJECT_KEY PROMPT_FILE PROTECTED_PATH_COUNT
   REMAINING REPO REPO_ENCODED REVIEW_BODY_FILE REVIEW_COMMENT
-  REVIEW_SUB_AGENT_TRUE RUN_FALLBACK RUN_ID
+  REVIEW_SUB_AGENT_TRUE RUN_FALLBACK RUN_ID SAMPLE_FILE
   SECURITY_SENSITIVE_COUNT SHAPE SKIP STATE TARGET_ENCODED TEST_FILE_RATIO
+  TIER1_FILE TIER2_FILE TIER3_FILE
 )
 
 # ---------------------------------------------------------------------------
@@ -143,11 +148,20 @@ declare -A KNOWN_GAPS=(
   # dir (CLAUDE_CONFIG_DIR on claude; CODEX_HOME/PI_CODING_AGENT_DIR on
   # codex/pi). No runtime-neutral skill path exists yet.
   ["pr-risk-assessment:CLAUDE_CONFIG_DIR"]="#1672 — runtime-specific config dir; needs runtime-neutral skill path"
+  ["pr-risk-assessment:CODEX_HOME"]="#1672 — runtime-specific config dir; needs runtime-neutral skill path"
+  ["pr-risk-assessment:PI_CODING_AGENT_DIR"]="#1672 — runtime-specific config dir; needs runtime-neutral skill path"
+  # pr-review's composer invocation (skills/pr-review/SKILL.md step 4)
+  # references the runtime-specific config dir the same way the risk
+  # skills' scripts do. No runtime-neutral skill path exists yet.
+  ["pr-review:CLAUDE_CONFIG_DIR"]="#1672 — runtime-specific config dir in the composer invocation; needs runtime-neutral skill path"
+  ["pr-review:PI_CODING_AGENT_DIR"]="#1672 — runtime-specific config dir in the composer invocation; needs runtime-neutral skill path"
+  ["pr-review:CODEX_HOME"]="#1672 — runtime-specific config dir in the composer invocation; needs runtime-neutral skill path"
   ["pr-review/github:PI_CODING_AGENT_DIR"]="#1672 — pi provides its skill config dir at runtime, not through env.sandbox"
   ["pr-review/github:CLAUDE_CONFIG_DIR"]="#1672 — Claude provides its skill config dir at runtime, not through env.sandbox"
   ["pr-review/github:CODEX_HOME"]="#1672 — Codex provides its skill config dir at runtime, not through env.sandbox"
-  # The review orchestrator locates its own skill scripts the same way.
+  ["pr-review:PI_CODING_AGENT_DIR"]="#1672 — pi provides its skill config dir at runtime, not through env.sandbox"
   ["pr-review:CLAUDE_CONFIG_DIR"]="#1672 — Claude provides its skill config dir at runtime, not through env.sandbox"
+  ["pr-review:CODEX_HOME"]="#1672 — Codex provides its skill config dir at runtime, not through env.sandbox"
   # Skills below reference these vars as ${VAR} expansions without
   # assigning them, and no delivering harness declares them in
   # env.sandbox.
@@ -270,7 +284,7 @@ extract_skill_paths() {
 # tokens delivered by the harness's providers across top-level, forge
 # blocks, and overlays. File-based providers (providers/*.yaml)
 # contribute their credentials keys; built-in github* providers map to
-# GH_TOKEN. These tokens are reachable only in harnesses that list the
+# GH_TOKEN and the built-in jira provider to JIRA_TOKEN. These tokens are reachable only in harnesses that list the
 # matching provider, so they are exempted per harness, never globally.
 extract_provider_tokens() {
   local harness_file="$1"
@@ -289,6 +303,9 @@ extract_provider_tokens() {
             "${REPO_ROOT}/${provider}" 2>/dev/null || true
         elif [[ "$provider" == github* ]]; then
           echo "GH_TOKEN"
+        elif [[ "$provider" == jira ]]; then
+          # Builtin jira provider (fullsend-ai/fullsend#9233).
+          echo "JIRA_TOKEN"
         fi
       done | sort -u
 }

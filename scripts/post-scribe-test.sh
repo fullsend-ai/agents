@@ -28,7 +28,7 @@ cat > "${MOCK_BIN}/fullsend" <<MOCKEOF
 #!/usr/bin/env bash
 echo "fullsend \$*" >> "${FULLSEND_LOG}"
 # Record the Jira credentials the CLI reads from its environment.
-echo "token=\${FULLSEND_JIRA_TOKEN-unset} email=\${FULLSEND_JIRA_EMAIL-unset}" >> "${FULLSEND_ENV_LOG}"
+echo "token=\${FULLSEND_JIRA_TOKEN-unset} email=\${FULLSEND_JIRA_EMAIL-unset} client-id=\${FULLSEND_JIRA_CLIENT_ID-unset} client-secret=\${FULLSEND_JIRA_CLIENT_SECRET:+set}" >> "${FULLSEND_ENV_LOG}"
 if [[ "\$1" == "issues" ]] && [[ "\$2" == "create" ]]; then
   if [[ "\$3" == "--help" ]]; then
     echo "Usage: fullsend issues create [flags]"
@@ -84,6 +84,13 @@ for arg in "\$@"; do
   [[ "\${PREV}" == "--data" ]] && DATA="\${arg}"
   PREV="\${arg}"
 done
+
+# OAuth 2.0 client-credentials token request: the body comes on stdin.
+if [[ "\${URL}" == "https://auth.atlassian.com/oauth/token" ]]; then
+  cat > /dev/null
+  printf '{"access_token":"minted-access-token","expires_in":3600}\n200'
+  exit 0
+fi
 
 # Jira Cloud REST API
 if [[ "\${URL}" == *"atlassian.net/rest/api/3"* ]]; then
@@ -877,6 +884,68 @@ run_slack_test "github/slack-stalled-webhook" "timeout" \
   "WARNING: Slack notification failed (non-fatal)" \
   "--max-time 30"
 
+# ---------------------------------------------------------------------------
+# ::add-mask:: only on GitHub Actions (#2058): other CI systems print the
+# workflow command verbatim, which would put each secret in the job log.
+# ---------------------------------------------------------------------------
+run_mask_test() {
+  local test_name="$1"
+  local gha="$2"
+  local gh_tok="gh-tok-2058-distinct"
+  local gitlab_tok="gitlab-tok-2058-distinct"
+  local jira_tok="jira-tok-2058-distinct"
+  local webhook="https://hooks.slack.com/services/webhook-2058-distinct"
+
+  local run_dir="${TMPDIR}/run-${test_name}"
+  mkdir -p "${run_dir}/iteration-1/output"
+  echo "${SLACK_OK_JSON}" > "${run_dir}/iteration-1/output/agent-result.json"
+  : > "${GH_LOG}"
+  : > "${CURL_LOG}"
+
+  local -a gha_env=(-u GITHUB_ACTIONS)
+  if [[ -n "${gha}" ]]; then
+    gha_env=("GITHUB_ACTIONS=${gha}")
+  fi
+
+  local exit_code=0
+  (cd "${run_dir}" && env "${gha_env[@]}" \
+    GH_TOKEN="${gh_tok}" GITLAB_TOKEN="${gitlab_tok}" JIRA_TOKEN="${jira_tok}" \
+    SCRIBE_SLACK_WEBHOOK_URL="${webhook}" bash "${POST_SCRIPT}") \
+    > "${TMPDIR}/stdout.log" 2>&1 || exit_code=$?
+
+  if [[ ${exit_code} -ne 0 ]]; then
+    echo "FAIL: ${test_name} — exit code ${exit_code}"
+    cat "${TMPDIR}/stdout.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  local secret
+  if [[ "${gha}" == "true" ]]; then
+    for secret in "${gh_tok}" "${gitlab_tok}" "${jira_tok}" "${webhook}"; do
+      if ! grep -qxF "::add-mask::${secret}" "${TMPDIR}/stdout.log"; then
+        echo "FAIL: ${test_name} — missing ::add-mask:: for '${secret}'"
+        cat "${TMPDIR}/stdout.log"
+        FAILURES=$((FAILURES + 1))
+        return
+      fi
+    done
+  elif grep -qF -e "${gh_tok}" -e "${gitlab_tok}" -e "${jira_tok}" -e "${webhook}" \
+       -e "::add-mask::" "${TMPDIR}/stdout.log"; then
+    echo "FAIL: ${test_name} — secret or ::add-mask:: printed outside GitHub Actions"
+    grep -nF -e "${gh_tok}" -e "${gitlab_tok}" -e "${jira_tok}" -e "${webhook}" \
+      -e "::add-mask::" "${TMPDIR}/stdout.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  echo "PASS: ${test_name}"
+}
+
+run_mask_test "github/mask-skipped-outside-gha" ""
+run_mask_test "github/mask-skipped-gha-false" "false"
+run_mask_test "github/mask-printed-on-gha" "true"
+
 # --- Jira tracker test cases (FULLSEND_FORGE=github, FULLSEND_TRACKER=jira) ---
 
 JIRA_NEW_ISSUE='{"topics":[],"new_issues":[{"title":"Add dark mode","summary":"Users want dark mode.","body":"## Problem\nNo dark mode.\n\n## Acceptance criteria\n- [ ] Toggle works","confidence":0.9,"public_safe":true,"public_safe_category":null,"labels":["meeting-notes"]}],"stats":{"notes_processed":1,"topics_extracted":0,"existing_matched":0,"new_proposed":1,"omitted":0}}'
@@ -977,6 +1046,34 @@ for email_case in unset empty blank; do
   fi
 done
 export JIRA_USER_EMAIL="bot@mock.example"
+
+# OAuth 2.0 client credentials (#1926): REST calls send a minted Bearer
+# token to JIRA_API_URL, `fullsend issues create` gets the client variables
+# and no token or email, and the secret reaches no argv and no output.
+JIRA_CLIENT_SECRET_VALUE="client-secret-DO-NOT-LEAK"
+_saved_jira_token="${JIRA_TOKEN}"
+export JIRA_TOKEN=""
+export FULLSEND_JIRA_CLIENT_ID="client-id-1"
+export FULLSEND_JIRA_CLIENT_SECRET="${JIRA_CLIENT_SECRET_VALUE}"
+export JIRA_API_URL="https://mock-gateway.atlassian.net"
+: > "${FULLSEND_ENV_LOG}"
+run_test_stdout "jira/live-client-credentials" "${JIRA_NEW_ISSUE}" \
+  "Created: https://mock.atlassian.net/browse/PROJ-100"
+if grep -qF -- "--oauth2-bearer minted-access-token" "${CURL_LOG}" \
+  && grep -F -- "--oauth2-bearer minted-access-token" "${CURL_LOG}" | grep -qF "${JIRA_API_URL}/rest/api/3/" \
+  && ! grep -qF -- '--user' "${CURL_LOG}" \
+  && grep -qF "token=unset email=unset client-id=client-id-1 client-secret=set" "${FULLSEND_ENV_LOG}" \
+  && ! grep -qF "${JIRA_CLIENT_SECRET_VALUE}" "${CURL_LOG}" "${FULLSEND_LOG}" "${TMPDIR}/stdout.log"; then
+  echo "PASS: jira/live-client-credentials-minted-token-and-cli-env"
+else
+  echo "FAIL: jira/live-client-credentials-minted-token-and-cli-env — expected minted Bearer to JIRA_API_URL, client vars for the CLI, and no secret in argv or output"
+  cat "${FULLSEND_ENV_LOG}" "${CURL_LOG}" 2>/dev/null || true
+  FAILURES=$((FAILURES + 1))
+fi
+unset JIRA_API_URL
+run_test_stdout "jira/live-client-credentials-without-api-url-fails" "${JIRA_NEW_ISSUE}" "" true
+unset FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET
+export JIRA_TOKEN="${_saved_jira_token}"
 
 # The config-backed CLI needs FULLSEND_DIR for tracker.jira.
 unset FULLSEND_DIR
