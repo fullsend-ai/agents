@@ -10,6 +10,8 @@ skills:
   - finding-agent-runs
   - agent-scaffolding
   - autonomy-readiness
+# Headless run: deny wake-up and scheduling tools that keep the process idle.
+disallowedTools: ScheduleWakeup, CronCreate, CronDelete, CronList, Monitor, RemoteTrigger, PushNotification
 model: opus
 ---
 

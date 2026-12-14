@@ -7,6 +7,8 @@ skills:
 # provider's binary allowlist excludes **/curl, preventing it from making
 # network requests even though it is granted here.
 tools: Bash(gh,curl,jq), Skill
+# Headless run: deny wake-up and scheduling tools that keep the process idle.
+disallowedTools: ScheduleWakeup, CronCreate, CronDelete, CronList, Monitor, RemoteTrigger, PushNotification
 model: opus
 ---
 

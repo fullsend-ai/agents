@@ -45,7 +45,7 @@ The invocation examples use Claude's config directory. On Pi, replace
    the context package — when the PR exceeds the per-file cap, select
    the file set with `risk-score.sh --sample` first. Average the
    per-file results per dimension and write the **unrounded** averages
-   to a temporary tier2 file as `DIMENSION=value` lines; if no changed
+   (the script rounds them before banding) to a temporary tier2 file as `DIMENSION=value` lines; if no changed
    file exists in git history, write only `ALL_FILES_NEW=true`; if the
    repository is shallow, omit the tier2 file.
 
