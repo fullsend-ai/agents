@@ -72,139 +72,98 @@ After subagents return their findings, use your main context to:
 
 ## Test flakiness
 
-Retro runs are well-positioned to detect test flakiness — the same test
-failing then passing across re-runs of the same commit with no relevant
-diff in between. When you spot this pattern, propose **resilience** fixes,
-not retry-budget increases.
+A test likely flakes when it fails then passes on the same commit without
+a relevant code change, with a timeout, connection error, race or ordering
+failure. Propose resilience fixes in this order:
 
-### Detection signal
+1. For a real dependency (network, service, subprocess or database), add
+   retry with exponential backoff in the production path.
+2. For a fixture-only problem (service startup, background-process race or
+   port collision), fix the fixture/setup with a backoff/retry helper.
 
-A test is likely flaky when:
-
-- It fails in one workflow run and passes in a subsequent run on the
-  same commit.
-- There is no code change between the two runs that could explain the
-  different outcome.
-- The failure message points to a timeout, connection error, race
-  condition, or non-deterministic ordering.
-
-### What to propose
-
-Apply this ordering — prefer the first option that fits:
-
-1. **Production-code resilience.** If the flaky test exercises a real
-   dependency (network call, external service, subprocess, database
-   connection), propose a retry-with-exponential-backoff handler in the
-   *production* code path. This is a reliability gap that would
-   eventually surface at runtime, not just in CI.
-2. **Test-fixture resilience.** If the flakiness is purely a
-   test-harness artifact (waiting for a service to start, racing a
-   background process, port allocation collision), propose a
-   backoff/retry helper in the fixture or setup step — not in the
-   assertion itself.
-
-### What not to propose
-
-Do not propose retry-budget approaches:
-
-- Bumping `MAX_RETRIES` or equivalent retry-count settings
-- Adding CI rerun triggers or automatic workflow re-dispatch
-- Wrapping individual assertions in retry loops
-
-These hide the symptom without addressing the underlying cause. They
-conflict with the "don't commit broken code" stance in the code and fix
-agent definitions.
-
-If you are unsure whether a failure is a genuine flake or a real bug,
-say so explicitly in your proposal and recommend investigation before
-applying either fix category.
+Do not increase retry budgets, add CI reruns/redispatch, or wrap assertions
+in retries: these hide the cause. If flakiness versus a real bug is uncertain,
+state that and propose investigation before either fix.
 
 ## Before proposing: check for existing issues
 
-**This step is mandatory and leaves a receipt.** For each proposal, search for existing issues covering it and record the search in the proposal's `related_issues` field. A proposal whose receipt is missing or records fewer than two distinct search phrases is **not filed** — post-retro skips it and folds it into the summary comment. Without this check, repeated retro runs produce duplicate issues that waste human triage time.
+Use `retro-in-flight` for the shared, bounded preflight covering issues,
+PRs/MRs and architectural work. The issue searches below remain mandatory;
+reuse cached results across findings only when the executed queries cover
+them. Reserve request budget for both passes. If a required search cannot
+finish, record the gap and keep that finding in the summary rather than
+inventing a receipt. Search only reachable, explicitly identified layer
+repos; do not guess a cross-forge mirror when a layer is unavailable.
+
+**This step is mandatory and leaves a receipt.** Record each proposal's search
+in `related_issues`. With a missing receipt or fewer than two distinct search
+phrases, post-retro skips filing and folds the finding into the summary.
 
 Dispatch a subagent to run your forge-specific skill's search commands, **two passes with different keys**:
 
 1. **Fix-keyed** — keywords from the proposed change, in the proposal's `target_repo`.
-2. **Root-cause-keyed** — keywords for the affected subsystem or failure mechanism, independent of how the proposal frames the fix. A root-cause fix and a symptom workaround describe the same problem in different words; only this pass catches that. **Search this pass across every repo the localization rules can route a proposal to** — platform (`fullsend-ai/fullsend`), the discovered agents repo, and the source repo — because a symptom fix and its root cause can land in different layers. Scope to those named repos, never an org/group-wide search (it reaches private and unrelated sibling repos). See your forge skill for the exact multi-repo query.
+2. **Root-cause-keyed** — independent subsystem/failure-mechanism terms.
+   Search platform (`fullsend-ai/fullsend`), discovered agents and source
+   repositories: a symptom workaround and its root fix may live in different
+   layers. Name these repos explicitly, never an org/group-wide search that
+   reaches private or unrelated repos. Use the forge skill's query.
 
-The subagent must return each candidate's **repo**, number, title, state, **and body** (or a substantial excerpt of the problem statement and proposed change) — judging overlap from titles alone misses differently-worded duplicates, and the repo is needed to record a cross-repo match as `owner/repo#N` rather than a bare `#N`.
+The subagent returns each candidate's **repo, number, title, state and body**
+(or its substantive problem/change excerpt). Titles alone miss differently
+worded duplicates; the repo disambiguates cross-repo issue numbers.
 
 **Evaluation criteria** (apply these yourself, not the subagent):
 
-- An existing issue covers the proposal if it describes the **same root problem, even if the symptoms or wording differ** — the same rule triage applies when closing duplicates. When in doubt, treat it as covered.
-- **Skip the proposal** if an open issue proposes the same or substantially overlapping change; reference it in your summary instead.
+- Compare the **same root problem, even with different symptoms or wording**.
+  Unread or truncated context is not proof of coverage.
+- Skip a proposal covered by an open issue's same/substantially overlapping
+  change; reference the issue and new evidence in `summary` instead.
 - **Closed issues — keyed on close reason, not a flat window:**
-  - *duplicate* (any age): follow the chain to the canonical. Prefer the **structured duplicate link** the forge records for a native "close as duplicate" (GitHub `Issue.duplicateOf` via GraphQL; GitLab `_links.closed_as_duplicate_of`) — it is not in the candidate's text. Only when that link is absent, fall back to the candidate's own body and comments for a "duplicate of #X" reference (the duplicate points to the canonical, not the reverse — a search for issues that merely mention the candidate's number will not find it). Fetch the canonical directly, following further duplicate links if it is itself closed as a duplicate, and note its repo — the canonical may live in another layer. Skip and reference the canonical if it is open.
+  - *duplicate* (any age): follow the canonical chain within the shared budget,
+    preferring GitHub `Issue.duplicateOf` (GraphQL) or GitLab
+    `_links.closed_as_duplicate_of`. If absent, inspect the candidate's own
+    body/comments for "duplicate of #X", not reverse-reference search.
+    Fetch canonicals directly, recording their repos; skip if one is open.
   - *not planned*: skip if closed within 30 days — a maintainer already rejected it.
   - *completed with a merged fix*: if the symptom **recurred after the merge**, keep the proposal as a regression referencing the old issue and fix PR; otherwise skip.
   - *completed without a real fix*: keep the proposal, reference the old issue.
 - **Include the proposal** only if no existing issue covers it, or it meaningfully refines an existing one.
 
-**Record the receipt.** `related_issues` holds the search phrases run and the candidates considered. Record a candidate as a bare integer when it is in the proposal's `target_repo`, or as the fully-qualified `owner/repo#N` string when it is not — a bare `#N` renders as a link into `target_repo` and would point at the wrong issue. It is small in practice — searches usually return zero relevant candidates.
+**Record the receipt.** Include executed phrases and considered candidates.
+Use a bare integer for an issue in `target_repo`; otherwise use
+`owner/repo#N`, because a bare number links to the wrong repository.
 
-**Do not file "evidence for" issues.** When your analysis produces evidence that supports or corroborates an existing open issue, put it in your `summary` field — not in a new proposal. Do not title proposals "Evidence for #XXXX" or use any other framing that makes a duplicate look like a new issue. The summary is posted as a comment on the originating PR or issue, which preserves the data point. Filing evidence as a separate proposal creates noise that compounds across retro runs.
-
-When skipping, note the duplicate in your `summary` field — include the issue number and what specific evidence this retro found, so the human understands what was filtered and why. Keep evidence notes concise — one sentence per existing issue with the issue number and a brief description of the new evidence. The summary field has a schema length limit; prioritize the most impactful evidence if space is constrained.
+**Do not file "evidence for" issues.** Put corroborating evidence in `summary`,
+which is posted on the origin. For every skipped finding, cite the existing
+issue and the specific new evidence in one concise sentence. Prioritize the
+most impactful evidence within the summary's schema limit.
 
 ## Localization guidance
 
-When deciding where a proposed change belongs, distinguish three layers:
+Route proposals to their owning layer:
 
 1. **Platform tooling** (fullsend CLI, reusable workflows, sandbox) →
    target `fullsend-ai/fullsend`.
 2. **Agent definitions, skills, harness configs, scripts** → target the
-   agents repo discovered from the workflow run log (see "Discovering
-   the agents repo" above). These files are resolved at runtime from a
-   separate repo — not from `fullsend-ai/fullsend`.
+   agents repo discovered from the run log, not the platform repo.
 3. **Repo-specific** fixes (test commands, linter config) → target the
    source repo (`$REPO_FULL_NAME`).
 
-Do not push repo-specific details upstream. Do not conflate platform
-tooling with agent-layer artifacts — they live in different repos.
-
 ### Recognizing intentional repo-local customizations
 
-Not every difference between a repo's setup and the platform scaffold
-is a problem to solve. Repos may intentionally maintain:
-
-- **Local script forks** — modified copies of platform scripts
-  (e.g., a custom `post-code.sh`) to handle repo-specific needs
-- **Custom tooling** — scripts or tools that replace or supplement
-  platform defaults (e.g., a custom commit-signing helper)
-- **Non-default configurations** — deliberate choices to diverge from
-  scaffold defaults
-
-Treat these as intentional decisions by the repo owner. Do not propose
-upstreaming a capability to the platform based on a single repo's local
-customization. A local fork is evidence of a local need, not evidence
-of a platform gap.
-
-**When to propose upstreaming:** Only propose that a local customization
-be upstreamed when there is evidence that multiple independent repos
-need the same capability. A single repo's local fork does not meet that
-threshold.
-
-**Bugs in customized workflows are still valid findings.** If a repo's
-local script fork contains a bug or regression in the workflow itself
-(not in its divergence from the platform), that is a valid finding —
-propose the fix in the source repo, not as an upstream platform change.
+Local script forks, custom tooling and non-default configurations are
+intentional owner decisions; divergence from the scaffold is not a bug.
+Only propose upstreaming a capability when multiple independent repos need
+it. A genuine bug/regression in a customized workflow remains a valid
+source-repo finding. Keep repo-specific details out of platform proposals.
 
 <!-- TODO(#833): Remove this restriction once per-repo customization is
      stable. Depends on: #195, #179, #419, PR #792, PR #799. -->
 
-**Avoid targeting `*/.fullsend` repos.** The per-repo customization model
-for `.fullsend` repos is not yet defined. Issues filed there are hard for
-users to discover and act on. Instead:
-
-- Route platform tooling improvements to `fullsend-ai/fullsend`.
-- Route agent-layer improvements (agent definitions, skills, harness
-  configs, scripts) to the agents repo from the run log.
-- Route repo-specific fixes to the source repo.
-- Only target a `.fullsend` repo when the change is genuinely org-level
-  configuration with no alternative location. If you do, you **must**
-  include explicit justification in the `proposed_change` field explaining
-  why `.fullsend` is the only viable target.
+**Avoid targeting `*/.fullsend` repos.** Their customization model is still
+undefined and issues are hard to discover. Use the three layers above.
+Only target `.fullsend` for genuinely org-level configuration with no
+alternative; justify that exception explicitly in `proposed_change`.
 
 ## Output format
 
@@ -231,7 +190,15 @@ Write a single JSON file to `$FULLSEND_OUTPUT_DIR/agent-result.json` with this s
 }
 ```
 
-**Schema is strict.** The top-level object allows ONLY `summary` and `proposals` — no additional properties. Each proposal object allows ONLY the seven fields shown above. The harness validates against `$FULLSEND_OUTPUT_SCHEMA` with `"additionalProperties": false` at both levels. Do not add fields like `timeline`, `metadata`, `workflow_quality`, or `originating_url`.
+**Schema is strict.** Alongside the required `summary` and `proposals`, the
+top-level object allows optional `suppressed_findings` and `in_flight_check`
+(see `retro-in-flight`). Proposals allow the seven fields shown above plus
+optional `orthogonal_rationale`; `related_issues` also allows optional
+`related_in_flight`, an array of governing PR/MR or document URL strings.
+The original output remains valid without these additions. The harness
+validates against `$FULLSEND_OUTPUT_SCHEMA` with `"additionalProperties": false`
+at the top and proposal levels. Do not add fields like `timeline`, `metadata`,
+`workflow_quality`, or `originating_url`.
 
 After writing the file, validate it before exiting:
 

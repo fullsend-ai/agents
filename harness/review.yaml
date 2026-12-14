@@ -9,7 +9,7 @@ model: opus
 # effort is unset (internal/runtime/pi_run.go piDefaultThinking). Revisit
 # when the model: above moves to a generation with a different default.
 effort: high
-image: ghcr.io/fullsend-ai/fullsend-code@sha256:0548bcd89b448bfa00ccaba9e63700791b22d2e57b9f86da9bb310ee9e8087ef
+image: ghcr.io/fullsend-ai/fullsend-code@sha256:e07459c35db3fca76eb88a07371623d17d4a9371089bf8da8ffa7f706af2819c
 policy: policies/base.yaml
 readonly_repo: true
 providers:

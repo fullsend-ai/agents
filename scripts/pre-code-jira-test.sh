@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # pre-code-jira-test.sh — Test pre-code-jira.sh Jira-source pre-script.
 #
-# Validates URL parsing and error handling, and the existing human-PR,
-# child-issue, and --force checks.  gh, curl, and fullsend are stubbed;
+# Validates URL parsing and error handling, and the existing human-PR and
+# child-issue checks and CODE_FORCE.  gh, curl, and fullsend are stubbed;
 # the stubs read MOCK_* env vars and record their calls under TMPDIR.
 # Run from the repo root: bash scripts/pre-code-jira-test.sh
 
@@ -231,11 +231,6 @@ INSTALL
     done <<< "${extra_env}"
   fi
 
-  # A multi-line COMMENT_BODY cannot go through the line-based EXTRA_ENV.
-  if [[ -n "${TEST_COMMENT_BODY:-}" ]]; then
-    env_cmd+=("COMMENT_BODY=${TEST_COMMENT_BODY}")
-  fi
-
   if [[ "${TEST_NO_CLI:-}" == 1 ]]; then
     rm -f "${mock_bin}/fullsend"
     # Restrict PATH to these known tools so a host-installed fullsend cannot
@@ -401,7 +396,8 @@ run_skip_test "human-pr-with-jira-url-skips" \
 if grep -qF -- "--marker <!-- fullsend:pre-code-jira-skip -->" "${FULLSEND_CALLS}" 2>/dev/null \
    && grep -qF -- "--number 42" "${FULLSEND_CALLS}" \
    && grep -qF "https://github.com/test-org/test-repo/pull/7" "${FULLSEND_CALLS}" \
-   && grep -qF "/fs-code --force" "${FULLSEND_CALLS}"; then
+   && grep -qF "close every pull request listed above, then add the \`ready-to-code\` label again. If the label is still on the issue, remove it first." "${FULLSEND_CALLS}" \
+   && ! grep -qF "/fs-code" "${FULLSEND_CALLS}"; then
   echo "PASS: human-pr-skip-posts-sticky-jira-comment"
 else
   echo "FAIL: human-pr-skip-posts-sticky-jira-comment — expected sticky comment call"
@@ -460,18 +456,14 @@ run_skip_test "human-pr-lowercase-key-skips" \
   "reason=open PR #12 by @alice" \
   "MOCK_GH_PRS=[{\"number\":12,\"title\":\"fix/proj-42-retry\",\"body\":\"\",\"url\":\"https://github.com/test-org/test-repo/pull/12\",\"author\":{\"login\":\"alice\",\"is_bot\":false}}]"
 
-run_skip_test "human-pr-force-on-line-1-does-not-skip" \
-  false \
-  "Force override" \
-  "MOCK_GH_PRS=${HUMAN_PR_URL_BODY}
-COMMENT_BODY=/fs-code --force"
-
-TEST_COMMENT_BODY=$'/fs-code\n--force'
-run_skip_test "human-pr-force-on-line-2-skips" \
+# On Jira a `/fs-code --force` comment bypasses nothing (fullsend ADR 0096),
+# whether it arrives as COMMENT_BODY or in the dispatch event payload.
+# CODE_FORCE still does.
+run_skip_test "human-pr-force-comment-still-skips" \
   true \
   "open PR #7" \
-  "MOCK_GH_PRS=${HUMAN_PR_URL_BODY}"
-TEST_COMMENT_BODY=""
+  "MOCK_GH_PRS=${HUMAN_PR_URL_BODY}
+COMMENT_BODY=/fs-code --force"
 
 run_skip_test "human-pr-code-force-does-not-skip" \
   false \
@@ -480,23 +472,16 @@ run_skip_test "human-pr-code-force-does-not-skip" \
 CODE_FORCE=true"
 
 write_payload '{"comment":{"body":"/fs-code --force\r\nplease"},"_normalized_event":{"transition":{"comment":{"command":"/fs-code","instruction":"--force"}}}}'
-run_skip_test "human-pr-payload-comment-force-does-not-skip" \
-  false \
-  "Force override" \
-  "MOCK_GH_PRS=${HUMAN_PR_URL_BODY}"
-clear_payload
-
-write_payload '{"comment":{"body":"/fs-code\n--force"}}'
-run_skip_test "human-pr-payload-force-on-line-2-skips" \
+run_skip_test "human-pr-payload-comment-force-still-skips" \
   true \
   "open PR #7" \
   "MOCK_GH_PRS=${HUMAN_PR_URL_BODY}"
 clear_payload
 
 write_payload '{"_normalized_event":{"transition":{"comment":{"command":"/fs-code","instruction":"--force"}}}}'
-run_skip_test "human-pr-payload-instruction-force-does-not-skip" \
-  false \
-  "Force override" \
+run_skip_test "human-pr-payload-instruction-force-still-skips" \
+  true \
+  "open PR #7" \
   "MOCK_GH_PRS=${HUMAN_PR_URL_BODY}"
 clear_payload
 
@@ -545,15 +530,25 @@ run_skip_test "issue-with-children-skips" \
   "reason=PROJ-42 has child issue(s)" \
   "MOCK_JIRA_CHILDREN=${HAS_CHILDREN}"
 
+# On Jira the skip comment asks for the label on the child issues.
+if grep -qF "Add the \`ready-to-code\` label to the child issues instead. If a child already has it, remove it first." "${FULLSEND_CALLS}" \
+   && ! grep -qF "/fs-code" "${FULLSEND_CALLS}"; then
+  echo "PASS: child-issue-skip-comment-asks-for-child-labels"
+else
+  echo "FAIL: child-issue-skip-comment-asks-for-child-labels — expected the label hint"
+  cat "${FULLSEND_CALLS}" 2>/dev/null || true
+  FAILURES=$((FAILURES + 1))
+fi
+
 run_skip_test "issue-with-only-subtasks-does-not-skip" \
   false \
   "No child issues found" \
   "MOCK_JIRA_CHILDREN=${HAS_CHILDREN}
 MOCK_JIRA_SUBTASKS_ONLY=1"
 
-run_skip_test "issue-with-children-force-does-not-skip" \
-  false \
-  "Force override" \
+run_skip_test "issue-with-children-force-comment-still-skips" \
+  true \
+  "reason=PROJ-42 has child issue(s)" \
   "MOCK_JIRA_CHILDREN=${HAS_CHILDREN}
 COMMENT_BODY=/fs-code --force"
 
@@ -818,6 +813,51 @@ MOCK_FULLSEND_EXIT=${trace_skip_exit}"
     echo 'PASS: token-xtrace-skip-no-secret'
   fi
 done
+
+# --- Staged issue images from an earlier run ---
+
+# A runner that reuses RUNNER_TEMP could hold an earlier GitHub issue run's
+# images, and the GitHub overlay in harness/code.yaml copies them into the
+# sandbox, so a Jira-sourced run on a GitHub target removes them.
+STALE_IMG_RUNNER_TEMP="${TMPDIR}/stale-runner-temp"
+STALE_IMG_DIR="${STALE_IMG_RUNNER_TEMP}/fullsend-code-images"
+seed_stale_images() {
+  rm -rf "${STALE_IMG_RUNNER_TEMP}"
+  mkdir -p "${STALE_IMG_DIR}"
+  echo '{"images": []}' > "${STALE_IMG_DIR}/manifest.json"
+  echo stale > "${STALE_IMG_DIR}/image-1"
+  echo keep > "${STALE_IMG_RUNNER_TEMP}/other-file"
+}
+
+seed_stale_images
+run_test "stale-images-github-target-run-succeeds" 0 "Jira source:" \
+  "RUNNER_TEMP=${STALE_IMG_RUNNER_TEMP}"
+for stale_file in manifest.json image-1; do
+  if [[ -e "${STALE_IMG_DIR}/${stale_file}" ]]; then
+    echo "FAIL: stale-images-github-target-removes-${stale_file}"
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "PASS: stale-images-github-target-removes-${stale_file}"
+  fi
+done
+if [[ -f "${STALE_IMG_RUNNER_TEMP}/other-file" ]]; then
+  echo "PASS: stale-images-github-target-keeps-other-runner-temp-files"
+else
+  echo "FAIL: stale-images-github-target-keeps-other-runner-temp-files"
+  FAILURES=$((FAILURES + 1))
+fi
+
+# A GitLab target never copies the image slots, so the directory is left alone.
+seed_stale_images
+run_test "stale-images-gitlab-target-run-succeeds" 0 "Jira source:" \
+  "FULLSEND_FORGE=gitlab
+RUNNER_TEMP=${STALE_IMG_RUNNER_TEMP}"
+if [[ -f "${STALE_IMG_DIR}/manifest.json" ]]; then
+  echo "PASS: stale-images-gitlab-target-leaves-directory"
+else
+  echo "FAIL: stale-images-gitlab-target-leaves-directory"
+  FAILURES=$((FAILURES + 1))
+fi
 
 # --- Summary ---
 

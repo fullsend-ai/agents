@@ -22,8 +22,9 @@
 #   FIX_CONFLICT_UPDATE_STRATEGY
 #                      — merge (default) or rebase; how to publish a
 #                        forge-reported merge conflict the agent reconciled
-#   RUNNER_TEMP        — GitHub: directory the finding-thread manifest is
-#                        written to (mounted into the sandbox by the harness)
+#   RUNNER_TEMP        — GitHub: directory the finding-thread manifest and
+#                        the human instruction file are written to (mounted
+#                        into the sandbox by the harness)
 #   FULLSEND_APP_SET   — GitHub: app-set prefix whose -review bot is also
 #                        trusted as a finding-thread author
 set -euo pipefail
@@ -183,6 +184,25 @@ if [ "${FULLSEND_FORGE}" = "github" ]; then
     forge_write_finding_threads_manifest "${FINDING_THREADS_MANIFEST}"
   else
     echo "RUNNER_TEMP is not set — no finding-thread manifest written"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Human instruction file (GitHub, issue #2264)
+#
+# Hand the fix agent the whole /fs-fix instruction as a file. Read from the
+# HUMAN_INSTRUCTION env var with a line-oriented command such as
+# `env | grep`, a multi-line instruction shows only its first line. The
+# harness mounts the file into the sandbox. A stale file from an earlier run
+# is removed first. Without RUNNER_TEMP (outside GitHub Actions) nothing is
+# written.
+# ---------------------------------------------------------------------------
+if [ "${FULLSEND_FORGE}" = "github" ] && [[ -n "${RUNNER_TEMP:-}" ]]; then
+  HUMAN_INSTRUCTION_FILE="${RUNNER_TEMP}/fullsend-fix-human-instruction.txt"
+  rm -f "${HUMAN_INSTRUCTION_FILE}"
+  if ! is_bot_user "${TRIGGER_SOURCE}" && [[ -n "${HUMAN_INSTRUCTION:-}" ]]; then
+    printf '%s' "${HUMAN_INSTRUCTION}" > "${HUMAN_INSTRUCTION_FILE}"
+    echo "Wrote human instruction file: $(wc -c < "${HUMAN_INSTRUCTION_FILE}" | tr -d ' ') bytes"
   fi
 fi
 

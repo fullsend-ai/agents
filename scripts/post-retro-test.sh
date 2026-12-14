@@ -103,18 +103,89 @@ if [[ "$1" == "api" && "$2" == *"/comments" ]]; then
 fi
 
 # Default: succeed silently.
+if [[ "$1" == "api" && "$*" == *"repos/test-org/target-repo/pulls/123"* ]]; then
+  jq -nc --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    '{html_url:"https://github.com/test-org/target-repo/pull/123",state:"open",updated_at:$now}'
+  exit 0
+fi
 exit 0
 MOCKEOF
 chmod +x "${MOCK_BIN}/gh"
 
-# --- Mock fullsend CLI (for Jira tests) ---
+# --- Mock fullsend CLI ---
+# Every call is logged to FULLSEND_LOG, and the environment the CLI reads
+# (Jira credentials and the source repository) to FULLSEND_ENV_LOG.
+# GitHub/GitLab `issues create` and every `issues add-label` are also logged
+# to GH_LOG, with the create body (read from stdin) as <<BODY:...:BODY>> and
+# a canonical `fullsend-label-add <project>#<number> [<label>]` line.
+# Policy switches: a project whose name starts with "disallowed" (any case),
+# or equals FULLSEND_MOCK_DENY_PROJECT, is refused with exit 12, like a
+# destination outside allowed_targets. GH_MOCK_ISSUE_FAIL_REPO (a project or
+# "*"), CURL_MOCK_ISSUE_FAIL_PROJECT (URL-encoded) and CURL_MOCK_ISSUE_FAIL
+# (api-error or null-url) make forge creates fail; JIRA_MOCK_LABEL_FAIL and
+# FULLSEND_MOCK_LABEL_FAIL make label additions fail with exit 1.
 FULLSEND_LOG="${TMPDIR}/fullsend-calls.log"
 FULLSEND_ENV_LOG="${TMPDIR}/fullsend-env.log"
 FULLSEND_STDIN_LOG="${TMPDIR}/fullsend-stdin.log"
 cat > "${MOCK_BIN}/fullsend" <<MOCKEOF
 #!/usr/bin/env bash
 echo "fullsend \$*" >> "${FULLSEND_LOG}"
-echo "token=\${FULLSEND_JIRA_TOKEN-unset} email=\${FULLSEND_JIRA_EMAIL-unset}" >> "${FULLSEND_ENV_LOG}"
+echo "token=\${FULLSEND_JIRA_TOKEN-unset} email=\${FULLSEND_JIRA_EMAIL-unset} source-github=\${GITHUB_REPOSITORY-unset} source-gitlab=\${CI_PROJECT_PATH-unset}" >> "${FULLSEND_ENV_LOG}"
+MOCK_TRACKER="" MOCK_PROJECT="" MOCK_NUMBER="" MOCK_LABEL="" MOCK_PREV=""
+for mock_arg in "\$@"; do
+  case "\${MOCK_PREV}" in
+    --tracker) MOCK_TRACKER="\${mock_arg}" ;;
+    --project) MOCK_PROJECT="\${mock_arg}" ;;
+    --number) MOCK_NUMBER="\${mock_arg}" ;;
+    --label) MOCK_LABEL="\${mock_arg}" ;;
+  esac
+  MOCK_PREV="\${mock_arg}"
+done
+mock_denied() {
+  [[ "\$(printf '%s' "\${MOCK_PROJECT}" | tr '[:upper:]' '[:lower:]')" == disallowed* ]] \
+    || [[ -n "\${FULLSEND_MOCK_DENY_PROJECT:-}" && "\${MOCK_PROJECT}" == "\${FULLSEND_MOCK_DENY_PROJECT}" ]]
+}
+if [[ "\$1" == "issues" ]] && [[ "\$2" == "add-label" ]]; then
+  echo "fullsend \$*" >> "${GH_LOG}"
+  echo "fullsend-label-add \${MOCK_PROJECT}#\${MOCK_NUMBER} [\${MOCK_LABEL}]" >> "${GH_LOG}"
+  if mock_denied; then
+    echo "Error: \${MOCK_PROJECT} is not allowed: add it to tracker.\${MOCK_TRACKER}.allowed_targets" >&2
+    exit 12
+  fi
+  if [[ "\${JIRA_MOCK_LABEL_FAIL:-}" == "1" || -n "\${FULLSEND_MOCK_LABEL_FAIL:-}" ]]; then
+    echo "Error: add label \${MOCK_LABEL}: Custom label field update failed" >&2
+    exit 1
+  fi
+  exit 0
+fi
+if [[ "\$1" == "issues" ]] && [[ "\$2" == "create" ]] && [[ "\${MOCK_TRACKER}" == "github" || "\${MOCK_TRACKER}" == "gitlab" ]]; then
+  MOCK_BODY=\$(cat)
+  echo "fullsend \$* <<BODY:\${MOCK_BODY}:BODY>>" >> "${GH_LOG}"
+  if mock_denied; then
+    echo "Error: \${MOCK_TRACKER} repository \"\${MOCK_PROJECT}\" is not allowed: add it to tracker.\${MOCK_TRACKER}.allowed_targets.repos" >&2
+    exit 12
+  fi
+  if [[ -n "\${GH_MOCK_ISSUE_FAIL_REPO:-}" ]] && \
+     [[ "\${GH_MOCK_ISSUE_FAIL_REPO}" == "*" || "\${GH_MOCK_ISSUE_FAIL_REPO}" == "\${MOCK_PROJECT}" ]]; then
+    echo "Error: creating issue: Could not resolve to a Repository with the name '\${MOCK_PROJECT}'" >&2
+    exit 1
+  fi
+  if [[ -n "\${CURL_MOCK_ISSUE_FAIL_PROJECT:-}" && "\${CURL_MOCK_ISSUE_FAIL_PROJECT}" == "\${MOCK_PROJECT//\//%2F}" ]] \
+     || [[ "\${CURL_MOCK_ISSUE_FAIL:-}" == "api-error" ]]; then
+    echo "Error: creating issue: GitLab API returned 404" >&2
+    exit 1
+  fi
+  if [[ "\${CURL_MOCK_ISSUE_FAIL:-}" == "null-url" ]]; then
+    echo '{"number":99}'
+    exit 0
+  fi
+  if [[ "\${MOCK_TRACKER}" == "gitlab" ]]; then
+    echo "{\"number\":99,\"url\":\"https://gitlab.com/\${MOCK_PROJECT}/-/issues/99\"}"
+  else
+    echo "{\"number\":99,\"url\":\"https://github.com/\${MOCK_PROJECT}/issues/99\"}"
+  fi
+  exit 0
+fi
 if [[ "\$1" == "issues" ]] && [[ "\$2" == "create" ]]; then
   if [[ "\$3" == "--help" ]]; then
     # Cobra prints the usage header and the command path on separate lines.
@@ -140,6 +211,10 @@ if [[ "\$1" == "issues" ]] && [[ "\$2" == "create" ]]; then
     echo "  --fullsend-dir string"
     echo "  --tracker string"
     exit 0
+  fi
+  if mock_denied; then
+    echo "Error: Jira project \"\${MOCK_PROJECT}\" is not allowed: add the project to tracker.jira.allowed_targets.projects" >&2
+    exit 12
   fi
   if [[ -n "\${FULLSEND_MOCK_FAIL_TITLE:-}" ]] && [[ "\$*" == *"--title \${FULLSEND_MOCK_FAIL_TITLE}"* ]]; then
     echo "ERROR: mocked creation failure for \${FULLSEND_MOCK_FAIL_TITLE}" >&2
@@ -390,21 +465,11 @@ export GH_TOKEN="fake-token"
 # shellcheck disable=SC2031 # FULLSEND_FORGE exported for subshell test runs
 export FULLSEND_FORGE="github"
 
-# allow_targets handler reads config.yaml from GITHUB_WORKSPACE.
-# Create a minimal workspace with an allowlist so existing tests pass
-# (test-org is allowed) and new tests can exercise the disallowed path.
+# The CLI reads allowed_targets from the config checkout in GITHUB_WORKSPACE
+# (passed as --fullsend-dir); the post-script itself never parses it.
 WORKSPACE="${TMPDIR}/workspace"
 mkdir -p "${WORKSPACE}"
-cat > "${WORKSPACE}/config.yaml" <<CFGEOF
-version: "1"
-tracker:
-  github:
-    allowed_targets:
-      orgs:
-        - test-org
-      repos:
-        - allowed-org/allowed-repo
-CFGEOF
+printf 'version: "1"\n' > "${WORKSPACE}/config.yaml"
 export GITHUB_WORKSPACE="${WORKSPACE}"
 
 # Fixture: a valid agent result with one proposal.
@@ -631,7 +696,14 @@ FIXTURE_DISALLOWED_TARGET='{
       "what_happened": "Logging was insufficient during incident.",
       "what_could_go_better": "Structured logging should be added.",
       "proposed_change": "Add structured log fields.",
-      "validation_criteria": "Log entries include request IDs."
+      "validation_criteria": "Log entries include request IDs.",
+      "related_issues": {
+        "searched": [
+          "structured logging request ids",
+          "external service logging"
+        ],
+        "found": []
+      }
     }
   ]
 }'
@@ -662,52 +734,6 @@ FIXTURE_MIXED_TARGETS='{
       "what_could_go_better": "It should also not break.",
       "proposed_change": "Fix the other thing.",
       "validation_criteria": "Other thing works.",
-      "related_issues": {
-        "searched": [
-          "skip review dispatch zero files",
-          "review dispatch routing"
-        ],
-        "found": []
-      }
-    }
-  ]
-}'
-
-# Fixture: proposal targeting a repo allowed by the repo-level allowlist.
-FIXTURE_REPO_ALLOWLIST_TARGET='{
-  "summary": "The retro analysis found one improvement opportunity.",
-  "proposals": [
-    {
-      "target_repo": "allowed-org/allowed-repo",
-      "title": "Fix repo-level allowed target",
-      "what_happened": "Something needs fixing in allowed-repo.",
-      "what_could_go_better": "It should be fixed.",
-      "proposed_change": "Fix it.",
-      "validation_criteria": "It is fixed.",
-      "related_issues": {
-        "searched": [
-          "skip review dispatch zero files",
-          "review dispatch routing"
-        ],
-        "found": []
-      }
-    }
-  ]
-}'
-
-# Fixture: proposal targeting the originating repo (always allowed).
-# Uses an org NOT in the allowlist so the test isolates the
-# originating-repo check from the org-allowlist check.
-FIXTURE_ORIGINATING_REPO_TARGET='{
-  "summary": "The retro analysis found one improvement opportunity.",
-  "proposals": [
-    {
-      "target_repo": "unlisted-org/originating-repo",
-      "title": "Improve self-repo handling",
-      "what_happened": "The originating repo had a gap.",
-      "what_could_go_better": "Should be handled.",
-      "proposed_change": "Add handling.",
-      "validation_criteria": "Handling works.",
       "related_issues": {
         "searched": [
           "skip review dispatch zero files",
@@ -1285,20 +1311,34 @@ run_test "happy-path-one-proposal" \
   "${FIXTURE_ONE_PROPOSAL}" \
   "repos/test-org/test-repo/issues/10/comments"
 
-# Verify that the happy-path also called gh issue create.
+# Verify that the happy-path created the issue through the fullsend CLI.
 run_test "happy-path-issue-created" \
   "${FIXTURE_ONE_PROPOSAL}" \
-  "gh issue create"
+  "fullsend issues create --tracker github --project test-org/target-repo --title"
 
-# Verify that the happy-path applied the ready-for-triage label.
+# Verify that the happy-path applied the ready-for-triage label to the issue
+# it created, through the fullsend CLI.
 run_test "happy-path-triage-label" \
   "${FIXTURE_ONE_PROPOSAL}" \
-  "ready-for-triage"
+  "fullsend-label-add test-org/target-repo#99 [ready-for-triage]"
 
-# Verify that gh label create is called before gh issue create.
-run_test "label-created-before-issue" \
+# The label event dispatches triage, so the label is applied after the
+# create. The CLI creates a missing label with the description and color
+# passed here; the script neither looks it up nor creates it.
+run_test "label-applied-with-metadata" \
   "${FIXTURE_ONE_PROPOSAL}" \
-  "gh label create ready-for-triage"
+  "fullsend issues add-label --tracker github --project test-org/target-repo --number 99 --label ready-for-triage --description Triggers triage agent dispatch --color 0E8A16"
+create_line=$(grep -nF "fullsend issues create --tracker github" "${GH_LOG}" | head -1 | cut -d: -f1)
+apply_line=$(grep -nF "fullsend-label-add test-org/target-repo#99 [ready-for-triage]" "${GH_LOG}" | head -1 | cut -d: -f1)
+if [[ -n "${create_line}" && -n "${apply_line}" ]] \
+  && [[ "${create_line}" -lt "${apply_line}" ]] \
+  && ! grep -qF "gh label create" "${GH_LOG}"; then
+  echo "PASS: ready-for-triage-applied-after-create"
+else
+  echo "FAIL: ready-for-triage-applied-after-create — expected create, then label, and no gh label create"
+  cat "${GH_LOG}"
+  FAILURES=$((FAILURES + 1))
+fi
 
 # Happy path: no proposals, comment posted successfully.
 run_test "happy-path-no-proposals" \
@@ -1382,7 +1422,7 @@ run_test "receipt-cross-repo-ref-rendered" \
 # Receipt gate: legacy proposal without a receipt is not filed.
 run_test_no_gh_call "receipt-gate-skips-filing" \
   "${FIXTURE_NO_RECEIPT}" \
-  "gh issue create" \
+  "fullsend issues create --tracker github" \
   "::warning::proposal[0] not filed"
 
 # Receipt gate: skipped proposal appears in the summary comment.
@@ -1401,7 +1441,7 @@ run_test_stdin "receipt-gate-folds-content" \
 # length-on-string bug that crashed the body builder mid-loop.
 run_test "receipt-gate-malformed-does-not-abort-filing" \
   "${FIXTURE_MALFORMED_THEN_VALID}" \
-  "gh issue create"
+  "fullsend issues create --tracker github"
 
 # Same fixture: the run still posts its summary comment (loop did not abort).
 run_test_stdin "receipt-gate-malformed-still-posts-summary" \
@@ -1411,48 +1451,48 @@ run_test_stdin "receipt-gate-malformed-still-posts-summary" \
 # Receipt gate: two blank phrases (length 2 but empty) are skipped.
 run_test_no_gh_call "receipt-gate-empty-strings-skipped" \
   "${FIXTURE_RECEIPT_EMPTY_STRINGS}" \
-  "gh issue create" \
+  "fullsend issues create --tracker github" \
   "::warning::proposal[0] not filed"
 
 # Receipt gate: a single search phrase is skipped.
 run_test_no_gh_call "receipt-gate-single-phrase-skipped" \
   "${FIXTURE_RECEIPT_SINGLE_PHRASE}" \
-  "gh issue create" \
+  "fullsend issues create --tracker github" \
   "::warning::proposal[0] not filed"
 
 # Receipt gate: two identical phrases are skipped (not two distinct searches).
 run_test_no_gh_call "receipt-gate-duplicate-phrases-skipped" \
   "${FIXTURE_RECEIPT_DUPLICATE_PHRASES}" \
-  "gh issue create" \
+  "fullsend issues create --tracker github" \
   "::warning::proposal[0] not filed"
 
 # Evidence-for gate: proposal titled "Evidence for #1234" is rejected.
 run_test_no_gh_call "evidence-for-rejected" \
   "${FIXTURE_EVIDENCE_FOR}" \
-  "gh issue create" \
+  "fullsend issues create --tracker github" \
   "::warning::proposal[0] rejected"
 
 # Evidence-for gate: case-insensitive rejection.
 run_test_no_gh_call "evidence-for-case-insensitive" \
   "${FIXTURE_EVIDENCE_UPPERCASE}" \
-  "gh issue create" \
+  "fullsend issues create --tracker github" \
   "::warning::proposal[0] rejected"
 
 # Evidence-for gate: "Additional evidence" variant rejected.
 run_test_no_gh_call "evidence-for-additional" \
   "${FIXTURE_ADDITIONAL_EVIDENCE}" \
-  "gh issue create" \
+  "fullsend issues create --tracker github" \
   "::warning::proposal[0] rejected"
 
 # Evidence-for gate: "Fix evidence gathering bug" is NOT rejected.
 run_test "evidence-false-positive" \
   "${FIXTURE_FALSE_POSITIVE}" \
-  "gh issue create"
+  "fullsend issues create --tracker github"
 
 # Evidence-for gate: mixed proposals — evidence one filtered, normal one filed.
 run_test "evidence-for-mixed-issue-created" \
   "${FIXTURE_MIXED}" \
-  "gh issue create"
+  "fullsend issues create --tracker github"
 
 run_test_stdout "evidence-for-mixed" \
   "${FIXTURE_MIXED}" \
@@ -1461,12 +1501,12 @@ run_test_stdout "evidence-for-mixed" \
 # Evidence-for gate: "evidence for #N" mid-title is NOT rejected.
 run_test "evidence-mid-title-not-rejected" \
   "${FIXTURE_MID_TITLE_EVIDENCE}" \
-  "gh issue create"
+  "fullsend issues create --tracker github"
 
 # Evidence-for gate: "Evidence for <no issue ref>" is NOT rejected.
 run_test "evidence-no-issueref-not-rejected" \
   "${FIXTURE_EVIDENCE_NO_ISSUEREF}" \
-  "gh issue create"
+  "fullsend issues create --tracker github"
 
 # Evidence-for gate: filtered content folded into summary comment body.
 run_test_stdin "evidence-for-folded-into-summary" \
@@ -1502,243 +1542,104 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# allow_targets tests
-# Verify that proposals targeting repos not in tracker.<provider>.allowed_targets
-# are skipped with a warning, while allowed targets proceed normally.
+# Fullsend CLI delegation (#2314)
+# Issues are created and labeled through `fullsend issues`, which enforces
+# allowed_targets. The post-script passes the config directory and the
+# originating repository as the source repository, never parses the policy
+# itself, and reports a refused destination (exit 12) as skipped while
+# filing the remaining proposals.
 # ---------------------------------------------------------------------------
 
-# Disallowed target: proposal is NOT filed, warning emitted.
-run_test_no_gh_call "allow-targets-disallowed-skipped" \
+# Refused target: reported as skipped, not as a creation failure.
+run_test_stdout_absent "allow-targets-disallowed-skipped" \
   "${FIXTURE_DISALLOWED_TARGET}" \
-  "gh issue create" \
-  "::warning::Skipping issue creation in 'disallowed-org/other-repo'"
+  "::warning::Did not create an issue in 'disallowed-org/other-repo' for proposal[0] (Improve logging in external service) — destination not allowed" \
+  "Failed to create issue"
 
-# Disallowed target: skipped proposal details appear in summary comment.
+# Refused target: skipped proposal details appear in summary comment.
 run_test_stdin "allow-targets-skipped-in-summary" \
   "${FIXTURE_DISALLOWED_TARGET}" \
-  "Proposals skipped (target repo not allowed)"
+  "- **Improve logging in external service** (\`disallowed-org/other-repo\`)"
 
-# Allowed target: proposal IS filed (test-org is in the org allowlist).
-run_test "allow-targets-allowed-filed" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "gh issue create"
+# The skipped section says where destinations are allowed.
+run_test_stdin "allow-targets-summary-names-config" \
+  "${FIXTURE_DISALLOWED_TARGET}" \
+  "File manually, or add the destination to the \`allowed_targets\` of the tracker connection in config.yaml:"
 
-# Repo-level allowlist: allowed-org/allowed-repo is in repos allowlist.
-run_test "allow-targets-repo-level-filed" \
-  "${FIXTURE_REPO_ALLOWLIST_TARGET}" \
-  "gh issue create"
-
-# Originating repo is always allowed even without explicit allowlist entry.
-# Override ORIGINATING_URL to an org NOT in the allowlist so this test
-# isolates the originating-repo check from the org-allowlist check.
-# shellcheck disable=SC2031 # ORIGINATING_URL exported for subshell test run
-ORIGINATING_URL="https://github.com/unlisted-org/originating-repo/pull/10"
-run_test "allow-targets-originating-repo-allowed" \
-  "${FIXTURE_ORIGINATING_REPO_TARGET}" \
-  "gh issue create"
-# shellcheck disable=SC2031 # ORIGINATING_URL exported for subshell test run
-ORIGINATING_URL="https://github.com/test-org/test-repo/pull/10"
-
-# Mixed targets: allowed proposal filed, disallowed skipped.
+# Mixed targets: the allowed proposal is filed and the refused one skipped.
 run_test "allow-targets-mixed-allowed-filed" \
   "${FIXTURE_MIXED_TARGETS}" \
-  "gh issue create"
+  "fullsend-label-add test-org/target-repo#99 [ready-for-triage]"
 
 run_test_stdout "allow-targets-mixed-disallowed-skipped" \
   "${FIXTURE_MIXED_TARGETS}" \
-  "::warning::Skipping issue creation in 'disallowed-org/other-repo'"
+  "::warning::Did not create an issue in 'disallowed-org/other-repo'"
 
-# No GITHUB_WORKSPACE: only originating repo is allowed.
-# Temporarily unset GITHUB_WORKSPACE so the config file is not found.
-unset GITHUB_WORKSPACE
-run_test_no_gh_call "allow-targets-no-workspace-cross-repo-blocked" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "gh issue create" \
-  "::warning::Skipping issue creation in 'test-org/target-repo'"
-
-# shellcheck disable=SC2031 # ORIGINATING_URL exported for subshell test run
-ORIGINATING_URL="https://github.com/unlisted-org/originating-repo/pull/10"
-run_test "allow-targets-no-workspace-originating-allowed" \
-  "${FIXTURE_ORIGINATING_REPO_TARGET}" \
-  "gh issue create"
-# shellcheck disable=SC2031 # ORIGINATING_URL exported for subshell test run
-ORIGINATING_URL="https://github.com/test-org/test-repo/pull/10"
-# shellcheck disable=SC2031 # GITHUB_WORKSPACE exported for subshell test run
-export GITHUB_WORKSPACE="${WORKSPACE}"
-
-# Skipped-proposal summary names the provider-specific config key.
-run_test_stdin "allow-targets-summary-names-tracker-key" \
+# issues_only has no summary to report a refusal in, so it fails the step.
+# shellcheck disable=SC2031 # RETRO_MODE exported for subshell test run
+RETRO_MODE="issues_only" run_test_stdout "allow-targets-issues-only-denied-exits-error" \
   "${FIXTURE_DISALLOWED_TARGET}" \
-  "update \`tracker.github.allowed_targets\` in config.yaml"
+  "issues_only mode encountered proposal failures or skipped targets" \
+  "true"
 
-# ---------------------------------------------------------------------------
-# Layered config tests (config.base.yaml beneath config.yaml)
-# tracker is replaced as a whole object when the overlay sets it and
-# inherited from the base otherwise; an unparseable layer fails closed.
-# ---------------------------------------------------------------------------
-
-# layered_workspace NAME BASE OVERLAY — point GITHUB_WORKSPACE at a fresh
-# workspace holding BASE as config.base.yaml and OVERLAY as config.yaml.
-# An empty BASE or OVERLAY leaves that file absent.
-layered_workspace() {
-  local ws="${TMPDIR}/layered-$1"
-  mkdir -p "${ws}"
-  if [[ -n "$2" ]]; then
-    printf '%s\n' "$2" > "${ws}/config.base.yaml"
-  fi
-  if [[ -n "$3" ]]; then
-    printf '%s\n' "$3" > "${ws}/config.yaml"
-  fi
-  # shellcheck disable=SC2031 # GITHUB_WORKSPACE exported for subshell test runs
-  export GITHUB_WORKSPACE="${ws}"
-}
-
-LAYERED_BASE_ORG='version: "1"
-tracker:
-  github:
-    allowed_targets:
-      orgs:
-        - test-org'
-LAYERED_SPARSE_OVERLAY='version: "1"'
-LAYERED_OVERLAY_REPO='version: "1"
-tracker:
-  github:
-    allowed_targets:
-      repos:
-        - allowed-org/allowed-repo'
-LAYERED_OVERLAY_EMPTY='version: "1"
-tracker:
-  github:
-    allowed_targets:
-      orgs: []
-      repos: []'
-LAYERED_INVALID='version: "1"
-tracker: [unclosed'
-
-layered_workspace "base-sparse" "${LAYERED_BASE_ORG}" "${LAYERED_SPARSE_OVERLAY}"
-run_test "layered-base-only-target-allowed" \
+# The config checkout in the workspace is passed as --fullsend-dir.
+run_test "cli-passes-workspace-config-dir" \
   "${FIXTURE_ONE_PROPOSAL}" \
-  "gh issue create --repo test-org/target-repo"
+  "--body - --fullsend-dir ${WORKSPACE}"
 
-layered_workspace "base-no-overlay" "${LAYERED_BASE_ORG}" ""
-run_test "layered-base-only-no-overlay-allowed" \
+RETRO_PER_REPO_WS="${TMPDIR}/per-repo-workspace"
+mkdir -p "${RETRO_PER_REPO_WS}/.fullsend"
+printf 'version: "1"\n' > "${RETRO_PER_REPO_WS}/.fullsend/config.yaml"
+GITHUB_WORKSPACE="${RETRO_PER_REPO_WS}" run_test "cli-passes-per-repo-config-dir" \
   "${FIXTURE_ONE_PROPOSAL}" \
-  "gh issue create --repo test-org/target-repo"
+  "--body - --fullsend-dir ${RETRO_PER_REPO_WS}/.fullsend"
 
-# Per-repo layout: both layers live under .fullsend/.
-LAYERED_PER_REPO="${TMPDIR}/layered-per-repo"
-mkdir -p "${LAYERED_PER_REPO}/.fullsend"
-printf '%s\n' "${LAYERED_BASE_ORG}" > "${LAYERED_PER_REPO}/.fullsend/config.base.yaml"
-printf '%s\n' "${LAYERED_SPARSE_OVERLAY}" > "${LAYERED_PER_REPO}/.fullsend/config.yaml"
-# shellcheck disable=SC2031 # GITHUB_WORKSPACE exported for subshell test run
-export GITHUB_WORKSPACE="${LAYERED_PER_REPO}"
-run_test "layered-per-repo-base-only-target-allowed" \
+# Without a config checkout the CLI gets no --fullsend-dir and allows only
+# the source repository.
+RETRO_EMPTY_WS="${TMPDIR}/empty-workspace"
+mkdir -p "${RETRO_EMPTY_WS}"
+GITHUB_WORKSPACE="${RETRO_EMPTY_WS}" run_test "cli-no-config-omits-fullsend-dir" \
   "${FIXTURE_ONE_PROPOSAL}" \
-  "gh issue create --repo test-org/target-repo"
+  "fullsend issues create --tracker github --project test-org/target-repo"
+if grep -qF -- "--fullsend-dir" "${GH_LOG}"; then
+  echo "FAIL: cli-no-config-omits-fullsend-dir-flag — --fullsend-dir passed without a config checkout"
+  cat "${GH_LOG}"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: cli-no-config-omits-fullsend-dir-flag"
+fi
 
-layered_workspace "overlay-wins" "${LAYERED_BASE_ORG}" "${LAYERED_OVERLAY_REPO}"
-run_test_no_gh_call "layered-overlay-tracker-replaces-base" \
+# The agent job runs in the .fullsend repo, so GITHUB_REPOSITORY names it;
+# the CLI must see the originating repo as its source repository instead.
+GITHUB_REPOSITORY="test-org/.fullsend" run_test "cli-source-repo-is-originating-repo" \
   "${FIXTURE_ONE_PROPOSAL}" \
-  "gh issue create" \
-  "::warning::Skipping issue creation in 'test-org/target-repo'"
-run_test "layered-overlay-tracker-target-allowed" \
-  "${FIXTURE_REPO_ALLOWLIST_TARGET}" \
-  "gh issue create --repo allowed-org/allowed-repo"
+  "fullsend issues create --tracker github --project test-org/target-repo"
+if grep -qF "source-github=test-org/test-repo " "${FULLSEND_ENV_LOG}" \
+  && ! grep -qF "source-github=test-org/.fullsend " "${FULLSEND_ENV_LOG}"; then
+  echo "PASS: cli-gets-originating-repo-as-github-repository"
+else
+  echo "FAIL: cli-gets-originating-repo-as-github-repository — CLI did not get the originating repo as GITHUB_REPOSITORY"
+  cat "${FULLSEND_ENV_LOG}"
+  FAILURES=$((FAILURES + 1))
+fi
 
-layered_workspace "overlay-empty" "${LAYERED_BASE_ORG}" "${LAYERED_OVERLAY_EMPTY}"
-run_test_no_gh_call "layered-overlay-explicit-empty-not-inherited" \
+# The post-script does not parse the policy: a config it cannot read is the
+# CLI's to judge, and produces no script-side allowlist warning.
+RETRO_INVALID_WS="${TMPDIR}/invalid-workspace"
+mkdir -p "${RETRO_INVALID_WS}"
+printf 'version: "1"\ntracker: [unclosed\n' > "${RETRO_INVALID_WS}/config.yaml"
+GITHUB_WORKSPACE="${RETRO_INVALID_WS}" run_test_stdout_absent "cli-config-not-parsed-by-script" \
   "${FIXTURE_ONE_PROPOSAL}" \
-  "gh issue create" \
-  "::warning::Skipping issue creation in 'test-org/target-repo'"
+  "Created: https://github.com/test-org/target-repo/issues/99" \
+  "cannot parse"
 
-# An explicit null tracker inherits the base grants and warns about it; a
-# sparse overlay (no tracker key) or an empty target policy does not.
-layered_workspace "overlay-null" "${LAYERED_BASE_ORG}" 'version: "1"
-tracker:'
-run_test_stdout "layered-overlay-null-tracker-warns" \
+# A label the CLI cannot add leaves the issue filed and linked, with a
+# warning.
+FULLSEND_MOCK_LABEL_FAIL=1 run_test_stdout "cli-label-failure-keeps-issue" \
   "${FIXTURE_ONE_PROPOSAL}" \
-  "::warning::config.yaml sets tracker to null, so cross-repo targets from config.base.yaml are inherited"
-run_test "layered-overlay-null-tracker-inherits" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "gh issue create --repo test-org/target-repo"
-layered_workspace "base-sparse-nowarn" "${LAYERED_BASE_ORG}" "${LAYERED_SPARSE_OVERLAY}"
-run_test_stdout_absent "layered-sparse-overlay-no-null-warning" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "Created:" \
-  "sets tracker to null"
-
-layered_workspace "no-base" "" "${LAYERED_SPARSE_OVERLAY}"
-run_test_no_gh_call "layered-no-base-sparse-overlay-skipped" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "gh issue create" \
-  "::warning::Skipping issue creation in 'test-org/target-repo'"
-
-layered_workspace "invalid-base" "${LAYERED_INVALID}" "${LAYERED_OVERLAY_REPO}"
-run_test_no_gh_call "layered-invalid-base-fails-closed" \
-  "${FIXTURE_REPO_ALLOWLIST_TARGET}" \
-  "gh issue create" \
-  "::warning::cannot parse config.base.yaml"
-
-layered_workspace "invalid-overlay" "${LAYERED_BASE_ORG}" "${LAYERED_INVALID}"
-run_test_no_gh_call "layered-invalid-overlay-fails-closed" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "gh issue create" \
-  "::warning::cannot parse config.yaml"
-
-# The originating repo stays allowed even when config cannot be parsed.
-layered_workspace "invalid-base-source" "${LAYERED_INVALID}" "${LAYERED_SPARSE_OVERLAY}"
-# shellcheck disable=SC2031 # ORIGINATING_URL exported for subshell test run
-ORIGINATING_URL="https://github.com/unlisted-org/originating-repo/pull/10"
-run_test "layered-invalid-base-originating-allowed" \
-  "${FIXTURE_ORIGINATING_REPO_TARGET}" \
-  "gh issue create --repo unlisted-org/originating-repo"
-# shellcheck disable=SC2031 # ORIGINATING_URL exported for subshell test run
-ORIGINATING_URL="https://github.com/test-org/test-repo/pull/10"
-
-# Only the provider issues are created on grants targets: GitLab groups do
-# not admit GitHub repositories, and an ambiguous multi-provider mapping
-# grants nothing.
-layered_workspace "other-provider" "" 'tracker:
-  gitlab:
-    allowed_targets:
-      groups:
-        - test-org'
-run_test_no_gh_call "tracker-other-provider-not-honored" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "gh issue create" \
-  "::warning::Skipping issue creation in 'test-org/target-repo'"
-
-layered_workspace "multi-provider" "" 'tracker:
-  github:
-    allowed_targets:
-      orgs:
-        - test-org
-  gitlab:
-    allowed_targets:
-      groups:
-        - test-org'
-run_test_no_gh_call "tracker-multiple-providers-grant-nothing" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "gh issue create" \
-  "::warning::Skipping issue creation in 'test-org/target-repo'"
-run_test_no_gh_call "tracker-multiple-providers-warns" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "gh issue create" \
-  "::warning::tracker mapping selects provider(s) 'github,gitlab'"
-
-# A leftover create_issues.allow_targets key is no longer read and is named
-# in a warning.
-layered_workspace "old-key" "" 'create_issues:
-  allow_targets:
-    orgs:
-      - test-org'
-run_test_no_gh_call "old-allow-targets-key-warns" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "gh issue create" \
-  "::warning::config.yaml sets create_issues.allow_targets, which is no longer read"
-
-# shellcheck disable=SC2031 # GITHUB_WORKSPACE exported for subshell test run
-export GITHUB_WORKSPACE="${WORKSPACE}"
+  "::warning::Issue created but failed to apply label for proposal[0]"
+assert_file_contains "cli-label-failure-issue-linked" "${GH_STDIN_LOG}" \
+  "(https://github.com/test-org/target-repo/issues/99)"
 
 # ---------------------------------------------------------------------------
 # Issue-creation failure tests
@@ -1755,7 +1656,7 @@ assert_create_fail_exit "create-fail-then-ok-exit-zero"
 assert_file_contains "create-fail-then-ok-error-logged" "${TMPDIR}/stdout.log" \
   "::warning::Failed to create issue in test-org/unavailable-repo for proposal[0] (Proposal in unavailable repo)"
 assert_file_contains "create-fail-then-ok-later-attempted" "${GH_LOG}" \
-  "gh issue create --repo test-org/target-repo"
+  "fullsend issues create --tracker github --project test-org/target-repo"
 assert_file_contains "create-fail-then-ok-summary-posted" "${GH_LOG}" \
   "repos/test-org/test-repo/issues/10/comments"
 assert_file_contains "create-fail-then-ok-success-linked" "${GH_STDIN_LOG}" \
@@ -1783,16 +1684,18 @@ assert_file_lacks "create-all-fail-no-filed-section" "${GH_STDIN_LOG}" \
 assert_file_contains "create-all-fail-both-listed" "${GH_STDIN_LOG}" \
   "- **Proposal in available repo** (\`test-org/target-repo\`)"
 
-# Allowlist gate still applies: a disallowed target is skipped (never
-# attempted) and reported as skipped, not as a creation failure.
+# A refused destination stays distinct from a failed create: it is reported
+# as skipped, not as a creation failure, even when other creates fail.
 run_create_fail_case "create-fail-allowlist-preserved" \
   "${FIXTURE_MIXED_TARGETS}" \
   GH_MOCK_ISSUE_FAIL_REPO "*"
 assert_create_fail_exit "create-fail-allowlist-preserved-exit-zero"
-assert_file_lacks "create-fail-allowlist-preserved-not-attempted" "${GH_LOG}" \
-  "gh issue create --repo disallowed-org/other-repo"
+assert_file_lacks "create-fail-allowlist-preserved-not-a-failure" "${TMPDIR}/stdout.log" \
+  "Failed to create issue in disallowed-org/other-repo"
 assert_file_contains "create-fail-allowlist-preserved-skipped" "${GH_STDIN_LOG}" \
   "Proposals skipped (target repo not allowed)"
+assert_file_contains "create-fail-allowlist-preserved-skipped-listed" "${GH_STDIN_LOG}" \
+  "- **Fix disallowed repo issue** (\`disallowed-org/other-repo\`)"
 assert_file_contains "create-fail-allowlist-preserved-failed" "${GH_STDIN_LOG}" \
   "- **Fix allowed repo issue** (\`test-org/target-repo\`)"
 
@@ -1902,18 +1805,25 @@ unset FULLSEND_TRACKER
 export RETRO_MODE="summary_only"
 run_test_no_gh_call "github-summary-only-no-issue" \
   "${FIXTURE_ONE_PROPOSAL}" \
-  "gh issue create" \
+  "fullsend issues create --tracker github" \
   "Mode is summary_only — skipping issue creation for proposal[0]"
 assert_file_contains "github-summary-only-in-summary" "${GH_STDIN_LOG}" \
   "### Proposals (issue creation disabled)"
 assert_file_contains "github-summary-only-proposal-listed" "${GH_STDIN_LOG}" \
   "- **Improve error handling in widget service** (\`test-org/target-repo\`)"
+if ! jq -e '.proposals_summary_only == 1 and .proposals_filed == 0 and .proposals_skipped_receipt == 0 and .proposals_skipped_inflight == 0' \
+  "${TMPDIR}/run-github-summary-only-no-issue/retro-outcome-metrics.json" >/dev/null; then
+  echo "FAIL: github-summary-only-metrics"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: github-summary-only-metrics"
+fi
 
 # issues_only: the issue is filed and no summary comment is posted.
 export RETRO_MODE="issues_only"
 run_test "github-issues-only-files-issue" \
   "${FIXTURE_ONE_PROPOSAL}" \
-  "gh issue create"
+  "fullsend issues create --tracker github"
 assert_file_contains "github-issues-only-skips-comment" "${TMPDIR}/stdout.log" \
   "Mode is issues_only — skipping summary comment posting"
 if [[ -s "${GH_STDIN_LOG}" ]]; then
@@ -1937,21 +1847,13 @@ export ORIGINATING_URL="https://gitlab.com/test-group/test-project/-/merge_reque
 # shellcheck disable=SC2031 # GITLAB_TOKEN exported for subshell test runs
 export GITLAB_TOKEN="fake-gitlab-token"
 export CI_SERVER_HOST="gitlab.com"
-unset GH_TOKEN
+# GitLab runners set CI_PROJECT_DIR, not GITHUB_WORKSPACE.
+unset GH_TOKEN GITHUB_WORKSPACE
 
-# GitLab workspace config — same allowlist structure.
+# GitLab workspace config, passed to the CLI as --fullsend-dir.
 GL_WORKSPACE="${TMPDIR}/gl-workspace"
 mkdir -p "${GL_WORKSPACE}"
-cat > "${GL_WORKSPACE}/config.yaml" <<CFGEOF
-version: "1"
-tracker:
-  gitlab:
-    allowed_targets:
-      groups:
-        - test-group
-      repos:
-        - allowed-org/allowed-repo
-CFGEOF
+printf 'version: "1"\n' > "${GL_WORKSPACE}/config.yaml"
 # shellcheck disable=SC2031 # CI_PROJECT_DIR exported for subshell test runs
 export CI_PROJECT_DIR="${GL_WORKSPACE}"
 
@@ -2019,30 +1921,6 @@ GL_FIXTURE_SUBGROUP='{
   ]
 }'
 
-# GitLab fixture: proposal targeting originating repo in an unlisted org.
-# Tests that is_target_allowed always allows the originating repo regardless
-# of allow_targets — the GitLab analogue of allow-targets-originating-repo-allowed.
-GL_FIXTURE_ORIGINATING_REPO_TARGET='{
-  "summary": "The retro analysis found one improvement opportunity.",
-  "proposals": [
-    {
-      "target_repo": "unlisted-group/originating-project",
-      "title": "Improve self-repo handling",
-      "what_happened": "The originating repo had a gap.",
-      "what_could_go_better": "Should be handled.",
-      "proposed_change": "Add handling.",
-      "validation_criteria": "Handling works.",
-      "related_issues": {
-        "searched": [
-          "skip review dispatch zero files",
-          "review dispatch routing"
-        ],
-        "found": []
-      }
-    }
-  ]
-}'
-
 # GitLab fixture: a legacy six-field proposal without a dedup receipt.
 GL_FIXTURE_NO_RECEIPT='{
   "summary": "The retro analysis found one improvement opportunity.",
@@ -2073,7 +1951,7 @@ GL_FIXTURE_EVIDENCE_FOR_MR='{
   ]
 }'
 
-# GitLab fixture: proposal targeting a disallowed org (not in allow_targets).
+# GitLab fixture: proposal targeting a project the (mock) CLI refuses.
 GL_FIXTURE_DISALLOWED_TARGET='{
   "summary": "The retro analysis found one improvement opportunity.",
   "proposals": [
@@ -2083,7 +1961,14 @@ GL_FIXTURE_DISALLOWED_TARGET='{
       "what_happened": "Logs were insufficient.",
       "what_could_go_better": "Add structured logging.",
       "proposed_change": "Add log fields.",
-      "validation_criteria": "Logs contain expected fields."
+      "validation_criteria": "Logs contain expected fields.",
+      "related_issues": {
+        "searched": [
+          "structured logging fields",
+          "external project logging"
+        ],
+        "found": []
+      }
     }
   ]
 }'
@@ -2151,7 +2036,7 @@ run_gl_test() {
   # Verify no gh CLI calls were made on GitLab paths (checked for both
   # success and expected-failure runs to catch regressions in intermediate
   # operations like forge_create_label / forge_create_issue).
-  if [[ -s "${GH_LOG}" ]]; then
+  if grep -q '^gh ' "${GH_LOG}"; then
     echo "FAIL: ${test_name} — gh CLI was called (expected none for GitLab)"
     echo "Actual gh calls:"
     cat "${GH_LOG}"
@@ -2215,7 +2100,7 @@ run_gl_test_no_gh_call() {
 
   # Verify no gh CLI calls were made (checked before exit-code handling to
   # catch leaks even on failure paths, matching run_gl_test's structure).
-  if [[ -s "${GH_LOG}" ]]; then
+  if grep -q '^gh ' "${GH_LOG}"; then
     echo "FAIL: ${test_name} — gh CLI was called (expected none for GitLab)"
     echo "Actual gh calls:"
     cat "${GH_LOG}"
@@ -2251,10 +2136,17 @@ run_gl_test_no_gh_call "gl-happy-path-no-proposals" \
   "${GL_FIXTURE_NO_PROPOSALS}" \
   "Post-retro complete."
 
-# GitLab: curl is used for issue creation.
-run_gl_test "gl-issue-created-via-curl" \
+# GitLab: the fullsend CLI creates the issue and applies ready-for-triage
+# after the create, with the config checkout as --fullsend-dir.
+run_gl_test "gl-issue-created-via-cli" \
   "${GL_FIXTURE_ONE_PROPOSAL}" \
-  "Created:"
+  "Created: https://gitlab.com/test-group/target-project/-/issues/99"
+assert_file_contains "gl-issue-create-cli-call" "${GH_LOG}" \
+  "fullsend issues create --tracker gitlab --project test-group/target-project --title Improve error handling in widget service --body - --fullsend-dir ${GL_WORKSPACE}"
+assert_file_contains "gl-issue-triage-label-applied" "${GH_LOG}" \
+  "fullsend-label-add test-group/target-project#99 [ready-for-triage]"
+assert_file_contains "gl-issue-triage-label-metadata" "${GH_LOG}" \
+  "fullsend issues add-label --tracker gitlab --project test-group/target-project --number 99 --label ready-for-triage --description Triggers triage agent dispatch --color 0E8A16"
 
 # GitLab: evidence-for filtering works the same.
 run_gl_test "gl-evidence-for-rejected" \
@@ -2292,57 +2184,25 @@ fi
 # shellcheck disable=SC2031 # ORIGINATING_URL exported for subshell test run
 ORIGINATING_URL="https://gitlab.com/test-group/test-project/-/merge_requests/10"
 
-# GitLab: disallowed target org is skipped with warning.
+# GitLab: a destination the CLI refuses is reported as skipped.
 run_gl_test "gl-disallowed-target-skipped" \
   "${GL_FIXTURE_DISALLOWED_TARGET}" \
-  "not in tracker.gitlab.allowed_targets"
+  "::warning::Did not create an issue in 'disallowed-org/some-project' for proposal[0] (Improve logging in external project) — destination not allowed"
 
-# GitLab: a subgroup in allowed_targets.groups admits projects nested under
-# it, but not projects in its parent group.
-GL_SUBGROUP_WORKSPACE="${TMPDIR}/gl-subgroup-workspace"
-mkdir -p "${GL_SUBGROUP_WORKSPACE}"
-cat > "${GL_SUBGROUP_WORKSPACE}/config.yaml" <<CFGEOF
-tracker:
-  gitlab:
-    allowed_targets:
-      groups:
-        - test-group/subgroup
-CFGEOF
-# shellcheck disable=SC2031 # CI_PROJECT_DIR exported for subshell test runs
-export CI_PROJECT_DIR="${GL_SUBGROUP_WORKSPACE}"
-run_gl_test_no_gh_call "gl-subgroup-group-target-allowed" \
-  "${GL_FIXTURE_SUBGROUP}" \
-  "Created: "
-run_gl_test "gl-subgroup-group-parent-skipped" \
-  "${GL_FIXTURE_ONE_PROPOSAL}" \
-  "::warning::Skipping issue creation in 'test-group/target-project'"
-
-# GitLab: base-only group target is inherited by a sparse overlay.
-GL_LAYERED_WORKSPACE="${TMPDIR}/gl-layered-workspace"
-mkdir -p "${GL_LAYERED_WORKSPACE}"
-cat > "${GL_LAYERED_WORKSPACE}/config.base.yaml" <<CFGEOF
-tracker:
-  gitlab:
-    allowed_targets:
-      groups:
-        - test-group
-CFGEOF
-printf 'version: "1"\n' > "${GL_LAYERED_WORKSPACE}/config.yaml"
-# shellcheck disable=SC2031 # CI_PROJECT_DIR exported for subshell test runs
-export CI_PROJECT_DIR="${GL_LAYERED_WORKSPACE}"
-run_gl_test_no_gh_call "gl-layered-base-only-target-allowed" \
+# GitLab: the CLI sees the originating project as its source repository,
+# not the config repository the job runs in.
+: > "${FULLSEND_ENV_LOG}"
+CI_PROJECT_PATH="test-group/.fullsend" run_gl_test_no_gh_call "gl-cli-source-repo-is-originating-project" \
   "${GL_FIXTURE_ONE_PROPOSAL}" \
   "Created: "
-# shellcheck disable=SC2031 # CI_PROJECT_DIR exported for subshell test runs
-export CI_PROJECT_DIR="${GL_WORKSPACE}"
-
-# GitLab: originating repo is always allowed even when its org is NOT in the
-# allowlist — isolates the originating-repo bypass from the org allowlist.
-# shellcheck disable=SC2031 # ORIGINATING_URL exported for subshell test run
-ORIGINATING_URL="https://gitlab.com/unlisted-group/originating-project/-/merge_requests/10"
-run_gl_test_no_gh_call "gl-originating-repo-always-allowed" \
-  "${GL_FIXTURE_ORIGINATING_REPO_TARGET}" \
-  "Post-retro complete."
+if grep -qF "source-gitlab=test-group/test-project" "${FULLSEND_ENV_LOG}" \
+  && ! grep -qF "source-gitlab=test-group/.fullsend" "${FULLSEND_ENV_LOG}"; then
+  echo "PASS: gl-cli-gets-originating-project-as-ci-project-path"
+else
+  echo "FAIL: gl-cli-gets-originating-project-as-ci-project-path — CLI did not get the originating project as CI_PROJECT_PATH"
+  cat "${FULLSEND_ENV_LOG}"
+  FAILURES=$((FAILURES + 1))
+fi
 
 # GitLab receipt gate: legacy proposal without a receipt is not filed.
 # The receipt rendering itself is shared jq (BODY) already covered by the
@@ -2353,22 +2213,21 @@ run_gl_test "gl-receipt-gate-skips-filing" \
 # shellcheck disable=SC2031 # ORIGINATING_URL exported for subshell test run
 ORIGINATING_URL="https://gitlab.com/test-group/test-project/-/merge_requests/10"
 
-# GitLab: no CI_PROJECT_DIR — cross-repo proposals blocked, originating allowed.
-# Mirrors the GitHub allow-targets-no-workspace tests.
-unset CI_PROJECT_DIR
-run_gl_test "gl-no-workspace-cross-repo-blocked" \
+# GitLab: without a config checkout the CLI gets no --fullsend-dir and
+# allows only the source repository.
+GL_EMPTY_WS="${TMPDIR}/gl-empty-workspace"
+mkdir -p "${GL_EMPTY_WS}"
+CI_PROJECT_DIR="${GL_EMPTY_WS}" run_gl_test_no_gh_call "gl-no-config-omits-fullsend-dir" \
   "${GL_FIXTURE_ONE_PROPOSAL}" \
-  "::warning::Skipping issue creation in 'test-group/target-project'"
-
-# shellcheck disable=SC2031 # ORIGINATING_URL exported for subshell test run
-ORIGINATING_URL="https://gitlab.com/unlisted-group/originating-project/-/merge_requests/10"
-run_gl_test_no_gh_call "gl-no-workspace-originating-allowed" \
-  "${GL_FIXTURE_ORIGINATING_REPO_TARGET}" \
   "Post-retro complete."
-# shellcheck disable=SC2031 # ORIGINATING_URL exported for subshell test run
-ORIGINATING_URL="https://gitlab.com/test-group/test-project/-/merge_requests/10"
-# shellcheck disable=SC2031 # CI_PROJECT_DIR exported for subshell test run
-export CI_PROJECT_DIR="${GL_WORKSPACE}"
+if grep -qF "fullsend issues create --tracker gitlab --project test-group/target-project" "${GH_LOG}" \
+  && ! grep -qF -- "--fullsend-dir" "${GH_LOG}"; then
+  echo "PASS: gl-no-config-omits-fullsend-dir-flag"
+else
+  echo "FAIL: gl-no-config-omits-fullsend-dir-flag — expected a create with no --fullsend-dir"
+  cat "${GH_LOG}"
+  FAILURES=$((FAILURES + 1))
+fi
 
 # GitLab: invalid originating URL rejected.
 # shellcheck disable=SC2031 # ORIGINATING_URL exported for subshell test run
@@ -2462,19 +2321,18 @@ run_gl_test "gl-comment-422-fatal" \
   "true" \
   "422"
 
-# GitLab: issue creation returns response without web_url — reported,
-# but non-fatal.
+# GitLab: a create result without an issue URL — reported, but non-fatal.
 run_gl_test "gl-issue-null-web-url-non-fatal" \
   "${GL_FIXTURE_ONE_PROPOSAL}" \
-  "GitLab API error: unexpected response from issue creation" \
+  "fullsend issues create returned no issue URL for test-group/target-project" \
   "false" \
   "" \
   "null-url"
 
-# GitLab: issue creation HTTP error (curl fails) — reported, but non-fatal.
+# GitLab: issue creation API error — reported, but non-fatal.
 run_gl_test "gl-issue-api-error-non-fatal" \
   "${GL_FIXTURE_ONE_PROPOSAL}" \
-  "GitLab API error: issue creation failed" \
+  "::warning::Failed to create issue in test-group/target-project for proposal[0]" \
   "false" \
   "" \
   "api-error"
@@ -2485,11 +2343,17 @@ run_create_fail_case "gl-create-fail-then-ok" \
   "${GL_FIXTURE_CREATE_FAIL_THEN_OK}" \
   CURL_MOCK_ISSUE_FAIL_PROJECT "test-group%2Funavailable-project"
 assert_create_fail_exit "gl-create-fail-then-ok-exit-zero"
-assert_file_lacks "gl-create-fail-then-ok-no-gh" "${GH_LOG}" "gh "
+if grep -q '^gh ' "${GH_LOG}"; then
+  echo "FAIL: gl-create-fail-then-ok-no-gh — gh CLI was called"
+  cat "${GH_LOG}"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: gl-create-fail-then-ok-no-gh"
+fi
 assert_file_contains "gl-create-fail-then-ok-error-logged" "${TMPDIR}/stdout.log" \
   "::warning::Failed to create issue in test-group/unavailable-project for proposal[0] (Proposal in unavailable project)"
-assert_file_contains "gl-create-fail-then-ok-later-attempted" "${CURL_LOG}" \
-  "/projects/test-group%2Ftarget-project/issues"
+assert_file_contains "gl-create-fail-then-ok-later-attempted" "${GH_LOG}" \
+  "fullsend issues create --tracker gitlab --project test-group/target-project"
 assert_file_contains "gl-create-fail-then-ok-summary-posted" "${CURL_LOG}" \
   "/merge_requests/10/notes"
 assert_file_contains "gl-create-fail-then-ok-success-linked" "${CURL_BODY_LOG}" \
@@ -2538,17 +2402,18 @@ if ! grep -q "/projects/" "${CURL_LOG}"; then
 else
   echo "PASS: gl-curl-endpoints-correct (CURL_LOG has /projects/ calls)"
 fi
-if ! grep -q "/labels" "${CURL_LOG}"; then
-  echo "FAIL: gl-curl-endpoints-labels — CURL_LOG missing /labels endpoint"
+if grep -q "/labels" "${CURL_LOG}"; then
+  echo "FAIL: gl-curl-endpoints-labels — CURL_LOG has a /labels call; label creation belongs to the fullsend CLI"
+  cat "${CURL_LOG}"
   FAILURES=$((FAILURES + 1))
 else
-  echo "PASS: gl-curl-endpoints-labels (CURL_LOG has /labels calls)"
+  echo "PASS: gl-curl-endpoints-labels (no /labels calls; the CLI creates missing labels)"
 fi
-if ! grep -q "/issues" "${CURL_LOG}"; then
-  echo "FAIL: gl-curl-endpoints-issues — CURL_LOG missing /issues endpoint"
+if ! grep -qF "fullsend issues create --tracker gitlab --project test-group/target-project" "${GH_LOG}"; then
+  echo "FAIL: gl-cli-create-call — issue was not created through the fullsend CLI"
   FAILURES=$((FAILURES + 1))
 else
-  echo "PASS: gl-curl-endpoints-issues (CURL_LOG has /issues calls)"
+  echo "PASS: gl-cli-create-call (issue created through the fullsend CLI)"
 fi
 if ! grep -q "/merge_requests/10/notes" "${CURL_LOG}"; then
   echo "FAIL: gl-curl-endpoints-notes — CURL_LOG missing /merge_requests/10/notes endpoint"
@@ -2557,17 +2422,18 @@ else
   echo "PASS: gl-curl-endpoints-notes (CURL_LOG has /merge_requests/10/notes)"
 fi
 
-# GitLab: subgroup project paths are correctly URL-encoded in API calls.
+# GitLab: subgroup project paths reach the fullsend CLI, which creates the
+# issue and labels it, as the full unencoded path.
 run_gl_test_no_gh_call "gl-subgroup-url-encoding" \
   "${GL_FIXTURE_SUBGROUP}" \
   "Post-retro complete."
-if ! grep -q "test-group%2Fsubgroup%2Ftarget-project" "${CURL_LOG}"; then
-  echo "FAIL: gl-subgroup-url-encoding — CURL_LOG missing URL-encoded subgroup path"
-  echo "Actual curl calls:"
-  cat "${CURL_LOG}"
+if ! grep -qF "fullsend issues add-label --tracker gitlab --project test-group/subgroup/target-project --number" "${GH_LOG}"; then
+  echo "FAIL: gl-subgroup-url-encoding — label not added with the full subgroup path"
+  echo "Actual fullsend calls:"
+  cat "${GH_LOG}"
   FAILURES=$((FAILURES + 1))
 else
-  echo "PASS: gl-subgroup-url-encoding (CURL_LOG has encoded subgroup path)"
+  echo "PASS: gl-subgroup-url-encoding (CLI received the full subgroup path)"
 fi
 
 # GitLab: evidence-for with MR reference (!) filtered same as # reference.
@@ -2614,7 +2480,7 @@ elif ! grep -qF "Reading retro result from: ${gl_vdir}/agent-result.json" "${TMP
   echo "FAIL: gl-validated-dir — expected validated dir path in stdout"
   cat "${TMPDIR}/stdout.log"
   FAILURES=$((FAILURES + 1))
-elif [[ -s "${GH_LOG}" ]]; then
+elif grep -q '^gh ' "${GH_LOG}"; then
   echo "FAIL: gl-validated-dir — gh CLI was called (expected none for GitLab)"
   FAILURES=$((FAILURES + 1))
 else
@@ -2635,8 +2501,8 @@ export ORIGINATING_URL="https://github.com/test-org/test-repo/pull/10"
 export FULLSEND_TRACKER="jira"
 export JIRA_BASE_URL="https://mock.atlassian.net"
 mkdir -p "${TMPDIR}/dot-fullsend"
-# For a Jira tracker the allowlist and primary project are read from
-# FULLSEND_DIR, the directory the fullsend CLI reads.
+# For a Jira tracker the fullsend CLI and the Jira REST routing read their
+# settings from FULLSEND_DIR.
 cat > "${TMPDIR}/dot-fullsend/config.yaml" <<CFGEOF
 tracker:
   jira:
@@ -3071,12 +2937,11 @@ export JIRA_MOCK_CREATE_NO_LABELS="1"
 run_test_stdout "jira/create-screen-without-labels-still-labelled" \
   "${FIXTURE_ONE_PROPOSAL}" \
   "Created: https://mock.atlassian.net/browse/PROJ-100"
-if grep -qF -- '--request PUT' "${CURL_LOG}" 2>/dev/null \
-  && grep -qF '/issue/PROJ-100' "${CURL_LOG}" 2>/dev/null; then
+if grep -qF -- 'fullsend issues add-label --tracker jira --project PROJ --number 100 --label ready-for-triage' "${FULLSEND_LOG}" 2>/dev/null; then
   echo "PASS: jira/create-screen-without-labels-still-labelled-put"
 else
-  echo "FAIL: jira/create-screen-without-labels-still-labelled-put — label PUT was skipped"
-  cat "${CURL_LOG}" 2>/dev/null || true
+  echo "FAIL: jira/create-screen-without-labels-still-labelled-put — label update was skipped"
+  cat "${FULLSEND_LOG}" 2>/dev/null || true
   FAILURES=$((FAILURES + 1))
 fi
 unset JIRA_MOCK_CREATE_NO_LABELS
@@ -3261,7 +3126,7 @@ else
   echo "PASS: jira/label-fail-not-under-failed"
 fi
 
-if grep -qF "Issue created but failed to apply label in Jira" "${TMPDIR}/stdout.log" 2>/dev/null; then
+if grep -qF "Issue created but failed to apply label for proposal[0]" "${TMPDIR}/stdout.log" 2>/dev/null; then
   echo "PASS: jira/label-fail-warned"
 else
   echo "FAIL: jira/label-fail-warned — label failure was not reported"
@@ -3270,7 +3135,26 @@ else
 fi
 unset JIRA_MOCK_LABEL_FAIL
 
-# 12. An explicit empty list denies other projects when the primary project differs.
+# 12. The fullsend CLI enforces the Jira target policy. A project it refuses
+# (exit 12) is reported as skipped, not as a creation failure, and the
+# summary is still posted.
+FULLSEND_MOCK_DENY_PROJECT="PROJ" run_test_stdout_absent "jira/denied-project-skipped" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "::warning::Did not create an issue in 'PROJ' for proposal[0] (Improve error handling in widget service) — destination not allowed" \
+  "Failed to create Jira issue"
+
+if grep -qF "Proposals skipped (target repo not allowed)" "${GH_STDIN_LOG}" 2>/dev/null \
+  && grep -qF -- "- **Improve error handling in widget service** (\`PROJ\`)" "${GH_STDIN_LOG}" 2>/dev/null \
+  && ! grep -qF "Proposals not filed" "${GH_STDIN_LOG}" 2>/dev/null; then
+  echo "PASS: jira/denied-project-summary"
+else
+  echo "FAIL: jira/denied-project-summary — proposal missing from the skipped section"
+  cat "${GH_STDIN_LOG}" 2>/dev/null || true
+  FAILURES=$((FAILURES + 1))
+fi
+
+# The script does not read the Jira target policy itself: the create is
+# attempted with the config directory, whatever allowed_targets says.
 cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
 version: "1"
 tracker:
@@ -3279,197 +3163,16 @@ tracker:
     allowed_targets:
       projects: []
 CFGEOF
-export RETRO_JIRA_PROJECT="PROJ"
-run_test_stdout "jira/allowlist-explicit-empty-denies" \
+run_test_stdout "jira/policy-left-to-cli" \
   "${FIXTURE_ONE_PROPOSAL}" \
-  "Skipping issue creation in Jira project 'PROJ' — not in tracker.jira.allowed_targets"
-
-if grep -qF "Proposals skipped (target repo not allowed)" "${GH_STDIN_LOG}" 2>/dev/null; then
-  echo "PASS: jira/allowlist-explicit-empty-summary"
+  "Created: https://mock.atlassian.net/browse/PROJ-100"
+if grep -qF -- "fullsend issues create --tracker jira --fullsend-dir ${FULLSEND_DIR} --project PROJ" "${FULLSEND_LOG}"; then
+  echo "PASS: jira/policy-left-to-cli-create-called"
 else
-  echo "FAIL: jira/allowlist-explicit-empty-summary — proposal missing from skipped section"
+  echo "FAIL: jira/policy-left-to-cli-create-called — create not delegated to the CLI"
+  cat "${FULLSEND_LOG}"
   FAILURES=$((FAILURES + 1))
 fi
-
-# 12b. Explicit empty targets keep the primary project and exclude others.
-cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
-version: "1"
-tracker:
-  jira:
-    project: PROJ
-    allowed_targets:
-      projects: []
-CFGEOF
-run_test_stdout "jira/allowlist-empty-only-revokes-cross-project" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "Created: https://mock.atlassian.net/browse/PROJ-100"
-
-# Without an explicit cross-project list, RETRO_JIRA_PROJECT must be the
-# configured primary project; the CLI itself rejects any other project.
-cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
-version: "1"
-tracker:
-  jira:
-    project: OTHER
-CFGEOF
-export RETRO_JIRA_PROJECT="PROJ"
-run_test_stdout "jira/allowlist-unlisted-primary-mismatch-denies" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "Skipping issue creation in Jira project 'PROJ'"
-export RETRO_JIRA_PROJECT="PROJ"
-cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
-version: "1"
-tracker:
-  jira:
-    project: PROJ
-CFGEOF
-
-cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
-version: "1"
-tracker:
-  jira:
-    project: PROJ
-    allowed_targets:
-      projects:
-        - OTHER
-CFGEOF
-run_test_stdout "jira/allowlist-primary-with-other-targets-allows" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "Created: https://mock.atlassian.net/browse/PROJ-100"
-if grep -qF 'fullsend issues create --tracker jira' "${FULLSEND_LOG}"; then
-  echo "PASS: jira/allowlist-primary-create-called"
-else
-  echo "FAIL: jira/allowlist-primary-create-not-called"
-  FAILURES=$((FAILURES + 1))
-fi
-
-# 13. Allowlist: config parse error fails closed
-printf 'version: "1"\ntracker: [invalid yaml\n' > "${FULLSEND_DIR}/config.yaml"
-run_test_stdout "jira/allowlist-parse-failure-denies" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "cannot parse config.yaml — cross-repo issue creation disabled"
-
-# 14. Allowlist: missing yq fails closed
-cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
-version: "1"
-tracker:
-  jira:
-    allowed_targets:
-      projects:
-        - PROJ
-CFGEOF
-MOCK_NO_YQ_BIN="${TMPDIR}/bin-no-yq"
-MOCK_BIN_NO_YQ="${TMPDIR}/mock-bin-no-yq"
-mkdir -p "${MOCK_NO_YQ_BIN}"
-mkdir -p "${MOCK_BIN_NO_YQ}"
-for tool in bash jq sed grep awk cat date mktemp rm tr tail curl dirname basename seq printf cut head sort uniq env wc mkdir; do
-  p=$(which "${tool}" 2>/dev/null || true)
-  [[ -n "${p}" ]] && ln -sf "${p}" "${MOCK_NO_YQ_BIN}/${tool}"
-  if [[ -x "${MOCK_BIN}/${tool}" ]]; then
-    ln -sf "${MOCK_BIN}/${tool}" "${MOCK_BIN_NO_YQ}/${tool}"
-  elif [[ -n "${p}" ]]; then
-    ln -sf "${p}" "${MOCK_BIN_NO_YQ}/${tool}"
-  fi
-done
-ln -sf "${MOCK_BIN}/gh" "${MOCK_BIN_NO_YQ}/gh"
-SAVED_PATH="${PATH}"
-SAVED_GITHUB_WORKSPACE="${GITHUB_WORKSPACE}"
-export PATH="${MOCK_BIN_NO_YQ}"
-export GITHUB_WORKSPACE="${JIRA_WORKSPACE}"
-run_test_stdout "jira/allowlist-missing-yq-denies" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "yq not found"
-export PATH="${SAVED_PATH}"
-export GITHUB_WORKSPACE="${SAVED_GITHUB_WORKSPACE}"
-if grep -F 'fullsend issues create' "${FULLSEND_LOG}" 2>/dev/null | grep -qvF -- '--help'; then
-  echo "FAIL: jira/allowlist-missing-yq-no-creates — create called without yq"
-  FAILURES=$((FAILURES + 1))
-else
-  echo "PASS: jira/allowlist-missing-yq-no-creates"
-fi
-rm -rf "${MOCK_NO_YQ_BIN}" "${MOCK_BIN_NO_YQ}"
-export PATH="${MOCK_BIN}:${SAVED_PATH}"
-
-# 15. Allowlist: unset config denies issue creation
-rm -f "${FULLSEND_DIR}/config.yaml"
-rm -f "${FULLSEND_DIR}/config.base.yaml"
-run_test_stdout "jira/allowlist-unset-denies" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "Skipping issue creation in Jira project 'PROJ'"
-
-# 15b. An overlay that sets tracker replaces the preset's tracker as a whole
-# object, so a Jira tracker without a primary project grants nothing even
-# when config.base.yaml names one (no base-layer fallback).
-cat > "${FULLSEND_DIR}/config.base.yaml" <<CFGEOF
-tracker:
-  jira:
-    base_url: https://mock.atlassian.net
-    project: PROJ
-CFGEOF
-cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
-version: "1"
-tracker:
-  jira: {}
-CFGEOF
-run_test_stdout "jira/allowlist-overlay-without-project-denies" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "Skipping issue creation in Jira project 'PROJ'"
-
-cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
-version: "1"
-tracker:
-  jira:
-    allowed_targets:
-      projects: []
-CFGEOF
-run_test_stdout "jira/allowlist-empty-targets-no-project-denies" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "Skipping issue creation in Jira project 'PROJ'"
-
-# A null tracker inherits the preset, including its primary project.
-cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
-version: "1"
-tracker:
-CFGEOF
-run_test_stdout "jira/allowlist-null-tracker-inherits-primary" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "Created: https://mock.atlassian.net/browse/PROJ-100"
-rm -f "${FULLSEND_DIR}/config.base.yaml"
-
-# A Jira tracker that also names another provider grants no cross-project
-# targets, but keeps permitting the primary project.
-cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
-version: "1"
-tracker:
-  github:
-    allowed_targets:
-      orgs:
-        - test-org
-  jira:
-    project: PROJ
-    allowed_targets:
-      projects:
-        - OTHER
-CFGEOF
-export RETRO_JIRA_PROJECT="PROJ"
-run_test_stdout "jira/allowlist-multi-provider-primary-allowed" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "Created: https://mock.atlassian.net/browse/PROJ-100"
-export RETRO_JIRA_PROJECT="OTHER"
-run_test_stdout "jira/allowlist-multi-provider-cross-project-denied" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "Skipping issue creation in Jira project 'OTHER'"
-export RETRO_JIRA_PROJECT="PROJ"
-
-cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
-version: "1"
-tracker:
-  jira:
-    project: OTHER
-CFGEOF
-run_test_stdout "jira/allowlist-no-policy-primary-mismatch-denies" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "Skipping issue creation in Jira project 'PROJ'"
 # Restore valid config.yaml
 cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
 version: "1"
@@ -3518,97 +3221,10 @@ tracker:
     project: PROJ
 CFGEOF
 
-# 18. An explicit empty list denies a non-primary project and does not fall
-# through to the Jira-originating project's generic forge allowance.
-cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
-version: "1"
-tracker:
-  jira:
-    project: OTHER
-    allowed_targets:
-      projects: []
-CFGEOF
-export RETRO_JIRA_PROJECT="PROJ"
-run_test_stdout "jira/allowlist-primary-project-revoked-by-empty-targets" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "Skipping issue creation in Jira project 'PROJ'"
-
-# A case-insensitive explicit target is admitted by the pre-create gate.
-cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
-version: "1"
-tracker:
-  jira:
-    project: PROJ
-    allowed_targets:
-      projects:
-        - other
-CFGEOF
-export RETRO_JIRA_PROJECT="OTHER"
-run_test_stdout "jira/allowlist-explicit-target-case-insensitive" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "Created: https://mock.atlassian.net/browse/OTHER-100"
-# The mock answers with a key in the requested project, so this asserts the
-# create actually succeeded rather than passing on a failed key check.
-if grep -qF -- '--project OTHER' "${FULLSEND_LOG}" 2>/dev/null \
-  && ! grep -qF "### Proposals not filed" "${GH_STDIN_LOG}" 2>/dev/null; then
-  echo "PASS: jira/allowlist-explicit-target-case-insensitive-created"
-else
-  echo "FAIL: jira/allowlist-explicit-target-case-insensitive-created — create did not succeed for OTHER"
-  cat "${FULLSEND_LOG}" 2>/dev/null || true
-  FAILURES=$((FAILURES + 1))
-fi
-export RETRO_JIRA_PROJECT="PROJ"
-cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
-version: "1"
-tracker:
-  jira:
-    project: PROJ
-    allowed_targets:
-      projects:
-        - PROJ
-CFGEOF
-
-# A config that exists only under <FULLSEND_DIR>/.fullsend/ is not read: the
-# CLI treats --fullsend-dir as the directory that holds config.yaml, and the
-# Jira REST routing reads the same path. The run must say so and fail closed
-# rather than admit targets from a config the CLI cannot see.
-NESTED_FULLSEND="${TMPDIR}/nested-fullsend"
-mkdir -p "${NESTED_FULLSEND}/.fullsend"
-cat > "${NESTED_FULLSEND}/.fullsend/config.yaml" <<CFGEOF
-version: "1"
-tracker:
-  jira:
-    project: PROJ
-CFGEOF
-SAVED_FULLSEND_DIR="${FULLSEND_DIR}"
-export FULLSEND_DIR="${NESTED_FULLSEND}"
-export RETRO_MODE="issues_only"
-run_test_stdout "jira/nested-config-not-read" \
-  "${FIXTURE_ONE_PROPOSAL}" \
-  "no config.yaml in FULLSEND_DIR" \
-  "true"
-if grep -qF 'fullsend issues create --tracker jira' "${FULLSEND_LOG}" 2>/dev/null; then
-  echo "FAIL: jira/nested-config-no-create — create attempted without a config the CLI can read"
-  cat "${FULLSEND_LOG}" 2>/dev/null || true
-  FAILURES=$((FAILURES + 1))
-else
-  echo "PASS: jira/nested-config-no-create"
-fi
-export RETRO_MODE="all"
-export FULLSEND_DIR="${SAVED_FULLSEND_DIR}"
-
-# 19. Issues_only mode exits non-zero if proposals are skipped due to allowlist
-cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
-version: "1"
-tracker:
-  jira:
-    project: OTHER
-    allowed_targets:
-      projects: []
-CFGEOF
+# 19. Issues_only mode exits non-zero if the CLI refuses a proposal's project.
 export RETRO_JIRA_PROJECT="PROJ"
 export RETRO_MODE="issues_only"
-run_test_stdout "jira/issues-only-skipped-exits-error" \
+FULLSEND_MOCK_DENY_PROJECT="PROJ" run_test_stdout "jira/issues-only-skipped-exits-error" \
   "${FIXTURE_ONE_PROPOSAL}" \
   "issues_only mode encountered proposal failures or skipped targets" \
   "true"
@@ -3629,7 +3245,8 @@ CFGEOF
 run_test_stdout "jira/custom-label-policy-applied" \
   "${FIXTURE_ONE_PROPOSAL}" \
   "Created: https://mock.atlassian.net/browse/PROJ-100"
-if grep -qF 'retro' "${CURL_LOG}" && grep -qF '/issue/PROJ-100' "${CURL_LOG}"; then
+if grep -qF -- 'fullsend issues add-label --tracker jira --project PROJ --number 100 --label retro' "${FULLSEND_LOG}" \
+  && ! grep -qF -- '--label ready-for-triage' "${FULLSEND_LOG}"; then
   echo "PASS: jira/custom-label-policy-label-sent"
 else
   echo "FAIL: jira/custom-label-policy-label-sent"
@@ -3639,7 +3256,8 @@ export RETRO_JIRA_LABELS=""
 run_test_stdout "jira/empty-label-policy-no-labels" \
   "${FIXTURE_ONE_PROPOSAL}" \
   "Created: https://mock.atlassian.net/browse/PROJ-100"
-if grep -qF 'curl ' "${CURL_LOG}" && grep -qF '/issue/PROJ-100' "${CURL_LOG}"; then
+if grep -qF 'issues add-label' "${FULLSEND_LOG}" \
+  || { grep -qF 'curl ' "${CURL_LOG}" && grep -qF '/issue/PROJ-100' "${CURL_LOG}"; }; then
   echo "FAIL: jira/empty-label-policy-put — label update was sent"
   FAILURES=$((FAILURES + 1))
 else
@@ -4042,6 +3660,125 @@ fi
 export RETRO_MODE="all"
 
 unset FULLSEND_TRACKER JIRA_BASE_URL JIRA_USER_EMAIL JIRA_TOKEN FULLSEND_DIR RETRO_JIRA_PROJECT RETRO_MODE
+
+# In-flight reporting integrates with filing, modes and comment limits. The
+# helper suite separately covers API freshness, identity and budget guards.
+export FULLSEND_FORGE="github"
+export ORIGINATING_URL="https://github.com/test-org/target-repo/pull/10"
+INFLIGHT_FIXTURE=$(jq '
+  .proposals[0].orthogonal_rationale = "Input validation is independent of the active routing change." |
+  .proposals[0].related_issues.related_in_flight = ["https://github.com/test-org/target-repo/pull/123"] |
+  .suppressed_findings = [{
+    title:"Repeated routing failure",target_repo:"test-org/target-repo",disposition:"covered",
+    governing_links:[{url:"https://github.com/test-org/target-repo/pull/123",kind:"open_pr"}],
+    overlap_reason:"The implementation adds the missing dispatch guard.",
+    evidence_summary:"The same event dispatched the workflow twice."
+  }] |
+  .in_flight_check = {policy:{pr_freshness_days:30,arch_doc_window_days:90,
+    max_candidates:6,arch_doc_paths:["docs/ADRs","docs/problems"]},
+    candidates_scanned:2,candidates_inspected:1,requests:4,read_gaps:[]}
+' <<<"${FIXTURE_ONE_PROPOSAL}")
+run_test "inflight/orthogonal-filed" "${INFLIGHT_FIXTURE}" "## Active architectural context"
+run_test_stdin "inflight/covered-visible" "${INFLIGHT_FIXTURE}" "Covered by in-flight or existing work"
+run_test_stdin "inflight/supporting-visible" \
+  "$(jq '.suppressed_findings[0].disposition="supporting_evidence"' <<<"${INFLIGHT_FIXTURE}")" \
+  "Supporting evidence (not filed)"
+
+run_test_stdout "inflight/bad-item-keeps-sibling" \
+  "$(jq '.suppressed_findings += [false]' <<<"${INFLIGHT_FIXTURE}")" \
+  "unverified suppression(s) need review" true
+if grep -qF 'issues create --tracker github' "${GH_LOG}" && grep -qF 'Covered by in-flight' "${GH_STDIN_LOG}" \
+  && jq -e '.post_exit_status == 1 and .proposals_filed == 1 and .suppressed_unverified == 1' \
+    "${TMPDIR}/run-inflight/bad-item-keeps-sibling/retro-outcome-metrics.json" >/dev/null; then
+  echo "PASS: inflight/bad-item-preserves-filing-summary-and-metrics"
+else
+  echo "FAIL: inflight/bad-item-preserves-filing-summary-and-metrics"
+  FAILURES=$((FAILURES + 1))
+fi
+
+run_test_no_gh_call "inflight/bad-orthogonal-receipt" \
+  "$(jq 'del(.proposals[0].orthogonal_rationale)' <<<"${INFLIGHT_FIXTURE}")" \
+  "issue create" "invalid in-flight context"
+run_test_stdin "inflight/bad-orthogonal-in-summary" \
+  "$(jq 'del(.proposals[0].orthogonal_rationale)' <<<"${INFLIGHT_FIXTURE}")" \
+  "Proposals skipped (invalid in-flight context)"
+if grep -qF "Proposals skipped (no dedup receipt)" \
+  "${TMPDIR}/run-inflight/bad-orthogonal-in-summary/retro-summary.md"; then
+  echo "FAIL: inflight/bad-orthogonal-not-receipt-skip"
+  FAILURES=$((FAILURES + 1))
+elif ! jq -e '.proposals_skipped_inflight == 1 and .proposals_skipped_receipt == 0 and .proposals_filed == 0' \
+  "${TMPDIR}/run-inflight/bad-orthogonal-in-summary/retro-outcome-metrics.json" >/dev/null; then
+  echo "FAIL: inflight/bad-orthogonal-metrics"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: inflight/bad-orthogonal-metrics"
+fi
+
+seed_jira_context() {
+  local path="$1"
+  printf '%s\n' '{"issue":"PROJ-1","description":"originating Jira text that must not remain"}' > "${path}"
+  export RETRO_JIRA_CONTEXT_FILE="${path}"
+}
+
+assert_jira_context_removed() {
+  local test_name="$1"
+  local path="$2"
+  if [[ -e "${path}" ]]; then
+    echo "FAIL: ${test_name} — Jira context file still present after post-retro"
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "PASS: ${test_name}"
+  fi
+}
+
+JIRA_CONTEXT_UNVERIFIED="${TMPDIR}/jira-context-unverified.json"
+seed_jira_context "${JIRA_CONTEXT_UNVERIFIED}"
+run_test_stdout "inflight/comment-denied-reported" "${INFLIGHT_FIXTURE}" \
+  "findings were not published" true 403
+assert_jira_context_removed "inflight/comment-denied-clears-jira-context" \
+  "${JIRA_CONTEXT_UNVERIFIED}"
+if ! jq -e '.post_exit_status == 1 and .proposals_filed == 1' \
+  "${TMPDIR}/run-inflight/comment-denied-reported/retro-outcome-metrics.json" >/dev/null; then
+  echo "FAIL: inflight/comment-denied-retains-metrics"
+  FAILURES=$((FAILURES + 1))
+fi
+
+JIRA_CONTEXT_BAD_ITEM="${TMPDIR}/jira-context-unverified-item.json"
+seed_jira_context "${JIRA_CONTEXT_BAD_ITEM}"
+# Re-run the already-covered unverified-sibling path with a context file so
+# the EXIT trap is the thing that deletes it, not a later success path.
+run_test_stdout "inflight/bad-item-clears-jira-context" \
+  "$(jq '.suppressed_findings += [false]' <<<"${INFLIGHT_FIXTURE}")" \
+  "unverified suppression(s) need review" true
+assert_jira_context_removed "inflight/unverified-clears-jira-context" \
+  "${JIRA_CONTEXT_BAD_ITEM}"
+unset RETRO_JIRA_CONTEXT_FILE
+
+export RETRO_MODE="issues_only"
+run_test_no_gh_call "inflight/issues-only-retained" "${INFLIGHT_FIXTURE}" "/comments" \
+  "In-flight findings retained in retro-summary.md"
+if ! grep -qF 'Repeated routing failure' "${TMPDIR}/run-inflight/issues-only-retained/retro-summary.md"; then
+  echo "FAIL: inflight/issues-only-preserves-summary"
+  FAILURES=$((FAILURES + 1))
+fi
+export RETRO_MODE="summary_only"
+run_test_no_gh_call "inflight/summary-only-no-issue" "${INFLIGHT_FIXTURE}" "issue create" \
+  "Mode is summary_only"
+if ! jq -e '.proposals_summary_only == 1 and .proposals_filed == 0' \
+  "${TMPDIR}/run-inflight/summary-only-no-issue/retro-outcome-metrics.json" >/dev/null; then
+  echo "FAIL: inflight/summary-only-metrics"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: inflight/summary-only-metrics"
+fi
+unset RETRO_MODE
+run_test_stdin "inflight/large-summary-keeps-disposition" \
+  "$(jq '.summary = ("narrative " * 8000)' <<<"${INFLIGHT_FIXTURE}")" \
+  "Repeated routing failure"
+if [[ $(jq -r '.body | length' "${GH_STDIN_LOG}") -gt 65000 ]]; then
+  echo "FAIL: inflight/comment-size-cap"
+  FAILURES=$((FAILURES + 1))
+fi
 
 # --- Results ---
 

@@ -579,8 +579,17 @@ build_post_failure_comment() {
   local detail="$4"
   local repo_full_name="$5"
   local retry_command="$6"
+  # Optional: name this label instead of retry_command, where a label is how
+  # to ask for the agent (Jira, fullsend ADR 0096).
+  local retry_label="${7:-}"
 
   local label env_note sanitized_detail run_url detail_block indented_detail
+  local retry_hint="Retry with \`${retry_command}\` if appropriate."
+  local logs_hint="Please check the workflow logs for full details and retry with \`${retry_command}\` if appropriate."
+  if [ -n "${retry_label}" ]; then
+    retry_hint="If appropriate, retry by adding the \`${retry_label}\` label again, removing it first if it is still on the issue."
+    logs_hint="Please check the workflow logs for full details. ${retry_hint}"
+  fi
 
   label="$(post_failure_category_label "${category}")"
   env_note="$(post_failure_security_note "${category}")"
@@ -620,7 +629,7 @@ This is not a successful no-op: staged or untracked files were present when the 
 
 ${env_note}**Workflow run:** ${run_url}
 ${detail_block}
-Retry with \`${retry_command}\` if appropriate.
+${retry_hint}
 EOF
     return 0
   fi
@@ -632,7 +641,7 @@ The ${agent_kind} agent completed, but the post-${agent_kind} script failed befo
 
 ${env_note}**Workflow run:** ${run_url}
 ${detail_block}
-Please check the workflow logs for full details and retry with \`${retry_command}\` if appropriate.
+${logs_hint}
 EOF
 }
 
@@ -777,13 +786,18 @@ report_post_failure_to_issue() {
 
   local category="${POST_FAILURE_CATEGORY:-post-script-error}"
   local detail="${POST_FAILURE_DETAIL:-Post-code script failed before push or PR creation completed.}"
-  local body
+  local body retry_label=""
+  # An external work item's comment can only reach Jira (see below), where
+  # a label is how to ask for the code agent (fullsend ADR 0096).
+  if [ "${EXTERNAL_WORK_ITEM:-false}" = "true" ]; then
+    retry_label="ready-to-code"
+  fi
   # REPO_FULL_NAME is required by post-code.src.sh setup.
   # Reporting must not replace the original failure, even if rendering fails.
   # shellcheck disable=SC2153
   if ! body="$(build_post_failure_comment \
     "code" "${exit_code}" "${category}" "${detail}" \
-    "${REPO_FULL_NAME}" "/fs-code")"; then
+    "${REPO_FULL_NAME}" "/fs-code" "${retry_label}")"; then
     gha_echo warning "Could not build the post-code failure comment; see workflow logs"
     return 0
   fi
@@ -3727,18 +3741,16 @@ post_jira_code_comment() {
   return "${_comment_rc}"
 }
 
-_post_jira_code_comment_inner() {
-  local marker="$1"
-  local body="$2"
-
+# Fails unless the work-item URL is a Jira Cloud issue URL that matches
+# WORK_ITEM_KEY and JIRA_BASE_URL. Shared by every Jira write and by the PR/MR
+# origin metadata, so an inconsistent identity is never published.
+validate_jira_work_item_identity() {
   if [[ ! "${WORK_ITEM_URL}" =~ ^https://([a-zA-Z0-9.-]+\.atlassian\.net)/browse/([A-Z][A-Z0-9]*)-([0-9]+)$ ]]; then
     gha_echo error "FULLSEND_WORK_ITEM_URL is not a Jira Cloud issue URL"
     return 1
   fi
   local jira_url="https://${BASH_REMATCH[1]}"
-  local project="${BASH_REMATCH[2]}"
-  local number="${BASH_REMATCH[3]}"
-  if [ "${project}-${number}" != "${WORK_ITEM_KEY}" ]; then
+  if [ "${BASH_REMATCH[2]}-${BASH_REMATCH[3]}" != "${WORK_ITEM_KEY}" ]; then
     gha_echo error "FULLSEND_WORK_ITEM_KEY does not match the Jira issue in FULLSEND_WORK_ITEM_URL"
     return 1
   fi
@@ -3750,6 +3762,16 @@ _post_jira_code_comment_inner() {
     gha_echo error "JIRA_BASE_URL does not match the Jira host in FULLSEND_WORK_ITEM_URL"
     return 1
   fi
+}
+
+_post_jira_code_comment_inner() {
+  local marker="$1"
+  local body="$2"
+
+  validate_jira_work_item_identity || return 1
+  # Validated against WORK_ITEM_URL above.
+  local project="${WORK_ITEM_KEY%-*}"
+  local number="${WORK_ITEM_KEY##*-}"
   # The credentials were withheld from the environment at the start of the
   # script (see "Jira credential isolation"); they are passed to the trusted
   # CLI below and nowhere else. The email is optional: without it the CLI
@@ -3860,6 +3882,11 @@ else
   [[ "${ISSUE_NUMBER}" =~ ^[1-9][0-9]*$ ]] || \
     post_fail_to_issue setup-error "ISSUE_NUMBER must be numeric, got '${ISSUE_NUMBER}'"
   WORK_ITEM_KEY="${ISSUE_NUMBER}"
+fi
+
+# Reject inconsistent Jira identity before repository processing or any push.
+if [ "${WORK_ITEM_TRACKER}" = "jira" ]; then
+  validate_jira_work_item_identity || exit 1
 fi
 
 trap 'report_post_failure_to_issue' ERR
@@ -4027,6 +4054,7 @@ scan_public_text() (
 post_noop_comment() {
   local reason="$1"
   local issue_ref
+  local retry_hint="Retry with \`/fs-code\` if appropriate."
 
   if [ "${EXTERNAL_WORK_ITEM}" = "true" ]; then
     gha_echo notice "No PR created for ${WORK_ITEM_KEY}: ${reason}"
@@ -4034,6 +4062,8 @@ post_noop_comment() {
       return 0
     fi
     issue_ref="${WORK_ITEM_KEY}"
+    # On Jira a label is how to ask for the code agent (fullsend ADR 0096).
+    retry_hint="If appropriate, retry by adding the \`ready-to-code\` label again, removing it first if it is still on the issue."
   else
     issue_ref="issue #$(_sanitize_workflow_value "${ISSUE_NUMBER}")"
     _post_failure_ensure_token
@@ -4081,7 +4111,7 @@ ${detail_block}
 
 **Workflow run:** ${run_url}
 
-Retry with \`/fs-code\` if appropriate."
+${retry_hint}"
 
   if [ "${EXTERNAL_WORK_ITEM}" = "true" ]; then
     if ! post_jira_code_comment "${JIRA_OUTCOME_MARKER}" "${body}"; then
@@ -4780,12 +4810,62 @@ else
   PR_TITLE="${COMMIT_SUBJECT}"
 fi
 
+# Injecting the scope runs after the agent validated its subject with gitlint,
+# so it can push a compliant subject past T1 (fullsend-ai/fullsend#1626). Keep the subject then.
+if [ "${PR_TITLE}" != "${COMMIT_SUBJECT}" ] && [ -f .gitlint ]; then
+  TITLE_MAX="$(awk -F= '/^\[/ { s = ($0 == "[title-max-length]") }
+    s && $1 ~ /^[[:space:]]*line-length[[:space:]]*$/ { gsub(/[[:space:]]/, "", $2); print $2; exit }' .gitlint)"
+  [[ "${TITLE_MAX}" =~ ^[0-9]+$ ]] || TITLE_MAX=72 # gitlint's T1 default
+  if [ "$(LC_ALL=C.UTF-8 bash -c 'echo "${#1}"' _ "${PR_TITLE}")" -gt "${TITLE_MAX}" ]; then
+    gha_echo warning "PR title would exceed .gitlint title-max-length (${TITLE_MAX}) with the injected scope; using the commit subject"
+    PR_TITLE="${COMMIT_SUBJECT}"
+  fi
+fi
+
 if [ -z "${COMMIT_BODY}" ]; then
   COMMIT_BODY="$(extract_commit_body)"
 fi
 
-# Scan the final normalized description after removing trailers. Removing a
-# Signed-off-by line can join text that was separate during the earlier scan.
+# The origin record is post-script-owned: drop any work-item comment the agent
+# wrote, repeating until stable so removal cannot assemble a new one. An
+# unclosed opener would hide the managed footer, so it is removed too. The
+# comment may span lines, so the pattern matches newlines explicitly.
+# Markdown code renders as literal text, so an example of the comment inside a
+# fenced block or an inline code span is kept: the jq pattern consumes code
+# first (scanning left to right, so the earliest construct wins as in
+# CommonMark) and removes only comments outside it. A backslash-escaped
+# backtick opens no span, and an unclosed fence is not treated as code, so
+# neither can shelter a comment. An ordinary HTML comment, tag or autolink is
+# consumed whole the same way, so a backtick inside one cannot open a span that
+# shelters a live comment. An ordinary comment that is unclosed runs to the end
+# of the text, or stops before a work-item opener, which is still removed.
+# Indented code is not recognized, so a comment there
+# is removed.
+_WORK_ITEM_STRIP_JQ='gsub(
+  "(?<keep>"
+  + "\\\\[\\\\`]"
+  + "|(?<![^\\n]) {0,3}(?<bf>`{3,})[^\\n`]*\\n(?:[\\s\\S]*?\\n)? {0,3}\\k<bf>`*[ \\t]*(?![^\\n])"
+  + "|(?<![^\\n]) {0,3}(?<tf>~{3,})[^\\n]*\\n(?:[\\s\\S]*?\\n)? {0,3}\\k<tf>~*[ \\t]*(?![^\\n])"
+  + "|<!--(?!\\s*fullsend:work-item\\b)(?:(?!<!--\\s*fullsend:work-item\\b)[\\s\\S])*?(?:-->|(?=<!--\\s*fullsend:work-item\\b)|\\z)"
+  + "|<\\?[\\s\\S]*?\\?>"
+  + "|<!\\[CDATA\\[[\\s\\S]*?\\]\\]>"
+  + "|<![A-Za-z]+\\s[^>]*>"
+  + "|</[A-Za-z][A-Za-z0-9-]*\\s*>"
+  + "|<[A-Za-z][A-Za-z0-9-]*(?:\\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\\s*=\\s*(?:[^\\s\"\\x27=<>`]+|\\x27[^\\x27]*\\x27|\"[^\"]*\"))?)*\\s*/?>"
+  + "|<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\\s<>]*>"
+  + "|<[A-Za-z0-9.!#$%&\\x27*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*>"
+  + "|(?<!`)(?<t>`+)(?!`)(?:[^\\n]|\\n(?![ \\t]*\\n))*?(?<!`)\\k<t>(?!`)"
+  + ")|<!--\\s*fullsend:work-item\\b(?:[\\s\\S]*?-->)?"
+  ; (.keep // ""); "i")'
+while :; do
+  _commit_body_clean="$(printf '%s' "${COMMIT_BODY}" | jq -Rrs "${_WORK_ITEM_STRIP_JQ}")"
+  [ "${_commit_body_clean}" = "${COMMIT_BODY}" ] && break
+  COMMIT_BODY="${_commit_body_clean}"
+done
+
+# Scan the final normalized description after removing trailers and origin
+# comments. Removing either can join text that was separate during the earlier
+# scan.
 COMMIT_BODY_SCAN_STATUS="skipped"
 if [ -n "${COMMIT_BODY}" ]; then
   GL_RC=0
@@ -4842,13 +4922,22 @@ else
   ISSUE_REFERENCE="Closes #${ISSUE_NUMBER}"
 fi
 
+# Keep the originating work item in the managed footer so later fix runs
+# can distinguish Jira-originated work from an incidental link in the body.
+WORK_ITEM_ORIGIN=""
+if [ "${WORK_ITEM_TRACKER}" = "jira" ]; then
+  WORK_ITEM_ORIGIN="$(jq -nr --arg key "${WORK_ITEM_KEY}" --arg url "${WORK_ITEM_URL}" \
+    '{source: "jira", key: $key, url: $url} | tojson | gsub("<"; "\\u003c") | gsub(">"; "\\u003e")')"
+  WORK_ITEM_ORIGIN=$'\n'"<!-- fullsend:work-item ${WORK_ITEM_ORIGIN} -->"
+fi
+
 PR_BODY="${DESCRIPTION}
 
 ---
 
 ${ISSUE_REFERENCE}
 
-### Post-script verification
+### Post-script verification${WORK_ITEM_ORIGIN}
 
 - [x] Branch is not main/master (\`${BRANCH}\`)
 - [x] Secret scan passed (gitleaks — \`${SCAN_RANGE}\`)

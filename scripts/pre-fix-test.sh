@@ -681,6 +681,34 @@ run_pre_fix "github-finding-thread-manifest-missing-cursor" 0 RUNNER_TEMP="${RUN
 jq -e '.complete == false and (.threads | length) == 1' "${MANIFEST}" >/dev/null || fail "truncated pagination should mark the manifest incomplete"
 finish
 
+# big_thread_page HAS_NEXT CURSOR FIRST COUNT — a reviewThreads page of COUNT
+# open, stamped review-bot threads with long bodies, built inside jq so the
+# payload never goes through argv. Each page is far above the 128 KiB
+# single-argument limit (issue #2321).
+big_thread_page() {
+  jq -n --argjson next "$1" --arg cursor "$2" --argjson first "$3" --argjson count "$4" '{data: {repository: {pullRequest: {
+    headRefOid: "abc123",
+    reviewThreads: {pageInfo: {hasNextPage: $next, endCursor: (if $cursor == "" then null else $cursor end)},
+      nodes: [range($first; $first + $count) | {
+        isResolved: false, isOutdated: false, path: "big.sh", line: .,
+        comments: {pageInfo: {hasNextPage: false}, nodes: [
+          {databaseId: ., url: ("u" + tostring), createdAt: "2026-01-01T00:00:00Z",
+           body: (("x" * 2000) + "\n<!-- finding:f_big" + tostring + " -->"),
+           author: {__typename: "Bot", login: "test-org-review"}}
+        ]}
+      }]}}}}}'
+}
+
+reset_data
+big_thread_page true 1 1 100 > "${DATA}/graphql-1.json"
+big_thread_page false "" 101 100 > "${DATA}/graphql-2.json"
+run_pre_fix "github-finding-thread-manifest-large-payload" 0 RUNNER_TEMP="${RUNNER_TEMP_DIR}"
+expect_no_out "Argument list too long"
+expect_out "Wrote finding-thread manifest: 200 open thread(s), complete=true"
+jq -e '[.threads[].finding_id] == [range(1; 201) | "f_big\(.)"]' "${MANIFEST}" >/dev/null \
+  || fail "large manifest should list every thread in order"
+finish
+
 reset_data
 echo stale > "${MANIFEST}"
 run_pre_fix "github-no-runner-temp-no-manifest" 0
@@ -694,6 +722,49 @@ run_pre_fix "gitlab-no-finding-thread-manifest" 0 "${GL_ENV[@]}" RUNNER_TEMP="${
 [[ -e "${MANIFEST}" ]] && fail "GitLab runs must not write a finding-thread manifest"
 finish
 
+# --- Human instruction file (GitHub, issue #2264) ---
+
+INSTRUCTION_FILE="${RUNNER_TEMP_DIR}/fullsend-fix-human-instruction.txt"
+EXPECTED_INSTRUCTION="${TMPDIR}/expected-instruction.txt"
+multi_line_instruction=$'Please make these changes:\n\n1. Rename the helper.\n\n2. Do not change .skillsaw-baseline.json.\n\n3. Add a test.\n'
+printf '%s' "${multi_line_instruction}" > "${EXPECTED_INSTRUCTION}"
+
+reset_data
+echo stale > "${INSTRUCTION_FILE}"
+run_pre_fix "github-human-instruction-file" 0 RUNNER_TEMP="${RUNNER_TEMP_DIR}" \
+  TRIGGER_SOURCE=alice HUMAN_INSTRUCTION="${multi_line_instruction}"
+expect_out "Wrote human instruction file: $(wc -c < "${EXPECTED_INSTRUCTION}" | tr -d ' ') bytes"
+cmp -s "${EXPECTED_INSTRUCTION}" "${INSTRUCTION_FILE}" \
+  || fail "instruction file must be byte-identical to HUMAN_INSTRUCTION: $(cat "${INSTRUCTION_FILE}" 2>/dev/null)"
+finish
+
+reset_data
+echo stale > "${INSTRUCTION_FILE}"
+run_pre_fix "github-empty-instruction-no-file" 0 RUNNER_TEMP="${RUNNER_TEMP_DIR}" TRIGGER_SOURCE=alice
+[[ -e "${INSTRUCTION_FILE}" ]] && fail "an empty instruction must not leave an instruction file"
+finish
+
+reset_data
+echo stale > "${INSTRUCTION_FILE}"
+run_pre_fix "github-bot-trigger-no-instruction-file" 0 RUNNER_TEMP="${RUNNER_TEMP_DIR}" \
+  HUMAN_INSTRUCTION="${multi_line_instruction}"
+[[ -e "${INSTRUCTION_FILE}" ]] && fail "a bot trigger must not leave an instruction file"
+finish
+
+reset_data
+echo stale > "${INSTRUCTION_FILE}"
+run_pre_fix "github-no-runner-temp-no-instruction-file" 0 \
+  TRIGGER_SOURCE=alice HUMAN_INSTRUCTION="${multi_line_instruction}"
+expect_no_out "Wrote human instruction file"
+finish
+
+reset_data
+rm -f "${INSTRUCTION_FILE}"
+run_pre_fix "gitlab-no-instruction-file" 0 "${GL_ENV[@]}" RUNNER_TEMP="${RUNNER_TEMP_DIR}" \
+  TRIGGER_SOURCE=alice HUMAN_INSTRUCTION="${multi_line_instruction}"
+[[ -e "${INSTRUCTION_FILE}" ]] && fail "GitLab runs must not write an instruction file"
+finish
+
 FIX_HARNESS="${SCRIPT_DIR}/../harness/fix.yaml"
 CASE="harness-mounts-finding-thread-manifest"
 CASE_FAILED=0
@@ -701,6 +772,12 @@ grep -qxF '      - src: ${RUNNER_TEMP}/fullsend-fix-finding-threads.json' "${FIX
   || fail "harness/fix.yaml must mount the manifest from RUNNER_TEMP"
 grep -qxF '        dest: /sandbox/workspace/finding-threads.json' "${FIX_HARNESS}" \
   || fail "harness/fix.yaml must mount the manifest at /sandbox/workspace/finding-threads.json"
+grep -qxF '      - src: ${RUNNER_TEMP}/fullsend-fix-human-instruction.txt' "${FIX_HARNESS}" \
+  || fail "harness/fix.yaml must mount the human instruction file from RUNNER_TEMP"
+grep -qxF '        dest: /sandbox/workspace/human-instruction.txt' "${FIX_HARNESS}" \
+  || fail "harness/fix.yaml must mount the human instruction file at /sandbox/workspace/human-instruction.txt"
+grep -qF '/sandbox/workspace/human-instruction.txt' "${SCRIPT_DIR}/../skills/fix-review/SKILL.md" \
+  || fail "skills/fix-review/SKILL.md must name the human instruction file"
 grep -qxF '  - skills/finding-ids' "${FIX_HARNESS}" || fail "harness/fix.yaml must load skills/finding-ids"
 grep -qxF '  - skills/finding-ids' "${SCRIPT_DIR}/../harness/review.yaml" || fail "harness/review.yaml must load skills/finding-ids"
 finish

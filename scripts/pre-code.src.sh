@@ -23,6 +23,7 @@
 #   FULLSEND_APP_SET   — GitHub App identity prefix (default "fullsend-ai").
 #                         Used to derive the bot/coder bot logins excluded
 #                         from the existing-PR check.
+#   RUNNER_TEMP        — GitHub: directory the issue images are staged in
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -30,6 +31,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/lib/prescript-output.lib.sh"
 # shellcheck source=lib/code-ops.lib.sh
 source "${SCRIPT_DIR}/lib/code-ops.lib.sh"
+# shellcheck source=lib/github-triage-images.lib.sh
+source "${SCRIPT_DIR}/lib/github-triage-images.lib.sh"
 
 # Sanitize a value for safe interpolation into logged output. Strips ANSI
 # escapes, control chars, and newlines, and escapes :: and % so an
@@ -89,6 +92,15 @@ echo "Input validation passed:"
 echo "  ISSUE_NUMBER=${ISSUE_NUMBER}"
 echo "  REPO_FULL_NAME=${REPO_FULL_NAME}"
 echo "  ISSUE_URL=${ISSUE_URL}"
+
+# A GitHub run stages the issue images below, but the skip exits come first,
+# and under a CLI that predates the pre-script output protocol a skipped run
+# still goes on. A runner that reuses its host could hold an earlier run's
+# manifest and images, which the harness would copy into the sandbox, so
+# clear them before anything can exit.
+if [[ "${FULLSEND_FORGE:-}" == "github" && -n "${RUNNER_TEMP:-}" ]]; then
+  rm -rf "${RUNNER_TEMP}/fullsend-code-images"
+fi
 
 # GitLab needs REPO_ENCODED and GITLAB_HOST for API calls — set them before
 # any forge function that hits the API (forge_list_prs_for_issue, labels, etc.).
@@ -223,6 +235,29 @@ The code agent implements leaf work items. Use the child issues for implementati
   fi
 
   echo "No sub-issues found — proceeding with code agent"
+fi
+
+# ---------------------------------------------------------------------------
+# Issue images (GitHub, #1922)
+# ---------------------------------------------------------------------------
+# Stage the images attached to the issue body and comments for the sandbox
+# (scripts/lib/github-triage-images.lib.sh): only images posted by the issue
+# author or by a user with the admin, maintain or write role, only PNG, JPEG,
+# GIF and WebP by their leading bytes, up to 10, with a manifest.json.
+# harness/code.yaml copies them to /tmp/issue-attachments; the sandbox has no
+# route to the image hosts. Staging never fails the run: without a manifest
+# the agent works without images.
+if [ "${FULLSEND_FORGE}" = "github" ]; then
+  if [[ -n "${GH_TOKEN:-}" ]]; then
+    REPO="${REPO_FULL_NAME}" code_stage_issue_images
+  else
+    # A runner that reuses its host could keep an earlier run's images, and
+    # the harness copies whatever is there into the sandbox.
+    if [[ -n "${RUNNER_TEMP:-}" ]]; then
+      rm -rf "${RUNNER_TEMP}/fullsend-code-images"
+    fi
+    echo "No github token set — no issue images staged for the code agent"
+  fi
 fi
 
 # ---------------------------------------------------------------------------
