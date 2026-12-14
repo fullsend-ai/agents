@@ -345,12 +345,12 @@ reset_data
 printf 'bug\nfullsend-fix-budget/2\n' > "${DATA}/labels.txt"
 
 run_pre_fix "budget-label-lowers-bot-cap" 0 FIX_ITERATION=2
-expect_out "Label fullsend-fix-budget/2 lowers the automatic fix cap from 5 to 2"
+expect_out "Label budget 2 lowers the automatic fix cap from 5 to 2"
 expect_out "FIX_ITERATION=2 of 2"
 finish
 
 run_pre_fix "budget-label-blocks-bot-run" 1 FIX_ITERATION=3
-expect_out "Fix iteration 3 exceeds the per-PR automatic fix budget of 2 set by label fullsend-fix-budget/2."
+expect_out "Fix iteration 3 exceeds the per-PR automatic fix budget of 2 set by budget labels: 2."
 expect_log "${GH_LOG}" "--json labels"
 finish
 
@@ -365,6 +365,23 @@ expect_out "exceeds bot cap of 5"
 expect_no_out "lowers the automatic fix cap"
 finish
 
+rm -f "${DATA}/labels.txt"
+for labels in 'fs:fix:budget/2' 'fullsend-fix-budget/4\nfs:fix:budget/2' \
+  'fs:fix:budget/4\nfullsend-fix-budget/2' 'fs:fix:budget/2\nfullsend-fix-budget/2'; do
+  printf '%b\n' "${labels}" > "${DATA}/labels.txt"
+  run_pre_fix "canonical-or-mixed-budget-blocks-bot-run" 1 FIX_ITERATION=3
+  expect_out "per-PR automatic fix budget of 2"
+  finish
+  run_pre_fix "canonical-or-mixed-budget-ignored-for-human" 0 TRIGGER_SOURCE=alice FIX_ITERATION=3
+  expect_out "FIX_ITERATION=3 of 10"
+  finish
+done
+printf '%s\n' 'fs:fix:budget/0' 'fs:fix:budget/02' 'fs:fix:budget/-1' \
+  'fs:fix:budget/1000000000' 'fs:fix:budget/5' 'fs:fix:budget/9' > "${DATA}/labels.txt"
+run_pre_fix "canonical-invalid-and-non-tightening-budgets-ignored" 0 FIX_ITERATION=3
+expect_out "FIX_ITERATION=3 of 5"
+expect_no_out "lowers the automatic fix cap"
+finish
 rm -f "${DATA}/labels.txt"
 touch "${DATA}/labels.fail"
 run_pre_fix "label-read-failure-uses-bot-cap" 0 FIX_ITERATION=5
@@ -573,12 +590,12 @@ finish
 
 printf '{"target_branch":"main","detailed_merge_status":"mergeable","labels":["fullsend-fix-budget/1"]}' > "${DATA}/mr.json"
 run_pre_fix "gitlab-budget-label-blocks-bot-run" 1 "${GL_ENV[@]}" FIX_ITERATION=2
-expect_out "per-PR automatic fix budget of 1 set by label fullsend-fix-budget/1"
+expect_out "per-PR automatic fix budget of 1 set by budget labels: 1"
 finish
 
 run_pre_fix "gitlab-budget-label-blocks-service-account-run" 1 "${GL_ENV[@]}" \
   TRIGGER_SOURCE="${GL_SA_USER}" FIX_ITERATION=2
-expect_out "per-PR automatic fix budget of 1 set by label fullsend-fix-budget/1"
+expect_out "per-PR automatic fix budget of 1 set by budget labels: 1"
 finish
 
 printf '{"target_branch":"release-2","detailed_merge_status":"conflict","labels":[]}' > "${DATA}/mr.json"

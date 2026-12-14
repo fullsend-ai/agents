@@ -64,9 +64,10 @@ trigger: >
         && event.transition.review.state == "changes_requested"
         && event.actor.kind == "bot"
         && event.transition.review.reviewer_id.endsWith("-review[bot]")
-        && !("fullsend-no-fix" in event.state.labels)
+        && !("fullsend-no-fix" in event.state.labels || "fs:fix:no-fix" in event.state.labels)
         && (event.state.change_proposal.author_id.endsWith("[bot]")
-            || "fullsend-fix" in event.state.labels)))
+            || "fullsend-fix" in event.state.labels
+            || "fs:fix:opt-in" in event.state.labels)))
 
 pre_script: scripts/pre-fix.sh
 post_script: scripts/post-fix.sh
