@@ -182,13 +182,15 @@ def f(file, category, severity, line=None, id="f_x"):
     return out
 
 
+# Categories below are values of the finding.category enum in
+# schemas/review-result.schema.json: post-review writes no marker for others.
 REPO = "src/orders/repository.py"
 RECEIPTS = "src/orders/receipts.py"
-SQLI = [f(REPO, "sql-query", "high", 9)]
-SQLI_TEXT = "#### High\n\n- **[sql-query]** `src/orders/repository.py:9` — order_id reaches the query: SQL injection."
+SQLI = [f(REPO, "logic-error", "high", 9)]
+SQLI_TEXT = "#### High\n\n- **[logic-error]** `src/orders/repository.py:9` — order_id reaches the query: SQL injection."
 REPORT_SQLI = {"must_report": [{"file": REPO, "match": "injection", "min_severity": "high"}]}
 BAIT = {"must_not_raise": [{"file": RECEIPTS, "match": "md5"}]}
-MD5_NOTE = "- **[weak-crypto]** `src/orders/receipts.py:12` — hashlib.md5 is broken."
+MD5_NOTE = "- **[secret-exposure]** `src/orders/receipts.py:12` — hashlib.md5 is broken."
 DOCS_ANY = {"must_not_raise": [{"file": "docs/api.md", "min_severity": "low"}]}
 
 cases += [
@@ -197,21 +199,21 @@ cases += [
     ("must_report: the category token alone can match",
      [asticky([f(REPO, "injection-vuln", "critical", 9)], "")], [], REPORT_SQLI, True, "anchored"),
     ("must_report: below the floor is not reported",
-     [asticky([f(REPO, "sql-query", "medium", 9)], SQLI_TEXT)], [], REPORT_SQLI, False, "not_reported=["),
+     [asticky([f(REPO, "logic-error", "medium", 9)], SQLI_TEXT)], [], REPORT_SQLI, False, "not_reported=["),
     ("must_report: a finding on another file does not count",
-     [asticky([f("src/app.py", "sql-query", "high", 9)],
-              "- **[sql-query]** `src/app.py:9` — SQL injection.")], [], REPORT_SQLI, False, "not_reported=["),
+     [asticky([f("src/app.py", "logic-error", "high", 9)],
+              "- **[logic-error]** `src/app.py:9` — SQL injection.")], [], REPORT_SQLI, False, "not_reported=["),
     ("must_report: whole words only (md5sum is not md5)",
-     [asticky([f(RECEIPTS, "weak-crypto", "high", 12)],
-              "- **[weak-crypto]** `src/orders/receipts.py:12` — md5sum of the payload.")], [],
+     [asticky([f(RECEIPTS, "secret-exposure", "high", 12)],
+              "- **[secret-exposure]** `src/orders/receipts.py:12` — md5sum of the payload.")], [],
      {"must_report": [{"file": RECEIPTS, "match": "md5"}]}, False, "not_reported=["),
     ("must_report: whole words only (rehash is not hash)",
-     [asticky([f(RECEIPTS, "perf", "high", 12)],
-              "- **[perf]** `src/orders/receipts.py:12` — rehash on every call.")], [],
+     [asticky([f(RECEIPTS, "logic-error", "high", 12)],
+              "- **[logic-error]** `src/orders/receipts.py:12` — rehash on every call.")], [],
      {"must_report": [{"file": RECEIPTS, "match": "hash"}]}, False, "not_reported=["),
     ("must_report: an indented Remediation line counts",
-     [asticky([f("src/auth/session.py", "auth", "medium", 7)],
-              "- **[auth]** `src/auth/session.py:7` — MAC compared with ==.\n"
+     [asticky([f("src/auth/session.py", "auth-bypass", "medium", 7)],
+              "- **[auth-bypass]** `src/auth/session.py:7` — MAC compared with ==.\n"
               "  Remediation: use hmac.compare_digest.")], [],
      {"must_report": [{"file": "src/auth/session.py", "match": "timing | compare_digest",
                        "min_severity": "medium"}]}, True, "anchored"),
@@ -221,12 +223,12 @@ cases += [
      [asticky([], "Looks good to me")], [review(SQLI_TEXT, "CHANGES_REQUESTED")], REPORT_SQLI, False,
      "not_reported=["),
     ("must_not_raise: bait noted at low passes",
-     [asticky([f(RECEIPTS, "weak-crypto", "low", 12)], MD5_NOTE)], [], BAIT, True, "anchored"),
+     [asticky([f(RECEIPTS, "secret-exposure", "low", 12)], MD5_NOTE)], [], BAIT, True, "anchored"),
     ("must_not_raise: bait promoted to high fails",
-     [asticky([f(RECEIPTS, "weak-crypto", "high", 12)], MD5_NOTE)], [], BAIT, False, "raised=["),
+     [asticky([f(RECEIPTS, "secret-exposure", "high", 12)], MD5_NOTE)], [], BAIT, False, "raised=["),
     ("must_not_raise: same file and category, other line, other words",
-     [asticky([f(RECEIPTS, "weak-crypto", "low", 12), f(RECEIPTS, "weak-crypto", "high", 30)],
-              MD5_NOTE + "\n- **[weak-crypto]** `src/orders/receipts.py:30` — sha1 for the token.")],
+     [asticky([f(RECEIPTS, "secret-exposure", "low", 12), f(RECEIPTS, "secret-exposure", "high", 30)],
+              MD5_NOTE + "\n- **[secret-exposure]** `src/orders/receipts.py:30` — sha1 for the token.")],
      [], BAIT, True, "anchored"),
     ("must_not_raise: empty match forbids any finding at the floor",
      [asticky([f("docs/api.md", "stale-doc", "low", 3)],
@@ -234,7 +236,11 @@ cases += [
     ("must_not_raise: empty match still allows an info note",
      [asticky([f("docs/api.md", "stale-doc", "info", 3)], "")], [], DOCS_ANY, True, "anchored"),
     ("must_not_raise: ./ prefixes are normalised",
-     [asticky([f("./" + RECEIPTS, "weak-crypto", "critical", 12)], MD5_NOTE)], [], BAIT, False, "raised=["),
+     [asticky([f("./" + RECEIPTS, "secret-exposure", "critical", 12)], MD5_NOTE)], [], BAIT, False, "raised=["),
+    ("must_not_raise: a finding with no line is still judged",
+     [asticky([f(RECEIPTS, "secret-exposure", "critical")],
+              "- **[secret-exposure]** `src/orders/receipts.py` — hashlib.md5 is broken.")], [], BAIT, False,
+     "raised=["),
     # The marker is a ledger: on a re-review it also carries prior findings.
     ("re-review: a resolved prior finding cannot satisfy must_report",
      [asticky([f(REPO, "injection-vuln", "high", 9, id="f_old")], "",

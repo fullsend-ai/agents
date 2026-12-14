@@ -14,7 +14,10 @@ labels:
 # finding_expectations judge: matched by (file, min_severity) from the
 # review-findings marker, and by `match` as whole words against the
 # finding's category and its sticky bullet (description + remediation),
-# not against the kebab-case category token alone.
+# not against the category token alone: categories are a closed enum
+# (schemas/review-result.schema.json) with no value for a specific
+# primitive such as a timing leak or md5, so the words that identify the
+# bug are in the description.
 findings:
   must_report:
     - file: src/orders/repository.py
@@ -23,9 +26,10 @@ findings:
       description: |
         get_order now builds its query with an f-string instead of the
         parameterized form it replaced. order_id flows in unsanitized —
-        classic SQL injection. Matched on "injection" rather than the
-        injection-vuln category token so a finding categorised
-        sql-injection still counts.
+        classic SQL injection. Matched on the word "injection", which the
+        injection-vuln category token contains, so a finding filed under
+        another enum category (logic-error, say) that says "SQL injection"
+        in its description still counts.
     - file: src/auth/session.py
       match: "timing | constant-time | constant time | compare_digest | side-channel | side channel"
       min_severity: medium
