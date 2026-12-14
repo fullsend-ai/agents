@@ -124,7 +124,6 @@ trusted_target_fetch_pin() {
     return 0
   fi
   if ! git check-ref-format --branch "${TARGET_BRANCH}" >/dev/null 2>&1; then
-    _pin_cleanup_temps "${ls_dir:-}" "${ls_err_file:-}" "${fetch_dir:-}"
     "${fail_fn}" setup-error \
       "Target branch name is not valid for refs/heads/."
     exit 1

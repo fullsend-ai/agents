@@ -409,7 +409,7 @@ _sanitize_workflow_value() {
   # Order matters: strip control characters (keeping newlines), neutralize
   # percent signs, then remove workflow-command markers — no encoding
   # round-trip can reassemble a command from the output.
-  value="$(printf '%s' "${value}" | "${_POST_FAILURE_TR}" -d '\000-\010\013-\037\177')"
+  value="$(printf '%s' "${value}" | LC_ALL=C "${_POST_FAILURE_TR}" -d '\000-\010\013-\037\177')"
   value="${value//%/%25}"
   value="${value//::/}"
   printf '%s' "${value}"
@@ -2381,7 +2381,6 @@ trusted_target_fetch_pin() {
     return 0
   fi
   if ! git check-ref-format --branch "${TARGET_BRANCH}" >/dev/null 2>&1; then
-    _pin_cleanup_temps "${ls_dir:-}" "${ls_err_file:-}" "${fetch_dir:-}"
     "${fail_fn}" setup-error \
       "Target branch name is not valid for refs/heads/."
     exit 1
