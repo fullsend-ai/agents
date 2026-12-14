@@ -224,7 +224,7 @@ a model reads (`pr-diff.txt`, SCOPED's `pr-full-diff.txt`, 2a's
 # Scanner dialect (fullsend-ai/agents#1190): `test` not `[ ]`, no rm.
 # The skills root is exported under a different name per runtime.
 W=/sandbox/workspace; S="$W/pr-excluded.txt"; filter=
-for root in "${CLAUDE_CONFIG_DIR}" "${PI_CODING_AGENT_DIR}" "${CODEX_HOME}"; do
+for root in "${CLAUDE_CONFIG_DIR:-}" "${PI_CODING_AGENT_DIR:-}" "${CODEX_HOME:-}"; do
   test -f "${root}/skills/pr-review/scripts/filter-review-diff.sh" \
     && filter="${root}/skills/pr-review/scripts/filter-review-diff.sh" && break
 done
