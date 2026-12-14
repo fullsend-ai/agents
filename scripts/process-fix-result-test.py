@@ -378,6 +378,43 @@ class TestBuildSummaryBody(unittest.TestCase):
         # In code it is code.
         self.assertEqual(escape("`[r](<a b>)`"), "`[r](<a b>)`")
 
+    def test_escape_angle_bracket_reference_definition(self):
+        escape = mod._escape_live_html
+        for text in (
+            "See [report][r].\n\n[r]: <https://example.com/build report>",
+            "[r]: <docs/report.md>",
+            'See [x][r].\n\n[r]: <docs/report.md> "title"\n[s]: <a b>',
+            "[r]: https://example.com\n[s]: <a b>",
+        ):
+            self.assertEqual(escape(text), text)
+        # A definition cannot interrupt a paragraph, and inside code it is code.
+        self.assertEqual(escape("para\n[r]: <h2>"), "para\n[r]: &lt;h2>")
+        self.assertEqual(escape("```\n[r]: <a b>\n```"), "```\n[r]: <a b>\n```")
+        # Trailing text after the destination makes it no definition.
+        self.assertEqual(escape("[r]: <a b> junk <b>"), "[r]: &lt;a b> junk &lt;b>")
+
+    def test_escape_angle_bracket_destination_needs_link_label(self):
+        escape = mod._escape_live_html
+        # No opening label: the "<" is live HTML and is escaped.
+        self.assertEqual(escape("literal ](<h2>)"), "literal ](&lt;h2>)")
+        self.assertEqual(escape("[a] literal ](<h2>)"), "[a] literal ](&lt;h2>)")
+        # An escaped opening bracket is no label.
+        self.assertEqual(escape("\\[x](<h2>)"), "\\[x](&lt;h2>)")
+        # An unterminated title or a missing ")" is no link.
+        self.assertEqual(escape('[x](<a b> "title'), '[x](&lt;a b> "title')
+        self.assertEqual(escape("[x](<a b>"), "[x](&lt;a b>")
+        # A label with nested brackets or code is still a label.
+        for text in ("[a [b] c](<x y>)", "[`code`](<x y>)", "![a\nb](<x y>)"):
+            self.assertEqual(escape(text), text)
+        # A blank line ends the paragraph, so the label cannot span it.
+        self.assertEqual(escape("[a\n\nb](<x y>)"), "[a\n\nb](&lt;x y>)")
+
+    def test_escape_already_escaped_angle_bracket(self):
+        escape = mod._escape_live_html
+        self.assertEqual(escape("Use \\<h2> elements"), "Use \\<h2> elements")
+        # An even run of backslashes escapes the backslash, not the "<".
+        self.assertEqual(escape("Use \\\\<h2> elements"), "Use \\\\&lt;h2> elements")
+
     def test_escape_bare_url_with_dollar(self):
         escape = mod._escape_live_html
         for text in (

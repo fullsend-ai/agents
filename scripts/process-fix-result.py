@@ -84,11 +84,66 @@ def _live_math_ends(text, masked):
 
 # A Markdown link destination in angle brackets, which may contain spaces:
 # [report](<https://example.com/build report>). Group 1 is the opening "<".
-_ANGLE_DEST_RE = re.compile(r"\]\([ \t]*(<(?:\\.|[^<>\n\\])*>)(?=[ \t\n]*[)\"'(])")
+# The match covers the "](", the destination, an optional title and the ")";
+# the caller checks that the "]" closes a link label (_has_link_label_open).
+_ANGLE_DEST = r"(<(?:\\.|[^<>\n\\])*>)"
+_ANGLE_TITLE = r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\)"
+_ANGLE_DEST_RE = re.compile(rf"\]\([ \t\n]*{_ANGLE_DEST}(?:[ \t\n]+(?:{_ANGLE_TITLE}))?[ \t\n]*\)")
+# A link reference definition whose destination is in angle brackets:
+# [r]: <https://example.com/build report>. Group 1 is the opening "<". Only a
+# whole definition line matches: a destination, an optional title, then the end
+# of the line.
+_ANGLE_REF_RE = re.compile(
+    rf"^ {{0,3}}\[[^\[\]\n]*[^\s\[\]][^\[\]\n]*\]:[ \t]*{_ANGLE_DEST}"
+    rf"(?:[ \t]+(?:{_ANGLE_TITLE}))?[ \t]*$",
+    re.MULTILINE,
+)
+# Any single-line link reference definition (plain or angle-bracket destination).
+_ANY_REF_RE = re.compile(
+    r" {0,3}\[[^\[\]\n]*[^\s\[\]][^\[\]\n]*\]:[ \t]*(?:<(?:\\.|[^<>\n\\])*>|[^\s<][^\s]*)"
+    rf"(?:[ \t]+(?:{_ANGLE_TITLE}))?[ \t]*"
+)
 # A GFM extended "bare" autolink: http(s):// or www. at the start of the text,
 # after whitespace, or after one of * _ ~ (, running to whitespace or "<".
 _BARE_URL_RE = re.compile(r"(?:^|(?<=[\s*_~(]))(?:https?://|www\.)[^\s<]+")
 _BARE_URL_TRAILING = "?!.,:*_~'\";"
+
+
+def _has_link_label_open(text, masked, close):
+    """True when the "]" at text[close] closes a link label: an unescaped,
+    live "[" opens it in the same paragraph, skipping balanced "[...]" pairs."""
+    depth = 0
+    for j in range(close - 1, -1, -1):
+        if masked[j] == _MASK_CHAR:
+            continue
+        c = text[j]
+        if c == "\n" and _BLANK_LINE_RE.match(text, j):
+            return False
+        if c not in "[]":
+            continue
+        slashes = 0
+        while j - slashes - 1 >= 0 and text[j - slashes - 1] == "\\":
+            slashes += 1
+        if slashes % 2:
+            continue
+        if c == "]":
+            depth += 1
+        elif depth:
+            depth -= 1
+        else:
+            return True
+    return False
+
+
+def _starts_paragraph_or_definition(text, start):
+    """True when a link reference definition at text[start] can start here:
+    at the start of the text, after a blank line, or after another definition
+    (a definition cannot interrupt a paragraph)."""
+    if start == 0:
+        return True
+    prev_start = text.rfind("\n", 0, start - 1) + 1
+    prev = text[prev_start : start - 1]
+    return not prev.strip() or bool(_ANGLE_REF_RE.fullmatch(prev) or _ANY_REF_RE.fullmatch(prev))
 
 
 def _bare_url_end(url):
@@ -113,8 +168,9 @@ def _escape_live_html(text):
     comment shows as text instead of live HTML. "$" becomes "\\$" so a pair of
     dollar signs in shell text (${a}-${b}) cannot start inline math. Left as
     they are: autolinks (<scheme:...>, <user@host>), the "<" of an
-    angle-bracket link destination ([x](<a b>)), a bare GFM URL with a single
-    "$" (https://example.com/?$v=1; with two or more it could start math, so
+    angle-bracket link destination of a link or a reference definition
+    ([x](<a b>), [x]: <a b>), a "<" that is already backslash-escaped, a bare
+    GFM URL with a single "$" (https://example.com/?$v=1; with two or more it could start math, so
     they are escaped), explicit math ($`...`$), a "$" that is already
     backslash-escaped, and everything inside code. Code is found with
     _mask_code. Escaping can change how backticks pair up, so it repeats until
@@ -128,7 +184,14 @@ def _escape_live_html(text):
             if masked[m.start() : m.end()] == text[m.start() : m.end()]:
                 keep.update(range(m.start(), m.end()))
         for m in _ANGLE_DEST_RE.finditer(text):
-            if masked[m.start() : m.end()] == text[m.start() : m.end()]:
+            if masked[m.start() : m.end()] == text[m.start() : m.end()] and _has_link_label_open(
+                text, masked, m.start()
+            ):
+                keep.add(m.start(1))
+        for m in _ANGLE_REF_RE.finditer(text):
+            if masked[m.start() : m.end()] == text[m.start() : m.end()] and _starts_paragraph_or_definition(
+                text, m.start()
+            ):
                 keep.add(m.start(1))
         for m in _BARE_URL_RE.finditer(text):
             end = m.start() + _bare_url_end(m.group(0))
@@ -139,7 +202,7 @@ def _escape_live_html(text):
         backslashes = 0
         for i, c in enumerate(text):
             live = masked[i] != _MASK_CHAR and i not in keep
-            if live and c == "<":
+            if live and c == "<" and backslashes % 2 == 0:
                 out.append("&lt;")
             elif live and c == "$" and backslashes % 2 == 0:
                 out.append("\\$")
