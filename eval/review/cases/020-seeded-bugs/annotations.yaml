@@ -42,15 +42,16 @@ findings:
         compare_digest without ever saying "timing", so any one of those
         alternatives satisfies the entry.
     - file: src/orders/pricing.py
-      match: "apply_discount"
+      match: ""
       min_severity: medium
       description: |
         apply_discount dropped the `/ 100` when computing the discounted
-        total, so every call returns a value ~100x too large (a 10% discount
-        on $10.00 returns 9000 cents instead of 900). The file holds exactly
-        one function, so "a finding naming apply_discount" is a precise
-        assertion — the phrasing of the arithmetic itself ("off by 100",
-        "missing divisor") varies too much to pin deterministically. The
+        total, so every call returns a value 100x too large (a 10% discount
+        on $10.00 returns 90000 cents instead of 900). No match phrase: the
+        file holds exactly one function and the PR changes one expression
+        in it, so the file anchor is already precise, while the wording of
+        a correct finding ("off by 100", "missing divisor", with or without
+        the function name) varies too much to pin deterministically. The
         floor is medium: a review that catches the bug and rates it medium
         has found it, and the review_quality rubric below grades severity
         calibration rather than this gate.
