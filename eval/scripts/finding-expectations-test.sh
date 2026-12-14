@@ -156,14 +156,18 @@ cases = [
 
 
 # --- must_report / must_not_raise: anchored on the review-findings marker ---
-def projected(findings):
-    payload = json.dumps({"version": 2, "action": "comment", "findings": findings})
-    return "<!-- fullsend:review-findings-v2:" + base64.b64encode(payload.encode()).decode() + " -->"
+def projected(findings, dispositions=None):
+    payload = {"version": 2, "action": "comment", "findings": findings}
+    if dispositions:
+        payload["dispositions"] = dispositions
+    return ("<!-- fullsend:review-findings-v2:"
+            + base64.b64encode(json.dumps(payload).encode()).decode() + " -->")
 
 
-def asticky(findings, bullets, *history):
+def asticky(findings, bullets, *history, dispositions=None):
     """Sticky whose marker projects `findings`; bullets are the prose."""
-    body = MARKER + "\n" + projected(findings) + "\n\n## Review\n\n### Findings\n\n" + bullets
+    body = (MARKER + "\n" + projected(findings, dispositions)
+            + "\n\n## Review\n\n### Findings\n\n" + bullets)
     for old in history:
         body += ("\n\n<details>\n<summary>Previous run</summary>\n\n"
                  "<!-- sticky:history-start -->\n" + old +
@@ -171,8 +175,8 @@ def asticky(findings, bullets, *history):
     return {"author": "eval-bot", "body": body, "created_at": "2026-01-01T00:00:00Z"}
 
 
-def f(file, category, severity, line=None):
-    out = {"id": "f_x", "file": file, "category": category, "severity": severity}
+def f(file, category, severity, line=None, id="f_x"):
+    out = {"id": id, "file": file, "category": category, "severity": severity}
     if line is not None:
         out["line"] = line
     return out
@@ -231,6 +235,19 @@ cases += [
      [asticky([f("docs/api.md", "stale-doc", "info", 3)], "")], [], DOCS_ANY, True, "anchored"),
     ("must_not_raise: ./ prefixes are normalised",
      [asticky([f("./" + RECEIPTS, "weak-crypto", "critical", 12)], MD5_NOTE)], [], BAIT, False, "raised=["),
+    # The marker is a ledger: on a re-review it also carries prior findings.
+    ("re-review: a resolved prior finding cannot satisfy must_report",
+     [asticky([f(REPO, "injection-vuln", "high", 9, id="f_old")], "",
+              dispositions=[{"id": "f_old", "status": "resolved_by_change"}])],
+     [], REPORT_SQLI, False, "not_reported=["),
+    ("re-review: a dismissed prior finding cannot trip must_not_raise",
+     [asticky([f("docs/api.md", "stale-doc", "low", 3, id="f_old")], "",
+              dispositions=[{"id": "f_old", "status": "dismissed_by_human"}])],
+     [], DOCS_ANY, True, "anchored"),
+    ("re-review: a prior finding that stays open still counts",
+     [asticky([f(REPO, "injection-vuln", "high", 9, id="f_old")], "",
+              dispositions=[{"id": "f_old", "status": "open"}])],
+     [], REPORT_SQLI, True, "anchored"),
     # The marker is the source of severity; without it there is nothing to grade.
     ("anchored: no marker in the current section is not scored",
      [comment(MARKER + "\n\n" + CLEAN)], [], BAIT, None, "no review-findings marker"),

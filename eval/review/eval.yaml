@@ -100,7 +100,8 @@ dataset:
       bullet text contains a `match` alternative ("a | b", whole words,
       case-insensitive; empty matches any finding on the file) satisfies a
       must_report entry and violates a must_not_raise entry. Severity,
-      category and file come from the sticky's review-findings-v2 marker.
+      category and file come from the sticky's review-findings-v2 marker;
+      prior findings it records as resolved or dismissed do not count.
       review_expectations specifies which edits
       those findings must concern for the review_quality judge.
     - repo/: Directory (or symlink into ../../repos/) with the base repo
@@ -287,7 +288,14 @@ judges:
       posted = projection.get("findings") if isinstance(projection, dict) else None
       if not isinstance(posted, list):
           return False, "The review-findings marker has no findings list"
-      posted = [f for f in posted if isinstance(f, dict)]
+      # The marker is a ledger: on a re-review it also carries the prior
+      # findings that are now closed. Those are not this run's findings.
+      closed = {
+          d["id"] for d in projection.get("dispositions") or []
+          if isinstance(d, dict) and isinstance(d.get("id"), str)
+          and d.get("status") in ("resolved_by_change", "dismissed_by_human")
+      }
+      posted = [f for f in posted if isinstance(f, dict) and f.get("id") not in closed]
 
       def norm(path):
           path = str(path or "").strip()
