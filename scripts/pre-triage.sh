@@ -1004,8 +1004,8 @@ esac
 # shellcheck source=issues-cli.lib.sh
 # BEGIN bundled: lib/issues-cli.lib.sh
 # shellcheck shell=bash
-# issues-cli.lib.sh — Issue creation, label and component changes through the
-# fullsend CLI.
+# issues-cli.lib.sh — Issue reads, duplicate search, creation, label and
+# component changes through the fullsend CLI.
 #
 # Bundled into the triage and retro scripts. The `fullsend issues create`,
 # `add-label` and `remove-label` commands check the destination against the
@@ -1021,8 +1021,10 @@ esac
 # is never changed. The component commands (`list-components`,
 # `add-component`, `remove-component`) exit with ISSUES_CLI_UNSUPPORTED_RC
 # (14) on a tracker without components (GitHub, GitLab) and send no
-# request. Every other failure (validation, credentials, API, transport)
-# exits with status 1.
+# request. `find-duplicates` exits with ISSUES_CLI_INCOMPLETE_RC (15) when it
+# found no match but could not finish the search, so the absence of a match
+# proves nothing. Every other failure (validation, credentials, API,
+# transport) exits with status 1.
 #
 # Expected globals:
 #   FULLSEND_TRACKER       — github, gitlab, or jira
@@ -1046,6 +1048,8 @@ ISSUES_CLI_DENIED_RC=12
 ISSUES_CLI_SKIPPED_RC=13
 # shellcheck disable=SC2034 # read by the scripts that source this file
 ISSUES_CLI_UNSUPPORTED_RC=14
+# shellcheck disable=SC2034 # read by the scripts that source this file
+ISSUES_CLI_INCOMPLETE_RC=15
 
 # Print the directory to pass as --fullsend-dir: FULLSEND_DIR when set,
 # otherwise the config checkout in the CI workspace (the workspace itself for
@@ -1255,6 +1259,27 @@ tracker_create_issue() {
   if ! jq -e '(.number | type == "number") and (.url | type == "string" and length > 0)' \
       <<<"${response}" > /dev/null 2>&1; then
     echo "ERROR: fullsend issues create returned no issue number and URL for ${target}" >&2
+    return 1
+  fi
+  printf '%s\n' "${response}"
+}
+
+# tracker_move_issue TARGET — move the triaged GitHub/GitLab issue to the
+# repository TARGET (owner/repo, or the full GitLab project path) with
+# `fullsend issues move`, and print the CLI's JSON result, which carries the
+# destination's dest_number and dest_url. The CLI creates the destination,
+# closes the source with a cross-link, and resumes a partly finished move
+# from its marker. Returns ISSUES_CLI_DENIED_RC when the destination is
+# refused, non-zero otherwise on failure.
+tracker_move_issue() {
+  local target="$1" response rc=0
+  response=$(issues_cli move --source "${REPO}#${ISSUE_NUMBER}" --target "${target}") || rc=$?
+  if [[ ${rc} -ne 0 ]]; then
+    return "${rc}"
+  fi
+  if ! jq -e '(.dest_number | type == "number") and (.dest_url | type == "string" and length > 0)' \
+      <<<"${response}" > /dev/null 2>&1; then
+    echo "ERROR: fullsend issues move returned no destination number and URL for ${target}" >&2
     return 1
   fi
   printf '%s\n' "${response}"

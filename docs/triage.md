@@ -75,6 +75,8 @@ These labels are managed by the triage agent based on its assessment of the issu
 
 The `split` action decomposes an issue that bundles multiple independent concerns into separate sub-issues. The agent creates one sub-issue per independent item (in the source repo by default, or in a cross-repo target the tracker connection's `allowed_targets` allows; see [Issue filing allowlist](#issue-filing-allowlist)), posts a comment listing the new sub-issues, cleans up stale labels (`blocked`, `needs-info`, `ready-to-code`, `pr-open`), and closes the original issue with reason "completed". Each sub-issue is then triaged independently. On Jira, neither the new sub-issue nor the `ready-for-triage` label the post-script adds to it starts triage: fullsend's poller drops the events of bot accounts, its own included, before matching. The split comment asks a person to add the label to each sub-issue, removing it first if the sub-issue already has it.
 
+The `move` action moves an issue filed in the wrong repository to the repository on the same tracker where the work belongs (`move_to.target`: `owner/repo` on GitHub, the full project path on GitLab). The post-script runs `fullsend issues move`, which creates a copy in the destination and closes the source with a cross-link (close-and-recreate). It then posts a comment on the source linking the new issue and cleans up stale labels (`blocked`, `needs-info`, `ready-to-code`, `pr-open`). It never applies `ready-to-code` to either issue, and it does not start triage on the destination. The destination policy is the CLI's: the tracker connection's `allowed_targets` (see [Issue filing allowlist](#issue-filing-allowlist)); the post-script only rejects a target that is empty, the source repository itself, or not a project path. A destination the CLI refuses is reported in the comment and the issue stays open. Any other failure posts an error comment and fails the step; running `/fs-triage` again retries the move, and the CLI resumes a partly finished move instead of opening a second issue. Moves are GitHub and GitLab only: on Jira, a `move` result fails the step without changing the issue.
+
 The `issue-labels` skill may also apply contextual labels (e.g., `area/api`,
 `kind/bug`) but these are informational — they do not control agent behavior.
 
@@ -331,11 +333,11 @@ closed with the transitions named by the `JIRA_*_TRANSITION` settings.
 
 ### Issue filing allowlist
 
-The post-script creates prerequisite and split sub-issues, and adds and
-removes labels, with `fullsend issues create`, `add-label` and
-`remove-label`. The CLI checks every destination against the effective
-`allowed_targets` policy of the tracker connection when it writes; the
-post-script does not read the policy itself. The policy comes from
+The post-script creates prerequisite and split sub-issues, moves issues,
+and adds and removes labels, with `fullsend issues create`, `move`,
+`add-label` and `remove-label`. The CLI checks every destination against
+the effective `allowed_targets` policy of the tracker connection when it
+writes; the post-script does not read the policy itself. The policy comes from
 `connections.<provider>.allowed_targets` or the legacy
 `tracker.<provider>.allowed_targets` in `config.yaml`, layered over a
 `config.base.yaml` preset (see fullsend's
@@ -359,6 +361,8 @@ continues:
 
 - A refused issue is not created. It is listed in the comment under
   "Not created: destination not allowed" so a human can file it.
+- A refused move is reported in the comment under "Not moved: destination
+  not allowed", and the issue stays open.
 - A refused label change is listed in the comment under "Label changes not
   made". A refused `ready-to-code` is not announced as applied.
 
@@ -383,6 +387,8 @@ This needs a fullsend release with the authorized `issues add-label` and
 [fullsend#10132](https://github.com/fullsend-ai/fullsend/issues/10132)),
 and with the `add-label` `--only-if-exists`, `--color` and `--description`
 options ([fullsend#10157](https://github.com/fullsend-ai/fullsend/issues/10157)).
+The `move` action needs a fullsend release with `issues move`
+([fullsend#10137](https://github.com/fullsend-ai/fullsend/pull/10137)).
 
 ### GitLab host validation
 
