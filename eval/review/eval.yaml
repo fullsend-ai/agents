@@ -272,7 +272,9 @@ judges:
       # which post-review builds from the findings JSON, not from prose. It
       # is left out when a dimension sub-agent failed or the agent reported
       # a failure; there is nothing to grade then, so abstain, as
-      # expected_review_action does.
+      # expected_review_action does. That judge finds and decodes the marker
+      # with the same lines, each check being a block of its own: a change
+      # to the marker format has to be made in both.
       projections = [
           line.rstrip("\r") for line in current.split("\n")
           if line.startswith("<!-- fullsend:review-findings-v2:")
@@ -447,7 +449,8 @@ judges:
       if len(stickies) != 1:
           return False, f"Action not attributable to this run: expected one review-agent sticky comment, found {len(stickies)}"
       # Edits keep earlier runs below the first history sentinel; only the
-      # section above it is this run's.
+      # section above it is this run's. finding_expectations finds and decodes
+      # the marker with the same lines: change both together.
       current = stickies[0].split("<!-- sticky:history-start -->", 1)[0]
       projections = [
           line.rstrip("\r") for line in current.split("\n")
