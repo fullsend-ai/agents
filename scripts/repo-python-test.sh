@@ -10,7 +10,8 @@
 # Run from the repo root:
 #   bash scripts/repo-python-test.sh
 
-set -uo pipefail
+# Stop on setup errors; the assertion helpers count failures explicitly.
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # gha_echo is defined by the sourcing script in production.
@@ -37,7 +38,7 @@ fail() { echo "FAIL: $1 — $2"; FAILURES=$((FAILURES + 1)); }
 # mk_repo <name> — empty directory under TMPROOT; prints its path.
 mk_repo() {
   local d="${TMPROOT}/$1"
-  mkdir -p "${d}"
+  mkdir -p "${d}" || return 1
   printf '%s' "${d}"
 }
 
@@ -62,10 +63,11 @@ mk_toolcache() {
 SHIM="${TMPROOT}/run-helper.sh"
 cat > "${SHIM}" <<SHIMEOF
 #!/usr/bin/env bash
-set -uo pipefail
+set -euo pipefail
 gha_echo() { printf '::%s::%s\n' "\${1:-}" "\${2:-}"; }
 source "${SCRIPT_DIR}/lib/precommit-gate.lib.sh"
-printf '__PYTHON__=<%s>\n' "\$(_precommit_cached_python)"
+cached_python="\$(_precommit_cached_python)"
+printf '__PYTHON__=<%s>\n' "\${cached_python}"
 SHIMEOF
 chmod +x "${SHIM}"
 
