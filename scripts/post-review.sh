@@ -2699,7 +2699,10 @@ if [ "${REVIEW_RISK_ASSESSMENT_ENABLED_RAW}" = "true" ]; then
         RISK_NOTICE+=$'> **Risk assessment degraded** — the risk score was not fully computed\n'
         RISK_NOTICE+="> (tier2-deepen-failed). A human reviewer must evaluate this PR."$'\n'
       elif [ "${RISK_HAS_DEGRADED}" = "true" ]; then
-        RISK_DEGRADED_REASON=$(jq -r '.risk_assessment.degraded' "${RESULT_FILE}" | tr -dc '[:print:]')
+        # Same rule as the label and the sticky header below: the reason is
+        # the sub-agent's text, so it is shown only when it is a plain slug.
+        RISK_DEGRADED_REASON=$(jq -r '.risk_assessment.degraded' "${RESULT_FILE}")
+        [[ "${RISK_DEGRADED_REASON}" =~ ^[a-z0-9-]{1,32}$ ]] || RISK_DEGRADED_REASON="unspecified"
         RISK_STATUS="degraded"
         RISK_NOTICE=$'\n\n---\n\n'
         RISK_NOTICE+=$'> **Risk assessment degraded** — the risk score was not fully computed\n'

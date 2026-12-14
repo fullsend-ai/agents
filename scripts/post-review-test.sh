@@ -4865,6 +4865,17 @@ run_risk_comment_test "risk-bad-degraded-no-markup" \
   "${RISK_BAD_DEGRADED}" \
   "<b>" \
   "absent"
+# The verdict gate's notice in the review body follows the same rule: a
+# plain slug is shown, anything else is replaced.
+# shellcheck disable=SC2031 # set here for the helper's subshell, unset below
+export REVIEW_RISK_ASSESSMENT_ENABLED="true"
+run_body_test "risk-degraded-notice-shows-slug" \
+  "${RISK_DEGRADED_RESULT}" \
+  "> (tier1-only). A human reviewer must evaluate this PR."
+run_body_test "risk-bad-degraded-notice-unspecified" \
+  "${RISK_BAD_DEGRADED}" \
+  "> (unspecified). A human reviewer must evaluate this PR."
+unset REVIEW_RISK_ASSESSMENT_ENABLED
 
 # A result that is not degraded keeps the plain header line, with no meta
 # appended.
