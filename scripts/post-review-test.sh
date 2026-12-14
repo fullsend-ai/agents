@@ -1621,6 +1621,43 @@ run_label_test_with_env_stdout "all-excluded-approve-with-low-finding-requires-m
   "applying requires-manual-review label" \
   "MOCK_PR_FILES" "package-lock.json"
 
+# The disclosures must match the changed-file list one to one, or the
+# entries left over look reviewed when nothing was. Each of these PRs has
+# only excluded files and used to be approved:
+#  - a tab in the name: the disclosure carries it as the two characters \t,
+#    the forge returns the raw byte;
+#  - a newline in the name: the forge's list splits it over two lines;
+#  - a name cut at the summary's two-space separator, next to a real file of
+#    that shorter name: two disclosures name one file.
+TAB_EXCLUDED_APPROVE="$(jq -c '.findings[0].file = "vendor/we\\tird.js"' <<< "${ALL_EXCLUDED_APPROVE}")"
+
+run_label_test_with_env_stdout "excluded-tab-filename-unmatched-downgrades" \
+  "${TAB_EXCLUDED_APPROVE}" \
+  "Excluded-content findings do not match the changed files — downgrading approve to comment" \
+  "MOCK_PR_FILES" $'vendor/we\tird.js'
+
+run_label_test_with_env_stdout "excluded-tab-filename-unmatched-requires-manual-review" \
+  "${TAB_EXCLUDED_APPROVE}" \
+  "applying requires-manual-review label" \
+  "MOCK_PR_FILES" $'vendor/we\tird.js'
+
+run_label_test_with_env_stdout "excluded-newline-filename-unmatched-requires-manual-review" \
+  "$(jq -c '.findings[0].file = "vendor/a\\nb.js"' <<< "${ALL_EXCLUDED_APPROVE}")" \
+  "applying requires-manual-review label" \
+  "MOCK_PR_FILES" $'vendor/a\nb.js'
+
+run_label_test_with_env_stdout "excluded-duplicate-disclosures-require-manual-review" \
+  "$(jq -c '.findings[0].file = "vendor/a" | .findings += [.findings[0]]' <<< "${ALL_EXCLUDED_APPROVE}")" \
+  "applying requires-manual-review label" \
+  "MOCK_PR_FILES" $'vendor/a\nvendor/a  +1/-1  evil'
+
+# Fail closed on a mixed PR too: the script cannot tell which changed file
+# the unmatched disclosure stands for.
+run_label_test_with_env_stdout "mixed-excluded-unmatched-requires-manual-review" \
+  "${TAB_EXCLUDED_APPROVE}" \
+  "applying requires-manual-review label" \
+  "MOCK_PR_FILES" $'src/main.go\nvendor/we\tird.js'
+
 # --- Severity-threshold sanitization tests ---
 # Invalid REVIEW_FINDING_SEVERITY_THRESHOLD values are echoed into a GHA
 # `::error::` workflow command. Verify the sanitizer neutralizes both

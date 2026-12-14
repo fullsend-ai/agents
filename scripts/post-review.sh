@@ -2525,17 +2525,41 @@ if [ "${ACTION}" = "approve" ]; then
   # read. The test is the changed-file list, not "only disclosure
   # findings": that also matched every clean PR that touches a lockfile,
   # and missed an all-excluded PR that carries any other finding.
-  if [[ "${REREVIEW_SAFETY_CHECK_READY}" = "true" ]] \
-      && jq -e --arg files "${PR_FILES}" '
-           [.findings[]? | select(.category == "excluded-content") | .file] as $excluded
-           | ($files | split("\n") | map(select(length > 0))) as $changed
-           | ($changed | length) > 0 and ($changed - $excluded | length) == 0
-         ' "${UNFILTERED_RESULT_FILE}" >/dev/null; then
-    echo "Every changed file is excluded from review — downgrading approve to comment"
+  #
+  # The disclosures must also match the list one to one. One that names
+  # no changed file, or two that name the same file, leave unlisted
+  # entries that look reviewed when they are not: a path written in
+  # another form than the forge's (a tab as \t), a filename with a
+  # newline that PR_FILES splits in two, a path cut short at the
+  # summary's separator. filter-review-diff.sh keeps such files in the
+  # review, so this is the fail-closed backstop: the script cannot tell
+  # what was reviewed, and holds.
+  EXCLUDED_HOLD=none
+  if [[ "${REREVIEW_SAFETY_CHECK_READY}" = "true" ]]; then
+    EXCLUDED_HOLD=$(jq -r --arg files "${PR_FILES}" '
+      [.findings[]? | select(.category == "excluded-content") | .file] as $excluded
+      | ($files | split("\n") | map(select(length > 0))) as $changed
+      | if ($excluded | length) == 0 then "none"
+        elif ($excluded - $changed | length) > 0
+          or ($excluded | unique | length) < ($excluded | length) then "unmatched"
+        elif ($changed - $excluded | length) == 0 then "all"
+        else "none" end
+    ' "${UNFILTERED_RESULT_FILE}")
+  fi
+  if [[ "${EXCLUDED_HOLD}" != "none" ]]; then
     EXCLUDED_NOTICE=$'\n\n---\n\n'
-    EXCLUDED_NOTICE+=$'> **Nothing was reviewed** — every file this PR changes was excluded from\n'
-    EXCLUDED_NOTICE+=$'> review (see the `excluded-content` findings), so the review agent cannot\n'
-    EXCLUDED_NOTICE+=$'> approve it. A human reviewer must approve this PR.\n'
+    if [[ "${EXCLUDED_HOLD}" = "all" ]]; then
+      echo "Every changed file is excluded from review — downgrading approve to comment"
+      EXCLUDED_NOTICE+=$'> **Nothing was reviewed** — every file this PR changes was excluded from\n'
+      EXCLUDED_NOTICE+=$'> review (see the `excluded-content` findings), so the review agent cannot\n'
+      EXCLUDED_NOTICE+=$'> approve it. A human reviewer must approve this PR.\n'
+    else
+      echo "Excluded-content findings do not match the changed files — downgrading approve to comment"
+      EXCLUDED_NOTICE+=$'> **Excluded files could not be matched** — an `excluded-content` finding\n'
+      EXCLUDED_NOTICE+=$'> names a path that is not in this PR\'s changed-file list, or two name the\n'
+      EXCLUDED_NOTICE+=$'> same file, so the review agent cannot tell which files were reviewed and\n'
+      EXCLUDED_NOTICE+=$'> cannot approve it. A human reviewer must approve this PR.\n'
+    fi
     EXCLUDED_RESULT=$(mktemp)
     CLEANUP_FILES+=("${EXCLUDED_RESULT}")
     jq --arg notice "${EXCLUDED_NOTICE}" \
