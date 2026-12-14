@@ -172,8 +172,8 @@ fi
 ## Dependency-PR scoping
 
 Run once, per the orchestrator's dependency-scope procedure.
-Write the normalized candidate numbers, one per line, with your
-file-writing tool to `/sandbox/workspace/dep-candidates.txt`; `DEP_PRS`
+Write the normalized candidate numbers as digits only (no `#`), one
+per line, with your file-writing tool to `/sandbox/workspace/dep-candidates.txt`; `DEP_PRS`
 is read from it. Set `PINNED_SHA` to the step 1 head SHA. The example
 uses pi's config directory. On Claude or Codex, replace
 `PI_CODING_AGENT_DIR` with `CLAUDE_CONFIG_DIR` or `CODEX_HOME`
@@ -230,13 +230,13 @@ CHANGED_FILES=$(cat /sandbox/workspace/pr-changed-files.txt)
 # Write the review comment to /tmp/review-body.md with your file-writing
 # tool first; it quotes PR content, so it never goes on the command line.
 # Approve
-gh pr review "${PR_NUMBER}" --repo "${REPO_FULL_NAME}" --approve --body-file /tmp/review-body.md
+gh pr review <number> --repo <owner/repo> --approve --body-file /tmp/review-body.md
 
 # Request changes
-gh pr review "${PR_NUMBER}" --repo "${REPO_FULL_NAME}" --request-changes --body-file /tmp/review-body.md
+gh pr review <number> --repo <owner/repo> --request-changes --body-file /tmp/review-body.md
 
 # Comment only
-gh pr review "${PR_NUMBER}" --repo "${REPO_FULL_NAME}" --comment --body-file /tmp/review-body.md
+gh pr review <number> --repo <owner/repo> --comment --body-file /tmp/review-body.md
 ```
 
 ## GraphQL access

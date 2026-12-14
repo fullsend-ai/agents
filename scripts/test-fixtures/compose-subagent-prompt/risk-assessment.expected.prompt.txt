@@ -162,14 +162,11 @@ Observable script behavior when tiers are missing or unknown:
 
 ## Tier 2: Git History Signals
 
-Run these git log commands on the PR's changed files (or the sampled
-set chosen in Procedure step 2) and aggregate the per-file results into
+Run these git log commands in a `while IFS= read -r f` loop over
+`"${pr_files_list}"` (or step 2's sample), never typing a name, and aggregate the per-file results into
 the measurements written to the tier2 input file. Each row's canonical
 dimension identifier is in parentheses — use it as the `DIMENSION=`
 key.
-
-Read names in a `while IFS= read -r f` loop. `pr_files_list`:
-`jq -r '.[].filename' /sandbox/workspace/pr-files.json`.
 
 | Dimension | Command | Per-file value |
 |-----------|---------|----------------|
@@ -302,6 +299,8 @@ The examples use Claude's config directory. On Pi, replace
    TIER2_FILE="$(mktemp /tmp/risk-tier2.XXXXXX.input)"
    TIER3_FILE="$(mktemp /tmp/risk-tier3.XXXXXX.input)"
    SAMPLE_FILE="$(mktemp /tmp/risk-score-sample.XXXXXX.input)"
+   pr_files_list="$(mktemp /tmp/risk-pr-files.XXXXXX.input)"
+   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-files.sh" "${SAMPLE_FILE}" "${pr_files_list}"
    ```
    Create each only when its tier's input will be produced. Pass the
    tier1 file to `risk-score.sh` unmodified, including any `UNKNOWN`
@@ -309,11 +308,9 @@ The examples use Claude's config directory. On Pi, replace
    averaging.
 
 2. **Select the Tier 2 file set when the PR exceeds the per-file cap:**
-   for PRs with more than 20 changed files, write one
-   `path=lines_changed` line per changed file to a per-run-unique sample
-   file; the paths it prints are the loop input:
+   for PRs with more than 20 changed files, run the sampler on step 1's
+   `path=lines_changed` file; the paths it prints are the loop input:
    ```bash
-   jq -r '.[] | "\(.filename)=\(.changes)"' /sandbox/workspace/pr-files.json > "${SAMPLE_FILE}"
    bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-score.sh" --sample "${SAMPLE_FILE}" > "${SAMPLE_FILE}.paths"
    ```
    It prints at most 20 paths, sorted by lines changed descending with

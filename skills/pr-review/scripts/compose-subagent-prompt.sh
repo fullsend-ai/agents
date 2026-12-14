@@ -45,8 +45,8 @@
 #   Caller flags (validated):
 #     --agent           sub-agents/<stem>.md must exist; ^[a-z0-9][a-z0-9-]*$
 #     --runtime-kind    pi|codex|none (required, from the system prompt's runtime note)
-#     --personas        comma list, each ^[a-z0-9][a-z0-9-]*$; names with no staged
-#                       sub-agents/<name>.md are dropped (they cannot be this agent)
+#     --personas        comma list; entries that are not ^[a-z0-9][a-z0-9-]*$ (with
+#                       a stderr note) or have no staged sub-agents/<name>.md are dropped
 #     --scope-level     stock levels only; custom scope text is --manifest only
 #     --dep-scope       after a SCOPED dependency run: own (pr-diff.txt +
 #                       dep-scope/files) or full (pr-full-diff.txt + full file list)
@@ -54,8 +54,9 @@
 #     --workspace       default COMPOSE_STAGING_ROOT, else /sandbox/workspace
 #
 #   Workspace files read (GitHub name / GitLab name):
-#     pr-data.json / mr-data.json        pr.number/owner/repo, pr_metadata title,
-#                                        author, labels, is_draft
+#     pr-data.json / mr-data.json        pr.number/owner/repo (GitLab: references.full
+#                                        without !N), pr_metadata title, author,
+#                                        labels, is_draft
 #     pr-body.txt / mr-body.txt          pr_metadata.pr_body_path (path only)
 #     pr-files.json / mr-changes.json    changed_files, changed_files_stats,
 #                                        files_to_classify (security-triage: first
@@ -85,6 +86,9 @@
 #       reason) and standard, and renders the classification summary
 #     --dependency-scope: the dependency-scope paragraph (text)
 #     --prior-risk: {score, level, rationale}
+#   The prompt fence marker in any of these values (either form, any case) is
+#   rewritten to a visibly altered text before rendering; the fence-count check
+#   stays as the backstop.
 #   File names that contain control characters (a newline, for example) are
 #   shown JSON-quoted, as pr-head.manifest already does, so one name stays on
 #   one line of the prompt. A missing or malformed required file fails closed.
@@ -2147,7 +2151,7 @@ def count_prefixed($c): [splits("\n")] | map(select(startswith($c))) | length;
     files: [$l[] | {file: .filename, additions: (.additions // 0),
                     deletions: (.deletions // 0), patch: (.patch // "")}] }
  else
-  (($d.web_url // "") | capture("^https://[^/]+/(?<p>.+)/-/merge_requests/[0-9]+$").p) as $p |
+  (($d.references.full // "") | capture("^(?<p>.+)![0-9]+$").p) as $p |
   { number: $d.iid, owner: ($p | split("/") | .[:-1] | join("/")), repo: ($p | split("/") | last),
     title: $d.title, author: $d.author.username,
     labels: [($d.labels // [])[] | if type == "object" then .name else . end],
@@ -2170,7 +2174,12 @@ and (.files | type == "array" and all(.[]; (.file | type == "string" and length 
      and (.patch | type == "string")))'
 
 # Maps the normalized object plus caller choices onto a version-1 manifest.
+# Every string in the result passes through neutral: the prompt fence marker
+# (either form, any case, with or without spaces) becomes a visibly altered
+# text, so PR or issue text cannot collide with the real fence. The
+# fence-count check after rendering stays as the backstop.
 WS_MANIFEST_FILTER='
+def neutral: gsub("<\\s*(?<c>/?)\\s*untrusted-prior-review-data\\s*>"; "[\(.c)untrusted-prior-review-data (marker text from the PR)]"; "i");
 def shown: if test("[[:cntrl:]]") then @json else . end;
 def lines: split("\n") | map(select(length > 0));
 def oneline: gsub("[[:cntrl:]]"; " ");
@@ -2233,7 +2242,8 @@ def oneline: gsub("[[:cntrl:]]"; " ");
     + (if $agent == "risk-assessment" and $prior_risk[0] != null
        then {prior_risk_assessment: $prior_risk[0]} else {} end)
   )
-}'
+}
+| walk(if type == "string" then neutral else . end)'
 
 _ws_name_ok() {
   [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]]
@@ -2319,21 +2329,21 @@ _ws_validate_flags() {
     none|own|full) ;;
     *) _fail "--dep-scope must be one of none, own, full, got $(_sanitize_and_truncate "${WS_DEP_SCOPE}")" ;;
   esac
-  # Personas: names only; keep the staged ones (the dispatch rule only asks
-  # whether this agent's own name is listed).
-  if ! [[ "${WS_PERSONAS}" =~ ^[a-z0-9,\ -]*$ ]]; then
-    _fail "--personas must be a comma-separated list of persona names, got $(_sanitize_and_truncate "${WS_PERSONAS}")"
-  fi
+  # Personas: keep the staged names (the dispatch rule only asks whether this
+  # agent's own name is listed). An entry that is not a persona name is
+  # dropped with a note, like an unstaged one, so one bad entry cannot stop
+  # every sub-agent from composing.
   local kept="" p
   local -a plist=()
-  IFS=',' read -ra plist <<< "${WS_PERSONAS}"
+  IFS=',' read -ra plist <<< "${WS_PERSONAS//$'\n'/,}"
   for p in "${plist[@]}"; do
     p="${p// /}"
     if [ -z "$p" ]; then
       continue
     fi
     if ! _ws_name_ok "$p"; then
-      _fail "--personas entry is not a persona name: $(_sanitize_and_truncate "$p")"
+      echo "compose-subagent-prompt.sh: note: dropped --personas entry that is not a persona name: $(_sanitize_and_truncate "$p")" >&2
+      continue
     fi
     if [ -f "${SUB_AGENTS_DIR}/${p}.md" ]; then
       kept="${kept:+${kept},}${p}"

@@ -197,8 +197,8 @@ never contents—sub-agents Read the tree.
 Run the forge's available **"Commit messages"** commands; failure is unavailable.
 Collect bare `#N` and same-repository issue URLs from the title, body
 file (`pr-body.txt` GitHub, `mr-body.txt` GitLab), and commits; match
-host/repository to PR, normalize/deduplicate to `#N`, write the numbers
-one per line with your file-writing tool to
+host/repository to PR, normalize/deduplicate to `#N`, write the numbers as digits only (no `#`),
+one per line, with your file-writing tool to
 `/sandbox/workspace/issue-numbers.txt`, then run forge
 **"Issue context"** commands.
 
@@ -588,11 +588,6 @@ For each selected sub-agent, assemble a context package containing:
 - `cross_repo_context`: findings from 3a for `cross-repo-contracts`
 - `dependency_scope`: dependency PR, approved head, excluded SHAs; else absent
 - `scope_constraint`: exploration limit for this sub-agent (see 3e)
-
-Step 4's composer builds each package from the workspace files. If you
-want one shared context file as well, run
-`bash "${CLAUDE_CONFIG_DIR}/skills/pr-review/scripts/write-review-context.sh"`
-(it writes `/sandbox/workspace/review-context.md`); never write one by hand.
 
 #### 3e. Set scope constraints
 
