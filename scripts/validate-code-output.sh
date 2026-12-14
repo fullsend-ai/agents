@@ -420,8 +420,17 @@ build_post_failure_comment() {
   local detail="$4"
   local repo_full_name="$5"
   local retry_command="$6"
+  # Optional: name this label instead of retry_command, where a label is how
+  # to ask for the agent (Jira, fullsend ADR 0096).
+  local retry_label="${7:-}"
 
   local label env_note sanitized_detail run_url detail_block indented_detail
+  local retry_hint="Retry with \`${retry_command}\` if appropriate."
+  local logs_hint="Please check the workflow logs for full details and retry with \`${retry_command}\` if appropriate."
+  if [ -n "${retry_label}" ]; then
+    retry_hint="If appropriate, retry by adding the \`${retry_label}\` label again, removing it first if it is still on the issue."
+    logs_hint="Please check the workflow logs for full details. ${retry_hint}"
+  fi
 
   label="$(post_failure_category_label "${category}")"
   env_note="$(post_failure_security_note "${category}")"
@@ -461,7 +470,7 @@ This is not a successful no-op: staged or untracked files were present when the 
 
 ${env_note}**Workflow run:** ${run_url}
 ${detail_block}
-Retry with \`${retry_command}\` if appropriate.
+${retry_hint}
 EOF
     return 0
   fi
@@ -473,7 +482,7 @@ The ${agent_kind} agent completed, but the post-${agent_kind} script failed befo
 
 ${env_note}**Workflow run:** ${run_url}
 ${detail_block}
-Please check the workflow logs for full details and retry with \`${retry_command}\` if appropriate.
+${logs_hint}
 EOF
 }
 
@@ -618,13 +627,18 @@ report_post_failure_to_issue() {
 
   local category="${POST_FAILURE_CATEGORY:-post-script-error}"
   local detail="${POST_FAILURE_DETAIL:-Post-code script failed before push or PR creation completed.}"
-  local body
+  local body retry_label=""
+  # An external work item's comment can only reach Jira (see below), where
+  # a label is how to ask for the code agent (fullsend ADR 0096).
+  if [ "${EXTERNAL_WORK_ITEM:-false}" = "true" ]; then
+    retry_label="ready-to-code"
+  fi
   # REPO_FULL_NAME is required by post-code.src.sh setup.
   # Reporting must not replace the original failure, even if rendering fails.
   # shellcheck disable=SC2153
   if ! body="$(build_post_failure_comment \
     "code" "${exit_code}" "${category}" "${detail}" \
-    "${REPO_FULL_NAME}" "/fs-code")"; then
+    "${REPO_FULL_NAME}" "/fs-code" "${retry_label}")"; then
     gha_echo warning "Could not build the post-code failure comment; see workflow logs"
     return 0
   fi
@@ -859,8 +873,8 @@ install_gitleaks() {
 #   source "${SCRIPT_DIR}/lib/precommit-gate.lib.sh"
 #
 # Provides:
-#   precommit_install_deps  — Auto-install pre-commit tool dependencies
-#   precommit_run_gate      — Run pre-commit with optional auto-fix retry
+#   precommit_install_deps     — Auto-install pre-commit tool dependencies
+#   precommit_run_gate         — Run pre-commit with optional auto-fix retry
 #
 # Output contract (set by precommit_run_gate, read by callers):
 #   PRECOMMIT_GATE_RESULT       — "pass" | "fail" | "skip"
@@ -1120,6 +1134,158 @@ precommit_install_deps() {
 }
 
 # ---------------------------------------------------------------------------
+# _precommit_cached_python
+#
+# pre-commit resolves a hook's language_version through PATH: when
+# default_language_version is set, it asks virtualenv for that interpreter
+# before it can build any language:python hook environment. The GitHub runner
+# images put only the OS python on PATH (3.12 on ubuntu-24.04) and keep newer
+# interpreters in the tool cache, which reaches PATH only after
+# actions/setup-python or astral-sh/setup-uv has run. Neither runs in a
+# harness post-script, so a repo that pins a newer interpreter fails to build
+# its hook environments and the gate fails — even for a docs-only change,
+# because the text-file hooks (trailing-whitespace, end-of-file-fixer) live in
+# a language:python repository.
+#
+# Prints the cached executable for the explicit pre-commit default Python
+# declaration. Exact patch pins must match the executable's version. Project
+# metadata does not select pre-commit's hook interpreter.
+#
+# Uses an interpreter already in the runner's tool cache, on hosted or
+# self-hosted runners. Warns rather than downloading one in a post-script.
+#
+# Never fails the run: no declaration, or an interpreter already on PATH, is a
+# silent no-op. An unsatisfiable one warns and leaves the gate to report the
+# failure as it does today.
+#
+# PRECOMMIT_PYTHON_TOOLCACHE_DIR overrides the tool-cache root (tests).
+# ---------------------------------------------------------------------------
+_precommit_cached_python() {
+  local raw="" spec minor arch candidate version version_dir
+  local -a version_dirs
+  local cache_dir="${PRECOMMIT_PYTHON_TOOLCACHE_DIR:-${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}/Python}"
+
+  if [ -f .pre-commit-config.yaml ]; then
+    if ! raw="$(
+      if [[ "$(yq --version 2>/dev/null)" == *mikefarah/yq*" version v4."* ]]; then
+        yq -r '.default_language_version.python | select(tag == "!!str")' .pre-commit-config.yaml 2>/dev/null
+      elif python3 -P -c 'import yaml' >/dev/null 2>&1; then
+        python3 -P - 2>/dev/null <<'PY'
+import yaml
+
+with open(".pre-commit-config.yaml", encoding="utf-8") as config_file:
+    config = yaml.safe_load(config_file)
+if isinstance(config, dict):
+    versions = config.get("default_language_version")
+    if isinstance(versions, dict) and isinstance(versions.get("python"), str):
+        print(versions["python"])
+PY
+      else
+        # Without a YAML parser, recognize only literal block and single-entry
+        # flow mappings. Aliases and other YAML forms need a proper parser.
+        awk '
+          function print_pin(value, quote) {
+            sub(/^[[:space:]]+/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            quote = substr(value, 1, 1)
+            if ((quote == "\"" || quote == "\047") && substr(value, length(value), 1) == quote)
+              value = substr(value, 2, length(value) - 2)
+            if (value ~ /^(python|cpython-)?[0-9]+\.[0-9]+(\.[0-9]+)?$/)
+              print value
+          }
+          { sub(/[[:space:]]+#.*/, ""); sub(/[[:space:]]+$/, "") }
+          /^default_language_version:([[:space:]]|$)/ {
+            sub(/^default_language_version:[[:space:]]*/, "")
+            if ($0 == "") { in_block = 1; next }
+            if (sub(/^\{[[:space:]]*python:[[:space:]]+/, "") && sub(/\}$/, ""))
+              print_pin($0)
+            exit
+          }
+          in_block && /^(#|$)/ { next }
+          in_block && /^[^[:space:]]/ { exit }
+          in_block {
+            match($0, /^ +/)
+            if (!child_indent) child_indent = RLENGTH
+            if (RLENGTH == child_indent && sub(/^ +python:[[:space:]]+/, "")) {
+              print_pin($0)
+              exit
+            }
+          }
+        ' .pre-commit-config.yaml
+      fi
+)"; then
+      gha_echo warning "Could not read the Python declaration in .pre-commit-config.yaml" >&2
+      return 0
+    fi
+  fi
+  spec="$(printf '%s' "${raw}" | tr -d '[:space:]')"
+  spec="${spec//\"/}"
+  spec="${spec//\'/}"
+  spec="${spec#cpython-}"
+  spec="${spec#python}"
+  [[ "${spec}" =~ ^([0-9]+\.[0-9]+)(\.[0-9]+)?$ ]] || return 0
+  minor="${BASH_REMATCH[1]}"
+
+  [[ "${cache_dir}" == /* ]] || cache_dir="${PWD}/${cache_dir}"
+  if [ "${spec}" = "${minor}" ]; then
+    if command -v "python${minor}" >/dev/null 2>&1; then
+      return 0
+    fi
+    version_dirs=("${cache_dir}/${minor}".*)
+  else
+    for candidate in "python${spec}" "python${minor}"; do
+      if version="$(command "${candidate}" --version 2>/dev/null)" &&
+           [ "${version}" = "Python ${spec}" ]; then
+        return 0
+      fi
+    done
+    version_dirs=("${cache_dir}/${spec}")
+  fi
+
+  case "${RUNNER_ARCH:-$(uname -m)}" in
+    X64|x64|x86_64|amd64) arch=x64 ;;
+    ARM64|arm64|aarch64) arch=arm64 ;;
+    *)
+      gha_echo warning "Pre-commit pins Python ${spec}, but the runner architecture has no supported Python tool-cache layout" >&2
+      return 0
+      ;;
+  esac
+
+  for version_dir in "${version_dirs[@]}"; do
+    candidate="${version_dir}/${arch}/bin/python${minor}"
+    [ -x "${candidate}" ] || continue
+    version="$("${candidate}" --version 2>/dev/null)" || continue
+    if [[ "${version}" == "Python ${spec}" ||
+          ( "${spec}" == "${minor}" && "${version}" == "Python ${minor}."* ) ]]; then
+      printf '%s\n' "${candidate}"
+      return 0
+    fi
+  done
+
+  gha_echo warning "Pre-commit pins Python ${spec}, but no matching interpreter was found on PATH or in the ${arch} tool cache" >&2
+  return 0
+}
+
+# Give virtualenv the versioned executable without shadowing the runner's
+# python or pip. The subshell owns both PATH and the temporary directory.
+_precommit_run_with_python() (
+  local interpreter="$1" link_dir="" hook_path="${PATH}"
+  shift
+  if [ -n "${interpreter}" ]; then
+    if link_dir="$(mktemp -d)"; then
+      trap 'rm -rf -- "${link_dir}"' EXIT
+    fi
+    if [ -n "${link_dir}" ] && ln -s "${interpreter}" "${link_dir}/${interpreter##*/}"; then
+      echo "Pre-commit interpreter: using ${interpreter}"
+      hook_path="${link_dir}:${PATH}"
+    else
+      gha_echo warning "Could not expose ${interpreter} to pre-commit"
+    fi
+  fi
+  PATH="${hook_path}" pre-commit run --files "$@"
+)
+
+# ---------------------------------------------------------------------------
 # precommit_run_gate <changed_files_var> <scan_range> <target_branch> <merge_base>
 #
 # Run pre-commit on changed files with optional auto-fix retry.
@@ -1183,8 +1349,9 @@ precommit_run_gate() {
   fi
 
   echo "Running pre-commit on changed files..."
-  local _pg_output=""
-  if _pg_output="$(pre-commit run --files "${_pg_files[@]}" 2>&1)"; then
+  local _pg_output="" _pg_python
+  _pg_python="$(_precommit_cached_python)"
+  if _pg_output="$(_precommit_run_with_python "${_pg_python}" "${_pg_files[@]}" 2>&1)"; then
     print_sanitized_gha_log "${_pg_output}"
     echo "Pre-commit passed — all hooks clean"
     # shellcheck disable=SC2034
@@ -1292,7 +1459,7 @@ precommit_run_gate() {
 
     # Single retry.
     local _pg_retry_output=""
-    if _pg_retry_output="$(pre-commit run --files "${_pg_files[@]}" 2>&1)"; then
+    if _pg_retry_output="$(_precommit_run_with_python "${_pg_python}" "${_pg_files[@]}" 2>&1)"; then
       print_sanitized_gha_log "${_pg_retry_output}"
       if git diff --name-only -- "${_pg_files[@]}" | grep -q .; then
         # shellcheck disable=SC2034

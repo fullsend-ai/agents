@@ -80,7 +80,7 @@ is_human_history_rewrite_request() {
 }
 
 # fix_budget_from_labels LABELS BOT_CAP — prints the per-PR automatic fix
-# budget N from a maintainer-set `fullsend-fix-budget/N` label when it
+# budget N from a maintainer-set `fullsend-fix-budget/N` or `fs:fix:budget/N` label when it
 # lowers BOT_CAP, or nothing when no label applies (issue #1680). LABELS is
 # newline-separated (forge_get_pr_labels output). A label is ignored when N
 # is not a positive integer without leading zeros, is oversized (more than
@@ -91,8 +91,8 @@ fix_budget_from_labels() {
   local labels="${1:-}" bot_cap="${2:-}" label n best=""
   [[ "${bot_cap}" =~ ^[0-9]{1,9}$ ]] || return 0
   while IFS= read -r label; do
-    [[ "${label}" =~ ^fullsend-fix-budget/([1-9][0-9]{0,8})$ ]] || continue
-    n="${BASH_REMATCH[1]}"
+    [[ "${label}" =~ ^(fullsend-fix-budget|fs:fix:budget)/([1-9][0-9]{0,8})$ ]] || continue
+    n="${BASH_REMATCH[2]}"
     [ "${n}" -lt "${bot_cap}" ] || continue
     if [ -z "${best}" ] || [ "${n}" -lt "${best}" ]; then
       best="${n}"

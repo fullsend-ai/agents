@@ -150,8 +150,9 @@ curl --fail --silent --show-error \
 # Include closed issues to apply the close-reason rules. GitLab has NO
 # close-reason API, so unlike GitHub's state_reason the reason must be inferred:
 #   - _links.closed_as_duplicate_of present  -> duplicate (structured link)
-#   - a `duplicate` / `not-planned` / `completed` label (applied by fullsend
-#     triage)                                 -> that reason
+#   - a `duplicate` / `not-planned` / `completed` label, or its canonical
+#     `fs:triage:duplicate` / `fs:triage:not-planned` / `fs:triage:completed`
+#     spelling (applied by fullsend triage)   -> that reason
 #   - otherwise                               -> unknown; the not-planned
 #     (30-day) and completed rules are best-effort and should be skipped rather
 #     than guessed. closed_at is still available for the 30-day window.
