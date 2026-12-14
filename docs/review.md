@@ -113,6 +113,11 @@ post-script marks the score `degraded: tier2-deepen-failed` itself,
 whatever the sub-agent reported. Anything that routes or gates on the
 score must treat `degraded` as "no score".
 
+The post-script creates the `risk/degraded` label on first use (color
+`EDEDED`). The label stays on the PR while each review's score is
+degraded, and the next review without a degraded score removes it
+together with the stale level labels.
+
 The `issue-labels` skill may also apply contextual labels (e.g., `area/api`,
 `priority/high`) but these are informational — they do not control agent
 behavior.

@@ -4843,6 +4843,15 @@ run_label_test "risk-degraded-marker-label" \
 run_label_test_no_pattern "risk-computed-no-degraded-marker" \
   "${RISK_LOW_RESULT}" \
   "gh label create risk/degraded"
+# The next computed score sweeps the marker with the stale level labels. A
+# score that is still degraded keeps it: removing and re-adding the label
+# would fire label events on every degraded review.
+run_label_test "risk-computed-removes-degraded-marker" \
+  "${RISK_LOW_RESULT}" \
+  "--remove-label risk/degraded"
+run_label_test_no_pattern "risk-degraded-marker-kept-not-removed" \
+  "${RISK_DEGRADED_RESULT}" \
+  "--remove-label risk/degraded"
 
 # Degraded follows the field being present; the reason is validated, not
 # trusted. A schema-valid free-form reason keeps the marker label and the

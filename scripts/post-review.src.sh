@@ -1161,10 +1161,12 @@ is_control_label() {
 
 remove_stale_risk_labels() {
   local keep="${1:-}"
+  local keep_degraded="${2:-}"
   for stale_risk in "risk/low" "risk/moderate" "risk/elevated" "risk/high" "risk/critical" "risk/degraded" \
     "fs:review:risk/low" "fs:review:risk/moderate" "fs:review:risk/elevated" \
     "fs:review:risk/high" "fs:review:risk/critical"; do
     [[ -n "${keep}" && ( "risk/${keep}" == "${stale_risk}" || "fs:review:risk/${keep}" == "${stale_risk}" ) ]] && continue
+    [[ -n "${keep_degraded}" && "${stale_risk}" == "risk/degraded" ]] && continue
     forge_remove_label_edit "${stale_risk}"
   done
 }
@@ -1305,7 +1307,9 @@ if [[ "${HAS_RISK}" == "true" ]]; then
   fi
 
   if [[ -n "${RISK_LEVEL}" ]]; then
-    remove_stale_risk_labels "${RISK_LEVEL}"
+    # A marker that still applies stays on, like the level label: removing
+    # and re-adding it would fire label events on every degraded review.
+    remove_stale_risk_labels "${RISK_LEVEL}" "${RISK_DEGRADED}"
 
     # Label color by level
     case "${RISK_LEVEL}" in
