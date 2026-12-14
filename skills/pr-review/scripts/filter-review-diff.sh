@@ -35,6 +35,16 @@
 #      list in classify_path below), or is `*.min.js` / `*.min.css` /
 #      `*.js.map` / `*.css.map`, or sits under a `vendor/`,
 #      `node_modules/`, or `third_party/` path segment.
+#
+#      Accepted trade-off: these rules go by path alone, on every PR
+#      size, and no model reads what they strip. A lockfile `resolved`
+#      entry pointing outside the registry, a go.sum change with no
+#      go.mod change, a patched file under vendor/, or hand-written code
+#      named *.min.js is disclosed like any stripped section (see the
+#      residual risk under rule 3) but not reviewed, and a PR that also
+#      has reviewed files can still be approved. Only a PR whose every
+#      changed file is excluded is held for a human (post-review.sh).
+#      docs/review.md "Excluded content" says the same to operators.
 #   3. STRIP: the path looks generated (protobuf/codegen suffixes, or a
 #      generated/, dist/, or build/ path segment — see classify_path)
 #      AND a generated-content marker (`@generated`, the Go

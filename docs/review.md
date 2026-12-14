@@ -449,6 +449,32 @@ dependency PR, and approved head. GitLab continues to review the full diff.
 An existing finding on dependency code remains open at its original severity
 until the finding is actually resolved; declaring the dependency does not clear it.
 
+### Excluded content
+
+Before any sub-agent reads the diff, the orchestrator strips content no
+model can usefully review: dependency lockfiles, `*.min.js` and `*.min.css`,
+`*.js.map` and `*.css.map`, anything under `vendor/`, `node_modules/` or
+`third_party/`, and generated files (a generated-looking path that also
+carries a generated-content marker). Paths under `migrations/` or `migrate/`
+are never stripped. The rules are in
+`skills/pr-review/scripts/filter-review-diff.sh`. If the filter fails, the
+review runs on the unfiltered diff.
+
+Each excluded file gets its own info-level `excluded-content` finding, kept at
+every severity threshold, so the file is named in the review even though no
+model read it. Protected-path checks still cover excluded files.
+
+This is a deliberate reduction in coverage. On a PR that mixes reviewed and
+excluded files, no dimension inspects the excluded ones, security included,
+and the PR can still be approved. A lockfile entry that resolves outside the
+registry, a change under `vendor/`, or hand-written code in a file named
+`*.min.js` is disclosed but not read. Treat an `excluded-content` finding as
+a file a human should look at.
+
+When every changed file is excluded, nothing was reviewed. The post-script
+never approves such a PR, on a first review or on a re-review: an approve
+becomes a comment with the `requires-manual-review` label.
+
 ## Time budget
 
 The runner gives the sandbox `timeout_minutes` (45 in
