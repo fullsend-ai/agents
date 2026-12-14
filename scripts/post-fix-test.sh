@@ -8004,6 +8004,13 @@ run_fix_budget_parse_test() {
 }
 
 run_fix_budget_parse_test "fix-budget-lowers-cap" $'bug\nfullsend-fix-budget/2' 5 "2"
+run_fix_budget_parse_test "canonical-fix-budget-lowers-cap" "fs:fix:budget/2" 5 "2"
+run_fix_budget_parse_test "mixed-fix-budget-legacy-minimum-wins" $'fs:fix:budget/4\nfullsend-fix-budget/2' 5 "2"
+run_fix_budget_parse_test "mixed-fix-budget-canonical-minimum-wins" $'fullsend-fix-budget/4\nfs:fix:budget/2' 5 "2"
+run_fix_budget_parse_test "canonical-fix-budget-leading-zero-ignored" "fs:fix:budget/02" 5 ""
+run_fix_budget_parse_test "canonical-fix-budget-oversized-ignored" "fs:fix:budget/1000000000" 5 ""
+run_fix_budget_parse_test "canonical-fix-budget-equal-to-cap-ignored" "fs:fix:budget/5" 5 ""
+run_fix_budget_parse_test "canonical-fix-budget-never-raises-cap" "fs:fix:budget/9" 5 ""
 run_fix_budget_parse_test "fix-budget-missing" $'bug\narea/api' 5 ""
 run_fix_budget_parse_test "fix-budget-no-labels" "" 5 ""
 run_fix_budget_parse_test "fix-budget-equal-to-cap-ignored" "fullsend-fix-budget/5" 5 ""
@@ -8092,7 +8099,7 @@ FB_BOT="fullsend-ai-review[bot]"
 
 run_prefix_budget_test "prefix-budget-blocks-bot-above-label" \
   "${FB_BOT}" 3 $'area/api\nfullsend-fix-budget/2' 1 \
-  $'exceeds the per-PR automatic fix budget of 2 set by label fullsend-fix-budget/2\nA human can still direct the agent with /fs-fix (up to 10 total iterations)'
+  $'exceeds the per-PR automatic fix budget of 2 set by budget labels: 2\nA human can still direct the agent with /fs-fix (up to 10 total iterations)'
 
 run_prefix_budget_test "prefix-budget-allows-bot-at-label" \
   "${FB_BOT}" 2 "fullsend-fix-budget/2" 0 \
@@ -8100,7 +8107,7 @@ run_prefix_budget_test "prefix-budget-allows-bot-at-label" \
 
 run_prefix_budget_test "prefix-budget-smallest-label-wins" \
   "${FB_BOT}" 2 $'fullsend-fix-budget/3\nfullsend-fix-budget/1' 1 \
-  "set by label fullsend-fix-budget/1"
+  "set by budget labels: 1"
 
 run_prefix_budget_test "prefix-budget-not-lower-than-cap-ignored" \
   "${FB_BOT}" 5 "fullsend-fix-budget/9" 0 \
@@ -8151,7 +8158,7 @@ MOCK
     bash "${PRE_SCRIPT}"
   ) > "${stdout_log}" 2>&1 || exit_code=$?
   if [ "${exit_code}" -eq 0 ] \
-     || ! grep -qF "set by label fullsend-fix-budget/2" "${stdout_log}"; then
+     || ! grep -qF "set by budget labels: 2" "${stdout_log}"; then
     echo "FAIL: ${test_name} — exit ${exit_code}"
     cat "${stdout_log}"
     FAILURES=$((FAILURES + 1))
@@ -8231,7 +8238,15 @@ run_postfix_budget_test() {
 
 run_postfix_budget_test "postfix-budget-tightens-needs-human-and-summary" \
   "${FB_BOT}" 1 "fullsend-fix-budget/2" \
-  "Iteration: 1 of 2 (bot cap, lowered by label fullsend-fix-budget/2)" "yes"
+  "Iteration: 1 of 2 (bot cap, lowered by budget labels: 2)" "yes"
+
+run_postfix_budget_test "postfix-mixed-budget-tightens-needs-human" \
+  "${FB_BOT}" 1 $'fs:fix:budget/2\nfullsend-fix-budget/4' \
+  "Iteration: 1 of 2" "yes"
+
+run_postfix_budget_test "postfix-canonical-budget-human-keeps-cap" \
+  "alice" 3 "fs:fix:budget/2" \
+  "Iteration: 3 of 10" "no"
 
 run_postfix_budget_test "postfix-budget-not-lower-than-cap-ignored" \
   "${FB_BOT}" 3 "fullsend-fix-budget/9" \
