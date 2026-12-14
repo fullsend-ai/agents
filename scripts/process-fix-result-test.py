@@ -409,6 +409,32 @@ class TestBuildSummaryBody(unittest.TestCase):
         # A blank line ends the paragraph, so the label cannot span it.
         self.assertEqual(escape("[a\n\nb](<x y>)"), "[a\n\nb](&lt;x y>)")
 
+    def test_escape_angle_bracket_destination_rejects_malformed_links(self):
+        escape = mod._escape_live_html
+        # An escaped "]" cannot close the label, so the "<" is live HTML.
+        self.assertEqual(escape("[x\\](<h2>)"), "[x\\](&lt;h2>)")
+        self.assertEqual(escape("[x\\\\\\](<h2>)"), "[x\\\\\\](&lt;h2>)")
+        # An even run of backslashes escapes the backslash, so "]" still closes.
+        for text in ("[x\\\\](<a b>)", "[a\\]b](<a b>)"):
+            self.assertEqual(escape(text), text)
+        # A blank line between "](" and the destination ends the paragraph.
+        self.assertEqual(escape("[x](\n\n<h2>)"), "[x](\n\n&lt;h2>)")
+        self.assertEqual(escape("[x](  \n \t\n<h2>)"), "[x](  \n \t\n&lt;h2>)")
+        # A single newline is still allowed inside a link.
+        for text in ("[x](\n<a b>)", '[x](<a b>\n"title")'):
+            self.assertEqual(escape(text), text)
+
+    def test_build_summary_body_escapes_malformed_link_html(self):
+        data = {
+            "summary": "See [x\\](<h2>) and [y](\n\n<h2>) and [ok](<a b>).",
+            "actions": [],
+        }
+        body = build_summary_body(data)
+        self.assertIn("[x\\](&lt;h2>)", body)
+        self.assertIn("[y](\n\n&lt;h2>)", body)
+        self.assertIn("[ok](<a b>)", body)
+        self.assertNotIn("(<h2>)", body)
+
     def test_escape_already_escaped_angle_bracket(self):
         escape = mod._escape_live_html
         self.assertEqual(escape("Use \\<h2> elements"), "Use \\<h2> elements")

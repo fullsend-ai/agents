@@ -111,7 +111,13 @@ _BARE_URL_TRAILING = "?!.,:*_~'\";"
 
 def _has_link_label_open(text, masked, close):
     """True when the "]" at text[close] closes a link label: an unescaped,
-    live "[" opens it in the same paragraph, skipping balanced "[...]" pairs."""
+    live "[" opens it in the same paragraph, skipping balanced "[...]" pairs.
+    A "]" that is itself backslash-escaped closes nothing."""
+    slashes = 0
+    while close - slashes - 1 >= 0 and text[close - slashes - 1] == "\\":
+        slashes += 1
+    if slashes % 2:
+        return False
     depth = 0
     for j in range(close - 1, -1, -1):
         if masked[j] == _MASK_CHAR:
@@ -184,8 +190,11 @@ def _escape_live_html(text):
             if masked[m.start() : m.end()] == text[m.start() : m.end()]:
                 keep.update(range(m.start(), m.end()))
         for m in _ANGLE_DEST_RE.finditer(text):
-            if masked[m.start() : m.end()] == text[m.start() : m.end()] and _has_link_label_open(
-                text, masked, m.start()
+            # A blank line inside the "](...)" span ends the paragraph, so it is no link.
+            if (
+                masked[m.start() : m.end()] == text[m.start() : m.end()]
+                and not _BLANK_LINE_RE.search(text, m.start(), m.end())
+                and _has_link_label_open(text, masked, m.start())
             ):
                 keep.add(m.start(1))
         for m in _ANGLE_REF_RE.finditer(text):
