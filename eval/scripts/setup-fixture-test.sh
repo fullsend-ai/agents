@@ -5,7 +5,8 @@
 # found on retry is reused only with the visibility this run asked for; the
 # snapshot push is retried (STUB_PUSH_FAILURES fails the first N pushes); and
 # the repo name is recorded for teardown-fixture.sh as soon as it exists, so a
-# later failure still leaves the record behind (#1736).
+# later failure still leaves the record behind (#1736). It also covers
+# fixture.body_fragments: joined verbatim, and used only without fixture.body.
 #
 # gh, git, sleep and uuidgen are stubs that record their arguments; yq and jq
 # are the real ones. The script needs bash 4 (mapfile), so it runs under the
@@ -251,6 +252,50 @@ if [[ $RC -eq 1 ]] \
   pass "three failed pushes give up with no sleep after the last, nothing created afterwards, and the repo recorded for teardown"
 else
   fail "three failed pushes give up with no sleep after the last, nothing created afterwards, and the repo recorded for teardown (rc=$RC, output: $OUT, sleeps: $(sleep_calls "$ROOT" | tr '\n' ' '))"
+fi
+rm -rf "$ROOT"
+
+# --- fixture.body_fragments is joined verbatim when fixture.body is absent,
+# ${REPO_URL} expands in the joined text, and fixture.body wins when both
+# are set ---
+ROOT="$(mktemp -d)"; setup_fixture "$ROOT"
+cat > "${ROOT}/case/input.yaml" <<'YAML'
+fixture:
+  type: issue
+  title: Test issue
+  body_fragments:
+    - "Frag"
+    - "ment one, see ${REPO"
+    - "_URL}/x"
+YAML
+RC=0
+OUT=$(run_sf "$ROOT" 2>&1) || RC=$?
+if [[ $RC -eq 0 ]] \
+  && gh_calls "$ROOT" | grep -qF -- "--body Fragment one, see https://github.com/testorg/eval-case-deadbeef/x"; then
+  pass "body_fragments are joined verbatim into the body when fixture.body is absent"
+else
+  fail "body_fragments are joined verbatim into the body when fixture.body is absent (rc=$RC, output: $OUT, gh: $(gh_calls "$ROOT"))"
+fi
+rm -rf "$ROOT"
+
+ROOT="$(mktemp -d)"; setup_fixture "$ROOT"
+cat > "${ROOT}/case/input.yaml" <<'YAML'
+fixture:
+  type: issue
+  title: Test issue
+  body: Whole body
+  body_fragments:
+    - "Frag"
+    - "ments"
+YAML
+RC=0
+OUT=$(run_sf "$ROOT" 2>&1) || RC=$?
+if [[ $RC -eq 0 ]] \
+  && gh_calls "$ROOT" | grep -qF -- "--body Whole body" \
+  && ! gh_calls "$ROOT" | grep -qF "Fragments"; then
+  pass "fixture.body wins over body_fragments when both are set"
+else
+  fail "fixture.body wins over body_fragments when both are set (rc=$RC, output: $OUT, gh: $(gh_calls "$ROOT"))"
 fi
 rm -rf "$ROOT"
 

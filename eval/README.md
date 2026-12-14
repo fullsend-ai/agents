@@ -300,7 +300,12 @@ Each case directory under `eval/<agent>/cases/` contains:
 
 - `input.yaml` — fixture definition (forge, fixture type, title, body,
   PR files). `${REPO_URL}` in a fixture body expands to the ephemeral GitHub
-  repository URL. Issue cases may set `labels`, applied before the agent runs
+  repository URL. `fixture.body_fragments`, a list of strings, can stand in
+  for `fixture.body`: the fragments are joined verbatim into the body. It is
+  read only when `body` is absent or empty, so `body` wins when both are
+  set. Use it when the body must not sit in the case file as one complete
+  value, such as the injection payload of review case 019. Issue cases may
+  set `labels`, applied before the agent runs
   (e.g. `ready-to-code` for a code case). Pull-request cases may add
   `followup_files`, `commit_message` (default `eval: fixture changes`),
   and a `prior_review` body/provenance to exercise a re-review. Each PR
