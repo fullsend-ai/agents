@@ -92,7 +92,8 @@ other judges run and are reported, but don't fail the run:
   `triage_quality`)
 - live-model behaviour checks: `finding_expectations`, `required_labels`,
   `forbidden_labels`, `risk_label_present`, `expected_files`,
-  `expected_state`, `expected_review_action`
+  `expected_state`, `expected_review_action`, `removed_symbols`,
+  `fixture_checks`
 - the `max_turns`/`max_cost` budget judges
 
 Their thresholds stay in each `eval.yaml`; `run-functional.sh` drops
@@ -146,7 +147,8 @@ eval/scripts/aggregate-nightly.sh eval/review/eval.yaml \
 
 - **Behaviour checks** (`finding_expectations`, `required_labels`,
   `forbidden_labels`, `risk_label_present`, `expected_files`,
-  `expected_state`, `expected_review_action`) with a `min_pass_rate`: a
+  `expected_state`, `expected_review_action`, `removed_symbols`,
+  `fixture_checks`) with a `min_pass_rate`: a
   case fails the check when it is `false` in at least
   2 of the given runs. The nightly pass rate is the share of cases that
   do not fail, and is compared with `min_pass_rate`. A flake that hits a

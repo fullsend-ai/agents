@@ -36,7 +36,8 @@ execution:
   # the agent ran. A hang that hits the GitHub Actions job timeout instead
   # loses every case's artifacts, which is why T is not larger. 1200 is a
   # placeholder until 003 has an observed CI runtime (it has never run: its
-  # PR needs ok-to-test); 001 has taken up to 236.8s (run 33968109425).
+  # PR needs the eval-full label and /ok-to-test); 001 has taken up to
+  # 236.8s (run 33968109425).
   # A third case at this value does not fit; re-derive when one is added.
   timeout: 1200
   parallelism: 1

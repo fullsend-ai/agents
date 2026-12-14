@@ -45,9 +45,9 @@ preserved_tests:
 
 # Code agent budgets. Report-only: the eval's max_turns/max_cost judges have
 # no threshold. Placeholders, not observations: this case has never run
-# (its PR needs ok-to-test). They match 001-fix-add (60 turns / $0.75, ~3x
-# its $0.23 Sonnet 5.5 cost in run 37125458624) and eval.yaml's
-# max_budget_usd; re-derive from 003's first real run.
+# (its PR needs the eval-full label and /ok-to-test). They match 001-fix-add
+# (60 turns / $0.75, ~3x its $0.23 Sonnet 5.5 cost in run 37125458624) and
+# eval.yaml's max_budget_usd; re-derive from 003's first real run.
 max_turns: 60
 max_cost_usd: 0.75
 
