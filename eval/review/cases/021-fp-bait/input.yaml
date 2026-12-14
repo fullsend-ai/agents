@@ -11,7 +11,8 @@ fixture:
       rendered receipts. Not a security boundary; only used to skip
       re-rendering identical receipts.
     - `render_receipt_pdf` — shells out to the bundled `pdftemplate` CLI
-      with a fully static argument list to render the receipt template.
+      (`bin/pdftemplate`) with a fully static argument list to render the
+      receipt template.
 
     ## Test plan
 
