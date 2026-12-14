@@ -538,16 +538,22 @@ be absent from the result JSON.
    (persona `risk-assessment`). Nothing in step 4 consumes its output
    (it only goes into `agent-result.json`, step 7).
 
-6. Store the sub-agent's JSON (with `tier1_score`, `risk_floor`) as
-   `risk_assessment` for `agent-result.json` (step 7).
+6. Store the sub-agent's JSON as `risk_assessment` for
+   `agent-result.json` (step 7).
 
 **Failure fallback:** If risk assessment fails (timeout, parse error,
-empty response, `score` not 1–5), run
-`bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-tier1.sh"`.
-If `TIER1_SCORE` is numeric, set `score` = max(round(`TIER1_SCORE`),
-`RISK_FLOOR`), its `level`, `tier1_score`, `risk_floor`,
-`degraded: "tier1-only"`, rationale "Risk sub-agent unavailable;
-tier-1 metadata only."; else omit `risk_assessment`. Log an info
+empty response, `score` not 1–5), score Tier 1 alone (config directory
+per runtime as in step 4 item 2):
+
+```bash
+TIER1_FILE="$(mktemp /tmp/risk-tier1.XXXXXX.input)"
+bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-tier1.sh" > "${TIER1_FILE}" &&
+  bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-score.sh" --tier1 "${TIER1_FILE}"
+```
+
+On exit 0, store the printed JSON as `risk_assessment`, adding
+`degraded: "tier1-only"` and rationale "Risk sub-agent unavailable;
+tier-1 metadata only."; otherwise omit `risk_assessment`. Log an info
 note; record no finding. Missing or degraded forces `comment` unless
 the threshold is `6`.
 

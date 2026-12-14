@@ -2828,22 +2828,17 @@ if [[ "${HAS_RISK}" == "true" ]]; then
       ;;
   esac
 
-  # Provenance fields from risk-tier1.sh via the sub-agent — optional,
-  # validated, never interpolated raw. risk_floor() only emits 1 or 2, so
-  # anything else is dropped rather than allowed to inflate the label.
-  RISK_FLOOR=$(jq -r '.risk_assessment.risk_floor // empty' "${RESULT_FILE}")
-  [[ "${RISK_FLOOR}" =~ ^[12]$ ]] || RISK_FLOOR=""
-  TIER1_SCORE=$(jq -r '.risk_assessment.tier1_score // empty' "${RESULT_FILE}")
-  [[ "${TIER1_SCORE}" =~ ^[1-5](\.[0-9]{1,2})?$ ]] || TIER1_SCORE=""
+  # Optional and validated, never interpolated raw.
   RISK_DEGRADED=$(jq -r '.risk_assessment.degraded // empty' "${RESULT_FILE}")
   [[ "${RISK_DEGRADED}" =~ ^[a-z0-9-]{1,32}$ ]] || RISK_DEGRADED=""
 
-  # The floor is recomputed here from the changed files, so a sub-agent
-  # that omits or lowers risk_floor cannot disable it: a security-sensitive
-  # path never labels low. Same list and match as risk-tier1.sh
-  # (post-review-test.sh pins the two lists equal). PR_FILES is already
-  # fetched on the approve path; other actions fetch it here, with the same
-  # single retry for the transient empty list (#2093).
+  # Security floor, computed here from the changed files so that it does
+  # not depend on the sub-agent: a security-sensitive path never labels
+  # low. Same list and match as risk-tier1.sh (post-review-test.sh pins the
+  # two lists equal). PR_FILES is already fetched on the approve path;
+  # other actions fetch it here, with the same single retry for the
+  # transient empty list (#2093).
+  RISK_FLOOR=1
   SECURITY_PATTERNS=(
     "mint/" "auth/" "oidc/" "rbac/" "permissions/"
     "secrets/" "crypto/" "token/" "tokens/" "trust/"
@@ -2862,30 +2857,28 @@ if [[ "${HAS_RISK}" == "true" ]]; then
     # measured, never a PR with zero risky files. The review is still
     # posted — only the label is held at the security floor.
     echo "::warning::Could not fetch PR files — treating the change as security-sensitive (risk floor 2)"
-    [[ "${RISK_FLOOR:-1}" -ge 2 ]] || RISK_FLOOR=2
+    RISK_FLOOR=2
   else
     while IFS= read -r file; do
       [ -z "${file}" ] && continue
       for pattern in "${SECURITY_PATTERNS[@]}"; do
         if [[ "/${file}" == *"/${pattern}"* ]]; then
-          [[ "${RISK_FLOOR:-1}" -ge 2 ]] || RISK_FLOOR=2
+          RISK_FLOOR=2
           break 2
         fi
       done
     done <<< "${PR_FILES}"
   fi
-  if [[ -n "${RISK_FLOOR}" && "${RISK_SCORE}" =~ ^[1-5]$ && "${RISK_SCORE}" -lt "${RISK_FLOOR}" ]]; then
-    echo "Risk score ${RISK_SCORE} floored to ${RISK_FLOOR} (security-sensitive path)"
-    RISK_SCORE="${RISK_FLOOR}"
-    case "${RISK_SCORE}" in
-      1) RISK_LEVEL="low" ;; 2) RISK_LEVEL="moderate" ;; 3) RISK_LEVEL="elevated" ;;
-      4) RISK_LEVEL="high" ;; 5) RISK_LEVEL="critical" ;;
-    esac
+  if [[ "${RISK_FLOOR}" -eq 2 && "${RISK_SCORE}" == "1" ]]; then
+    echo "Risk score 1 floored to 2 (security-sensitive path)"
+    RISK_SCORE=2
+    RISK_LEVEL="moderate"
   fi
-  # The label follows RISK_LEVEL and the schema does not tie level to score,
-  # so hold the floor on the level too: "low" beside an invalid score, or
-  # beside a score already at the floor, would otherwise still label low.
-  if [[ "${RISK_FLOOR:-1}" -ge 2 && "${RISK_LEVEL}" == "low" ]]; then
+  # The label follows RISK_LEVEL, so hold the floor on the level too: this
+  # script also runs on results the schema did not validate, where "low"
+  # beside an invalid score, or beside a score already at the floor, would
+  # otherwise still label low.
+  if [[ "${RISK_FLOOR}" -eq 2 && "${RISK_LEVEL}" == "low" ]]; then
     echo "Risk level low raised to moderate (security floor)"
     RISK_LEVEL="moderate"
   fi
@@ -2921,7 +2914,6 @@ if [[ "${HAS_RISK}" == "true" ]]; then
       | sed 's/<[^>]*>//g; s/!\[[^]]*\]([^)]*)//g; s/\[\([^]]*\)\]([^)]*)/\1/g; s/|/\\|/g')
 
     RISK_META=""
-    [[ -n "${TIER1_SCORE}" ]] && RISK_META+=" · tier 1: ${TIER1_SCORE}"
     [[ -n "${RISK_DEGRADED}" ]] && RISK_META+=" · degraded: ${RISK_DEGRADED}"
 
     RISK_COMMENT=$(jq -n \

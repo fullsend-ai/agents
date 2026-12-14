@@ -130,8 +130,6 @@ The sub-agent must return a JSON object with this schema:
 {
   "score": 3,
   "level": "elevated",
-  "tier1_score": 2.62,
-  "risk_floor": 1,
   "tier1_signals": [
     {"dimension": "FILES_CHANGED", "value": "12"},
     {"dimension": "LINES_CHANGED", "value": "450"},
@@ -153,7 +151,6 @@ The sub-agent must return a JSON object with this schema:
 - `score` (integer 1-5)
 - `level` (string: "low", "moderate", "elevated", "high", "critical")
 - `rationale` (string: one-sentence summary of why this score was assigned)
-- `tier1_score`, `risk_floor` — the script's values (omit if `UNKNOWN`)
 
 **Optional fields:**
 - `tier1_signals` (array of {dimension, value} objects)

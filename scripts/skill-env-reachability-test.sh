@@ -52,8 +52,6 @@ SANDBOX_RUNTIME_VARS=(
 # names, etc.)
 # ---------------------------------------------------------------------------
 NON_ENV_TOKENS=(
-  # risk-tier1.sh output keys, read from its stdout, never the environment
-  TIER1_SCORE RISK_FLOOR
   # Status / severity / verdict tokens
   APPROVE CHANGES CRITICAL HIGH MEDIUM LOW WARN PASS FAIL
   BEHIND BLOCKED CONFLICTING MERGEABLE UNSTABLE FAILED

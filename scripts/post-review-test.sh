@@ -4628,7 +4628,7 @@ run_label_test "risk-stale-label-removal" \
   "${RISK_HIGH_RESULT}" \
   "--remove-label risk/low"
 
-# --- Floor and provenance (risk-tier1.sh TIER1_SCORE / RISK_FLOOR) ---
+# --- Security floor and degraded marker ---
 
 # Runs post-review.sh and greps the captured sticky risk comment body.
 run_risk_comment_test() {
@@ -4690,46 +4690,37 @@ run_risk_comment_test() {
   echo "PASS: ${test_name}"
 }
 
-# Sub-agent said low (1) but the script floored at 2 (security path) →
-# label and comment say moderate, and the log says why.
-RISK_FLOORED_RESULT='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"LGTM","risk_assessment":{"score":1,"level":"low","rationale":"Small auth tweak.","tier1_score":1.38,"risk_floor":2}}'
-
-run_label_test "risk-floor-raises-label" \
-  "${RISK_FLOORED_RESULT}" \
-  "gh label create risk/moderate"
-run_label_test_no_pattern "risk-floor-no-low-label" \
-  "${RISK_FLOORED_RESULT}" \
-  "gh label create risk/low"
-run_label_test_stdout "risk-floor-logged" \
-  "${RISK_FLOORED_RESULT}" \
-  "Risk score 1 floored to 2"
-run_risk_comment_test "risk-floor-comment-header" \
-  "${RISK_FLOORED_RESULT}" \
-  "**Risk Assessment: moderate (2/5)** · tier 1: 1.38"
-
-# The floor is recomputed from the changed files in post-review, so a
-# sub-agent that echoes risk_floor=1 or omits the field cannot disable it.
+# The floor is computed in post-review from the changed files: the
+# sub-agent said low (1) on a security path → label and comment say
+# moderate, and the log says why.
 # shellcheck disable=SC2031 # set here for the helpers' subshells, unset below
 export MOCK_PR_FILES="internal/auth/token.go"
-RISK_FLOOR_ECHOED_LOW='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"LGTM","risk_assessment":{"score":1,"level":"low","rationale":"Small auth tweak.","tier1_score":1.38,"risk_floor":1}}'
-run_label_test "risk-floor-recomputed-echoed-low" \
-  "${RISK_FLOOR_ECHOED_LOW}" \
+run_label_test "risk-floor-raises-label" \
+  "${RISK_LOW_RESULT}" \
   "gh label create risk/moderate"
-run_label_test_stdout "risk-floor-recomputed-logged" \
-  "${RISK_FLOOR_ECHOED_LOW}" \
+run_label_test_no_pattern "risk-floor-no-low-label" \
+  "${RISK_LOW_RESULT}" \
+  "gh label create risk/low"
+run_label_test_stdout "risk-floor-logged" \
+  "${RISK_LOW_RESULT}" \
   "Risk score 1 floored to 2"
-RISK_FLOOR_OMITTED='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"LGTM","risk_assessment":{"score":1,"level":"low","rationale":"Small auth tweak."}}'
-run_label_test "risk-floor-recomputed-field-omitted" \
-  "${RISK_FLOOR_OMITTED}" \
-  "gh label create risk/moderate"
+run_risk_comment_test "risk-floor-comment-header" \
+  "${RISK_LOW_RESULT}" \
+  "**Risk Assessment: moderate (2/5)**" \
+  "line"
+# Floor never lowers a score
+RISK_ABOVE_FLOOR='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"LGTM","risk_assessment":{"score":3,"level":"elevated","rationale":"Bigger."}}'
+run_label_test "risk-floor-does-not-lower" \
+  "${RISK_ABOVE_FLOOR}" \
+  "gh label create risk/elevated"
 # A non-approve action has no PR_FILES yet; the floor block fetches them.
-RISK_FLOOR_OMITTED_COMMENT='{"action":"comment","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"Looks fine.","risk_assessment":{"score":1,"level":"low","rationale":"Small auth tweak."}}'
-run_label_test "risk-floor-recomputed-on-comment-action" \
-  "${RISK_FLOOR_OMITTED_COMMENT}" \
+RISK_LOW_COMMENT='{"action":"comment","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"Looks fine.","risk_assessment":{"score":1,"level":"low","rationale":"Small auth tweak."}}'
+run_label_test "risk-floor-on-comment-action" \
+  "${RISK_LOW_COMMENT}" \
   "gh label create risk/moderate"
-# The label follows level, and the schema does not tie level to score, so
-# the floor must hold on the level too: "low" beside a score already at the
-# floor (schema-valid), or beside an invalid score, still cannot label low.
+# The label follows level, and post-review also runs on results the schema
+# did not validate, so the floor must hold on the level too: "low" beside a
+# score already at the floor, or beside an invalid score, cannot label low.
 RISK_FLOOR_LEVEL_MISMATCH='{"action":"comment","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"Looks fine.","risk_assessment":{"score":2,"level":"low","rationale":"Small auth tweak."}}'
 run_label_test "risk-floor-holds-on-mismatched-level" \
   "${RISK_FLOOR_LEVEL_MISMATCH}" \
@@ -4741,39 +4732,30 @@ run_label_test_no_pattern "risk-floor-holds-on-invalid-score" \
 unset MOCK_PR_FILES
 # Default mock files (src/main.go) touch no security path: no floor.
 run_label_test "risk-floor-no-security-path-stays-low" \
-  "${RISK_FLOOR_OMITTED}" \
-  "gh label create risk/low"
-# risk-tier1.sh only emits a floor of 1 or 2, so a sub-agent floor above 2
-# is dropped: it cannot inflate the label or claim a security path.
-RISK_FLOOR_INFLATED='{"action":"comment","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"Looks fine.","risk_assessment":{"score":1,"level":"low","rationale":"Docs typo.","tier1_score":1.5,"risk_floor":5}}'
-run_label_test_no_pattern "risk-floor-above-2-ignored-no-critical" \
-  "${RISK_FLOOR_INFLATED}" \
-  "gh label create risk/critical"
-run_label_test "risk-floor-above-2-ignored-stays-low" \
-  "${RISK_FLOOR_INFLATED}" \
+  "${RISK_LOW_RESULT}" \
   "gh label create risk/low"
 # The floor's own fetch fails closed. A non-approve action fetches the file
 # list in the floor block; when it is still empty after one retry, nothing
 # was measured, so the change is treated as security-sensitive instead of
-# being labelled on the sub-agent's word (every fixture omits risk_floor).
+# being labelled on the sub-agent's word.
 # shellcheck disable=SC2031 # set here for the helpers' subshells, unset below
 export MOCK_PR_FILES_FAIL="1"
 run_label_test "risk-floor-fetch-failure-fails-closed-on-comment" \
-  "${RISK_FLOOR_OMITTED_COMMENT}" \
+  "${RISK_LOW_COMMENT}" \
   "gh label create risk/moderate"
 run_label_test_no_pattern "risk-floor-fetch-failure-no-low-label-on-comment" \
-  "${RISK_FLOOR_OMITTED_COMMENT}" \
+  "${RISK_LOW_COMMENT}" \
   "gh label create risk/low"
 run_label_test_stdout "risk-floor-fetch-failure-warns" \
-  "${RISK_FLOOR_OMITTED_COMMENT}" \
+  "${RISK_LOW_COMMENT}" \
   "treating the change as security-sensitive"
-RISK_FLOOR_OMITTED_REQUEST_CHANGES='{"action":"request-changes","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"Issues found","findings":[{"severity":"high","category":"bug","file":"main.go","description":"nil deref"}],"risk_assessment":{"score":1,"level":"low","rationale":"Small auth tweak."}}'
+RISK_LOW_REQUEST_CHANGES='{"action":"request-changes","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"Issues found","findings":[{"severity":"high","category":"bug","file":"main.go","description":"nil deref"}],"risk_assessment":{"score":1,"level":"low","rationale":"Small auth tweak."}}'
 run_label_test "risk-floor-fetch-failure-fails-closed-on-request-changes" \
-  "${RISK_FLOOR_OMITTED_REQUEST_CHANGES}" \
+  "${RISK_LOW_REQUEST_CHANGES}" \
   "gh label create risk/moderate"
 # Unlike the approve path, this one does not abort: the review still posts.
 run_label_test "risk-floor-fetch-failure-still-posts-review" \
-  "${RISK_FLOOR_OMITTED_COMMENT}" \
+  "${RISK_LOW_COMMENT}" \
   "fullsend post-review"
 unset MOCK_PR_FILES_FAIL
 # A first-empty-then-populated list (the #2093 transient) recovers on the
@@ -4784,12 +4766,12 @@ export MOCK_FILES_CALL_MARKER="${TMPDIR}/marker-risk-floor-retry" \
   MOCK_PR_FILES_ON_RETRY="internal/auth/token.go"
 rm -f "${MOCK_FILES_CALL_MARKER}"
 run_label_test "risk-floor-fetch-retry-recovers-security-path" \
-  "${RISK_FLOOR_OMITTED_COMMENT}" \
+  "${RISK_LOW_COMMENT}" \
   "gh label create risk/moderate"
 export MOCK_PR_FILES_ON_RETRY="src/main.go"
 rm -f "${MOCK_FILES_CALL_MARKER}"
 run_label_test "risk-floor-fetch-retry-recovers-plain-path-stays-low" \
-  "${RISK_FLOOR_OMITTED_COMMENT}" \
+  "${RISK_LOW_COMMENT}" \
   "gh label create risk/low"
 unset MOCK_PR_FILES_ON_RETRY MOCK_FILES_CALL_MARKER
 # post-review.src.sh and risk-tier1.sh must carry the same pattern list.
@@ -4803,14 +4785,8 @@ else
   FAILURES=$((FAILURES + 1))
 fi
 
-# Floor never lowers a score
-RISK_ABOVE_FLOOR='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"LGTM","risk_assessment":{"score":3,"level":"elevated","rationale":"Bigger.","tier1_score":2.50,"risk_floor":2}}'
-run_label_test "risk-floor-does-not-lower" \
-  "${RISK_ABOVE_FLOOR}" \
-  "gh label create risk/elevated"
-
 # Degraded (tier-1-only fallback) is visible in the header
-RISK_DEGRADED_RESULT='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"LGTM","risk_assessment":{"score":2,"level":"moderate","rationale":"Risk sub-agent unavailable; tier-1 metadata only.","tier1_score":1.62,"risk_floor":1,"degraded":"tier1-only"}}'
+RISK_DEGRADED_RESULT='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"LGTM","risk_assessment":{"score":2,"level":"moderate","rationale":"Risk sub-agent unavailable; tier-1 metadata only.","degraded":"tier1-only"}}'
 run_risk_comment_test "risk-degraded-header" \
   "${RISK_DEGRADED_RESULT}" \
   "· degraded: tier1-only"
@@ -4821,37 +4797,25 @@ run_label_test "risk-degraded-marker-label" \
   "${RISK_DEGRADED_RESULT}" \
   "gh label create risk/degraded"
 run_label_test_no_pattern "risk-computed-no-degraded-marker" \
-  "${RISK_FLOORED_RESULT}" \
+  "${RISK_LOW_RESULT}" \
   "gh label create risk/degraded"
 
-# Provenance fields are validated, not trusted: garbage is dropped, no floor applied
-RISK_BAD_PROVENANCE='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"LGTM","risk_assessment":{"score":1,"level":"low","rationale":"Typo.","tier1_score":"9;rm -rf","risk_floor":"5x","degraded":"<b>x</b>"}}'
-run_label_test "risk-bad-provenance-ignored" \
-  "${RISK_BAD_PROVENANCE}" \
+# The degraded reason is validated, not trusted: garbage is dropped
+RISK_BAD_DEGRADED='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"LGTM","risk_assessment":{"score":1,"level":"low","rationale":"Typo.","degraded":"<b>x</b>"}}'
+run_label_test "risk-bad-degraded-ignored" \
+  "${RISK_BAD_DEGRADED}" \
   "gh label create risk/low"
-run_risk_comment_test "risk-bad-provenance-header-line" \
-  "${RISK_BAD_PROVENANCE}" \
+run_risk_comment_test "risk-bad-degraded-header-line" \
+  "${RISK_BAD_DEGRADED}" \
   "**Risk Assessment: low (1/5)**" \
   "line"
-run_risk_comment_test "risk-bad-provenance-no-tier1" \
-  "${RISK_BAD_PROVENANCE}" \
-  "· tier 1:" \
-  "absent"
-run_risk_comment_test "risk-bad-provenance-no-degraded" \
-  "${RISK_BAD_PROVENANCE}" \
-  "· degraded:" \
-  "absent"
 
-# A legacy result (no tier1_score/degraded) keeps the same header line,
-# with no meta appended.
-run_risk_comment_test "risk-legacy-result-header-line" \
+# A result that is not degraded keeps the plain header line, with no meta
+# appended.
+run_risk_comment_test "risk-plain-result-header-line" \
   "${RISK_LOW_RESULT}" \
   "**Risk Assessment: low (1/5)**" \
   "line"
-run_risk_comment_test "risk-legacy-result-no-meta" \
-  "${RISK_LOW_RESULT}" \
-  "· tier 1:" \
-  "absent"
 
 # ---------------------------------------------------------------------------
 # Outdated review-thread resolution (#1413)

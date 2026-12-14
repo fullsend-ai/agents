@@ -94,8 +94,6 @@ Return a JSON object:
 {
   "score": 3,
   "level": "elevated",
-  "tier1_score": 2.62,
-  "risk_floor": 1,
   "tier1_signals": [{"dimension": "...", "value": "..."}],
   "tier2_signals": [{"dimension": "...", "value": "..."}],
   "tier3_signals": [{"dimension": "...", "value": "..."}],
@@ -104,8 +102,7 @@ Return a JSON object:
 ```
 
 `score` (1–5 integer), `level` (low/moderate/elevated/high/critical),
-`rationale`, `tier1_score` and `risk_floor` are required (the last two
-only when the script did not return `UNKNOWN`). Signal arrays are optional. Set `degraded` to a reason string (e.g. "tier1-only") when a tier
+and `rationale` are required. Signal arrays are optional. Set `degraded` to a reason string (e.g. "tier1-only") when a tier
 that was attempted could not produce valid results. Do NOT set
 `degraded` when a tier is intentionally skipped (e.g. Tier 3 is
 always skipped when no issue is linked).
