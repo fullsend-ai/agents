@@ -246,8 +246,8 @@ fi
 printf '%s\n' "${GENERATED_ADDED}" > "${TMPDIR}/gen-added.in"
 GEN_ADDED_OUT=$("${FILTER}" "${TMPDIR}/gen-added.summary" < "${TMPDIR}/gen-added.in")
 run_test "generated-added-strips-stdout" "" "${GEN_ADDED_OUT}"
-run_test_contains "generated-added-in-summary" "gen/models.pb.go" "$(/bin/cat "${TMPDIR}/gen-added.summary")"
-run_test_contains "generated-added-reason" "generated-marker" "$(/bin/cat "${TMPDIR}/gen-added.summary")"
+run_test_contains "generated-added-in-summary" "gen/models.pb.go" "$(cat "${TMPDIR}/gen-added.summary")"
+run_test_contains "generated-added-reason" "generated-marker" "$(cat "${TMPDIR}/gen-added.summary")"
 
 printf '%s\n' "${GENERATED_REMOVED_ONLY}" > "${TMPDIR}/gen-removed.in"
 "${FILTER}" "${TMPDIR}/gen-removed.summary" < "${TMPDIR}/gen-removed.in" > "${TMPDIR}/gen-removed.out"
@@ -258,7 +258,7 @@ else
   diff -u "${TMPDIR}/gen-removed.in" "${TMPDIR}/gen-removed.out" || true
   FAILURES=$((FAILURES + 1))
 fi
-run_test "generated-removed-empty-summary" "" "$(/bin/cat "${TMPDIR}/gen-removed.summary" 2>/dev/null || true)"
+run_test "generated-removed-empty-summary" "" "$(cat "${TMPDIR}/gen-removed.summary" 2>/dev/null || true)"
 
 # --- 4. Migration file with @generated is KEPT (exemption beats every
 #        strip rule, including the generated-marker rule). ---
@@ -272,7 +272,7 @@ else
   diff -u "${TMPDIR}/migration.in" "${TMPDIR}/migration.out" || true
   FAILURES=$((FAILURES + 1))
 fi
-run_test "migration-not-in-summary" "" "$(/bin/cat "${TMPDIR}/migration.summary" 2>/dev/null || true)"
+run_test "migration-not-in-summary" "" "$(cat "${TMPDIR}/migration.summary" 2>/dev/null || true)"
 
 # --- 5. *.min.js, *.map, vendor/ stripped. ---
 
@@ -288,14 +288,14 @@ for case in "MINJS:minjs:bundle.min.js:minified" "SOURCEMAP:sourcemap:bundle.js.
   printf '%s\n' "${fixture}" > "${TMPDIR}/${label}.in"
   OUT=$("${FILTER}" "${TMPDIR}/${label}.summary" < "${TMPDIR}/${label}.in")
   run_test "${label}-stdout-empty" "" "${OUT}"
-  run_test_contains "${label}-in-summary" "${path_hint}" "$(/bin/cat "${TMPDIR}/${label}.summary")"
-  run_test_contains "${label}-reason-recorded" "${reason}" "$(/bin/cat "${TMPDIR}/${label}.summary")"
+  run_test_contains "${label}-in-summary" "${path_hint}" "$(cat "${TMPDIR}/${label}.summary")"
+  run_test_contains "${label}-reason-recorded" "${reason}" "$(cat "${TMPDIR}/${label}.summary")"
 done
 
 # --- 6. Summary lines correct (path, counts, reason); summary never on
 #        stdout. ---
 
-SUMMARY_LINE=$(/bin/cat "${TMPDIR}/mixed.summary")
+SUMMARY_LINE=$(cat "${TMPDIR}/mixed.summary")
 run_test "summary-line-format" "package-lock.json  +1/-1  lockfile" "${SUMMARY_LINE}"
 run_test_not_contains "summary-never-on-stdout" "lockfile" "${MIXED_OUT}"
 
@@ -309,7 +309,7 @@ ALL_STRIPPED_EXIT=$?
 set -e
 run_test "all-stripped-exit-0" "0" "${ALL_STRIPPED_EXIT}"
 run_test "all-stripped-stdout-empty" "" "${ALL_STRIPPED_OUT}"
-run_test_contains "all-stripped-summary-full" "package-lock.json" "$(/bin/cat "${TMPDIR}/all-stripped.summary")"
+run_test_contains "all-stripped-summary-full" "package-lock.json" "$(cat "${TMPDIR}/all-stripped.summary")"
 
 # --- 8. Malformed input (not a diff) passes through unchanged, exit 0. ---
 
@@ -334,7 +334,7 @@ fi
 printf 'stale/path.js  +9/-9  lockfile\n' > "${TMPDIR}/stale.summary"
 printf '%s\n' "${NORMAL_DIFF}" > "${TMPDIR}/stale.in"
 "${FILTER}" "${TMPDIR}/stale.summary" < "${TMPDIR}/stale.in" > /dev/null
-run_test "stale-summary-truncated" "" "$(/bin/cat "${TMPDIR}/stale.summary")"
+run_test "stale-summary-truncated" "" "$(cat "${TMPDIR}/stale.summary")"
 
 # --- 10. Binary and mode-only sections have no ---/+++ headers; the
 #         path must come from the `diff --git` header itself. ---
@@ -342,21 +342,21 @@ run_test "stale-summary-truncated" "" "$(/bin/cat "${TMPDIR}/stale.summary")"
 printf '%s\n' "${BINARY_VENDORED}" > "${TMPDIR}/binary.in"
 BINARY_OUT=$("${FILTER}" "${TMPDIR}/binary.summary" < "${TMPDIR}/binary.in")
 run_test "binary-vendored-stdout-empty" "" "${BINARY_OUT}"
-run_test_contains "binary-vendored-in-summary" "vendor/blob.bin" "$(/bin/cat "${TMPDIR}/binary.summary")"
+run_test_contains "binary-vendored-in-summary" "vendor/blob.bin" "$(cat "${TMPDIR}/binary.summary")"
 
 printf '%s\n' "${MODE_ONLY_VENDORED}" > "${TMPDIR}/mode-only.in"
 MODE_ONLY_OUT=$("${FILTER}" "${TMPDIR}/mode-only.summary" < "${TMPDIR}/mode-only.in")
 run_test "mode-only-vendored-stdout-empty" "" "${MODE_ONLY_OUT}"
-run_test_contains "mode-only-vendored-in-summary" "vendor/tool.sh" "$(/bin/cat "${TMPDIR}/mode-only.summary")"
+run_test_contains "mode-only-vendored-in-summary" "vendor/tool.sh" "$(cat "${TMPDIR}/mode-only.summary")"
 
 # --- 11. Git-quoted paths are dequoted before classification. ---
 
 printf '%s\n' "${QUOTED_VENDORED}" > "${TMPDIR}/quoted.in"
 QUOTED_OUT=$("${FILTER}" "${TMPDIR}/quoted.summary" < "${TMPDIR}/quoted.in")
 run_test "quoted-path-stdout-empty" "" "${QUOTED_OUT}"
-run_test_contains "quoted-path-in-summary" "vendor/caf" "$(/bin/cat "${TMPDIR}/quoted.summary")"
-run_test_contains "quoted-path-reason-recorded" "minified" "$(/bin/cat "${TMPDIR}/quoted.summary")"
-run_test_contains "quoted-path-octal-decoded" "vendor/café.min.js" "$(/bin/cat "${TMPDIR}/quoted.summary")"
+run_test_contains "quoted-path-in-summary" "vendor/caf" "$(cat "${TMPDIR}/quoted.summary")"
+run_test_contains "quoted-path-reason-recorded" "minified" "$(cat "${TMPDIR}/quoted.summary")"
+run_test_contains "quoted-path-octal-decoded" "vendor/café.min.js" "$(cat "${TMPDIR}/quoted.summary")"
 
 # --- 12. Fail-open: a section with a hunk and an @generated added line
 #         but no parseable path anywhere passes through unchanged, with
@@ -371,7 +371,7 @@ else
   diff -u "${TMPDIR}/no-path.in" "${TMPDIR}/no-path.out" || true
   FAILURES=$((FAILURES + 1))
 fi
-run_test "no-parseable-path-empty-summary" "" "$(/bin/cat "${TMPDIR}/no-path.summary" 2>/dev/null || true)"
+run_test "no-parseable-path-empty-summary" "" "$(cat "${TMPDIR}/no-path.summary" 2>/dev/null || true)"
 
 # --- 13. Migration exemption matches whole path components only:
 #         db/remigrations/ is NOT exempt, db/migrations/ is (even for a
@@ -380,7 +380,7 @@ run_test "no-parseable-path-empty-summary" "" "$(/bin/cat "${TMPDIR}/no-path.sum
 printf '%s\n' "${REMIGRATIONS_LOCKFILE}" > "${TMPDIR}/remigrations.in"
 REMIG_OUT=$("${FILTER}" "${TMPDIR}/remigrations.summary" < "${TMPDIR}/remigrations.in")
 run_test "remigrations-not-exempt-stdout-empty" "" "${REMIG_OUT}"
-run_test_contains "remigrations-in-summary" "db/remigrations/package-lock.json" "$(/bin/cat "${TMPDIR}/remigrations.summary")"
+run_test_contains "remigrations-in-summary" "db/remigrations/package-lock.json" "$(cat "${TMPDIR}/remigrations.summary")"
 
 printf '%s\n' "${MIGRATIONS_LOCKFILE}" > "${TMPDIR}/migrations-lock.in"
 "${FILTER}" "${TMPDIR}/migrations-lock.summary" < "${TMPDIR}/migrations-lock.in" > "${TMPDIR}/migrations-lock.out"
@@ -391,7 +391,7 @@ else
   diff -u "${TMPDIR}/migrations-lock.in" "${TMPDIR}/migrations-lock.out" || true
   FAILURES=$((FAILURES + 1))
 fi
-run_test "migrations-lockfile-empty-summary" "" "$(/bin/cat "${TMPDIR}/migrations-lock.summary" 2>/dev/null || true)"
+run_test "migrations-lockfile-empty-summary" "" "$(cat "${TMPDIR}/migrations-lock.summary" 2>/dev/null || true)"
 
 # --- 14. Pending-state buffering is bounded: a deletion-heavy section
 #         resolves keep at the buffer cap, so an @generated added line
@@ -416,7 +416,7 @@ else
   diff -u "${TMPDIR}/deletion.in" "${TMPDIR}/deletion.out" || true
   FAILURES=$((FAILURES + 1))
 fi
-run_test "deletion-heavy-empty-summary" "" "$(/bin/cat "${TMPDIR}/deletion.summary" 2>/dev/null || true)"
+run_test "deletion-heavy-empty-summary" "" "$(cat "${TMPDIR}/deletion.summary" 2>/dev/null || true)"
 
 # --- 15. A path itself containing " b/" splits at the position where
 #         both header sides name the same file, not at the last " b/"
@@ -425,7 +425,7 @@ run_test "deletion-heavy-empty-summary" "" "$(/bin/cat "${TMPDIR}/deletion.summa
 printf '%s\n' "${BINARY_SPACE_B}" > "${TMPDIR}/space-b.in"
 SPACE_B_OUT=$("${FILTER}" "${TMPDIR}/space-b.summary" < "${TMPDIR}/space-b.in")
 run_test "space-b-path-stdout-empty" "" "${SPACE_B_OUT}"
-run_test_contains "space-b-path-in-summary" "vendor/lib b/data.bin" "$(/bin/cat "${TMPDIR}/space-b.summary")"
+run_test_contains "space-b-path-in-summary" "vendor/lib b/data.bin" "$(cat "${TMPDIR}/space-b.summary")"
 
 # --- 16. Quoted rename from/to metadata is dequoted before
 #         classification: a rename into vendor/ is stripped. ---
@@ -433,8 +433,8 @@ run_test_contains "space-b-path-in-summary" "vendor/lib b/data.bin" "$(/bin/cat 
 printf '%s\n' "${QUOTED_RENAME_VENDORED}" > "${TMPDIR}/quoted-rename.in"
 QUOTED_RENAME_OUT=$("${FILTER}" "${TMPDIR}/quoted-rename.summary" < "${TMPDIR}/quoted-rename.in")
 run_test "quoted-rename-stdout-empty" "" "${QUOTED_RENAME_OUT}"
-run_test_contains "quoted-rename-in-summary" "vendor/caf" "$(/bin/cat "${TMPDIR}/quoted-rename.summary")"
-run_test_contains "quoted-rename-reason-recorded" "vendored" "$(/bin/cat "${TMPDIR}/quoted-rename.summary")"
+run_test_contains "quoted-rename-in-summary" "vendor/caf" "$(cat "${TMPDIR}/quoted-rename.summary")"
+run_test_contains "quoted-rename-reason-recorded" "vendored" "$(cat "${TMPDIR}/quoted-rename.summary")"
 
 # --- 17. A \n escape in a quoted path stays a literal backslash
 #         sequence: the file still classifies by path shape and its
@@ -443,7 +443,7 @@ run_test_contains "quoted-rename-reason-recorded" "vendored" "$(/bin/cat "${TMPD
 printf '%s\n' "${QUOTED_NEWLINE_VENDORED}" > "${TMPDIR}/quoted-nl.in"
 QUOTED_NL_OUT=$("${FILTER}" "${TMPDIR}/quoted-nl.summary" < "${TMPDIR}/quoted-nl.in")
 run_test "quoted-newline-stdout-empty" "" "${QUOTED_NL_OUT}"
-run_test_contains "quoted-newline-reason-recorded" "vendored" "$(/bin/cat "${TMPDIR}/quoted-nl.summary")"
+run_test_contains "quoted-newline-reason-recorded" "vendored" "$(cat "${TMPDIR}/quoted-nl.summary")"
 run_test "quoted-newline-single-summary-line" "1" "$(wc -l < "${TMPDIR}/quoted-nl.summary" | tr -d ' ')"
 
 # --- 18. A generated marker on a NON-generated-looking path never
@@ -469,7 +469,7 @@ else
   diff -u "${TMPDIR}/marker-src.in" "${TMPDIR}/marker-src.out" || true
   FAILURES=$((FAILURES + 1))
 fi
-run_test "marker-on-source-path-empty-summary" "" "$(/bin/cat "${TMPDIR}/marker-src.summary" 2>/dev/null || true)"
+run_test "marker-on-source-path-empty-summary" "" "$(cat "${TMPDIR}/marker-src.summary" 2>/dev/null || true)"
 
 # --- 19. A modified .pb.go carries the Go generated marker as a CONTEXT
 #         line, not an added line — it must still strip. ---
@@ -488,8 +488,8 @@ index 1111111..2222222 100644
 printf '%s\n' "${PBGO_CONTEXT_MARKER}" > "${TMPDIR}/pbgo-ctx.in"
 PBGO_CTX_OUT=$("${FILTER}" "${TMPDIR}/pbgo-ctx.summary" < "${TMPDIR}/pbgo-ctx.in")
 run_test "pbgo-context-marker-stdout-empty" "" "${PBGO_CTX_OUT}"
-run_test_contains "pbgo-context-marker-in-summary" "api/service.pb.go" "$(/bin/cat "${TMPDIR}/pbgo-ctx.summary")"
-run_test_contains "pbgo-context-marker-reason" "generated-marker" "$(/bin/cat "${TMPDIR}/pbgo-ctx.summary")"
+run_test_contains "pbgo-context-marker-in-summary" "api/service.pb.go" "$(cat "${TMPDIR}/pbgo-ctx.summary")"
+run_test_contains "pbgo-context-marker-reason" "generated-marker" "$(cat "${TMPDIR}/pbgo-ctx.summary")"
 
 # --- 20. Paths with spaces: git tab-terminates the ---/+++ path, so the
 #         tab must be stripped for $-anchored rules to match. ---
@@ -503,8 +503,8 @@ run_test_contains "pbgo-context-marker-reason" "generated-marker" "$(/bin/cat "$
 } > "${TMPDIR}/tab-min.in"
 TAB_MIN_OUT=$("${FILTER}" "${TMPDIR}/tab-min.summary" < "${TMPDIR}/tab-min.in")
 run_test "tab-path-minified-stdout-empty" "" "${TAB_MIN_OUT}"
-run_test_contains "tab-path-minified-in-summary" "lib x/foo.min.js" "$(/bin/cat "${TMPDIR}/tab-min.summary")"
-run_test_contains "tab-path-minified-reason" "minified" "$(/bin/cat "${TMPDIR}/tab-min.summary")"
+run_test_contains "tab-path-minified-in-summary" "lib x/foo.min.js" "$(cat "${TMPDIR}/tab-min.summary")"
+run_test_contains "tab-path-minified-reason" "minified" "$(cat "${TMPDIR}/tab-min.summary")"
 
 {
   printf 'diff --git a/pkg dir/package-lock.json b/pkg dir/package-lock.json\n'
@@ -515,8 +515,8 @@ run_test_contains "tab-path-minified-reason" "minified" "$(/bin/cat "${TMPDIR}/t
 } > "${TMPDIR}/tab-lock.in"
 TAB_LOCK_OUT=$("${FILTER}" "${TMPDIR}/tab-lock.summary" < "${TMPDIR}/tab-lock.in")
 run_test "tab-path-lockfile-stdout-empty" "" "${TAB_LOCK_OUT}"
-run_test_contains "tab-path-lockfile-in-summary" "pkg dir/package-lock.json" "$(/bin/cat "${TMPDIR}/tab-lock.summary")"
-run_test_contains "tab-path-lockfile-reason" "lockfile" "$(/bin/cat "${TMPDIR}/tab-lock.summary")"
+run_test_contains "tab-path-lockfile-in-summary" "pkg dir/package-lock.json" "$(cat "${TMPDIR}/tab-lock.summary")"
+run_test_contains "tab-path-lockfile-reason" "lockfile" "$(cat "${TMPDIR}/tab-lock.summary")"
 
 # --- 21. GitLab-shaped diff (no `diff --git` lines; sections start at
 #         `--- a/X`): filtering still applies, kept sections stream
@@ -542,8 +542,8 @@ printf '%s\n' "${GITLAB_DIFF}" > "${TMPDIR}/gitlab.in"
 GITLAB_OUT=$("${FILTER}" "${TMPDIR}/gitlab.summary" < "${TMPDIR}/gitlab.in")
 run_test_not_contains "gitlab-lockfile-not-in-stdout" "package-lock.json" "${GITLAB_OUT}"
 run_test "gitlab-kept-section-byte-identical" "${GITLAB_KEPT_SECTION}" "${GITLAB_OUT}"
-run_test_contains "gitlab-lockfile-in-summary" "package-lock.json" "$(/bin/cat "${TMPDIR}/gitlab.summary")"
-run_test_contains "gitlab-lockfile-reason" "lockfile" "$(/bin/cat "${TMPDIR}/gitlab.summary")"
+run_test_contains "gitlab-lockfile-in-summary" "package-lock.json" "$(cat "${TMPDIR}/gitlab.summary")"
+run_test_contains "gitlab-lockfile-reason" "lockfile" "$(cat "${TMPDIR}/gitlab.summary")"
 
 # --- 21b. GitLab header-only section (rename/mode-only — no @@ hunk)
 #          immediately followed by a stripped section: the header-only
@@ -564,7 +564,7 @@ run_test "gitlab-headeronly-kept-lines-survive" \
   '--- a/src/keep.js
 +++ b/src/keep.js' "${GITLAB_HO_OUT}"
 run_test_contains "gitlab-headeronly-lockfile-in-summary" "package-lock.json" \
-  "$(/bin/cat "${TMPDIR}/gitlab-headeronly.summary")"
+  "$(cat "${TMPDIR}/gitlab-headeronly.summary")"
 
 # --- 22. A REMOVED content line whose original text begins "-- a/..."
 #         renders as `--- a/...` — it must NOT be taken for a GitLab
@@ -594,7 +594,7 @@ else
   diff -u "${TMPDIR}/gitlab-fake.in" "${TMPDIR}/gitlab-fake.out" || true
   FAILURES=$((FAILURES + 1))
 fi
-run_test "gitlab-fake-boundary-empty-summary" "" "$(/bin/cat "${TMPDIR}/gitlab-fake.summary" 2>/dev/null || true)"
+run_test "gitlab-fake-boundary-empty-summary" "" "$(cat "${TMPDIR}/gitlab-fake.summary" 2>/dev/null || true)"
 
 # --- 23. An ADDED content line whose payload begins "++ " renders as
 #         `+++ ...` — it must NOT confirm a GitLab section boundary any
@@ -619,7 +619,7 @@ else
   diff -u "${TMPDIR}/gitlab-forged.in" "${TMPDIR}/gitlab-forged.out" || true
   FAILURES=$((FAILURES + 1))
 fi
-run_test "gitlab-forged-plus-boundary-empty-summary" "" "$(/bin/cat "${TMPDIR}/gitlab-forged.summary" 2>/dev/null || true)"
+run_test "gitlab-forged-plus-boundary-empty-summary" "" "$(cat "${TMPDIR}/gitlab-forged.summary" 2>/dev/null || true)"
 
 # --- 24. Mid-file regen: an incremental `.pb.go` hunk carries no header
 #         line, so the in-hunk window can never see the marker. With the
@@ -639,7 +639,7 @@ index 1111111..2222222 100644
 printf '%s\n' "${MIDFILE_REGEN}" > "${TMPDIR}/midfile.in"
 MIDFILE_NO_HEAD_OUT=$("${FILTER}" "${TMPDIR}/midfile-nohead.summary" < "${TMPDIR}/midfile.in")
 run_test_contains "midfile-regen-without-head-root-kept" "StoreMessageInfo" "${MIDFILE_NO_HEAD_OUT}"
-run_test "midfile-regen-without-head-root-empty-summary" "" "$(/bin/cat "${TMPDIR}/midfile-nohead.summary")"
+run_test "midfile-regen-without-head-root-empty-summary" "" "$(cat "${TMPDIR}/midfile-nohead.summary")"
 
 mkdir -p "${TMPDIR}/pr-head/api"
 {
@@ -651,8 +651,8 @@ mkdir -p "${TMPDIR}/pr-head/api"
 
 MIDFILE_HEAD_OUT=$("${FILTER}" "${TMPDIR}/midfile-head.summary" "${TMPDIR}/pr-head" < "${TMPDIR}/midfile.in")
 run_test "midfile-regen-with-head-root-stdout-empty" "" "${MIDFILE_HEAD_OUT}"
-run_test_contains "midfile-regen-with-head-root-in-summary" "api/service.pb.go" "$(/bin/cat "${TMPDIR}/midfile-head.summary")"
-run_test_contains "midfile-regen-with-head-root-reason" "generated-marker" "$(/bin/cat "${TMPDIR}/midfile-head.summary")"
+run_test_contains "midfile-regen-with-head-root-in-summary" "api/service.pb.go" "$(cat "${TMPDIR}/midfile-head.summary")"
+run_test_contains "midfile-regen-with-head-root-reason" "generated-marker" "$(cat "${TMPDIR}/midfile-head.summary")"
 
 # A head root that does not hold the file (removal, skipped fetch) must
 # not strip: the lookup fails open onto the in-hunk window.
@@ -673,7 +673,7 @@ printf '// @generated\nfunction app() {}\n' > "${TMPDIR}/pr-head/src/app.js"
 printf '%s\n' "${PLANTED_SOURCE}" > "${TMPDIR}/planted.in"
 PLANTED_OUT=$("${FILTER}" "${TMPDIR}/planted.summary" "${TMPDIR}/pr-head" < "${TMPDIR}/planted.in")
 run_test_contains "planted-marker-source-path-kept" "function app()" "${PLANTED_OUT}"
-run_test "planted-marker-source-path-empty-summary" "" "$(/bin/cat "${TMPDIR}/planted.summary")"
+run_test "planted-marker-source-path-empty-summary" "" "$(cat "${TMPDIR}/planted.summary")"
 
 # --- 25. protoc's real header carries TWO spaces after the period; the
 #         match is whitespace-tolerant so either spelling strips. ---
@@ -690,7 +690,7 @@ for spacing in "  " " "; do
   } > "${TMPDIR}/pb2.in"
   PB2_OUT=$("${FILTER}" "${TMPDIR}/pb2.summary" < "${TMPDIR}/pb2.in")
   run_test "protoc-marker-${#spacing}-space-stdout-empty" "" "${PB2_OUT}"
-  run_test_contains "protoc-marker-${#spacing}-space-reason" "generated-marker" "$(/bin/cat "${TMPDIR}/pb2.summary")"
+  run_test_contains "protoc-marker-${#spacing}-space-reason" "generated-marker" "$(cat "${TMPDIR}/pb2.summary")"
 done
 
 # --- 26. The pre-hunk header phase is bounded like the pending phase: a
@@ -716,7 +716,7 @@ else
   diff -u "${TMPDIR}/binpatch.in" "${TMPDIR}/binpatch.out" | head -20 || true
   FAILURES=$((FAILURES + 1))
 fi
-run_test "header-phase-cap-empty-summary" "" "$(/bin/cat "${TMPDIR}/binpatch.summary")"
+run_test "header-phase-cap-empty-summary" "" "$(cat "${TMPDIR}/binpatch.summary")"
 
 # A short binary header still classifies as before.
 {
@@ -726,7 +726,7 @@ run_test "header-phase-cap-empty-summary" "" "$(/bin/cat "${TMPDIR}/binpatch.sum
 } > "${TMPDIR}/shortbin.in"
 SHORTBIN_OUT=$("${FILTER}" "${TMPDIR}/shortbin.summary" < "${TMPDIR}/shortbin.in")
 run_test "short-binary-header-still-strips" "" "${SHORTBIN_OUT}"
-run_test_contains "short-binary-header-in-summary" "vendor/blob2.bin" "$(/bin/cat "${TMPDIR}/shortbin.summary")"
+run_test_contains "short-binary-header-in-summary" "vendor/blob2.bin" "$(cat "${TMPDIR}/shortbin.summary")"
 
 # --- 27. `### File: <path>` per-file shape — what both forge skills write
 #         from the files/changes API; the patch after each header is
@@ -774,7 +774,7 @@ else
   FAILURES=$((FAILURES + 1))
 fi
 run_test "perfile-shape-summary" "package-lock.json  +1/-1  lockfile
-vendor/blob.bin  +0/-0  vendored" "$(/bin/cat "${TMPDIR}/perfile.summary")"
+vendor/blob.bin  +0/-0  vendored" "$(cat "${TMPDIR}/perfile.summary")"
 
 # A lone per-file lockfile section is stripped to nothing, exit 0, and
 # fully disclosed — the all-excluded case SKILL.md step 2c must not
@@ -784,7 +784,7 @@ PERFILE_ONLY_EXIT=0
 PERFILE_ONLY_OUT=$("${FILTER}" "${TMPDIR}/perfile-only.summary" < "${TMPDIR}/perfile-only.in") || PERFILE_ONLY_EXIT=$?
 run_test "perfile-lockfile-only-exit-0" "0" "${PERFILE_ONLY_EXIT}"
 run_test "perfile-lockfile-only-stdout-empty" "" "${PERFILE_ONLY_OUT}"
-run_test "perfile-lockfile-only-summary" "package-lock.json  +1/-1  lockfile" "$(/bin/cat "${TMPDIR}/perfile-only.summary")"
+run_test "perfile-lockfile-only-summary" "package-lock.json  +1/-1  lockfile" "$(cat "${TMPDIR}/perfile-only.summary")"
 
 # --- 28. A quoted GitLab-shaped section (`--- "a/…"` / `+++ "b/…"`, no
 #         diff --git header to fall back on) is classified from the
@@ -797,7 +797,7 @@ run_test "perfile-lockfile-only-summary" "package-lock.json  +1/-1  lockfile" "$
 } > "${TMPDIR}/gitlab-quoted.in"
 GITLAB_QUOTED_OUT=$("${FILTER}" "${TMPDIR}/gitlab-quoted.summary" < "${TMPDIR}/gitlab-quoted.in")
 run_test "gitlab-quoted-path-stdout-empty" "" "${GITLAB_QUOTED_OUT}"
-run_test "gitlab-quoted-path-summary" "vendor/café.min.js  +1/-1  minified" "$(/bin/cat "${TMPDIR}/gitlab-quoted.summary")"
+run_test "gitlab-quoted-path-summary" "vendor/café.min.js  +1/-1  minified" "$(cat "${TMPDIR}/gitlab-quoted.summary")"
 
 # --- 29. Path rules are case-insensitive across the board: the migrations
 #         exemption and the lockfile, minified, sourcemap, vendored and
@@ -815,11 +815,11 @@ for case in "Cargo.lock:lockfile" "assets/Bundle.MIN.JS:minified" "assets/styles
     "${upper_path}" "${upper_path}" "${upper_path}" "${upper_path}" > "${TMPDIR}/${label}.in"
   OUT=$("${FILTER}" "${TMPDIR}/${label}.summary" < "${TMPDIR}/${label}.in")
   if [[ "${reason}" == kept ]]; then
-    run_test "${label}-passes-through" "$(/bin/cat "${TMPDIR}/${label}.in")" "${OUT}"
-    run_test "${label}-empty-summary" "" "$(/bin/cat "${TMPDIR}/${label}.summary")"
+    run_test "${label}-passes-through" "$(cat "${TMPDIR}/${label}.in")" "${OUT}"
+    run_test "${label}-empty-summary" "" "$(cat "${TMPDIR}/${label}.summary")"
   else
     run_test "${label}-stdout-empty" "" "${OUT}"
-    run_test "${label}-summary" "${upper_path}  +1/-1  ${reason}" "$(/bin/cat "${TMPDIR}/${label}.summary")"
+    run_test "${label}-summary" "${upper_path}  +1/-1  ${reason}" "$(cat "${TMPDIR}/${label}.summary")"
   fi
 done
 
@@ -884,7 +884,7 @@ for forge in github gitlab; do
     "${FILTER}" "${TMPDIR}/${label}.summary" < "${TMPDIR}/${label}.in" > "${TMPDIR}/${label}.out"
 
     run_test "${label}-one-header-per-file" "1" "$(grep -c '^### File: ' "${TMPDIR}/${label}.in" || true)"
-    run_test "${label}-summary" "${HOSTILE_SUMMARIES[${i}]}" "$(/bin/cat "${TMPDIR}/${label}.summary")"
+    run_test "${label}-summary" "${HOSTILE_SUMMARIES[${i}]}" "$(cat "${TMPDIR}/${label}.summary")"
     if [[ -z "${HOSTILE_SUMMARIES[${i}]}" ]]; then
       if cmp -s "${TMPDIR}/${label}.in" "${TMPDIR}/${label}.out"; then
         echo "PASS: ${label}-patch-kept-byte-identical"
@@ -894,7 +894,7 @@ for forge in github gitlab; do
         FAILURES=$((FAILURES + 1))
       fi
     else
-      run_test "${label}-stdout-empty" "" "$(/bin/cat "${TMPDIR}/${label}.out")"
+      run_test "${label}-stdout-empty" "" "$(cat "${TMPDIR}/${label}.out")"
     fi
     i=$((i + 1))
   done
@@ -902,7 +902,7 @@ for forge in github gitlab; do
   # The reviewer's repro, pinned: one quoted header, the patch under it.
   run_test "framing-${forge}-newline-path-quoted-header" \
     '### File: "safe.txt\n### File: package-lock.json"' "$(head -1 "${TMPDIR}/framing-${forge}-0.out")"
-  run_test_contains "framing-${forge}-newline-path-patch-kept" 'eval(atob("bad"))' "$(/bin/cat "${TMPDIR}/framing-${forge}-0.out")"
+  run_test_contains "framing-${forge}-newline-path-patch-kept" 'eval(atob("bad"))' "$(cat "${TMPDIR}/framing-${forge}-0.out")"
 done
 
 # Content cannot forge a boundary either. A removed "-- a/vendor/f.js"
@@ -915,8 +915,8 @@ for opener in '### File: src/real.js' \
   printf '%s\n@@ -1,3 +1,3 @@\n ctx\n--- a/vendor/f.js\n+++ b/vendor/f.js\n+eval(atob("bad"))\n' \
     "${opener}" > "${TMPDIR}/forged-pair-${i}.in"
   FORGED_PAIR_OUT=$("${FILTER}" "${TMPDIR}/forged-pair-${i}.summary" < "${TMPDIR}/forged-pair-${i}.in")
-  run_test "forged-pair-${i}-stays-content" "$(/bin/cat "${TMPDIR}/forged-pair-${i}.in")" "${FORGED_PAIR_OUT}"
-  run_test "forged-pair-${i}-empty-summary" "" "$(/bin/cat "${TMPDIR}/forged-pair-${i}.summary")"
+  run_test "forged-pair-${i}-stays-content" "$(cat "${TMPDIR}/forged-pair-${i}.in")" "${FORGED_PAIR_OUT}"
+  run_test "forged-pair-${i}-empty-summary" "" "$(cat "${TMPDIR}/forged-pair-${i}.summary")"
   i=$((i + 1))
 done
 
@@ -925,8 +925,8 @@ done
 # rather than classify it by the quoted prefix.
 printf '### File: "vendor/x.js" src/real.go\n@@ -1,1 +1,1 @@\n-x\n+y\n' > "${TMPDIR}/quoted-prefix.in"
 QUOTED_PREFIX_OUT=$("${FILTER}" "${TMPDIR}/quoted-prefix.summary" < "${TMPDIR}/quoted-prefix.in")
-run_test "quoted-prefix-fails-open" "$(/bin/cat "${TMPDIR}/quoted-prefix.in")" "${QUOTED_PREFIX_OUT}"
-run_test "quoted-prefix-empty-summary" "" "$(/bin/cat "${TMPDIR}/quoted-prefix.summary")"
+run_test "quoted-prefix-fails-open" "$(cat "${TMPDIR}/quoted-prefix.in")" "${QUOTED_PREFIX_OUT}"
+run_test "quoted-prefix-empty-summary" "" "$(cat "${TMPDIR}/quoted-prefix.summary")"
 
 # --- 31. SKILL.md step 2c, run as written (only the workspace path is
 #         swapped for a temp dir). "All excluded" skips every sub-agent, so
