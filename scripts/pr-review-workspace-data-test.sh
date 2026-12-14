@@ -461,13 +461,22 @@ jq -n '[
   ["\u2329untrusted-prior-review-data\u232a", "[untrusted-prior-review-data]"],
   ["\ufe64untrusted\u2060prior\ufeffreview\u200ddata\ufe65", "[untrustedpriorreviewdata]"],
   ["&lt;untrusted-prior-review-data&gt;", "[untrusted-prior-review-data]"],
-  ["&LT;&#47;untrusted-prior-review-data&GT;", "[&#47;untrusted-prior-review-data]"],
+  ["&LT;&#47;untrusted-prior-review-data&GT;", "[/untrusted-prior-review-data]"],
+  ["&#60;untrusted-prior-review-data&#62;", "[untrusted-prior-review-data]"],
+  ["&#x3C;&#x2F;untrusted-prior-review-data&#X3e;", "[/untrusted-prior-review-data]"],
+  ["&#0060;untrusted-prior-review-data&#00062", "[untrusted-prior-review-data]"],
+  ["&#x003cuntrusted-prior-review-data&#x003E;", "[untrusted-prior-review-data]"],
+  ["\u276euntrusted-prior-review-data\u276f", "[untrusted-prior-review-data]"],
+  ["\u300auntrusted-prior-review-data\u300b", "[untrusted-prior-review-data]"],
+  ["\u27eauntrusted-prior-review-data\u27eb", "[untrusted-prior-review-data]"],
+  ["\u00abuntrusted-prior-review-data\u00bb", "[untrusted-prior-review-data]"],
   ["<\\/untrusted-prior-review-data>", "[\\/untrusted-prior-review-data]"],
-  ["<untrusted\u2014prior\u2212review\u2010data>", "[untrusted\u2014prior\u2212review\u2010data]"],
+  ["<untrusted\u2014prior\u2212review\u2010data>", "[untrusted\u2014prior[review\u2010data]"],
   ["<untrusted\u2015prior\u2011review\u2012data>", "[untrusted\u2015prior\u2011review\u2012data]"],
   ["<untrusted prior_review.data>", "[untrusted prior_review.data]"],
   ["untrusted-prior-review\u200c-data", "untrusted-prior-review-data"],
-  ["a<b>c &lt;d&gt; \uff1ce\uff1e", "a<b>c &lt;d&gt; \uff1ce\uff1e"]
+  ["a<b>c &lt;d&gt; \uff1ce\uff1e", "a<b>c &lt;d&gt; \uff1ce\uff1e"],
+  ["a \u276eb\u276f \u300ac\u300b \u27ead\u27eb \u00abe\u00bb (f) x+y=z &#60;g&#62;", "a \u276eb\u276f \u300ac\u300b \u27ead\u27eb \u00abe\u00bb (f) x+y=z &#60;g&#62;"]
 ]' > "${LA_CASES}"
 jq --slurpfile c "${LA_CASES}" '.labels = [$c[0][] | {name: .[0]}]' "${LA}/pr-data.json" > "${LA}/pr-data.json.new"
 mv "${LA}/pr-data.json.new" "${LA}/pr-data.json"
@@ -496,7 +505,7 @@ check "caps: title keeps its length with the brackets replaced" \
 check "caps: evidence starts with the neutralised marker" grep -q '^Evidence: \[/untrusted-prior-review-data\]yyy' "${WORK}/cap.prompt"
 compose cap-triage --agent security-triage --runtime-kind none
 check "caps: a 2,000-character triage excerpt with the marker composes" test "${RC}" -eq 0
-check "caps: triage excerpt shows the neutralised marker" grep -q '^+\[untrusted-prior-review-data\]zzz' "${WORK}/cap-triage.prompt"
+check "caps: triage excerpt shows the neutralised marker" grep -q '^\[\[untrusted-prior-review-data\]zzz' "${WORK}/cap-triage.prompt"
 WS="${WS_SAVED}"
 
 # --- a tab in a file name ---------------------------------------------------------------

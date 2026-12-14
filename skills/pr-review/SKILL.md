@@ -931,8 +931,8 @@ wait: under 240, close it; with no `completed` message, apply item 4.
    triggers, the `low` and `info` findings. The composer adds the
    full-PR context sections (`diff_path`, the full `pr_head_manifest`,
    the full `changed_files` list, `pr_metadata`) from the workspace;
-   after `SCOPED`, pass `--dep-scope full` and `--dependency-scope` as in
-   step 4. The
+   after `SCOPED`, pass `--dep-scope full` and
+   `--dependency-scope /sandbox/workspace/dependency-scope.md` as in step 4. The
    composer renders the challenged findings exactly as supplied,
    adds no scope-constraint block, linked skill, or untrusted
    fence for this variant, and puts the dispatch guard flag last.

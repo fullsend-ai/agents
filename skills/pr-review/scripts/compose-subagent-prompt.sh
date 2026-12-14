@@ -2177,19 +2177,29 @@ and (.files | type == "array" and all(.[]; (.file | type == "string" and length 
 # Maps the normalized object plus caller choices onto a version-1 manifest.
 # Every string in the result passes through neutral, so PR or issue text
 # cannot imitate the prompt fence. A string whose letters and digits
-# (lowercased, zero-width characters dropped, &lt; &gt; &#47; decoded)
-# contain "untrustedpriorreviewdata" gets its zero-width characters removed
-# and every angle bracket (ASCII, fullwidth and look-alikes, and the &lt;
-# &gt; entities) replaced with [ or ]. Each replacement is the same length
+# (lowercased, zero-width characters dropped, entities for < > / decoded)
+# contain "untrustedpriorreviewdata" gets its zero-width characters removed,
+# the entities &lt; &gt; &#60; &#x3c; &#62; &#x3e; (any case, any zero
+# padding, trailing ; optional) turned into [ or ], &#47; / &#x2f; into /, and
+# every Unicode opening or initial-quote punctuation (Ps, Pi) and < look-alike
+# into [, closing or final-quote punctuation (Pe, Pf) and > look-alike into ],
+# and any other math symbol (Sm) into [. Each replacement is the same length
 # or shorter, so the length caps checked later never trip because of it.
 # Other strings are unchanged. The fence-count check stays as the backstop.
 WS_MANIFEST_FILTER='
 def zero_width: "[\u200b-\u200d\u2060\ufeff]";
-def has_marker: ascii_downcase | gsub(zero_width; "") | gsub("&lt;"; "<") | gsub("&gt;"; ">")
-  | gsub("&#47;"; "/") | gsub("[^a-z0-9]"; "") | contains("untrustedpriorreviewdata");
+def ent_open: "&(?:lt;?|#0*60(?![0-9]);?|#x0*3c(?![0-9a-f]);?)";
+def ent_close: "&(?:gt;?|#0*62(?![0-9]);?|#x0*3e(?![0-9a-f]);?)";
+def ent_slash: "&#(?:0*47(?![0-9])|x0*2f(?![0-9a-f]));?";
+def has_marker: ascii_downcase | gsub(zero_width; "") | gsub(ent_open; "<"; "i")
+  | gsub(ent_close; ">"; "i") | gsub(ent_slash; "/"; "i") | gsub("[^a-z0-9]"; "")
+  | contains("untrustedpriorreviewdata");
 def neutral: if has_marker then
-    gsub(zero_width; "") | gsub("&lt;"; "["; "i") | gsub("&gt;"; "]"; "i")
-    | gsub("[<\uff1c\u2039\u2329\u3008\u27e8\ufe64]"; "[") | gsub("[>\uff1e\u203a\u232a\u3009\u27e9\ufe65]"; "]")
+    gsub(zero_width; "") | gsub(ent_open; "["; "i") | gsub(ent_close; "]"; "i")
+    | gsub(ent_slash; "/"; "i")
+    | gsub("[\\p{Ps}\\p{Pi}<\uff1c\ufe64\u2264\u226a\u22d8]"; "[")
+    | gsub("[\\p{Pe}\\p{Pf}>\uff1e\ufe65\u2265\u226b\u22d9]"; "]")
+    | gsub("\\p{Sm}"; "[")
   else . end;
 def shown: if test("[[:cntrl:]]") then @json else . end;
 def lines: split("\n") | map(select(length > 0));

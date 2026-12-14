@@ -46,9 +46,10 @@ The invocation examples use Claude's config directory. On Pi, replace
 2. Evaluate Tier 2 (git history) signals per the linked skill's Tier 2
    procedure: run its git log commands in a
    `while IFS= read -r f; do ...; done < "${PR_FILES_FILE}"` loop, never
-   typing a file name. When the PR exceeds the per-file cap, first run
-   `risk-score.sh --sample "${SAMPLE_FILE}" > "${SAMPLE_FILE}.paths"` and
-   loop over `"${SAMPLE_FILE}.paths"` instead. Average the
+   typing a file name. When the PR exceeds the per-file cap (more than 20
+   changed files), first run
+   `bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-score.sh" --sample "${SAMPLE_FILE}" > "${SAMPLE_FILE}.paths"`
+   and loop over `"${SAMPLE_FILE}.paths"` instead. Average the
    per-file results per dimension and write the **unrounded** averages
    (the script rounds them before banding) to a temporary tier2 file as `DIMENSION=value` lines; if no changed
    file exists in git history, write only `ALL_FILES_NEW=true`; if the
