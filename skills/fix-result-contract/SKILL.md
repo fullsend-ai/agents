@@ -67,6 +67,16 @@ human instructions and CI fixes. The post-script posts the action's
 `description` (fixed) or `reason` (declined) as a reply in the finding's
 thread, so write it for that reader. See the `finding-ids` skill.
 
+The post-script renders the text fields as Markdown in the summary
+comment. Put tag names, identifiers, file paths and shell snippets in
+backticks (`` `<h2>` ``, `` `build_summary_body` ``,
+`` `kernel${variant:+-$variant}-modules-extra-${base}` ``). Outside code it
+escapes `<` (so a bare tag shows as text) and `$` as `\$` (so two dollar
+signs in shell text cannot start inline math), but backticks keep the
+comment readable. Code is left as written. It leaves autolinks
+(`<https://example.com>`, `<mailto:...>`) and explicit math (`` $`x^2`$ ``)
+alone, so those still render.
+
 ## Propose PR/MR metadata
 
 Optional `pr_title` and `pr_body` let the post-script replace the PR/MR

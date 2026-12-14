@@ -61,8 +61,68 @@ def _finding_tag(action):
     return f" [`{finding_id}`, {disposition}]" if disposition else f" [`{finding_id}`]"
 
 
+def _live_math_ends(text, masked):
+    """Return the positions of the "$" characters that delimit explicit inline
+    math, GitHub's $`...`$ syntax. The opening "$" must be live and sit right
+    before a code span (masked), and the span must be followed by the closing
+    "$". The span is closed the way _mask_span_segment closes one."""
+    ends = set()
+    for i, c in enumerate(text):
+        if c != "$" or masked[i] == _MASK_CHAR or text[i + 1 : i + 2] != "`":
+            continue
+        if masked[i + 1] != _MASK_CHAR:
+            continue
+        ticks = _BACKTICK_RUN_RE.match(text, i + 1).group(0)
+        start = i + 1 + len(ticks)
+        limit = _BLANK_LINE_RE.search(text, start)
+        closer = re.compile(rf"(?<!`){ticks}(?!`)")
+        m = closer.search(text, start + 1, limit.start() if limit else len(text))
+        if m and text[m.end() : m.end() + 1] == "$":
+            ends.update((i, m.end()))
+    return ends
+
+
+def _escape_live_html(text):
+    """Make agent prose safe to render as Markdown, outside Markdown code.
+
+    "<" becomes "&lt;" so prose that names a tag (<h2>, <th>) or opens an HTML
+    comment shows as text instead of live HTML. "$" becomes "\\$" so a pair of
+    dollar signs in shell text (${a}-${b}) cannot start inline math. Left as
+    they are: autolinks (<scheme:...>, <user@host>), explicit math ($`...`$),
+    a "$" that is already backslash-escaped, and everything inside code. Code
+    is found with _mask_code. Escaping can change how backticks pair up, so it
+    repeats until the text is stable.
+    """
+    text = _normalize_newlines(text)
+    while True:
+        masked = _mask_code(text, comment_fill=_COMMENT_FILL)
+        keep = _live_math_ends(text, masked)
+        for m in _AUTOLINK_RE.finditer(text):
+            if masked[m.start() : m.end()] == text[m.start() : m.end()]:
+                keep.update(range(m.start(), m.end()))
+        out = []
+        backslashes = 0
+        for i, c in enumerate(text):
+            live = masked[i] != _MASK_CHAR and i not in keep
+            if live and c == "<":
+                out.append("&lt;")
+            elif live and c == "$" and backslashes % 2 == 0:
+                out.append("\\$")
+            else:
+                out.append(c)
+            backslashes = backslashes + 1 if c == "\\" else 0
+        escaped = "".join(out)
+        if escaped == text:
+            return text
+        text = escaped
+
+
 def build_summary_body(data):
-    """Build the markdown summary comment body."""
+    """Build the markdown summary comment body.
+
+    Agent-supplied text is escaped with _escape_live_html before the script
+    adds its own markup (the decision-points <details> block).
+    """
     summary = data.get("summary", "Fix agent completed.")
     decision_points = data.get("decision_points", [])
     tests_passed = data.get("tests_passed", False)
@@ -104,7 +164,7 @@ def build_summary_body(data):
             dp_items.append(f"- {desc} (alternatives: {alt_text}; rationale: {rationale})")
         dp_text = (
             "\n<details>\n<summary>Decision points</summary>\n\n"
-            + "\n".join(dp_items)
+            + _escape_live_html("\n".join(dp_items))
             + "\n</details>\n"
         )
 
@@ -168,10 +228,11 @@ def build_summary_body(data):
     if strategy_change:
         sections.append(f"\n> **Strategy change:** {strategy_change}")
 
+    body = _escape_live_html("\n".join(sections))
     if dp_text:
-        sections.append(dp_text)
+        body += "\n" + dp_text
 
-    return "\n".join(sections)
+    return body
 
 
 # GitHub API limit is 65536 chars; buffer for byte/char encoding discrepancies
@@ -801,6 +862,12 @@ _HTML_ATTR = (
     r"\s+[A-Za-z_:][A-Za-z0-9_.:-]*"
     r"(?:\s*=\s*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?"
 )
+_AUTOLINK = (
+    r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>"
+    r"|<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9]"
+    r"(?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*>"
+)
+_AUTOLINK_RE = re.compile(_AUTOLINK)
 _INLINE_HTML_RE = re.compile(
     r"<!--.*?-->"
     r"|<\?.*?\?>"
@@ -808,9 +875,7 @@ _INLINE_HTML_RE = re.compile(
     r"|<![A-Za-z]+\s[^>]*>"
     rf"|</[A-Za-z][A-Za-z0-9-]*\s*>"
     rf"|<[A-Za-z][A-Za-z0-9-]*(?:{_HTML_ATTR})*\s*/?>"
-    r"|<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>"
-    r"|<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9]"
-    r"(?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*>",
+    rf"|{_AUTOLINK}",
     re.DOTALL,
 )
 

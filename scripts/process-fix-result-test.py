@@ -289,6 +289,136 @@ class TestBuildSummaryBody(unittest.TestCase):
         self.assertIn("**unit-tests** (passing)", body)
         self.assertNotIn("`passing`)", body)
 
+    def test_plain_text_html_tags_escaped(self):
+        data = {
+            "summary": "Tests compare headings (HTML <h2>, PDF H2 flowables).",
+            "tests_passed": True,
+            "actions": [
+                {"type": "fix", "finding": "<h2> elements", "description": "the <th> cells of <thead>"},
+                {"type": "disagree", "finding": "use <table>", "reason": "a <div> is enough"},
+            ],
+            "decision_points": [
+                {"description": "Kept <h2>", "alternatives": ["<h3>"], "rationale": "<th> stays"}
+            ],
+            "ci_inspections": [
+                {"job": "lint", "classification": "pr-related", "diagnosis": "<td> broke",
+                 "remediation": "removed <tr>"}
+            ],
+            "conflict_update": {"outcome": "merged <b>"},
+            "strategy_change": "moved to <section>",
+        }
+        body = build_summary_body(data)
+        for tag in ("h2", "th", "thead", "table", "div", "h3", "td", "tr", "b", "section"):
+            self.assertNotIn(f"<{tag}>", body)
+            self.assertIn(f"&lt;{tag}>", body)
+        self.assertIn("(HTML &lt;h2>, PDF H2 flowables)", body)
+        # The script's own markup still renders.
+        self.assertIn("<details>\n<summary>Decision points</summary>", body)
+        self.assertIn("</details>", body)
+
+    def test_html_tags_in_code_left_as_is(self):
+        data = {
+            "summary": "Compare `<h2>` text.\n\n```html\n<thead><th>x</th></thead>\n```",
+            "tests_passed": True,
+            "actions": [{"type": "fix", "finding": "`<th>` cells", "description": "Checked `<thead>`"}],
+            "decision_points": [{"description": "Kept `<h2>`", "rationale": "r"}],
+        }
+        body = build_summary_body(data)
+        self.assertIn("Compare `<h2>` text.", body)
+        self.assertIn("```html\n<thead><th>x</th></thead>\n```", body)
+        self.assertIn("**`<th>` cells**: Checked `<thead>`", body)
+        self.assertIn("- Kept `<h2>`", body)
+        self.assertNotIn("&lt;", body)
+
+    def test_escape_edge_cases(self):
+        escape = mod._escape_live_html
+        self.assertEqual(escape("a < b"), "a &lt; b")
+        self.assertEqual(escape("already &lt;h2>"), "already &lt;h2>")
+        self.assertEqual(escape("unbalanced ` <h2>"), "unbalanced ` &lt;h2>")
+        self.assertEqual(escape("<!-- hidden --> x"), "&lt;!-- hidden --> x")
+        self.assertEqual(escape("<pre>\nx"), "&lt;pre>\nx")
+        # Escaping a tag can re-pair backticks; no tag is left live outside code.
+        self.assertEqual(escape('<a title="`">` foo `<b>`'), '&lt;a title="`">` foo `&lt;b>`')
+
+    def test_escape_autolinks_stay_links(self):
+        escape = mod._escape_live_html
+        for text in (
+            "see <https://example.com/path> now",
+            "write to <mailto:dev@example.com>",
+            "or <dev@example.com>",
+            "<https://example.com/a$b?q=1>",
+            "<https://example.com/a`b> then `code`",
+        ):
+            self.assertEqual(escape(text), text)
+        # Only the tag is escaped when an autolink sits next to one.
+        self.assertEqual(
+            escape("<https://example.com/x> and <b>bold</b>"),
+            "<https://example.com/x> and &lt;b>bold&lt;/b>",
+        )
+        # An autolink-looking opener inside code is code, and a tag stays escaped.
+        self.assertEqual(escape("`<https://example.com>` <h2>"), "`<https://example.com>` &lt;h2>")
+
+    def test_escape_code_with_backticks_unchanged(self):
+        escape = mod._escape_live_html
+        for text in (
+            "double ``a `b` c`` span, ``<i> `x` $y`` and ``a `<b>` c``",
+            "```\nfenced `x` and $(date) <b> ${a}-${b}\n```",
+            "````\nouter\n```\nshorter fence <b> `x`\n```\n````",
+            "run `echo $(date) `uname`` or `kernel${v:+-$v}-x`",
+            "```sh\nx=`cmd $(sub)`\necho \"$x\" <file\n```",
+            "    indented `code` with <b> and $(x) ${y}",
+        ):
+            self.assertEqual(escape(text), text)
+
+    def test_escape_dollar_signs_not_math(self):
+        escape = mod._escape_live_html
+        shell = "kernel${variant:+-$variant}-modules-extra-${base}"
+        # Outside backticks every "$" is escaped, so no pair can start math.
+        self.assertEqual(
+            escape(shell),
+            "kernel\\${variant:+-\\$variant}-modules-extra-\\${base}",
+        )
+        self.assertEqual(escape("costs $5 and $6"), "costs \\$5 and \\$6")
+        self.assertEqual(escape("$$a$$"), "\\$\\$a\\$\\$")
+        # Inside inline code and fences it is untouched.
+        self.assertEqual(escape(f"`{shell}`"), f"`{shell}`")
+        self.assertEqual(escape(f"```\n{shell}\n```"), f"```\n{shell}\n```")
+        self.assertEqual(
+            escape(f"outside {shell} and `{shell}`"),
+            "outside kernel\\${variant:+-\\$variant}-modules-extra-\\${base} and " + f"`{shell}`",
+        )
+        # Escaping is idempotent: an already escaped "$" is not escaped again.
+        once = escape(shell)
+        self.assertEqual(escape(once), once)
+        self.assertEqual(escape("\\$x"), "\\$x")
+
+    def test_escape_explicit_math_stays_math(self):
+        escape = mod._escape_live_html
+        for text in (
+            "inline $`x^2 + y^2`$ math",
+            "double ticks $``a`b``$ math",
+            "two $`a`$ and $`b`$ spans",
+        ):
+            self.assertEqual(escape(text), text)
+        # A "$" that does not delimit explicit math is still escaped.
+        self.assertEqual(escape("$`a` and $5"), "\\$`a` and \\$5")
+        self.assertEqual(escape("$`a`b$"), "\\$`a`b\\$")
+        self.assertEqual(escape("$`x`$ and <b>"), "$`x`$ and &lt;b>")
+
+    def test_summary_body_dollar_signs(self):
+        shell = "kernel${variant:+-$variant}-modules-extra-${base}"
+        data = {
+            "summary": f"Use {shell} or `{shell}`.",
+            "tests_passed": True,
+            "actions": [{"type": "fix", "finding": "f", "description": f"set {shell}"}],
+            "decision_points": [{"description": f"keep {shell}", "rationale": "r"}],
+        }
+        body = build_summary_body(data)
+        escaped = "kernel\\${variant:+-\\$variant}-modules-extra-\\${base}"
+        self.assertIn(f"Use {escaped} or `{shell}`.", body)
+        self.assertIn(f"set {escaped}", body)
+        self.assertIn(f"- keep {escaped}", body)
+
 
 post_summary = mod.post_summary
 MAX_COMMENT_LENGTH = mod.MAX_COMMENT_LENGTH
