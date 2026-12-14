@@ -137,9 +137,10 @@ cat > "${MOCK_BIN}/fullsend" <<MOCKEOF
 #!/usr/bin/env bash
 echo "fullsend \$*" >> "${FULLSEND_LOG}"
 echo "token=\${FULLSEND_JIRA_TOKEN-unset} email=\${FULLSEND_JIRA_EMAIL-unset} source-github=\${GITHUB_REPOSITORY-unset} source-gitlab=\${CI_PROJECT_PATH-unset} client-id=\${FULLSEND_JIRA_CLIENT_ID-unset} client-secret-set=\${FULLSEND_JIRA_CLIENT_SECRET:+yes}" >> "${FULLSEND_ENV_LOG}"
-MOCK_TRACKER="" MOCK_PROJECT="" MOCK_NUMBER="" MOCK_LABEL="" MOCK_TITLE="" MOCK_PREV=""
+MOCK_TRACKER="" MOCK_PROJECT="" MOCK_NUMBER="" MOCK_LABEL="" MOCK_TITLE="" MOCK_FROM_URL="" MOCK_PREV=""
 for mock_arg in "\$@"; do
   case "\${MOCK_PREV}" in
+    --from-url) MOCK_FROM_URL="\${mock_arg}" ;;
     --tracker) MOCK_TRACKER="\${mock_arg}" ;;
     --project) MOCK_PROJECT="\${mock_arg}" ;;
     --number) MOCK_NUMBER="\${mock_arg}" ;;
@@ -287,6 +288,26 @@ if [[ "\$1" == "issues" ]] && [[ "\$2" == "create" ]]; then
   exit 0
 fi
 if [[ "\$1" == "issues" ]] && [[ "\$2" == "post-comment" ]]; then
+  if [[ "\$3" == "--help" ]]; then
+    printf 'Usage:\n  fullsend issues post-comment [flags]\n\nFlags:\n'
+    echo "  --fullsend-dir string"
+    if [[ "\${FULLSEND_MOCK_POST_COMMENT_HELP:-}" != "no-from-url" ]]; then
+      echo "  --from-url string"
+    fi
+    echo "  --marker string"
+    exit 0
+  fi
+  # The real CLI refuses a --from-url that is not on the Jira site configured
+  # under --fullsend-dir (exit 12, no request). A call without --from-url is a
+  # key-based post that skips that check, which retro must never make.
+  if [[ -z "\${MOCK_FROM_URL}" ]]; then
+    echo "Error: unexpected key-based post: retro must pass --from-url" >&2
+    exit 3
+  fi
+  if [[ "\${MOCK_FROM_URL}" != "\${FULLSEND_MOCK_JIRA_BASE:-https://mock.atlassian.net}"/browse/* ]]; then
+    echo "Error: URL is not on the configured Jira instance; no request sent" >&2
+    exit 12
+  fi
   if [[ -n "\${FULLSEND_MOCK_POST_COMMENT_FAIL:-}" ]]; then
     echo "Error: request failed: \${FULLSEND_MOCK_POST_COMMENT_FAIL}" >&2
     exit 1
@@ -1006,20 +1027,8 @@ run_test_stdout() {
   # shellcheck disable=SC2031 # GH_MOCK_COMMENT_FAIL exported for subshell test run
   export GH_MOCK_COMMENT_FAIL="${comment_fail}"
 
-  # A Jira-originated run (ORIGINATING_JIRA_ISSUE_KEY) reads the issue URL the
-  # CLI returned to pre-retro from the context file, so give each such run a
-  # fresh one. post-retro deletes the file when it exits. JIRA_ORIGIN_MOCK_URL
-  # is the site the mocked CLI "returned".
-  local -a ctx_env=()
-  if [[ -n "${ORIGINATING_JIRA_ISSUE_KEY:-}" ]]; then
-    local ctx_file="${RETRO_JIRA_CONTEXT_FILE:-${TMPDIR}/jira-origin-${test_name//\//_}.json}"
-    jq -n --arg url "${JIRA_ORIGIN_MOCK_URL:-https://mock.atlassian.net}/browse/${ORIGINATING_JIRA_ISSUE_KEY}" \
-      '{issue: {url: $url}}' > "${ctx_file}"
-    ctx_env=(RETRO_JIRA_CONTEXT_FILE="${ctx_file}")
-  fi
-
   local exit_code=0
-  (cd "${run_dir}" && env ${ctx_env[@]+"${ctx_env[@]}"} bash "${POST_SCRIPT}") > "${TMPDIR}/stdout.log" 2>&1 || exit_code=$?
+  (cd "${run_dir}" && bash "${POST_SCRIPT}") > "${TMPDIR}/stdout.log" 2>&1 || exit_code=$?
 
   if [[ "${expect_failure}" == "true" ]]; then
     if [[ ${exit_code} -eq 0 ]]; then
@@ -2982,12 +2991,13 @@ SAVED_GH_TOKEN="${GH_TOKEN:-}"
 SAVED_GITLAB_TOKEN="${GITLAB_TOKEN:-}"
 unset GH_TOKEN GITLAB_TOKEN
 GITHUB_ACTIONS="true" \
-ORIGINATING_URL="" ORIGINATING_JIRA_ISSUE_KEY="PROJ-123" \
+ORIGINATING_URL="https://mock.atlassian.net/browse/PROJ-123" \
   run_test_stdout "jira/originating-jira-item" \
   "${FIXTURE_ONE_PROPOSAL}" \
-  "Posting summary comment on PROJ#PROJ-123"
+  "Posting summary comment on https://mock.atlassian.net/browse/PROJ-123"
 if grep -qF 'fullsend issues post-comment --tracker jira' "${FULLSEND_LOG}" 2>/dev/null \
-  && grep -qF -- '--project PROJ --number 123' "${FULLSEND_LOG}" 2>/dev/null; then
+  && grep -qF -- '--from-url https://mock.atlassian.net/browse/PROJ-123 --fullsend-dir' "${FULLSEND_LOG}" 2>/dev/null \
+  && ! grep -F 'fullsend issues post-comment' "${FULLSEND_LOG}" | grep -qE -- '--(project|number) '; then
   echo "PASS: jira/originating-jira-comment-posted"
 else
   echo "FAIL: jira/originating-jira-comment-posted — post-comment not called for Jira issue"
@@ -2999,12 +3009,13 @@ fi
 unset GH_TOKEN GITLAB_TOKEN
 FULLSEND_FORGE="gitlab" \
 GITHUB_ACTIONS="true" \
-ORIGINATING_URL="" ORIGINATING_JIRA_ISSUE_KEY="PROJ-123" \
+ORIGINATING_URL="https://mock.atlassian.net/browse/PROJ-123" \
   run_test_stdout "jira/originating-jira-item-gitlab-forge-no-token" \
   "${FIXTURE_ONE_PROPOSAL}" \
-  "Posting summary comment on PROJ#PROJ-123"
+  "Posting summary comment on https://mock.atlassian.net/browse/PROJ-123"
 if grep -qF 'fullsend issues post-comment --tracker jira' "${FULLSEND_LOG}" 2>/dev/null \
-  && grep -qF -- '--project PROJ --number 123' "${FULLSEND_LOG}" 2>/dev/null; then
+  && grep -qF -- '--from-url https://mock.atlassian.net/browse/PROJ-123 --fullsend-dir' "${FULLSEND_LOG}" 2>/dev/null \
+  && ! grep -F 'fullsend issues post-comment' "${FULLSEND_LOG}" | grep -qE -- '--(project|number) '; then
   echo "PASS: jira/originating-jira-comment-posted-gitlab-forge"
 else
   echo "FAIL: jira/originating-jira-comment-posted-gitlab-forge — post-comment not called for Jira issue"
@@ -3018,7 +3029,7 @@ export FULLSEND_FORGE="github"
 # 9c. issues_only on a Jira-originated run files issues and posts no Jira comment.
 export RETRO_MODE="issues_only"
 GITHUB_ACTIONS="true" \
-ORIGINATING_URL="" ORIGINATING_JIRA_ISSUE_KEY="PROJ-123" \
+ORIGINATING_URL="https://mock.atlassian.net/browse/PROJ-123" \
   run_test_stdout "jira/originating-issues-only-no-comment" \
   "${FIXTURE_ONE_PROPOSAL}" \
   "Mode is issues_only — skipping summary comment posting"
@@ -3036,7 +3047,7 @@ export RETRO_MODE="all"
 # already filed).
 export FULLSEND_MOCK_POST_COMMENT_FAIL="401 Unauthorized"
 GITHUB_ACTIONS="true" \
-ORIGINATING_URL="" ORIGINATING_JIRA_ISSUE_KEY="PROJ-123" \
+ORIGINATING_URL="https://mock.atlassian.net/browse/PROJ-123" \
   run_test_stdout "jira/originating-comment-401-graceful" \
   "${FIXTURE_ONE_PROPOSAL}" \
   "insufficient permissions"
@@ -3047,7 +3058,7 @@ unset FULLSEND_MOCK_POST_COMMENT_FAIL
 CTX_FILE="${TMPDIR}/jira-origin-cleanup.json"
 printf '{"issue":{"key":"PROJ-123"}}' > "${CTX_FILE}"
 RETRO_JIRA_CONTEXT_FILE="${CTX_FILE}" \
-ORIGINATING_URL="" ORIGINATING_JIRA_ISSUE_KEY="PROJ-123" \
+ORIGINATING_URL="https://mock.atlassian.net/browse/PROJ-123" \
   run_test_stdout "jira/originating-context-removed-after-run" \
   "${FIXTURE_ONE_PROPOSAL}" \
   "Post-retro complete."
@@ -3321,7 +3332,7 @@ fi
 
 # 20c. Target repository line and GitLab fallback reference when host is unknown
 unset GITLAB_HOST CI_SERVER_HOST
-export ORIGINATING_URL="" ORIGINATING_JIRA_ISSUE_KEY="PROJ-123"
+export ORIGINATING_URL="https://mock.atlassian.net/browse/PROJ-123"
 export CI_PROJECT_DIR="${JIRA_WORKSPACE}"
 run_test_stdout "jira/body-target-repo-and-gitlab-no-host" \
   "${FIXTURE_RECEIPT_FOUND}" \
@@ -3333,64 +3344,122 @@ else
   cat "${FULLSEND_STDIN_LOG}" 2>/dev/null || true
   FAILURES=$((FAILURES + 1))
 fi
-unset ORIGINATING_JIRA_ISSUE_KEY
 export FULLSEND_FORGE="github"
 
-# 20d. The proposal footer and the issue links cite the URL the CLI returned to
-# pre-retro (read from the context file), not a URL built by retro, and a
-# forge-originated run still cites its own forge URL.
-# issues_only keeps the create body the only thing in the stdin log.
+# 20d. A Jira-originated run's proposal footer cites ORIGINATING_URL, the URL
+# the caller named and pre-retro had the CLI resolve. issues_only keeps the
+# create body the only thing in the stdin log.
 export RETRO_MODE="issues_only"
-JIRA_ORIGIN_MOCK_URL="https://cli.atlassian.net" \
-ORIGINATING_URL="" ORIGINATING_JIRA_ISSUE_KEY="PROJ-123" \
-  run_test_stdout "jira/footer-cites-cli-url" \
+FULLSEND_MOCK_JIRA_BASE="https://jira.example.com" \
+ORIGINATING_URL="https://jira.example.com/browse/PROJ-123" \
+  run_test_stdout "jira/footer-cites-originating-url" \
   "${FIXTURE_ONE_PROPOSAL}" \
   "Mode is issues_only"
-if grep -qF -- "_Generated by retro agent from https://cli.atlassian.net/browse/PROJ-123_" "${FULLSEND_STDIN_LOG}" 2>/dev/null; then
-  echo "PASS: jira/footer-cites-cli-url-footer"
+if grep -qF -- "_Generated by retro agent from https://jira.example.com/browse/PROJ-123_" "${FULLSEND_STDIN_LOG}" 2>/dev/null; then
+  echo "PASS: jira/footer-cites-originating-url-footer"
 else
-  echo "FAIL: jira/footer-cites-cli-url-footer — footer does not cite the CLI-returned issue URL"
+  echo "FAIL: jira/footer-cites-originating-url-footer — footer does not cite ORIGINATING_URL"
   cat "${FULLSEND_STDIN_LOG}" 2>/dev/null || true
   FAILURES=$((FAILURES + 1))
 fi
 export RETRO_MODE="all"
 
-# 20e. Without the context file pre-retro wrote there is no CLI-returned URL
-# to cite, so a Jira-originated run stops rather than invent one.
-run_missing_ctx() {
-  local run_dir="${TMPDIR}/run-jira-missing-context" rc=0
-  mkdir -p "${run_dir}/iteration-1/output"
-  echo "${FIXTURE_ONE_PROPOSAL}" > "${run_dir}/iteration-1/output/agent-result.json"
-  (cd "${run_dir}" && env -u RETRO_JIRA_CONTEXT_FILE ORIGINATING_URL="" ORIGINATING_JIRA_ISSUE_KEY="PROJ-123" \
-    bash "${POST_SCRIPT}") > "${TMPDIR}/stdout.log" 2>&1 || rc=$?
-  if [[ "${rc}" -ne 0 ]] && grep -qF "the Jira context file (RETRO_JIRA_CONTEXT_FILE) written by pre-retro is missing" "${TMPDIR}/stdout.log"; then
-    echo "PASS: jira/missing-context-file-fails-closed"
-  else
-    echo "FAIL: jira/missing-context-file-fails-closed — exit ${rc}"
-    cat "${TMPDIR}/stdout.log"
-    FAILURES=$((FAILURES + 1))
-  fi
-}
-run_missing_ctx
-
-# 20f. The old input, a Jira issue URL in ORIGINATING_URL, is rejected with the
-# key to use, and nothing is filed or commented.
-ORIGINATING_URL="https://mock.atlassian.net/browse/PROJ-123" \
-  run_test_stdout "jira/url-input-rejected" \
+# 20e. The whole ORIGINATING_URL goes to the CLI for the summary comment, with
+# the sticky-comment marker, and the post makes no key-based call. A CLI that
+# resolves a custom-domain URL needs no retro change.
+FULLSEND_MOCK_JIRA_BASE="https://jira.example.com" \
+ORIGINATING_URL="https://jira.example.com/browse/PROJ-123" \
+  run_test_stdout "jira/summary-comment-forwards-url" \
   "${FIXTURE_ONE_PROPOSAL}" \
-  "ORIGINATING_URL no longer accepts a Jira issue URL. Set ORIGINATING_JIRA_ISSUE_KEY=PROJ-123" true
-if grep -F 'fullsend issues' "${FULLSEND_LOG}" 2>/dev/null | grep -qvF -- '--help'; then
-  echo "FAIL: jira/url-input-rejected-no-calls — a rejected URL input still reached the CLI"
+  "Posting summary comment on https://jira.example.com/browse/PROJ-123"
+if grep -qF -- "fullsend issues post-comment --tracker jira --from-url https://jira.example.com/browse/PROJ-123 --fullsend-dir " "${FULLSEND_LOG}" 2>/dev/null; then
+  echo "PASS: jira/summary-comment-forwards-url-call"
+else
+  echo "FAIL: jira/summary-comment-forwards-url-call — post-comment was not given the whole URL"
+  cat "${FULLSEND_LOG}" 2>/dev/null || true
+  FAILURES=$((FAILURES + 1))
+fi
+if grep -F 'fullsend issues post-comment' "${FULLSEND_LOG}" 2>/dev/null | grep -qF -- '--marker <!-- fullsend:retro-agent -->'; then
+  echo "PASS: jira/summary-comment-keeps-marker"
+else
+  echo "FAIL: jira/summary-comment-keeps-marker — sticky-comment marker missing"
+  FAILURES=$((FAILURES + 1))
+fi
+
+# 20f. The CLI owns instance validation: a URL on a site other than the
+# configured one is refused by the CLI (exit 12, no request). That is a failed
+# run, not the graceful "insufficient permissions" skip, because the summary
+# was not posted to the issue the caller named. JIRA_BASE_URL plays no part.
+ORIGINATING_URL="https://evil.example/browse/PROJ-123" JIRA_BASE_URL="https://evil.example" \
+  run_test_stdout "jira/instance-mismatch-refused-by-cli" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "failed to post summary comment on https://evil.example/browse/PROJ-123" true
+if grep -qF -- "post-comment --tracker jira --from-url https://evil.example/browse/PROJ-123" "${FULLSEND_LOG}" 2>/dev/null; then
+  echo "PASS: jira/instance-mismatch-asked-the-cli"
+else
+  echo "FAIL: jira/instance-mismatch-asked-the-cli — the CLI was not asked to post, so it did not make the refusal"
+  cat "${FULLSEND_LOG}" 2>/dev/null || true
+  FAILURES=$((FAILURES + 1))
+fi
+
+# 20g. A CLI without --from-url on post-comment fails with an upgrade message
+# naming fullsend#10442, and retro does not fall back to a key-based post
+# (the mock exits 3 for one, and the log would show it).
+FULLSEND_MOCK_POST_COMMENT_HELP="no-from-url" \
+  run_test_stdout "jira/post-comment-old-cli-fails-closed" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "upgrade to a fullsend build that includes fullsend#10442" true
+if grep -F 'fullsend issues post-comment' "${FULLSEND_LOG}" 2>/dev/null | grep -qvF -- '--help'; then
+  echo "FAIL: jira/post-comment-old-cli-no-fallback — a post was attempted with an older CLI"
+  cat "${FULLSEND_LOG}" 2>/dev/null || true
   FAILURES=$((FAILURES + 1))
 else
-  echo "PASS: jira/url-input-rejected-no-calls"
+  echo "PASS: jira/post-comment-old-cli-no-fallback"
+fi
+
+# 20h. summary_only on a Jira-originated run: no create, no duplicate search,
+# only the summary comment, posted by URL.
+export RETRO_MODE="summary_only"
+ORIGINATING_URL="https://mock.atlassian.net/browse/PROJ-123" \
+  run_test_stdout "jira/originating-summary-only" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "Posting summary comment on https://mock.atlassian.net/browse/PROJ-123"
+if grep -qF -- "post-comment --tracker jira --from-url https://mock.atlassian.net/browse/PROJ-123" "${FULLSEND_LOG}" 2>/dev/null \
+  && ! grep -qE 'fullsend issues (create|find-duplicates|add-label)' "${FULLSEND_LOG}"; then
+  echo "PASS: jira/originating-summary-only-comment-only"
+else
+  echo "FAIL: jira/originating-summary-only-comment-only — expected one post-comment by URL and no create/search/label call"
+  cat "${FULLSEND_LOG}" 2>/dev/null || true
+  FAILURES=$((FAILURES + 1))
+fi
+export RETRO_MODE="all"
+
+# 20i. A forge-originated run whose proposals are filed in Jira keeps its forge
+# origin: the footer cites the forge URL, the summary goes to the forge PR
+# through the forge API (not post-comment --from-url), and create and
+# find-duplicates stay scoped to RETRO_JIRA_PROJECT without --from-url.
+ORIGINATING_URL="https://github.com/test-org/test-repo/pull/10" \
+  run_test_stdout "jira/forge-origin-keeps-forge-destination" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "Posting summary comment on test-org/test-repo#10"
+if grep -qF -- "_Generated by retro agent from https://github.com/test-org/test-repo/pull/10_" "${FULLSEND_STDIN_LOG}" 2>/dev/null \
+  && ! grep -F 'fullsend issues post-comment' "${FULLSEND_LOG}" 2>/dev/null | grep -qvF -- '--help' \
+  && grep -qF -- 'issues find-duplicates --tracker jira' "${FULLSEND_LOG}" \
+  && grep -qF -- '--project PROJ' "${FULLSEND_LOG}" \
+  && ! grep -E 'fullsend issues (create|find-duplicates|add-label)' "${FULLSEND_LOG}" | grep -qF -- '--from-url'; then
+  echo "PASS: jira/forge-origin-keeps-forge-destination-calls"
+else
+  echo "FAIL: jira/forge-origin-keeps-forge-destination-calls — forge origin, footer or Jira destination changed"
+  cat "${FULLSEND_LOG}" 2>/dev/null || true
+  cat "${FULLSEND_STDIN_LOG}" 2>/dev/null || true
+  FAILURES=$((FAILURES + 1))
 fi
 
 # 21. Comment truncation at the Jira 32000-byte cap for Jira-originated runs
-ORIGINATING_URL="" ORIGINATING_JIRA_ISSUE_KEY="PROJ-123" \
+ORIGINATING_URL="https://mock.atlassian.net/browse/PROJ-123" \
   run_test_stdout "jira/comment-truncated-at-32000" \
   "${FIXTURE_OVERSIZED}" \
-  "Posting summary comment on PROJ#PROJ-123"
+  "Posting summary comment on https://mock.atlassian.net/browse/PROJ-123"
 JIRA_COMMENT_LEN=$(wc -c < "${FULLSEND_STDIN_LOG}")
 if [[ ${JIRA_COMMENT_LEN} -le 32000 ]]; then
   echo "PASS: jira/comment-truncated-length"
@@ -3412,10 +3481,10 @@ fi
 # fails after the issues were already filed.
 JIRA_WIDE_SUMMARY=$(jq -nr '"é" * 32000')
 FIXTURE_JIRA_WIDE_COMMENT=$(jq -nc --arg s "${JIRA_WIDE_SUMMARY}" '{summary: $s, proposals: []}')
-ORIGINATING_URL="" ORIGINATING_JIRA_ISSUE_KEY="PROJ-123" \
+ORIGINATING_URL="https://mock.atlassian.net/browse/PROJ-123" \
   run_test_stdout "jira/comment-truncated-bytes" \
   "${FIXTURE_JIRA_WIDE_COMMENT}" \
-  "Posting summary comment on PROJ#PROJ-123"
+  "Posting summary comment on https://mock.atlassian.net/browse/PROJ-123"
 JIRA_WIDE_COMMENT_BYTES=$(wc -c < "${FULLSEND_STDIN_LOG}" | tr -d '[:space:]')
 if [[ "${JIRA_WIDE_COMMENT_BYTES}" -le 32768 ]]; then
   echo "PASS: jira/comment-truncated-bytes-under-cap (${JIRA_WIDE_COMMENT_BYTES} bytes)"

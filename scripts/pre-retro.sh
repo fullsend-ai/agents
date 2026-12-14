@@ -3,35 +3,34 @@
 # pre-retro.sh — Validate inputs for the retro agent.
 #
 # Runs on the host via the harness pre_script mechanism. Validates the
-# originating work item (PR, MR or issue) and logs the trigger context.
+# originating URL (PR or issue) and logs the trigger context.
 #
 # Required env vars:
+#   ORIGINATING_URL — HTML URL of the PR or issue that triggered retro. With
+#                     FULLSEND_TRACKER=jira, a URL that is not a GitHub or
+#                     GitLab one is the Jira issue's browse URL; the fullsend
+#                     CLI resolves it and refuses a URL that is not on the
+#                     Jira instance configured under FULLSEND_DIR.
 #   FULLSEND_FORGE  — "github" or "gitlab"
-#   ORIGINATING_URL — HTML URL of the GitHub/GitLab PR, MR or issue that
-#                     triggered retro. Required unless ORIGINATING_JIRA_ISSUE_KEY
-#                     is set; a Jira issue URL is rejected with guidance.
 #
 # Optional env vars:
-#   ORIGINATING_JIRA_ISSUE_KEY — Jira issue key (e.g. PROJ-123) for a
-#                      Jira-originated run, instead of ORIGINATING_URL. Needs
-#                      FULLSEND_TRACKER=jira. The Jira site comes from the
-#                      fullsend connection under FULLSEND_DIR.
 #   RETRO_COMMENT   — The /retro comment text (empty for automatic triggers)
 #   FULLSEND_TRACKER — "jira", or the same value as FULLSEND_FORGE
 #                      (defaults to FULLSEND_FORGE)
 #   FULLSEND_DIR    — .fullsend directory (required when FULLSEND_TRACKER=jira)
 #
 # When FULLSEND_TRACKER=jira, scripts/lib/jira-retro-ops.lib.sh (sourced
-# through retro-ops.lib.sh) also enforces RETRO_JIRA_PROJECT and a
-# Jira credential (the Jira site comes from FULLSEND_DIR's config). RETRO_MODE=summary_only relaxes those requirements:
-# no issue is filed. A Jira-originated run additionally requires
-# RETRO_JIRA_CONTEXT_FILE: the path this script writes the issue context to
-# (read with `fullsend issues get`, which takes the Jira connection from
-# FULLSEND_DIR's config) is the host_files src the harness mounts into the
-# sandbox.
+# through retro-ops.lib.sh) also enforces RETRO_JIRA_PROJECT and a Jira
+# credential; the Jira site comes from FULLSEND_DIR's config, not from the
+# environment. RETRO_MODE=summary_only relaxes those requirements: no issue is
+# filed. A Jira-originated run additionally requires RETRO_JIRA_CONTEXT_FILE:
+# the path this script writes the issue context to (read with
+# `fullsend issues get --from-url "$ORIGINATING_URL"`) is the host_files src
+# the harness mounts into the sandbox.
 
 set -euo pipefail
 
+: "${ORIGINATING_URL:?ORIGINATING_URL is required}"
 : "${FULLSEND_FORGE:?FULLSEND_FORGE must be set}"
 
 # shellcheck disable=SC2034 # SCRIPT_DIR used by source in .src.sh; unused in bundled .sh
@@ -566,12 +565,15 @@ case "${FULLSEND_TRACKER}" in
 #                            Jira connection, for fullsend issues shell-outs
 #   RETRO_JIRA_PROJECT     — Jira project key for proposal issues (e.g. "PROJ")
 #
+# A Jira-originated run is one whose ORIGINATING_URL is not a GitHub or GitLab
+# URL (FULLSEND_TRACKER=jira): the URL is the Jira issue's browse URL. This file
+# does not parse it or check its host. It is passed whole to
+# `fullsend issues get --from-url` and `post-comment --from-url`, and the CLI
+# resolves the issue and refuses a URL that is not on the instance configured
+# under FULLSEND_DIR.
+#
 # Optional env vars:
-#   ORIGINATING_JIRA_ISSUE_KEY — the Jira issue a Jira-originated run analyzes,
-#                            instead of ORIGINATING_URL (which carries only a
-#                            forge URL; a Jira URL there is rejected). The URL
-#                            retro cites for it is the one `issues get` returns.
-#   JIRA_USER_EMAIL       — bot-user email. When set, requests use Basic
+#   JIRA_USER_EMAIL      — bot-user email. When set, requests use Basic
 #                            auth with email and token; when unset or empty,
 #                            Bearer auth with a service-account token.
 #   RETRO_JIRA_ISSUE_TYPE  — issue type name for created issues (default: "Task")
@@ -607,10 +609,12 @@ case "${FULLSEND_TRACKER}" in
 # REST call and reads no Jira configuration: the CLI takes the site, the API
 # gateway and the allowed_targets policy from connections.jira (or the legacy
 # tracker.jira) under FULLSEND_DIR, discovers the cloud ID, and mints a
-# client-credentials token itself. It needs a fullsend release that includes
-# `issues find-duplicates` and the bounded `issues get` (fullsend#10187,
-# merged in fullsend#10248 after v0.59.0); _retro_jira_cli_supports refuses
-# an older CLI before the first call.
+# client-credentials token itself. It needs a fullsend build that includes
+# `issues find-duplicates`, the bounded `issues get` (fullsend#10187, merged
+# in fullsend#10248) and `--from-url` on `issues get` and `issues post-comment`
+# (fullsend#10442); _retro_jira_cli_supports refuses an older CLI before the
+# first call, and retro never falls back to a key-based call that would skip
+# the CLI's instance check.
 
 [[ -n "${JIRA_RETRO_OPS_SH_LOADED:-}" ]] && return 0
 JIRA_RETRO_OPS_SH_LOADED=1
@@ -1069,10 +1073,10 @@ fi
 # read (comments_complete false), so an incomplete list is never passed to
 # the agent as complete.
 _retro_jira_write_context() {
-  local key="$1" file="${RETRO_JIRA_CONTEXT_FILE}"
-  local raw_file url tmp rc=0
-  if [[ ! "${key}" =~ ^[A-Z][A-Z0-9_]*-[0-9]+$ ]]; then
-    echo "ERROR: cannot read a Jira issue key from '$(_gha_sanitize "${key}")'" >&2
+  local file="${RETRO_JIRA_CONTEXT_FILE}"
+  local raw_file key url tmp rc=0
+  if [[ -z "${ORIGINATING_URL:-}" ]]; then
+    echo "ERROR: ORIGINATING_URL is not set; it names the Jira issue to read" >&2
     return 1
   fi
   if [[ -z "${file}" ]]; then
@@ -1087,8 +1091,8 @@ _retro_jira_write_context() {
     echo "ERROR: RETRO_JIRA_CONTEXT_FILE must be an absolute path (got: $(_gha_sanitize "${file}")) — harness/retro.yaml mounts it as a host path" >&2
     return 1
   fi
-  if ! _retro_jira_cli_supports get --max-comments --max-body-chars --max-comment-chars; then
-    echo "ERROR: installed fullsend does not support bounded 'issues get' (--max-comments, --max-body-chars, --max-comment-chars); upgrade to a fullsend release that includes fullsend#10187" >&2
+  if ! _retro_jira_cli_supports get --from-url --max-comments --max-body-chars --max-comment-chars; then
+    echo "ERROR: installed fullsend does not support 'issues get --from-url' with the bounded-read options (--max-comments, --max-body-chars, --max-comment-chars); upgrade to a fullsend build that includes fullsend#10442. Retro does not fall back to a key-based read, which would skip the CLI's check that the URL is on the configured Jira instance" >&2
     return 1
   fi
   # The response goes to a file, not a shell variable or argv: Linux caps a
@@ -1097,34 +1101,34 @@ _retro_jira_write_context() {
   # would not show it.
   raw_file=$(mktemp)
   _retro_jira_xtrace_off
-  issues_cli get --project "${key%-*}" --number "${key##*-}" \
+  # --from-url hands the whole URL to the CLI, which resolves the issue and
+  # refuses a URL that is not on the Jira instance configured under
+  # FULLSEND_DIR (exit 12, no request sent).
+  issues_cli get --from-url "${ORIGINATING_URL}" \
     --max-comments "$(_retro_jira_pages_to_items "${RETRO_JIRA_CONTEXT_MAX_PAGES}")" \
     --max-body-chars "${RETRO_JIRA_CONTEXT_DESCRIPTION_CHARS}" \
     --max-comment-chars "${RETRO_JIRA_CONTEXT_COMMENT_CHARS}" > "${raw_file}" || rc=$?
   _retro_jira_xtrace_restore
   if [[ "${rc}" -eq "${ISSUES_CLI_DENIED_RC}" ]]; then
     rm -f "${raw_file}"
-    echo "ERROR: Jira refused the read of ${key} (HTTP 403); the Jira credential needs the Browse Projects permission in project ${key%-*}" >&2
+    echo "ERROR: the fullsend CLI refused to read ORIGINATING_URL (exit ${rc}): either the URL is not on the Jira instance configured under FULLSEND_DIR, or Jira refused the read with HTTP 403 (the Jira credential needs the Browse Projects permission in the issue's project)" >&2
     return 1
   elif [[ "${rc}" -ne 0 ]]; then
     rm -f "${raw_file}"
-    echo "ERROR: fullsend issues get failed for Jira issue ${key} (exit ${rc})" >&2
+    echo "ERROR: fullsend issues get --from-url failed for ORIGINATING_URL (exit ${rc}); with FULLSEND_TRACKER=jira, a URL that is not a GitHub or GitLab issue, PR or MR URL is read as a Jira issue URL" >&2
     return 1
   fi
-  if ! jq -e 'type == "object" and (.comments | type) == "array" and (.url | type) == "string"' \
+  if ! jq -e 'type == "object" and (.comments | type) == "array"
+      and (.key | type) == "string" and .key != ""
+      and (.url | type) == "string" and .url != ""' \
     "${raw_file}" >/dev/null 2>&1; then
     rm -f "${raw_file}"
-    echo "ERROR: fullsend issues get returned a malformed response for Jira issue ${key}" >&2
+    echo "ERROR: fullsend issues get returned a malformed response for ORIGINATING_URL (no issue key or URL)" >&2
     return 1
   fi
-  # The Jira connection under FULLSEND_DIR selects the site, so the issue URL
-  # is the one the CLI returned. Require that it names the issue asked for.
+  # The issue's key, project and URL are the ones the CLI resolved.
+  key=$(jq -r '.key' "${raw_file}")
   url=$(jq -r '.url' "${raw_file}")
-  if [[ ! "${url}" =~ ^https://[^/]+/browse/${key}$ ]]; then
-    rm -f "${raw_file}"
-    echo "ERROR: fullsend issues get returned URL '$(_gha_sanitize "${url}")' for Jira issue ${key}, not its browse URL" >&2
-    return 1
-  fi
   tmp=$(mktemp)
   if ! jq \
     --arg key "${key}" \
@@ -1430,53 +1434,51 @@ tracker_apply_labels() {
 
 # --- Originating URL handling and comments ---
 
-# A Jira-originated run is identified by ORIGINATING_JIRA_ISSUE_KEY, checked by
-# retro_check_origin_inputs (retro-ops.lib.sh); ORIGINATING_URL carries only a
-# forge URL. A Jira issue URL there is refused with guidance in that function.
+# True when ORIGINATING_URL is a GitHub or GitLab PR, MR or issue URL, judged
+# by the forge library alone (in a subshell, so it prints and changes nothing).
+_retro_jira_origin_is_forge_url() {
+  declare -f _forge_validate_originating_url >/dev/null 2>&1 \
+    && (_forge_validate_originating_url) >/dev/null 2>&1
+}
+
+# With FULLSEND_TRACKER=jira, a forge URL is a forge-originated run (its
+# follow-up proposals go to Jira) and any other ORIGINATING_URL names the
+# Jira-originated issue. This file does not check the Jira URL's shape or host:
+# the fullsend CLI parses it, selects the connection and refuses a URL that is
+# not on the configured instance (see the --from-url calls below).
 forge_validate_originating_url() {
-  if [[ "${JIRA_ORIGINATING:-false}" == "true" ]]; then
-    return 0
-  fi
-  if declare -f _forge_validate_originating_url >/dev/null 2>&1; then
-    _forge_validate_originating_url
-  else
-    echo "ERROR: ORIGINATING_URL does not match expected pattern: $(_gha_sanitize "${ORIGINATING_URL}")" >&2
+  if [[ -z "${ORIGINATING_URL:-}" ]]; then
+    echo "ERROR: ORIGINATING_URL is required" >&2
     return 1
   fi
+  return 0
 }
 
-# For a Jira key, retro_check_origin_inputs already set ORIGINATING_REPO and
-# ORIGINATING_NUMBER; a forge URL is parsed by the forge library.
+# Sets JIRA_ORIGINATING. A forge URL is parsed by the forge library. A Jira
+# issue's key, project and URL are the ones the CLI returns (see
+# _retro_jira_write_context), so ORIGINATING_REPO and ORIGINATING_NUMBER stay
+# empty here.
 forge_parse_originating_url() {
-  if [[ "${JIRA_ORIGINATING:-false}" == "true" ]]; then
-    return 0
-  fi
-  if declare -f _forge_parse_originating_url >/dev/null 2>&1; then
+  if _retro_jira_origin_is_forge_url; then
+    # shellcheck disable=SC2034 # consumed by post-retro
+    JIRA_ORIGINATING="false"
     _forge_parse_originating_url
+  else
+    # shellcheck disable=SC2034 # consumed by post-retro
+    JIRA_ORIGINATING="true"
+    # shellcheck disable=SC2034 # consumed by post-retro
+    ORIGINATING_REPO=""
+    # shellcheck disable=SC2034 # consumed by post-retro
+    ORIGINATING_NUMBER=""
   fi
 }
 
-# Print the browse URL the fullsend CLI returned for the originating issue,
-# read from the context file pre-retro wrote from `issues get`. The footer of
-# every proposal and the context the agent reads cite this URL, so retro
-# never builds a Jira URL of its own. Fails when the file is missing or does
-# not hold a browse URL for ORIGINATING_JIRA_ISSUE_KEY.
-_retro_jira_origin_url() {
-  local file="${RETRO_JIRA_CONTEXT_FILE:-}" key="${ORIGINATING_JIRA_ISSUE_KEY:-}" url
-  if [[ -z "${file}" || ! -s "${file}" ]]; then
-    echo "ERROR: the Jira context file (RETRO_JIRA_CONTEXT_FILE) written by pre-retro is missing; it holds the issue URL the fullsend CLI returned for ${key}" >&2
-    return 1
-  fi
-  url=$(jq -r '.issue.url // empty' "${file}" 2>/dev/null || true)
-  if [[ ! "${url}" =~ ^https://[^/]+/browse/${key}$ ]]; then
-    echo "ERROR: the Jira context file does not hold a browse URL for ${key}" >&2
-    return 1
-  fi
-  printf '%s' "${url}"
-}
-
+# Post the summary comment on the originating Jira issue. The whole
+# ORIGINATING_URL goes to the CLI, which resolves the issue and refuses a URL
+# that is not on the configured Jira instance. The repo and number arguments
+# are accepted for parity with the forge version and ignored.
 _retro_jira_post_comment() {
-  local repo="$1" number="$2" body="$3"
+  local body="$3"
   if [[ -z "${FULLSEND_DIR:-}" ]]; then
     echo "ERROR: FULLSEND_DIR is not set; the fullsend CLI needs it for the tracker.jira settings" >&2
     return 1
@@ -1485,13 +1487,15 @@ _retro_jira_post_comment() {
     echo "ERROR: Jira credentials must be set to post comments to Jira" >&2
     return 1
   fi
-  # Jira issue keys are <PROJECT>-<NUMBER>; fullsend's --number expects the numeric suffix.
-  local num="${number##*-}"
+  if ! _retro_jira_cli_supports post-comment --from-url --fullsend-dir; then
+    echo "ERROR: installed fullsend does not support 'issues post-comment --from-url'; upgrade to a fullsend build that includes fullsend#10442. Retro does not fall back to a key-based post, which would skip the CLI's check that the URL is on the configured Jira instance" >&2
+    return 1
+  fi
   local rc=0
   _retro_jira_xtrace_off
   printf '%s' "${body}" | jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
-    issues post-comment --tracker jira --fullsend-dir "${FULLSEND_DIR}" \
-    --project "${repo}" --number "${num}" \
+    issues post-comment --tracker jira \
+    --from-url "${ORIGINATING_URL}" --fullsend-dir "${FULLSEND_DIR}" \
     --marker "<!-- fullsend:retro-agent -->" \
     --result - 2>&1 || rc=$?
   _retro_jira_xtrace_restore
@@ -1562,64 +1566,8 @@ forge_get_comment_max_len() {
     exit 1
     ;;
 esac
-
-# --- Origin input ---
-
-# A forge-originated retro takes the PR, MR or issue URL in ORIGINATING_URL. A
-# Jira-originated retro takes the issue key in ORIGINATING_JIRA_ISSUE_KEY and
-# nothing else: ORIGINATING_URL does not accept a Jira URL, so the Jira site is
-# never a caller-supplied value. The URL retro records for a Jira issue is the
-# one the fullsend CLI returns (see jira-retro-ops.lib.sh).
-#
-# Sets ORIGINATING_URL (possibly empty), ORIGINATING_JIRA_ISSUE_KEY,
-# JIRA_ORIGINATING and, for a Jira key, ORIGINATING_REPO (the project key) and
-# ORIGINATING_NUMBER (the issue key). RETRO_ORIGIN_URL is the URL that proposal
-# footers cite; a forge run sets it here, a Jira run sets it once the CLI has
-# returned the issue URL.
-retro_check_origin_inputs() {
-  local jira_url_re='^https://[a-zA-Z0-9.-]+/browse/([A-Z][A-Z0-9_]*-[0-9]+)$'
-  ORIGINATING_URL="${ORIGINATING_URL:-}"
-  ORIGINATING_JIRA_ISSUE_KEY="${ORIGINATING_JIRA_ISSUE_KEY:-}"
-  RETRO_ORIGIN_URL=""
-  JIRA_ORIGINATING="false"
-
-  if [[ "${ORIGINATING_URL}" =~ ${jira_url_re} ]]; then
-    echo "ERROR: ORIGINATING_URL no longer accepts a Jira issue URL. Set ORIGINATING_JIRA_ISSUE_KEY=${BASH_REMATCH[1]} (the issue key at the end of the URL), set FULLSEND_TRACKER=jira, and leave ORIGINATING_URL empty. The Jira site comes from the fullsend connection under FULLSEND_DIR, not from the caller." >&2
-    return 1
-  fi
-
-  if [[ -z "${ORIGINATING_JIRA_ISSUE_KEY}" ]]; then
-    if [[ -z "${ORIGINATING_URL}" ]]; then
-      echo "ERROR: ORIGINATING_URL is required (or ORIGINATING_JIRA_ISSUE_KEY for a Jira-originated retro)" >&2
-      return 1
-    fi
-    # shellcheck disable=SC2034 # consumed by post-retro
-    RETRO_ORIGIN_URL="${ORIGINATING_URL}"
-    return 0
-  fi
-
-  if [[ -n "${ORIGINATING_URL}" ]]; then
-    echo "ERROR: set either ORIGINATING_URL (a GitHub or GitLab URL) or ORIGINATING_JIRA_ISSUE_KEY, not both" >&2
-    return 1
-  fi
-  if [[ ! "${ORIGINATING_JIRA_ISSUE_KEY}" =~ ^[A-Z][A-Z0-9_]*-[0-9]+$ ]]; then
-    echo "ERROR: ORIGINATING_JIRA_ISSUE_KEY must be a Jira issue key such as PROJ-123 (got: $(_gha_sanitize "${ORIGINATING_JIRA_ISSUE_KEY}"))" >&2
-    return 1
-  fi
-  if [[ "${FULLSEND_TRACKER}" != "jira" ]]; then
-    echo "ERROR: ORIGINATING_JIRA_ISSUE_KEY requires FULLSEND_TRACKER=jira" >&2
-    return 1
-  fi
-  # shellcheck disable=SC2034 # consumed by pre-retro and post-retro
-  JIRA_ORIGINATING="true"
-  # shellcheck disable=SC2034 # consumed by post-retro
-  ORIGINATING_REPO="${ORIGINATING_JIRA_ISSUE_KEY%-*}"
-  # shellcheck disable=SC2034 # consumed by post-retro
-  ORIGINATING_NUMBER="${ORIGINATING_JIRA_ISSUE_KEY}"
-}
 # END bundled: lib/retro-ops.lib.sh
 
-retro_check_origin_inputs || exit 1
 forge_validate_originating_url
 forge_parse_originating_url
 forge_mask_token
@@ -1641,11 +1589,7 @@ if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
   fi
 fi
 
-if [[ "${JIRA_ORIGINATING}" == "true" ]]; then
-  echo "::notice::Retro target: Jira issue ${ORIGINATING_JIRA_ISSUE_KEY}"
-else
-  echo "::notice::Retro target: $(_gha_sanitize "${ORIGINATING_URL}")"
-fi
+echo "::notice::Retro target: $(_gha_sanitize "${ORIGINATING_URL}")"
 
 # A Jira-originated run analyzes a work item the sandbox cannot reach: it has
 # no Atlassian route and no Jira credential. Fetch the issue and its comments
@@ -1665,8 +1609,8 @@ if [[ "${JIRA_ORIGINATING:-false}" == "true" ]]; then
     echo "ERROR: a Jira-originated retro needs JIRA_TOKEN, or FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET" >&2
     exit 1
   fi
-  if ! JIRA_CONTEXT_PATH=$(_retro_jira_write_context "${ORIGINATING_NUMBER}"); then
-    echo "ERROR: failed to fetch Jira issue ${ORIGINATING_NUMBER} for the retrospective" >&2
+  if ! JIRA_CONTEXT_PATH=$(_retro_jira_write_context); then
+    echo "ERROR: failed to fetch the Jira issue at ORIGINATING_URL for the retrospective" >&2
     exit 1
   fi
   # The harness marks the mount optional, so an empty file would mount nothing
@@ -1675,13 +1619,10 @@ if [[ "${JIRA_ORIGINATING:-false}" == "true" ]]; then
     echo "ERROR: Jira issue context file ${JIRA_CONTEXT_PATH} is missing or empty after the fetch" >&2
     exit 1
   fi
-  # The URL is the one the CLI returned for the issue, as written to the
-  # context file; the agent and post-retro cite the same one.
-  if ! JIRA_ORIGIN_URL=$(RETRO_JIRA_CONTEXT_FILE="${JIRA_CONTEXT_PATH}" _retro_jira_origin_url); then
-    exit 1
-  fi
-  echo "::notice::Retro target: $(_gha_sanitize "${JIRA_ORIGIN_URL}")"
-  echo "::notice::Jira issue context for ${ORIGINATING_NUMBER} written to ${JIRA_CONTEXT_PATH}"
+  # The key is the one the CLI returned for the issue, as written to the
+  # context file.
+  JIRA_ISSUE_KEY=$(jq -r '.issue.key // empty' "${JIRA_CONTEXT_PATH}")
+  echo "::notice::Jira issue context for $(_gha_sanitize "${JIRA_ISSUE_KEY}") written to ${JIRA_CONTEXT_PATH}"
 fi
 
 if [[ -n "${RETRO_COMMENT:-}" ]]; then

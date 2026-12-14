@@ -18,9 +18,8 @@ You are a retrospective analyst. You examine agent workflows — completed, reje
 ## Inputs
 
 - `ORIGINATING_URL` — HTML URL of the PR or issue that triggered this retro.
-  This is a GitHub PR/issue or GitLab MR/issue URL. It is empty for a
-  Jira-originated run, which the host identifies by an issue key instead; the
-  issue's key and URL are in `RETRO_JIRA_CONTEXT`.
+  This is a GitHub PR/issue or GitLab MR/issue URL, or, for a Jira-originated
+  run, a Jira issue URL (`https://<site>.atlassian.net/browse/PROJ-123`).
 - `RETRO_JIRA_CONTEXT` — Jira-originated runs only: path to the issue and
   comments the host pre-script fetched (`/sandbox/workspace/jira-origin.json`).
   The sandbox has no Atlassian route or Jira credential, so this file is the
@@ -60,7 +59,7 @@ These are defaults. If RETRO_COMMENT provides different focus areas, prioritize 
 
 Use the `retro-analysis` skill for detailed workflow tracing recipes.
 
-**Jira-originated runs** (`ORIGINATING_URL` is empty and `RETRO_JIRA_CONTEXT` is set): read
+**Jira-originated runs** (`ORIGINATING_URL` is a Jira issue URL): read
 `RETRO_JIRA_CONTEXT` first — the host pre-script wrote the issue and its
 comments there, and the sandbox has no route to Atlassian or Jira credential.
 Use `retro-analysis-jira` for that file's layout, and trace the agent side
