@@ -5,8 +5,7 @@
 # found on retry is reused only with the visibility this run asked for; the
 # snapshot push is retried (STUB_PUSH_FAILURES fails the first N pushes); and
 # the repo name is recorded for teardown-fixture.sh as soon as it exists, so a
-# later failure still leaves the record behind (#1736). It also covers
-# fixture.body_fragments: joined verbatim, and used only without fixture.body.
+# later failure still leaves the record behind (#1736).
 #
 # gh, git, sleep and uuidgen are stubs that record their arguments; yq and jq
 # are the real ones. The script needs bash 4 (mapfile), so it runs under the
