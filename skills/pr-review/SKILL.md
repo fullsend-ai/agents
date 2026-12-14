@@ -543,8 +543,9 @@ be absent from the result JSON.
    `agent-result.json` (step 7).
 
 **Failure fallback:** If risk assessment fails (timeout, parse error,
-empty response, `score` not 1–5), score Tier 1 alone (config directory
-per runtime as in step 4 item 2):
+empty response, `score` not 1–5), score Tier 1 alone. On Pi, replace
+`CLAUDE_CONFIG_DIR` with `PI_CODING_AGENT_DIR`; on Codex, with
+`CODEX_HOME`:
 
 ```bash
 TIER1_FILE="$(mktemp /tmp/risk-tier1.XXXXXX.input)"
