@@ -157,6 +157,19 @@ actual=$(
 )
 expect_labels 'jira/retro canonical-only queue spelling is kept' '["fs:triage:ready"]' "${actual}"
 
+# The collapse runs immediately before the ten-label cap. With the canonical
+# spelling first and the legacy one past the cap, the surviving queue label
+# has to move up to the first queue position or the cap drops the only label
+# that dispatches triage.
+actual=$(
+  export RETRO_MODE=summary_only RETRO_JIRA_LABELS="fs:triage:ready,c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,ready-for-triage"
+  # shellcheck source=lib/jira-retro-ops.lib.sh
+  source "${SCRIPT_DIR}/lib/jira-retro-ops.lib.sh"
+  _retro_jira_filter_labels "${RETRO_JIRA_LABELS}"
+)
+expect_labels 'jira/retro queue label survives the collapse-then-cap ordering' \
+  '["ready-for-triage","c1","c2","c3","c4","c5","c6","c7","c8","c9"]' "${actual}"
+
 echo ""
 if [[ ${FAILURES} -gt 0 ]]; then
   echo "${FAILURES} test(s) failed"

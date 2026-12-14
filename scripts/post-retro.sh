@@ -1430,8 +1430,13 @@ _retro_jira_filter_labels() {
       | select(valid_label)
       | select(. as $item | $allowed | index($item))
     ] | reduce .[] as $item ([]; if index($item) then . else . + [$item] end)
-    # Emit one queue spelling per issue: the legacy one wins.
-    | if index("ready-for-triage") then map(select(. != "fs:triage:ready")) else . end
+    # Emit one queue spelling per issue: the legacy one wins, and it takes
+    # the position of the first queue entry so the cap below cannot drop the
+    # only label that dispatches triage. Canonical-only input is left alone.
+    | if (index("ready-for-triage") and index("fs:triage:ready"))
+      then map(if . == "fs:triage:ready" then "ready-for-triage" else . end)
+        | reduce .[] as $item ([]; if index($item) then . else . + [$item] end)
+      else . end
     | .[0:10]
   '
 }
