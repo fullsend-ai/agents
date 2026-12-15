@@ -628,9 +628,11 @@ Selection picks `.md`, `.txt`, `.yaml` and `.yml` attachments
 (case-insensitive) whose bytes pass a text check: valid UTF-8 with no NUL
 bytes; the Jira `mimeType` is ignored. Same-name copies resolve to the newest by
 Jira `created`, then numeric attachment id, then the `content` URL, and
-older copies are only counted as skipped — a front-matter timestamp
-rule from an earlier design was replaced because the producing
-workflows attach no such field. Caps: 10 MiB per file, 25 MiB total per
+older copies are only counted as skipped. Versions are matched on the
+case-folded basename: case-only differences count as the same document,
+and directory parts are ignored. A front-matter timestamp rule from an
+earlier design was replaced because the producing workflows attach no
+such field. Caps: 10 MiB per file, 25 MiB total per
 run (issue files count before parent files), at most 200 attachments
 considered per issue, and a 120-second staging deadline. The deadline
 stops further downloads; packing the already-downloaded files into the

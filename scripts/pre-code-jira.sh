@@ -112,6 +112,8 @@ prescript_output() {
 # jira-triage-ops.lib.sh (jira_auth_curl, jira_auth_mint, _jira_require_vars,
 # _jira_api_base) when credentials are available.
 #
+# Bundled into pre-code-jira.sh by scripts/bundle-sh.sh at build time.
+#
 # Expected env vars:
 #   RUNNER_TEMP      — required; the runner temp root that holds this job's
 #                      staging directory
@@ -172,9 +174,11 @@ code_clear_jira_attachments() {
 
 # Print tab-separated candidates. The original filename is JSON-encoded
 # because Jira filenames can contain tab, newline and other control bytes.
-# Versions of one document are grouped by the original Jira filename; the
-# archive name is ASCII-only (to avoid filesystem Unicode normalization) and
-# gains the attachment id when two selected documents sanitize to it.
+# Versions of one document are matched on the case-folded basename of the
+# original Jira filename: case-only differences count as the same name, and
+# directory parts are dropped so archive paths stay relative. The archive
+# name is ASCII-only (to avoid filesystem Unicode normalization) and gains
+# ~<id> when two selected documents sanitize to it.
 _jira_code_attachment_candidates() {
   jq -r --argjson ceiling "$2" '
     def filename: (.filename | strings // "");
