@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fullsend-scribe"
+version = "0.1.0"
+description = "Archive Google Drive meeting notes and documents as sanitized Markdown"
+readme = "README.md"
+requires-python = ">=3.9"
+# Runtime dependency: cryptography (RS256 signing of the Google service-account
+# JWT in drive.py). Everything else is the Python standard library.
+dependencies = [
+    "cryptography>=40.0.0",
+]
+
+[project.scripts]
+scribe = "scribe.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,278 @@
+{
+  "doc": {
+    "id": "docIDsynthetic0001",
+    "name": "Platform Sync - 2026/03/12 10:30 UTC - Notes by Gemini",
+    "modifiedTime": "2026-03-12T11:00:00Z",
+    "webViewLink": "https://docs.example.com/document/d/docIDsynthetic0001"
+  },
+  "doc_data": {
+    "tabs": [
+      {
+        "tabProperties": {
+          "title": "Notes"
+        },
+        "documentTab": {
+          "body": {
+            "content": [
+              {
+                "paragraph": {
+                  "elements": [
+                    {
+                      "textRun": {
+                        "content": "Platform Sync\n",
+                        "textStyle": {}
+                      }
+                    }
+                  ],
+                  "paragraphStyle": {
+                    "namedStyleType": "HEADING_1"
+                  }
+                }
+              },
+              {
+                "paragraph": {
+                  "elements": [
+                    {
+                      "textRun": {
+                        "content": "Invited\n",
+                        "textStyle": {}
+                      }
+                    }
+                  ],
+                  "paragraphStyle": {
+                    "namedStyleType": "NORMAL_TEXT"
+                  }
+                }
+              },
+              {
+                "paragraph": {
+                  "elements": [
+                    {
+                      "textRun": {
+                        "content": "Organizer: Pat Example\n",
+                        "textStyle": {}
+                      }
+                    }
+                  ],
+                  "paragraphStyle": {
+                    "namedStyleType": "NORMAL_TEXT"
+                  }
+                }
+              },
+              {
+                "paragraph": {
+                  "elements": [
+                    {
+                      "textRun": {
+                        "content": "Summary\n",
+                        "textStyle": {}
+                      }
+                    }
+                  ],
+                  "paragraphStyle": {
+                    "namedStyleType": "HEADING_2"
+                  }
+                }
+              },
+              {
+                "paragraph": {
+                  "elements": [
+                    {
+                      "textRun": {
+                        "content": "The team reviewed the ",
+                        "textStyle": {}
+                      }
+                    },
+                    {
+                      "textRun": {
+                        "content": "release checklist",
+                        "textStyle": {
+                          "bold": true
+                        }
+                      }
+                    },
+                    {
+                      "textRun": {
+                        "content": " and agreed to ship on Friday.\n",
+                        "textStyle": {}
+                      }
+                    }
+                  ],
+                  "paragraphStyle": {
+                    "namedStyleType": "NORMAL_TEXT"
+                  }
+                }
+              },
+              {
+                "paragraph": {
+                  "elements": [
+                    {
+                      "textRun": {
+                        "content": "Action items\n",
+                        "textStyle": {}
+                      }
+                    }
+                  ],
+                  "paragraphStyle": {
+                    "namedStyleType": "HEADING_2"
+                  }
+                }
+              },
+              {
+                "paragraph": {
+                  "elements": [
+                    {
+                      "textRun": {
+                        "content": "Sam Sample: update the ",
+                        "textStyle": {}
+                      }
+                    },
+                    {
+                      "textRun": {
+                        "content": "runbook",
+                        "textStyle": {
+                          "link": {
+                            "url": "https://www.google.com/url?q=https://docs.example.com/runbook&sa=D"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "textRun": {
+                        "content": "\n",
+                        "textStyle": {}
+                      }
+                    }
+                  ],
+                  "paragraphStyle": {
+                    "namedStyleType": "NORMAL_TEXT"
+                  },
+                  "bullet": {
+                    "nestingLevel": 0
+                  }
+                }
+              },
+              {
+                "paragraph": {
+                  "elements": [
+                    {
+                      "textRun": {
+                        "content": "Check staging first\n",
+                        "textStyle": {
+                          "italic": true
+                        }
+                      }
+                    }
+                  ],
+                  "paragraphStyle": {
+                    "namedStyleType": "NORMAL_TEXT"
+                  },
+                  "bullet": {
+                    "nestingLevel": 1
+                  }
+                }
+              },
+              {
+                "paragraph": {
+                  "elements": [
+                    {
+                      "textRun": {
+                        "content": "Ask ",
+                        "textStyle": {}
+                      }
+                    },
+                    {
+                      "person": {
+                        "personProperties": {
+                          "name": "Robin Placeholder",
+                          "email": "robin@example.com"
+                        }
+                      }
+                    },
+                    {
+                      "textRun": {
+                        "content": "for review. Questions to team@example.org.\n",
+                        "textStyle": {}
+                      }
+                    }
+                  ],
+                  "paragraphStyle": {
+                    "namedStyleType": "NORMAL_TEXT"
+                  },
+                  "bullet": {
+                    "nestingLevel": 0
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "tabProperties": {
+          "title": "Transcript"
+        },
+        "documentTab": {
+          "body": {
+            "content": [
+              {
+                "paragraph": {
+                  "elements": [
+                    {
+                      "textRun": {
+                        "content": "00:00:05 Pat Example: Let's start with the release checklist.\n",
+                        "textStyle": {}
+                      }
+                    }
+                  ],
+                  "paragraphStyle": {
+                    "namedStyleType": "NORMAL_TEXT"
+                  }
+                }
+              },
+              {
+                "paragraph": {
+                  "elements": [
+                    {
+                      "textRun": {
+                        "content": "00:00:21 Sam Sample: The runbook needs one more section.\n",
+                        "textStyle": {}
+                      }
+                    }
+                  ],
+                  "paragraphStyle": {
+                    "namedStyleType": "NORMAL_TEXT"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "comments": [
+    {
+      "id": "AAAAsynth01",
+      "author": {
+        "displayName": "Robin Placeholder"
+      },
+      "content": "Is Friday still realistic?",
+      "quotedFileContent": {
+        "value": "ship on Friday"
+      },
+      "resolved": true,
+      "createdTime": "2026-03-12T11:30:00Z",
+      "replies": [
+        {
+          "id": "r1",
+          "author": {
+            "displayName": "Pat Example"
+          },
+          "content": "Yes, if staging is green.",
+          "createdTime": "2026-03-12T11:45:00Z"
+        }
+      ]
+    }
+  ]
+}
