@@ -197,7 +197,9 @@ Behavior:
   Jira create metadata. It fails if the issue type is missing or the
   project requires fields scribe does not set, or the create screen has no
   Description field. If the screen has no Labels field, labels are omitted
-  from created issues with a warning.
+  from created issues with a warning. This preflight also applies when
+  [opt-in Jira fields](#opt-in-jira-fields) are configured: they are written
+  after creation and cannot satisfy fields required at creation without a default.
 - On live runs, an issue whose summary exactly matches an existing issue
   in the project is skipped, so rerunning on the same notes does not
   create duplicates. If the lookup cannot prove absence (the title has no

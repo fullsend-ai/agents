@@ -41,8 +41,12 @@ if [[ "\$1" == "issues" ]] && [[ "\$2" == "create" ]]; then
   fi
   # Read --body from stdin if present (consume it so pipe doesn't break)
   cat > "${ISSUE_BODY}"
-  jq -cn --arg site "\${JIRA_MOCK_CREATE_SITE:-https://mock.atlassian.net}" \
-    '{number:100,key:"PROJ-100",url:(\$site + "/browse/PROJ-100")}'
+  if [[ "\${JIRA_MOCK_NO_CREATE_URL:-}" == "1" ]]; then
+    echo '{"number":100,"key":"PROJ-100"}'
+  else
+    jq -cn --arg site "\${JIRA_MOCK_CREATE_SITE:-https://mock.atlassian.net}" \
+      '{number:100,key:"PROJ-100",url:(\$site + "/browse/PROJ-100")}'
+  fi
   exit 0
 fi
 exit 1
@@ -1448,6 +1452,15 @@ run_test_stdout "jira/custom-fields-disabled" "${JIRA_FIELDS_ISSUE}" "Created:"
 assert_fields_test "disabled-puts-no-custom-fields" test "$(grep -c '^CUSTOM_PUT_DATA=' "${CURL_LOG}")" -eq 0
 assert_fields_test "disabled-keeps-criteria-in-body" grep -qF -- '- [ ] Dark & light modes work' "${ISSUE_BODY}"
 
+JIRA_API_URL=https://mock-gateway.atlassian.net JIRA_MOCK_REST_SITE=https://other.atlassian.net \
+  run_test_stdout "jira/label-only-gateway" "${JIRA_FIELDS_ISSUE}" 'Created: https://mock.atlassian.net/browse/PROJ-100'
+assert_fields_test "label-only-gateway-keeps-labels" grep -qE '^LABEL_PUT_DATA=.*meeting-notes' "${CURL_LOG}"
+assert_fields_test "label-only-gateway-skips-verification" test "$(grep -cF '/serverInfo' "${CURL_LOG}")" -eq 0
+
+JIRA_API_URL=https://mock-gateway.atlassian.net JIRA_MOCK_NO_CREATE_URL=1 \
+  run_test_stdout "jira/label-only-gateway-no-create-url" "${JIRA_FIELDS_ISSUE}" 'Created: https://mock.atlassian.net/browse/PROJ-100'
+assert_fields_test "no-create-url-keeps-labels" grep -qE '^LABEL_PUT_DATA=.*meeting-notes' "${CURL_LOG}"
+
 export SCRIBE_JIRA_ACCEPTANCE_FIELD=customfield_10718 SCRIBE_JIRA_ACTIVITY_TYPE_FIELD=customfield_10464
 SCRIBE_DRY_RUN=true run_test_stdout "jira/custom-fields-dry-run" "${JIRA_FIELDS_ISSUE}" \
   "Would set Activity Type (customfield_10464, option 951)"
@@ -1510,11 +1523,22 @@ done
 
 JIRA_MOCK_CREATE_SITE=https://other.atlassian.net run_test_stdout "jira/mismatched-create-site" "${JIRA_FIELDS_ISSUE}" 'Created: https://other.atlassian.net/browse/PROJ-100'
 assert_fields_test "mismatched-create-site-warns" grep -qF 'Jira site could not be verified' "${TMPDIR}/stdout.log"
-assert_fields_test "same-key-on-other-site-no-put" test "$(grep -c -- '--request PUT' "${CURL_LOG}")" -eq 0
+assert_fields_test "same-key-on-other-site-no-custom-put" test "$(grep -c '^CUSTOM_PUT_DATA=' "${CURL_LOG}")" -eq 0
+assert_fields_test "mismatched-create-site-keeps-labels" grep -qE '^LABEL_PUT_DATA=.*meeting-notes' "${CURL_LOG}"
 assert_fields_test "mismatched-site-keeps-fallback" grep -qF -- '> - [ ] Dark & light modes work' "${ISSUE_BODY}"
 JIRA_API_URL=https://mock-gateway.atlassian.net JIRA_MOCK_REST_SITE=https://other.atlassian.net \
   run_test_stdout "jira/mismatched-gateway" "${JIRA_FIELDS_ISSUE}" 'Jira site could not be verified'
-assert_fields_test "mismatched-gateway-no-put" test "$(grep -c -- '--request PUT' "${CURL_LOG}")" -eq 0
+assert_fields_test "mismatched-gateway-no-custom-put" test "$(grep -c '^CUSTOM_PUT_DATA=' "${CURL_LOG}")" -eq 0
+assert_fields_test "mismatched-gateway-keeps-labels" grep -qE '^LABEL_PUT_DATA=.*meeting-notes' "${CURL_LOG}"
+
+JIRA_API_URL=https://mock-gateway.atlassian.net JIRA_MOCK_NO_CREATE_URL=1 \
+  run_test_stdout "jira/custom-fields-gateway-no-create-url" "${JIRA_FIELDS_ISSUE}" 'Jira site could not be verified'
+assert_fields_test "no-create-url-is-not-proof-of-site" test "$(grep -c '^CUSTOM_PUT_DATA=' "${CURL_LOG}")" -eq 0
+assert_fields_test "unverified-no-create-url-keeps-labels" grep -qE '^LABEL_PUT_DATA=.*meeting-notes' "${CURL_LOG}"
+
+JIRA_API_URL=https://mock-gateway.atlassian.net \
+  run_test_stdout "jira/custom-fields-verified-gateway" "${JIRA_FIELDS_ISSUE}" 'Created: https://mock.atlassian.net/browse/PROJ-100'
+assert_fields_test "verified-gateway-writes-both-fields" test "$(grep -c '^CUSTOM_PUT_DATA=' "${CURL_LOG}")" -eq 2
 
 for transient in recover exhaust; do
   JIRA_MOCK_TRANSIENT="${transient}" run_test_stdout "jira/retry-${transient}" "${JIRA_FIELDS_ISSUE}" 'Created:'

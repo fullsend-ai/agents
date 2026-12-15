@@ -1483,6 +1483,7 @@ tracker_put_fields() {
 # the appended fallback heading and its single blockquote, leaving the rest
 # of the description in its original ADF rather than converting it again.
 tracker_description_without_fallback() {
+  # Jira and jq diagnostics may echo description content; callers warn without it.
   _scribe_jira_api GET "/issue/$1?fields=description" 2>/dev/null | jq -ec '
     .fields.description | select(.type == "doc" and (.content | length) > 2) |
     select(.content[-2] | .type == "heading" and .attrs.level == 2 and
@@ -1694,16 +1695,20 @@ tracker_create_issue() {
   # edit screen differs, the PUT will fail and the issue is created without
   # labels — surfaced in the step summary and Slack output below.
   local label_failed=false rest_site="${SCRIBE_JIRA_API_BASE}" same_site=false
-  if [[ "${rest_site}" != "${JIRA_BASE_URL}" ]]; then
-    # A gateway URL identifies a cloud ID, not the browse host. Verify its
-    # actual tenant instead of trusting the independently configured host.
-    rest_site=$(_scribe_jira_api GET /serverInfo 2>/dev/null | jq -er '.baseUrl | strings | sub("/+$"; "")' 2>/dev/null) || rest_site=""
-  fi
-  if [[ "${rest_site}" == "${JIRA_BASE_URL}" && "${url}" == "${rest_site}/browse/${key}" ]]; then
-    same_site=true
+  # Only opt-in field edits require site verification. A synthesized browse
+  # URL is useful for reporting but does not prove where the CLI created it.
+  if [[ -n "${SCRIBE_JIRA_ACCEPTANCE_FIELD}${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}" && "${url}" == "${JIRA_BASE_URL}/browse/${key}" ]]; then
+    if [[ "${rest_site}" != "${JIRA_BASE_URL}" ]]; then
+      # A gateway URL identifies a cloud ID, not the browse host. Verify its
+      # tenant and suppress diagnostics that might echo raw Jira responses.
+      rest_site=$(_scribe_jira_api GET /serverInfo 2>/dev/null | jq -er '.baseUrl | strings | sub("/+$"; "")' 2>/dev/null) || rest_site=""
+    fi
+    if [[ "${rest_site}" == "${JIRA_BASE_URL}" ]]; then
+      same_site=true
+    fi
   fi
   if [[ "${SCRIBE_JIRA_LABELS_AVAILABLE:-true}" == "true" ]] && [[ -n "${labels}" || -n "${4:-}" ]]; then
-    if [[ "${same_site}" != "true" ]] || ! _scribe_jira_add_labels "${key}" "${labels}" "${4:-}"; then
+    if ! _scribe_jira_add_labels "${key}" "${labels}" "${4:-}"; then
       echo "WARNING: tracker_create_issue: failed to add labels to ${key} (issue created without labels)" >&2
       label_failed=true
     fi
