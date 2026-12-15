@@ -37,11 +37,11 @@ The triage agent runs automatically when:
 - An existing issue is edited
 - The `ready-for-triage` label is added to an issue
 
-It can also be triggered manually with the `/fs-triage` command. On a Jira issue, comments do not start agents when your fullsend includes [fullsend-ai/fullsend#10095](https://github.com/fullsend-ai/fullsend/pull/10095) ([fullsend ADR 0096](https://github.com/fullsend-ai/fullsend/blob/main/docs/ADRs/0096-request-agents-on-jira-by-label-only.md)), so add the `ready-for-triage` label instead, removing it first if it is still on the issue. GitHub and GitLab issues accept both.
+It can also be triggered manually with the `/fs-triage` command. On a Jira issue, comments do not start agents ([fullsend ADR 0096](https://github.com/fullsend-ai/fullsend/blob/main/docs/ADRs/0096-request-agents-on-jira-by-label-only.md)), so add the `ready-for-triage` label instead, removing it first if it is still on the issue. GitHub and GitLab issues accept both.
 
 An issue that carries a [skip label](#skip-labels) is not triaged automatically.
 
-The harness also declares a CEL `trigger:` for fullsend's harness dispatch: an issue opened or edited by a human, the `ready-for-triage` label added to an issue (both unless the issue carries `skip-triage`), or `/fs-triage` from a human on an issue, a PR or an MR. When your fullsend includes fullsend-ai/fullsend#10095, it drops Jira comments before matching (ADR 0096), so `/fs-triage` never matches on Jira. Dispatch does not evaluate it for the built-in triage agent on GitHub or GitLab yet, so the routing above is what runs there today.
+The harness also declares a CEL `trigger:` for fullsend's harness dispatch: an issue opened or edited by a human, the `ready-for-triage` label added to an issue (both unless the issue carries `skip-triage`), or `/fs-triage` from a human on an issue, a PR or an MR. A Jira poller drops Jira comments before matching (ADR 0096), so `/fs-triage` never matches on Jira. Dispatch does not evaluate it for the built-in triage agent on GitHub or GitLab yet, so the routing above is what runs there today.
 
 ## Commands
 
@@ -51,8 +51,7 @@ The harness also declares a CEL `trigger:` for fullsend's harness dispatch: an i
 
 The `/fs-triage` command does not accept arguments — it re-evaluates the issue
 using current content, comments, and any prior triage analysis. It does not
-work on Jira issues when your fullsend includes fullsend-ai/fullsend#10095
-(see [Triggers](#triggers)).
+work on Jira issues (see [Triggers](#triggers)).
 
 ## Control labels
 
@@ -304,9 +303,9 @@ While an issue carries a skip label:
 - A human `/fs-triage` comment still runs triage on purpose. The harness
   detects that comment from the run's normalized event. If a run has no
   normalized event, the skip holds, and you must remove the label to
-  triage the issue. Jira has no such override when your fullsend includes
-  fullsend-ai/fullsend#10095: remove every skip label, then add
-  `ready-for-triage`, removing it first if it is still on the issue.
+  triage the issue. Jira has no such override: remove every skip label,
+  then add `ready-for-triage`, removing it first if it is still on the
+  issue.
 - Triage never promotes the issue to `ready-to-code`, even when a human
   `/fs-triage` runs it. It applies `triaged` instead, so the code agent is
   not dispatched automatically. A human can still run `/fs-code` or apply
