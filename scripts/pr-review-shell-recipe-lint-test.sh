@@ -153,12 +153,20 @@ for forge in github gitlab; do
 done
 
 # --- A failed issue fetch is not read as "no linked issue" -------------------
-for f in skills/pr-review/SKILL.md skills/pr-review/sub-agents/intent-coherence.md; do
+# Each pin is "file|sentence"; the file text is joined onto one line first.
+FETCH_PINS=(
+  'skills/pr-review/SKILL.md|the linked issue could not be read (issue context shows `Available: false` or `Incomplete: true`)'
+  'skills/pr-review/SKILL.md|and state when the linked issue could not be read.'
+  'skills/pr-review/sub-agents/intent-coherence.md|means the fetch failed: flag a `missing-authorization` finding stating that the linked issue could not be read'
+)
+for pin in "${FETCH_PINS[@]}"; do
+  f="${pin%%|*}"
+  sentence="${pin#*|}"
   joined="$(tr '\n' ' ' < "${REPO_ROOT}/${f}" | tr -s ' ')"
-  if printf '%s' "${joined}" | grep -qF 'showing `Available: false` or `Incomplete: true` means the fetch failed'; then
-    pass "${f}: explains a failed issue fetch"
+  if printf '%s' "${joined}" | grep -qF -- "${sentence}"; then
+    pass "${f}: treats an unread issue as a finding (${sentence:0:40}...)"
   else
-    fail "${f}: does not explain a failed issue fetch"
+    fail "${f}: missing the failed-fetch rule: ${sentence}"
   fi
 done
 

@@ -133,7 +133,9 @@ limit — do not exceed it.
   scope. If there is no linked issue, flag a `missing-authorization`
   finding — non-trivial changes require explicit authorization. Issue
   context showing `Available: false` or `Incomplete: true` means the fetch
-  failed: note the missing context instead of treating the PR as unlinked.
+  failed: flag a `missing-authorization` finding stating that the linked
+  issue could not be read, rather than reporting that the PR has no linked
+  issue.
 
 ## Revert PR authorization
 

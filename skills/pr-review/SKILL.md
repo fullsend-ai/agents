@@ -1089,14 +1089,14 @@ This is not optional — the `review-result.schema.json` schema rejects
 so omitting the finding is the only way an approval can slip through.
 Always emit the finding.
 
-1. **Insufficient context** — the PR has no linked issue (issue context
-   showing `Available: false` or `Incomplete: true` means the fetch failed:
-   say the issue could not be read), or the PR
-   description does not explain why the protected files are being
-   changed: raise a **high** finding with category `protected-path`.
-   The description MUST list the affected protected files and state
-   that the PR lacks justification for modifying governance or
-   infrastructure files.
+1. **Insufficient context** — the PR has no linked issue, the linked
+   issue could not be read (issue context shows `Available: false` or
+   `Incomplete: true`), or the PR description does not explain why the
+   protected files are being changed: raise a **high** finding with
+   category `protected-path`. The description MUST list the affected
+   protected files, state that the PR lacks justification for modifying
+   governance or infrastructure files, and state when the linked issue
+   could not be read.
 
 2. **Sufficient context** — the PR links to an issue and the
    description explains the rationale for the change: raise a
