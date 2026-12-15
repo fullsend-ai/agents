@@ -640,14 +640,31 @@ archive may finish after it. A document
 whose content matches a private key or a Jira credential is never
 staged.
 
-Selection cannot tell a superseded document from a current one. When a
-refinement moves requirements back into the description and leaves the
-old attachment in place, that attachment is still staged and read. The
-description wins where the two disagree, but nothing marks the file as
-obsolete — deleting or re-attaching it in Jira is the only way to change
-what is staged. Flagging documents older than the last description edit
-is tracked in
-[#2464](https://github.com/fullsend-ai/agents/issues/2464).
+A refinement can move requirements back into the description and leave
+the old attachment in place, so the manifest records when each side's
+description was last edited. After the downloads, the pre-script walks
+the issue's changelog (`/issue/{key}/changelog`, every page) and the
+parent's, and writes the latest `description` edit as
+`description_updated` and `parent_description_updated`. Each staged
+document carries its Jira `created`. All three are normalized to UTC
+(`2026-11-20T10:00:00.000Z`), so they compare as strings. A value is
+`null` when the description was never edited, or when the changelog
+cannot be read or the staging deadline expires mid-walk. Such a failure
+logs a warning and fails open: it is not a lookup error, and the
+documents still stage.
+
+The runner does not flag documents; the judgment is the agent's, and it
+is advisory. A document created strictly before its own side's last
+description edit is presumed superseded. The agent still reads it as
+background, but implements from it when the description does not cover
+its content, and says so in the PR description. The heuristic is
+timestamp-only: a cosmetic description edit also demotes older
+documents, which is why they are never dropped. An exception for
+documents the description links to is deferred. New-editor descriptions
+reference attachments through media ids rather than attachment ids, and
+filename matching alone is too fuzzy, so it needs a check against real
+payloads first
+([#2464](https://github.com/fullsend-ai/agents/issues/2464)).
 
 Anything skipped or failed is recorded in the manifest as unavailable
 with a fixed reason (`unsupported format`, `not text`, `too large`,

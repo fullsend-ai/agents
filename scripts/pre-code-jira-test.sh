@@ -135,15 +135,45 @@ curl_http_error=22       # CURLE_HTTP_RETURNED_ERROR
 curl_timed_out=28        # CURLE_OPERATION_TIMEDOUT
 curl_size_exceeded=63   # CURLE_FILESIZE_EXCEEDED
 
+# Sleep for a fixture's mock_delay_seconds, or time out the way curl would
+# when --max-time is no longer than the delay.
+mock_delay() {
+  local delay
+  delay="$(jq -r '.mock_delay_seconds // 0' <<< "$1")"
+  if [[ "${delay}" != 0 ]]; then
+    if [[ -n "${max_time}" ]] &&
+       awk -v limit="${max_time}" -v delay="${delay}" 'BEGIN { exit !(limit > 0 && limit <= delay) }'; then
+      sleep "${max_time}"
+      return "${curl_timed_out}"
+    fi
+    sleep "${delay}"
+  fi
+}
+
 attachment_response() {
   case "$1" in
+    */changelog\?*)
+      # mock_changelog: absent means one empty page (never edited), an array
+      # holds pages matched on startAt, and any other value fails.
+      local key="${1%/changelog\?*}" start="${1#*startAt=}" page
+      key="${key##*/}"
+      start="${start%%&*}"
+      page="$(jq -ce --arg key "${key}" --argjson start "${start}" '
+        .[$key] | objects | .mock_changelog
+        | if . == null then {startAt: 0, maxResults: 100, total: 0, isLast: true, values: []}
+          elif type == "array" then first(.[] | select(.startAt == $start))
+          else empty end
+      ' "${MOCK_ATTACHMENT_FIXTURE}")" || return "${curl_http_error}"
+      mock_delay "${page}" || return $?
+      printf '%s\n' "${page}"
+      ;;
     */issue/*)
       [[ ! -e "${MOCK_ATTACHMENT_STAGE_DIR}/stale" ]] || return "${curl_http_error}"
       local key="${1%%\?*}"
       jq -ce --arg key "${key##*/}" '.[$key]' "${MOCK_ATTACHMENT_FIXTURE}" || return "${curl_http_error}"
       ;;
     */attachment/content/*)
-      local id="${1##*/}" attachment pem_variant size delay
+      local id="${1##*/}" attachment pem_variant size
       id="${id%%\?*}"
       attachment="$(jq -ce --arg id "${id}" \
         '[.[].fields.attachment | arrays | .[] | select(.id == $id)][0]' "${MOCK_ATTACHMENT_FIXTURE}")" || return "${curl_http_error}"
@@ -162,15 +192,7 @@ attachment_response() {
          [[ "${max_file_size}" =~ ^[0-9]+$ ]] && (( size > max_file_size )); then
         return "${curl_size_exceeded}"
       fi
-      delay="$(jq -r '.mock_delay_seconds // 0' <<< "${attachment}")"
-      if [[ "${delay}" != 0 ]]; then
-        if [[ -n "${max_time}" ]] &&
-           awk -v limit="${max_time}" -v delay="${delay}" 'BEGIN { exit !(limit > 0 && limit <= delay) }'; then
-          sleep "${max_time}"
-          return "${curl_timed_out}"
-        fi
-        sleep "${delay}"
-      fi
+      mock_delay "${attachment}" || return $?
       # Decode directly to stdout: storing the decoded body in Bash would drop NUL bytes.
       # mock_body_hex supplies raw bytes JSON cannot carry (e.g. invalid UTF-8).
       body_hex="$(jq -r '.mock_body_hex // empty' <<< "${attachment}")"
@@ -217,7 +239,7 @@ for arg in "$@"; do
       printf '%s\n' "${MOCK_JIRA_CHILDREN:-{\"issues\":[]\}}"
       exit 0
       ;;
-    */rest/api/3/issue/PROJ-42\?fields=attachment,parent|*/rest/api/3/issue/*\?fields=attachment|*/rest/api/3/attachment/content/[0-9]*\?redirect=false)
+    */rest/api/3/issue/PROJ-42\?fields=attachment,parent|*/rest/api/3/issue/*\?fields=attachment|*/rest/api/3/attachment/content/[0-9]*\?redirect=false|*/rest/api/3/issue/*/changelog\?startAt=[0-9]*\&maxResults=100)
       [[ -n "${MOCK_ATTACHMENT_FIXTURE:-}" && "${method}" == GET ]] || exit "${curl_http_error}"
       [[ "${arg}" == "${MOCK_ATTACHMENT_BASE:-https://acme.atlassian.net}/rest/api/3/"* ]] || exit "${curl_http_error}"
       [[ " ${auth_args} " == *" ${MOCK_ATTACHMENT_AUTH:---user bot@acme.com:fake-jira-token} "* ]] || exit "${curl_http_error}"
@@ -1076,6 +1098,7 @@ attachment_artifacts_exclude() {
   [[ "${status}" -eq 1 ]]
 }
 
+# KIND "changelog" selects changelog pages; any other KIND excludes them.
 attachment_requests() {
   local kind="$1"
   shift
@@ -1083,7 +1106,14 @@ attachment_requests() {
     if [[ -f "${CURL_ARGV_LOG}" ]]; then
       awk -v kind="${kind}" '{
         for (i = 1; i <= NF; i++) {
-          if ($i ~ ("^https://[^ ]*/rest/api/3/(" kind ")/")) {
+          if (kind == "changelog") {
+            pattern = "^https://[^ ]*/rest/api/3/issue/[^/ ]*/changelog[?]"
+          } else if ($i ~ "/changelog[?]") {
+            continue
+          } else {
+            pattern = "^https://[^ ]*/rest/api/3/(" kind ")/"
+          }
+          if ($i ~ pattern) {
             sub(/^.*\/rest\/api\/3/, "", $i)
             print $i
           }
@@ -1113,15 +1143,20 @@ MOCK_ATTACHMENT_ORDER=1'
 attachment_check epic-exit test "${RUN_EXIT}" -eq 0
 attachment_check before-tool-install grep -qx 'installer sees staged attachments' "${TMPDIR}/tool-calls.log"
 attachment_check epic-manifest attachment_manifest_matches '
-  def document($source; $key; $filename; $path; $size):
-    {source: $source, key: $key, filename: $filename, path: $path, size: $size, line_count: 2, duplicates_skipped: 0};
+  def document($source; $key; $filename; $path; $size; $created):
+    {source: $source, key: $key, filename: $filename, path: $path, size: $size, line_count: 2, duplicates_skipped: 0,
+     created: $created};
   .issue_key == "PROJ-42" and .parent_key == "RHAISTRAT-2064" and
+  .description_updated == null and .parent_description_updated == null and
   .unavailable == [] and .lookup_errors == [] and
   (.documents | sort_by(.path)) ==
     ([["design-101.md", "design-102.md", "design-103.md", "design-104.md"][] |
-      document("issue"; "PROJ-42"; .; "issue/\(.)"; 11)] +
-     [document("parent"; "RHAISTRAT-2064"; "RHAISTRAT-2064-review.md"; "parent/RHAISTRAT-2064/RHAISTRAT-2064-review.md"; 10)])
+      document("issue"; "PROJ-42"; .; "issue/\(.)"; 11; "2026-11-19T21:50:20.347Z")] +
+     [document("parent"; "RHAISTRAT-2064"; "RHAISTRAT-2064-review.md"; "parent/RHAISTRAT-2064/RHAISTRAT-2064-review.md"; 10;
+       "2026-11-10T10:00:00.000Z")])
 '
+attachment_check epic-changelog-one-hop attachment_requests changelog \
+  '/issue/PROJ-42/changelog?startAt=0&maxResults=100' '/issue/RHAISTRAT-2064/changelog?startAt=0&maxResults=100'
 attachment_check epic-members attachment_members issue/design-101.md issue/design-102.md \
   issue/design-103.md issue/design-104.md parent/RHAISTRAT-2064/RHAISTRAT-2064-review.md
 attachment_check epic-parent-content attachment_content parent/RHAISTRAT-2064/RHAISTRAT-2064-review.md $'review\nv1\n'
@@ -1158,7 +1193,8 @@ attachment_check formats-manifest attachment_manifest_matches '
   ([.documents[] | select(.source == "issue")] | length) == 5 and .lookup_errors == [] and
   [.documents[] | select(.source == "parent")] == [
     {source: "parent", key: "RHAISTRAT-4578", filename: "RHAISTRAT-4578-review.md",
-     path: "parent/RHAISTRAT-4578/RHAISTRAT-4578-review.md", size: 10, line_count: 1, duplicates_skipped: 2}
+     path: "parent/RHAISTRAT-4578/RHAISTRAT-4578-review.md", size: 10, line_count: 1, duplicates_skipped: 2,
+     created: "2026-11-18T10:00:00.000Z"}
   ] and
   (.unavailable | sort_by(.filename)) == [
     {source: "issue", key: "PROJ-42", filename: "binary.md", reason: "not text"},
@@ -1342,6 +1378,71 @@ attachment_check deadline-keeps-own-classification attachment_manifest_matches '
 attachment_check deadline-no-download-after-expiry attachment_requests attachment \
   '/attachment/content/311?redirect=false' '/attachment/content/312?redirect=false'
 
+# Description edit times. The latest description edit is on changelog page 2
+# (a later labels change does not count), and timestamps are normalized to
+# UTC: offset-newer.md has the smaller raw string but is newer. The skill's
+# rule is strict: a document is presumed superseded only when its created
+# time is earlier than its own side's description edit, so same-time.md,
+# created at the same instant as the edit, is not.
+reset_attachment_stage
+run_attachment_case description-edits
+attachment_check description-edits-exit test "${RUN_EXIT}" -eq 0
+attachment_check description-edits-members attachment_members issue/older.md issue/same-time.md \
+  issue/offset-newer.md parent/FEAT-8/review.md
+attachment_check description-edits-manifest attachment_manifest_matches '
+  .description_updated == "2026-11-20T10:00:00.000Z" and
+  .parent_description_updated == "2026-11-10T00:00:00.000Z" and
+  .lookup_errors == [] and .unavailable == [] and
+  (.documents | sort_by(.path) | map([.path, .created])) == [
+    ["issue/offset-newer.md", "2026-11-20T11:30:00.000Z"],
+    ["issue/older.md", "2026-11-20T09:00:00.000Z"],
+    ["issue/same-time.md", "2026-11-20T10:00:00.000Z"],
+    ["parent/FEAT-8/review.md", "2026-11-15T00:00:00.000Z"]
+  ]
+'
+attachment_check description-edits-presumed-superseded attachment_manifest_matches '
+  . as $m
+  | [.documents[]
+     | select(.created < (if .source == "issue" then $m.description_updated else $m.parent_description_updated end))
+     | .path] == ["issue/older.md"]
+'
+attachment_check description-edits-changelog-pages attachment_requests changelog \
+  '/issue/PROJ-42/changelog?startAt=0&maxResults=100' '/issue/PROJ-42/changelog?startAt=2&maxResults=100' \
+  '/issue/FEAT-8/changelog?startAt=0&maxResults=100'
+attachment_check description-edits-no-warning test \
+  "$(grep -acF 'description changelog' "${TMPDIR}/stdout.log")" = 0
+
+# A failed changelog lookup fails open: a warning and a null time for that
+# side only, no lookup error, and the documents still stage.
+reset_attachment_stage
+run_attachment_case changelog-failure
+attachment_check changelog-failure-exit test "${RUN_EXIT}" -eq 0
+attachment_check changelog-failure-members attachment_members issue/notes.md parent/FEAT-8/review.md
+attachment_check changelog-failure-manifest attachment_manifest_matches '
+  has("description_updated") and .description_updated == null and
+  .parent_description_updated == "2026-11-16T00:00:00.000Z" and
+  .lookup_errors == [] and .unavailable == [] and
+  (.documents | map(.created)) == ["2026-11-20T09:00:00.000Z", "2026-11-15T00:00:00.000Z"]
+'
+attachment_check changelog-failure-warning grep -Fxq \
+  '::warning::Could not stage Jira attachments (issue description changelog)' "${TMPDIR}/stdout.log"
+
+# The deadline expiring mid-walk leaves the time null even though page 1
+# held a description edit: a partial walk cannot tell the latest edit.
+reset_attachment_stage
+run_attachment_case changelog-deadline 'JIRA_CODE_ATTACHMENTS_DEADLINE_SECONDS=5'
+attachment_check changelog-deadline-exit test "${RUN_EXIT}" -eq 0
+attachment_check changelog-deadline-keeps-staged-file attachment_members issue/notes.md
+attachment_check changelog-deadline-manifest attachment_manifest_matches '
+  has("description_updated") and .description_updated == null and
+  .lookup_errors == [] and .unavailable == [] and
+  (.documents | map(.path)) == ["issue/notes.md"]
+'
+attachment_check changelog-deadline-mid-walk attachment_requests changelog \
+  '/issue/PROJ-42/changelog?startAt=0&maxResults=100' '/issue/PROJ-42/changelog?startAt=1&maxResults=100'
+attachment_check changelog-deadline-warning grep -Fxq \
+  '::warning::Could not stage Jira attachments (issue description changelog)' "${TMPDIR}/stdout.log"
+
 for source in issue parent; do
   reset_attachment_stage
   run_attachment_case "missing-${source}"
@@ -1458,11 +1559,13 @@ if [[ ! -f "${ATTACHMENT_MANIFEST}" ]]; then
   cat "${TMPDIR}/stdout.log" >&2
 fi
 attachment_check empty-manifest attachment_manifest_matches '
-  . == {issue_key: "PROJ-42", parent_key: null, documents: [], unavailable: [], lookup_errors: []}
+  . == {issue_key: "PROJ-42", parent_key: null, description_updated: null, parent_description_updated: null,
+        documents: [], unavailable: [], lookup_errors: []}
 '
 attachment_check empty-valid-zero-member-archive attachment_members
 attachment_check empty-no-parent-query attachment_requests issue "${ATTACHMENT_ISSUE_QUERY}"
 attachment_check empty-no-download attachment_requests attachment
+attachment_check empty-changelog-requested attachment_requests changelog '/issue/PROJ-42/changelog?startAt=0&maxResults=100'
 attachment_check stale-file-removed test ! -e "${ATTACHMENT_DIR}/stale"
 attachment_check runner-temp-sibling-kept test -f "${ATTACHMENT_TEMP}/keep"
 
