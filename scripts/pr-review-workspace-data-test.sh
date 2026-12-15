@@ -663,9 +663,32 @@ mkdir -p "${STUB}"
 printf '%s\n' '#!/usr/bin/env bash' \
   'for a in "$@"; do case "$a" in */issues/9|*/issues/9/*|*/issues/7/comments) exit 1 ;; esac; done' \
   'echo "{\"number\": 1}"' > "${STUB}/gh"
-printf '%s\n' '#!/usr/bin/env bash' \
-  'for a in "$@"; do case "$a" in */issues/9|*/issues/9/*|*/issues/7/notes*) exit 22 ;; */notes*) echo "[]"; exit 0 ;; */issues/*) echo "{\"iid\": 1}"; exit 0 ;; esac; done' \
-  'exit 22' > "${STUB}/curl"
+# The curl stub serves notes in pages of one, linked by x-next-page, up to
+# STUB_PAGES pages; STUB_FAIL_PAGE fails that page.
+cat > "${STUB}/curl" <<'STUB_CURL'
+#!/usr/bin/env bash
+hdr=""; url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -D) hdr="$2"; shift 2 ;;
+    -K) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+case "$url" in */issues/9|*/issues/9/*|*/issues/7/notes*) exit 22 ;; esac
+case "$url" in
+  */notes*)
+    page="${url##*page=}"
+    if [ "${page}" = "${STUB_FAIL_PAGE:-0}" ]; then exit 22; fi
+    next=""
+    if [ "${page}" -lt "${STUB_PAGES:-1}" ]; then next=$((page + 1)); fi
+    if [ -n "${hdr}" ]; then printf 'HTTP/2 200\r\nx-next-page: %s\r\n\r\n' "${next}" > "${hdr}"; fi
+    printf '[{"author": {"username": "u%s"}, "body": "note %s"}]\n' "${page}" "${page}" ;;
+  */issues/*) echo '{"iid": 1}' ;;
+  *) exit 22 ;;
+esac
+STUB_CURL
 chmod +x "${STUB}/gh" "${STUB}/curl"
 # run_issue_recipe FORGE NUMBERS... - print "available incomplete" after the recipe runs.
 run_issue_recipe() {
@@ -678,8 +701,10 @@ run_issue_recipe() {
   extract_issue_block "${REPO_ROOT}/skills/pr-review/${forge}/SKILL.md" \
     | sed -e "s#/sandbox/workspace#${dir}#g" -e "s#/tmp/gitlab-api.curlrc#${dir}/curlrc#g" \
       -e "s#/tmp/issue-fetch.json#${dir}/issue-fetch.json#g" \
+      -e "s#/tmp/issue-notes.json#${dir}/issue-notes.json#g; s#/tmp/issue-headers.txt#${dir}/issue-headers.txt#g" \
       -e 's#<GITLAB_HOST>#gitlab.example.com#g; s#<REPO_ENCODED>#grp%2Fproj#g' > "${dir}/block.sh"
-  (cd "${dir}" && env PATH="${STUB}:${PATH}" REPO_FULL_NAME=org/repo GITLAB_TOKEN=x bash block.sh > /dev/null 2>&1)
+  (cd "${dir}" && env PATH="${STUB}:${PATH}" REPO_FULL_NAME=org/repo GITLAB_TOKEN=x \
+    STUB_PAGES="${STUB_PAGES:-1}" STUB_FAIL_PAGE="${STUB_FAIL_PAGE:-0}" bash block.sh > /dev/null 2>&1)
   printf '%s %s\n' "$(cat "${dir}/issue-context-available" 2>/dev/null)" "$(cat "${dir}/issue-context-incomplete" 2>/dev/null)"
 }
 for forge in github gitlab; do
@@ -696,6 +721,20 @@ for forge in github gitlab; do
   check "issue recipe (${forge}): the staging file is cleared after the loop" \
     test ! -s "${WORK}/recipe-${forge}/issue-fetch.json"
 done
+# GitLab notes across pages.
+check "gitlab notes: three pages fetched completely" test "$(STUB_PAGES=3 run_issue_recipe gitlab 5)" = "true false"
+check "gitlab notes: every page's note is kept, in one array" \
+  test "$(jq -s -c '.[1] | map(.body)' "${WORK}/recipe-gitlab/issue-context.txt")" = '["note 1","note 2","note 3"]'
+check "gitlab notes: a failing page 2 marks the context incomplete" \
+  test "$(STUB_PAGES=3 STUB_FAIL_PAGE=2 run_issue_recipe gitlab 5)" = "true true"
+check "gitlab notes: pages before the failure are kept" \
+  test "$(jq -s -c '.[1] | map(.body)' "${WORK}/recipe-gitlab/issue-context.txt")" = '["note 1"]'
+check "gitlab notes: hitting the 50-page cap marks the context incomplete" \
+  test "$(STUB_PAGES=60 run_issue_recipe gitlab 5)" = "true true"
+check "gitlab notes: the cap stops at 50 pages" \
+  test "$(jq -s '.[1] | length' "${WORK}/recipe-gitlab/issue-context.txt")" -eq 50
+check "gitlab notes: staging files are cleared" \
+  test ! -s "${WORK}/recipe-gitlab/issue-notes.json" -a ! -s "${WORK}/recipe-gitlab/issue-headers.txt"
 check "issue status: no marker file was created" no_marker
 
 # --- risk-files.sh: whitespace and empty names --------------------------------------------

@@ -146,6 +146,7 @@ OLDMASK=$(umask); umask 077; printf 'header = "PRIVATE-TOKEN: %s"\n' "${GITLAB_T
 # numbers to issue-numbers.txt. The -available / -incomplete files record the
 # fetch status; each response is staged in /tmp first so a failed request counts.
 issue_context=/sandbox/workspace/issue-context.txt; fetched=/tmp/issue-fetch.json
+notes=/tmp/issue-notes.json; headers=/tmp/issue-headers.txt
 : > "$issue_context"
 touch /sandbox/workspace/issue-numbers.txt
 ok=0; failed=0
@@ -159,15 +160,34 @@ while IFS= read -r n || test -n "$n"; do
   else
     failed=$(( failed + 1 )); echo "issue ${n}: fetch failed" >&2
   fi
-  if curl --fail --silent --show-error -K /tmp/gitlab-api.curlrc \
-      "https://<GITLAB_HOST>/api/v4/projects/<REPO_ENCODED>/issues/${n}/notes?per_page=100" < /dev/null > "$fetched" \
-    && jq 'map({author: .author.username, body})' "$fetched" >> "$issue_context"; then
+  # Notes: follow x-next-page (digits only, at most 50 pages). A failed or
+  # capped page keeps the pages already fetched and marks the context incomplete.
+  page=1; pages=0; notes_ok=1; : > "$notes"
+  while test -n "$page"; do
+    if test "$pages" -ge 50; then
+      notes_ok=0; break
+    fi
+    if curl --fail --silent --show-error -K /tmp/gitlab-api.curlrc -D "$headers" \
+        "https://<GITLAB_HOST>/api/v4/projects/<REPO_ENCODED>/issues/${n}/notes?per_page=100&page=${page}" < /dev/null > "$fetched"; then
+      cat "$fetched" >> "$notes"; pages=$(( pages + 1 ))
+      page=$(tr -d '\r' < "$headers" | sed -n 's/^[Xx]-[Nn]ext-[Pp]age:[[:space:]]*//p' | tail -n 1)
+      if test -n "$page" && ! printf '%s' "$page" | grep -Eqxz '[1-9][0-9]*'; then
+        notes_ok=0; break
+      fi
+    else
+      notes_ok=0; break
+    fi
+  done
+  if test "$pages" -gt 0 && jq -s 'add // [] | map({author: .author.username, body})' "$notes" >> "$issue_context"; then
     ok=$(( ok + 1 ))
   else
-    failed=$(( failed + 1 )); echo "issue ${n}: notes fetch failed" >&2
+    notes_ok=0
+  fi
+  if test "$notes_ok" -ne 1; then
+    failed=$(( failed + 1 )); echo "issue ${n}: notes fetch failed or incomplete" >&2
   fi
 done < /sandbox/workspace/issue-numbers.txt
-: > "$fetched"
+: > "$fetched"; : > "$notes"; : > "$headers"
 { test "$ok" -gt 0 && echo true || echo false; } > /sandbox/workspace/issue-context-available
 { test "$failed" -gt 0 && echo true || echo false; } > /sandbox/workspace/issue-context-incomplete
 
