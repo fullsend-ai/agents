@@ -37,7 +37,8 @@ replace `CLAUDE_CONFIG_DIR` with `PI_CODING_AGENT_DIR`; on Codex, with
    and is non-empty, set `TIER1_FILE` to its path and pass it to
    `risk-score.sh` unmodified, including any UNKNOWN values.
 
-   If the file is missing, empty, or unreadable, Tier 1 collection
+   If the file is missing, empty, or unreadable, or every signal in it
+   is UNKNOWN, Tier 1 collection
    failed. `risk-score.sh` rejects a missing or empty tier1 file, so
    write a per-run tier1 file with every Tier 1 signal set to UNKNOWN,
    use it as `TIER1_FILE`, and set `degraded` to
