@@ -1,7 +1,7 @@
 {
   "version": "1",
   "generated_by": "skillsaw 0.18.0",
-  "generated_at": "2026-12-15T09:19:36.067006+00:00",
+  "generated_at": "2026-12-15T14:35:24.678681+00:00",
   "violations": [
     {
       "fingerprint": "34efa8521ae07039",
@@ -80,9 +80,9 @@
       "fingerprint": "0285e1a7243ebead",
       "rule_id": "context-budget",
       "file_path": "skills/pr-review/SKILL.md",
-      "message": "Estimated 16,765 tokens exceeds skill error limit of 6,000",
+      "message": "Estimated 16,935 tokens exceeds skill error limit of 6,000",
       "severity": "error",
-      "value": 16765,
+      "value": 16935,
       "baseline_mode": "ceiling"
     },
     {
