@@ -1093,10 +1093,10 @@ Always emit the finding.
    issue could not be read (issue context shows `Available: false` or
    `Incomplete: true`), or the PR description does not explain why the
    protected files are being changed: raise a **high** finding with
-   category `protected-path`. The description MUST list the affected
-   protected files, state that the PR lacks justification for modifying
-   governance or infrastructure files, and state when the linked issue
-   could not be read.
+   category `protected-path`. The finding description MUST list the
+   affected protected files and state that the PR lacks justification for
+   modifying governance or infrastructure files. If the linked issue could
+   not be read, state that as well.
 
 2. **Sufficient context** — the PR links to an issue and the
    description explains the rationale for the change: raise a

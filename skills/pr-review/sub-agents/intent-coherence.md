@@ -134,8 +134,7 @@ limit — do not exceed it.
   finding — non-trivial changes require explicit authorization. Issue
   context showing `Available: false` or `Incomplete: true` means the fetch
   failed: flag a `missing-authorization` finding stating that the linked
-  issue could not be read, rather than reporting that the PR has no linked
-  issue.
+  issue could not be read, not that the PR has no linked issue.
 
 ## Revert PR authorization
 

@@ -156,7 +156,7 @@ done
 # Each pin is "file|sentence"; the file text is joined onto one line first.
 FETCH_PINS=(
   'skills/pr-review/SKILL.md|the linked issue could not be read (issue context shows `Available: false` or `Incomplete: true`)'
-  'skills/pr-review/SKILL.md|and state when the linked issue could not be read.'
+  'skills/pr-review/SKILL.md|If the linked issue could not be read, state that as well.'
   'skills/pr-review/sub-agents/intent-coherence.md|means the fetch failed: flag a `missing-authorization` finding stating that the linked issue could not be read'
 )
 for pin in "${FETCH_PINS[@]}"; do
