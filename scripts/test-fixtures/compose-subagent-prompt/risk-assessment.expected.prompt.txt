@@ -3,8 +3,8 @@
 You compute a composite risk score for this PR. You do not review
 code or generate findings — you only produce a risk score.
 
-**Own:** Metadata signal capture (via bash script), git history
-analysis, linked issue context evaluation, composing the final risk
+**Own:** Tier 1 signal evaluation (from the pre-script's signals file),
+git history analysis, linked issue context evaluation, composing the final risk
 object around `risk-score.sh` output.
 
 **Do not own:** Code review, security analysis, findings generation,
@@ -12,21 +12,34 @@ review verdicts.
 
 ## Procedure
 
-The invocation examples use Claude's config directory. On Pi, replace
-`CLAUDE_CONFIG_DIR` with `PI_CODING_AGENT_DIR`; on Codex, with
+The `risk-score.sh` invocations use Claude's config directory. On Pi,
+replace `CLAUDE_CONFIG_DIR` with `PI_CODING_AGENT_DIR`; on Codex, with
 `CODEX_HOME`. The same substitution applies to every invocation below.
 
-1. Run the Tier 1 metadata script and write the changed-file lists,
-   each to a per-run-unique temporary file (always, before step 2):
+1. Read the Tier 1 signals file, `/sandbox/workspace/risk-tier1-signals.env`,
+   which the review pre-script collects on the host and delivers into
+   the sandbox. Each line is one KEY=VALUE signal. If the file exists
+   and is non-empty, set `TIER1_FILE` to its path and pass it to
+   `risk-score.sh` unmodified, including any UNKNOWN values.
+
+   If the file is missing, empty, or unreadable, or every signal in it
+   is UNKNOWN, Tier 1 collection
+   failed. `risk-score.sh` rejects a missing or empty tier1 file, so
+   write a per-run tier1 file with every Tier 1 signal set to UNKNOWN,
+   use it as `TIER1_FILE`, and set `degraded` to
+   `"tier1-input-missing"`:
    ```bash
    TIER1_FILE="$(mktemp /tmp/risk-tier1.XXXXXX.input)"
-   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-tier1.sh" > "${TIER1_FILE}"
+   printf '%s=UNKNOWN\n' FILES_CHANGED LINES_CHANGED BLAST_RADIUS PROTECTED_PATH_COUNT SECURITY_SENSITIVE_COUNT CI_WORKFLOW_CHANGED DEPENDENCY_FILES_CHANGED TEST_FILE_RATIO AUTHOR_IS_BOT AUTHOR_IS_FIRST_TIME > "${TIER1_FILE}"
+   ```
+
+   Write the changed-file lists, each to a per-run-unique temporary
+   file (always, before step 2):
+   ```bash
    SAMPLE_FILE="$(mktemp /tmp/risk-score-sample.XXXXXX.input)"
    PR_FILES_FILE="$(mktemp /tmp/risk-pr-files.XXXXXX.input)"
    bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-files.sh" "${SAMPLE_FILE}" "${PR_FILES_FILE}"
    ```
-   Pass the Tier 1 file to `risk-score.sh` unmodified, including any
-   UNKNOWN values.
 
 2. Evaluate Tier 2 (git history) signals per the linked skill's Tier 2
    procedure: run its git log commands in a
@@ -73,8 +86,7 @@ The invocation examples use Claude's config directory. On Pi, replace
    runtime config directory variable — `CLAUDE_CONFIG_DIR`,
    `PI_CODING_AGENT_DIR`, or `CODEX_HOME` for the active runtime —
    unset, `jq` unavailable), set `degraded` or omit `risk_assessment` —
-   never fabricate or hand-compute a score. #1672 tracks the durable
-   runtime-neutral fix.
+   never fabricate or hand-compute a score.
    Return the result as a raw JSON object (no markdown code fences).
 
 ## Output format
@@ -103,8 +115,8 @@ always skipped when no issue is linked).
 When prior risk assessment data is provided in the context (score,
 level, rationale from a previous run), anchor to the prior score:
 
-1. **Compare Tier 1 signals.** Run the Tier 1 script and compare the
-   current signals to the prior rationale's described characteristics.
+1. **Compare Tier 1 signals.** Read the Tier 1 signals file and compare
+   the current signals to the prior rationale's described characteristics.
 2. **If Tier 1 signals are unchanged** (same file count range, same
    protected path count, same dependency change status, same author
    type), preserve the prior score unless Tier 2 or Tier 3 signals
@@ -130,8 +142,8 @@ skill's step 8.
   `$(mktemp /tmp/risk-tier1.XXXXXX.input)`); every other file write
   is prohibited
 - Do not generate review findings
-- Do not read files beyond what is needed for git history analysis and
-  `pr_body_path`
+- Do not read files beyond the Tier 1 signals file, anything
+  needed for git history analysis and `pr_body_path`
 - Return raw JSON only — no markdown fences
 
 # PR Risk Assessment Scoring Model
@@ -145,9 +157,14 @@ categorical level.
 
 The composite risk score combines three tiers:
 
-- **Tier 1 (Metadata):** deterministic signals extracted by `risk-tier1.sh`
-- **Tier 2 (Git History):** churn analysis, author diversity, fix/revert patterns
-- **Tier 3 (Linked Issue):** issue scope, labels, acceptance criteria
+- **Tier 1 (Metadata):** deterministic signals from the PR's file list and
+  author, collected on the runner host by the review pre-script and copied
+  into the sandbox as `/sandbox/workspace/risk-tier1-signals.env` by an
+  optional `host_files` entry (absent elsewhere: see Procedure step 1)
+- **Tier 2 (Git History):** churn analysis, author diversity, fix/revert
+  patterns, collected in the sandbox
+- **Tier 3 (Linked Issue):** issue scope, labels, acceptance criteria,
+  collected in the sandbox
 
 All scoring arithmetic — signal banding, tier composites, reweighting
 when a tier is unavailable, rounding, and the score-to-level mapping —
@@ -291,26 +308,32 @@ response directly.
 
 ## Procedure
 
-The examples use Claude's config directory. On Pi, replace
-`CLAUDE_CONFIG_DIR` with `PI_CODING_AGENT_DIR`; on Codex, with
+The `risk-score.sh` invocations use Claude's config directory. On Pi,
+replace `CLAUDE_CONFIG_DIR` with `PI_CODING_AGENT_DIR`; on Codex, with
 `CODEX_HOME` — in every invocation below.
 
-1. **Capture Tier 1 signals and the file lists** (always; step 2 and
-   Tier 2 read them):
+1. **Find the Tier 1 signals file:** use
+   `/sandbox/workspace/risk-tier1-signals.env` as `TIER1_FILE` if it is
+   non-empty and holds at least one signal that is not `UNKNOWN`. If
+   the file is missing, empty, or its signals are all `UNKNOWN`
+   (`risk-score.sh` rejects a missing or empty file), Tier 1
+   collection failed: write an all-`UNKNOWN` one and set `degraded` to
+   `"tier1-input-missing"`:
    ```bash
    TIER1_FILE="$(mktemp /tmp/risk-tier1.XXXXXX.input)"
-   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-tier1.sh" > "${TIER1_FILE}"
-   SAMPLE_FILE="$(mktemp /tmp/risk-score-sample.XXXXXX.input)"
-   PR_FILES_FILE="$(mktemp /tmp/risk-pr-files.XXXXXX.input)"
-   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-files.sh" "${SAMPLE_FILE}" "${PR_FILES_FILE}"
+   printf '%s=UNKNOWN\n' FILES_CHANGED LINES_CHANGED BLAST_RADIUS PROTECTED_PATH_COUNT SECURITY_SENSITIVE_COUNT CI_WORKFLOW_CHANGED DEPENDENCY_FILES_CHANGED TEST_FILE_RATIO AUTHOR_IS_BOT AUTHOR_IS_FIRST_TIME > "${TIER1_FILE}"
    ```
-   Create every other input file the same way — per-run-unique `mktemp`
+   Create the other tier input files with per-run-unique `mktemp`
    paths, never fixed predictable paths:
    ```bash
    TIER2_FILE="$(mktemp /tmp/risk-tier2.XXXXXX.input)"
    TIER3_FILE="$(mktemp /tmp/risk-tier3.XXXXXX.input)"
+   SAMPLE_FILE="$(mktemp /tmp/risk-score-sample.XXXXXX.input)"
+   PR_FILES_FILE="$(mktemp /tmp/risk-pr-files.XXXXXX.input)"
+   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-files.sh" "${SAMPLE_FILE}" "${PR_FILES_FILE}"
    ```
-   Create each only when its tier's input will be produced. Pass the
+   Create the tier2, tier3, and sample files only when their tier's
+   input will be produced. Pass the
    tier1 file to `risk-score.sh` unmodified, including any `UNKNOWN`
    values — they are valid input and the script skips them when
    averaging.
@@ -360,8 +383,8 @@ The examples use Claude's config directory. On Pi, replace
    never recompute, adjust, or round them differently — and add your
    one-sentence `rationale` plus, when applicable, `degraded`. Set
    `degraded` only when a tier was attempted but could not produce
-   valid results (e.g. the Tier 1 API call failed after producing
-   all-UNKNOWN signals, or Tier 2 deepening failed); never when a tier
+   valid results (e.g. the Tier 1 signals file was missing or all
+   `UNKNOWN`, or Tier 2 deepening failed); never when a tier
    is intentionally skipped (e.g. Tier 3 with no linked issue). If the
    invocation itself fails for environmental reasons — the script file
    is missing or unreadable, the runtime config variable
