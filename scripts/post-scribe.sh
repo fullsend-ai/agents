@@ -1442,30 +1442,70 @@ _scribe_jira_add_labels() {
 # Resolve an exact label against cached project/type metadata. Never use a
 # disabled or ambiguous option, or the explicit fallback "Uncategorized".
 tracker_activity_option_id() {
-  local label="$1"
-  jq -er --arg label "${label}" '
-    select(($label | test("\\S")) and ($label | ascii_downcase) != "uncategorized") |
+  local result="$1" index="$2"
+  jq -er --slurpfile result "${result}" --argjson index "${index}" '
+    ($result[0].new_issues[$index].activity_type // "") as $label |
+    select(($label | test("\\S")) and ($label | ascii_downcase) != "uncategorized" and ($label | contains("\u0000") | not)) |
     [.[] | select(.value == $label and .disabled != true)] |
     select(length == 1) | .[0].id | strings | select(test("^[0-9]+$"))
   ' <<< "${SCRIBE_JIRA_ACTIVITY_OPTIONS}"
 }
 
-# Take the validated key from the CLI response (see forge_create_issue).
-# Reuse the label REST helper but do not log Jira's response body: it can
-# echo issue content. The caller reports the field, issue and failure stage.
-tracker_put_custom_field() {
-  local key="$1" field="$2" value="$3"
+# Retry only these idempotent field assignments, never creates or label adds.
+# Keep response bodies and curl diagnostics out of logs (they may echo content).
+tracker_put_fields() {
+  local key="$1" payload="$2" attempt status rc
   [[ "${key}" =~ ^${SCRIBE_JIRA_PROJECT}-[0-9]+$ ]] || return 1
-  jq -c --arg field "${field}" '{fields: {($field): .}}' <<< "${value}" |
-    _scribe_jira_api_with_status PUT "/issue/${key}" --data-binary @- >/dev/null 2>&1
+  for attempt in 1 2 3; do
+    rc=0
+    status=$(jira_auth_curl "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
+      --silent --connect-timeout 10 --max-time 30 \
+      --header 'Content-Type: application/json' --request PUT \
+      --output /dev/null --write-out '%{http_code}' \
+      --data-binary @- "${SCRIBE_JIRA_API_BASE}/rest/api/3/issue/${key}" \
+      <<< "${payload}" 2>/dev/null) || rc=$?
+    if [[ "${rc}" == 0 ]]; then
+      case "${status}" in
+        2[0-9][0-9]) return 0 ;;
+        408|429|500|502|503|504) ;;
+        *) return 1 ;;
+      esac
+    else
+      case "${rc}" in
+        5|6|7|18|28|52|55|56) ;;
+        *) return 1 ;;
+      esac
+    fi
+    [[ "${attempt}" != 3 ]] || return 1
+    sleep "${attempt}"
+  done
+}
+
+# Read back the ADF produced by Fullsend's Markdown converter. Remove only
+# the appended fallback heading and its single blockquote, leaving the rest
+# of the description in its original ADF rather than converting it again.
+tracker_description_without_fallback() {
+  _scribe_jira_api GET "/issue/$1?fields=description" 2>/dev/null | jq -ec '
+    .fields.description | select(.type == "doc" and (.content | length) > 2) |
+    select(.content[-2] | .type == "heading" and .attrs.level == 2 and
+      ([.content[].text] | join("") == "Acceptance criteria")) |
+    select(.content[-1].type == "blockquote") | .content |= .[:-2]
+  ' 2>/dev/null
 }
 
 # Jira Cloud v3 textarea fields require ADF rather than the v2 string.
 tracker_acceptance_value() {
-  jq -Rsc 'gsub("\\r\\n?"; "\n") | split("\n") |
-    {type: "doc", version: 1, content: map(
-      {type: "paragraph", content: (if length > 0 then [{type: "text", text: .}] else [] end)}
-    )}'
+  jq -Rsc '
+    def paragraph: {type: "paragraph", content: (if length > 0 then [{type: "text", text: .}] else [] end)};
+    gsub("\\r\\n?"; "\n") | split("\n") |
+    reduce .[] as $line ([];
+      if $line | test("^- +\\S") then
+        ($line | sub("^- +"; "") | sub("^\\[ \\] +"; "☐ ") | sub("^\\[[xX]\\] +"; "☑ ") |
+          {type: "listItem", content: [paragraph]}) as $item |
+        if .[-1].type == "bulletList" then .[-1].content += [$item]
+        else . + [{type: "bulletList", content: [$item]}] end
+      else . + [$line | paragraph] end
+    ) | {type: "doc", version: 1, content: .}'
 }
 
 # Fetch every item of a paginated createmeta endpoint (startAt paging) and
@@ -1564,7 +1604,7 @@ tracker_validate_create() {
     echo "ERROR: Jira project ${SCRIBE_JIRA_PROJECT} requires fields scribe does not set: $(_gha_sanitize "${missing}")" >&2
     return 1
   fi
-  # forge_create_issue sends description and labels; Jira rejects the create
+  # tracker_create_issue sends description and labels; Jira rejects the create
   # when a field is not on the create screen. Description carries the issue
   # content, so fail clearly; labels are optional, so omit them instead.
   if ! printf '%s' "${meta}" | jq -e 'any(.[]; (.fieldId // .key) == "description")' >/dev/null; then
@@ -1616,18 +1656,19 @@ tracker_find_existing_issue() {
 
 # Create an issue in SCRIBE_JIRA_PROJECT. Body is read from stdin. Labels
 # can be a JSON array or a comma-separated list; they are filtered against
-# SCRIBE_JIRA_LABELS and validated before adding. Returns the issue browse URL.
+# SCRIBE_JIRA_LABELS and validated before adding. Returns Jira create details
+# (canonical browse URL, validated key, and whether REST targets that issue).
 #
 # Delegates the actual POST to `fullsend issues create --tracker jira`,
 # which handles Markdown-to-ADF conversion and the Jira REST call.
 # Labels are added separately via the REST API because the CLI does not
 # support a --labels flag.
-forge_create_issue() {
+tracker_create_issue() {
   local _repo="$1" title="$2" labels="$3"
   local body response key url
   body=$(cat)
   if [[ -z "${FULLSEND_DIR:-}" ]]; then
-    echo "ERROR: forge_create_issue: FULLSEND_DIR is not set; the fullsend CLI needs it for the tracker.jira settings" >&2
+    echo "ERROR: tracker_create_issue: FULLSEND_DIR is not set; the fullsend CLI needs it for the tracker.jira settings" >&2
     return 1
   fi
   response=$(printf '%s' "${body}" | jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
@@ -1638,13 +1679,13 @@ forge_create_issue() {
     --type "${SCRIBE_JIRA_ISSUE_TYPE}" \
     --title "${title}" \
     --body -) || {
-    echo "ERROR: forge_create_issue: fullsend issues create failed in project ${SCRIBE_JIRA_PROJECT}" >&2
+    echo "ERROR: tracker_create_issue: fullsend issues create failed in project ${SCRIBE_JIRA_PROJECT}" >&2
     return 1
   }
   key=$(printf '%s' "${response}" | jq -r '.key // empty' 2>/dev/null)
   url=$(printf '%s' "${response}" | jq -r '.url // empty' 2>/dev/null)
   if [[ -z "${key}" ]] || [[ ! "${key}" =~ ^${SCRIBE_JIRA_PROJECT}-[0-9]+$ ]]; then
-    echo "ERROR: forge_create_issue: fullsend issues create returned no valid issue key" >&2
+    echo "ERROR: tracker_create_issue: fullsend issues create returned no valid issue key" >&2
     return 1
   fi
   # tracker_validate_create sets SCRIBE_JIRA_LABELS_AVAILABLE=false when the
@@ -1654,19 +1695,23 @@ forge_create_issue() {
   # create screen for the Labels field but is not separately validated. If the
   # edit screen differs, the PUT will fail and the issue is created without
   # labels — surfaced in the step summary and Slack output below.
-  local label_failed=false
+  local label_failed=false rest_site="${SCRIBE_JIRA_API_BASE}" same_site=false
+  if [[ "${rest_site}" != "${JIRA_BASE_URL}" ]]; then
+    # A gateway URL identifies a cloud ID, not the browse host. Verify its
+    # actual tenant instead of trusting the independently configured host.
+    rest_site=$(_scribe_jira_api GET /serverInfo 2>/dev/null | jq -er '.baseUrl | strings | sub("/+$"; "")' 2>/dev/null) || rest_site=""
+  fi
+  if [[ "${rest_site}" == "${JIRA_BASE_URL}" && "${url}" == "${rest_site}/browse/${key}" ]]; then
+    same_site=true
+  fi
   if [[ "${SCRIBE_JIRA_LABELS_AVAILABLE:-true}" == "true" ]] && [[ -n "${labels}" || -n "${4:-}" ]]; then
-    if ! _scribe_jira_add_labels "${key}" "${labels}" "${4:-}"; then
-      echo "WARNING: forge_create_issue: failed to add labels to ${key} (issue created without labels)" >&2
+    if [[ "${same_site}" != "true" ]] || ! _scribe_jira_add_labels "${key}" "${labels}" "${4:-}"; then
+      echo "WARNING: tracker_create_issue: failed to add labels to ${key} (issue created without labels)" >&2
       label_failed=true
     fi
   fi
-  # Custom field writes use this URL's key; use the validated create key.
-  if [[ -n "${url}" && -z "${SCRIBE_JIRA_ACCEPTANCE_FIELD}${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}" ]]; then
-    echo "${url}"
-  else
-    echo "${JIRA_BASE_URL}/browse/${key}"
-  fi
+  jq -cn --arg url "${url:-${JIRA_BASE_URL}/browse/${key}}" --arg key "${key}" \
+    --argjson same_site "${same_site}" '{url: $url, key: $key, same_site: $same_site}'
   # Return 2 to signal "created successfully but labels failed" so the
   # caller (post-scribe) can surface the failure in the run summary.
   [[ "${label_failed}" == "true" ]] && return 2
@@ -1868,7 +1913,7 @@ contains_suspicious_unicode() {
 legacy_acceptance_section() {
   awk -v mode="$1" '
     tolower($0) ~ /^ ? ? ?##[[:blank:]]+acceptance criteria[[:space:]]*$/ { ac = 1; next }
-    /^ ? ? ?#{1,2}[[:blank:]]/ { ac = 0 }
+    /^ ? ? ?##?[[:blank:]]/ { ac = 0 }
     (mode == "extract" && ac) || (mode == "strip" && !ac) { print }
   '
 }
@@ -1998,8 +2043,10 @@ warn_jira_field() {
 }
 
 write_jira_field() {
-  local key="$1" field="$2" value="$3"
-  if ! tracker_put_custom_field "${key}" "${field}" "${value}"; then
+  local key="$1" field="$2" value="$3" description="${4:-null}" payload
+  if ! payload=$(jq -ec --arg field "${field}" --slurpfile description <(printf '%s' "${description}") \
+    '{fields: ({($field): .} + (if $description[0] == null then {} else {description: $description[0]} end))}' <<< "${value}") ||
+    ! tracker_put_fields "${key}" "${payload}"; then
     warn_jira_field "${key}" "${field}" "PUT failed"
   fi
 }
@@ -2217,35 +2264,33 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
     continue
   fi
 
-  if [[ -n "${AC_FIELD}" && ! "${AC}" =~ [^[:space:]] ]]; then
-    AC=$(legacy_acceptance_section extract <<< "${BODY}")
-  fi
-  if [[ ${#AC} -gt ${MAX_BODY_LEN} ]]; then
-    gate_reject "${TITLE}" "acceptance criteria length exceeds max ${MAX_BODY_LEN}"
-    continue
-  fi
   if [[ "${BODY}" == *'```'* || "${AC}" == *'```'* ]]; then
     gate_reject "${TITLE}" "issue body contains code block (unexpected in meeting summary)"
     continue
   fi
 
-  if [[ -n "${AC_FIELD}" ]]; then
-    BODY=$(legacy_acceptance_section strip <<< "${BODY}")
-  elif [[ "${AC}" =~ [^[:space:]] ]]; then
-    BODY=$(legacy_acceptance_section strip <<< "${BODY}")
+  BODY_WITHOUT_AC=$(legacy_acceptance_section strip <<< "${BODY}")
+  if [[ "${AC}" =~ [^[:space:]] ]]; then
+    BODY="${BODY_WITHOUT_AC}"
     AC_SECTION=$'## Acceptance criteria\n'"${AC}"$'\n\n'
     if [[ "${BODY}" == *$'\n## Related\n'* ]]; then
       BODY="${BODY%%$'\n## Related\n'*}"$'\n'"${AC_SECTION}"$'## Related\n'"${BODY#*$'\n## Related\n'}"
     else
       BODY+=$'\n\n'"${AC_SECTION%$'\n\n'}"
     fi
+  else
+    AC=$(legacy_acceptance_section extract <<< "${BODY}")
   fi
 
-  # Gate: lengths (description includes the criteria on the disabled path).
+  # Gate the same combined content and rendered description for every route.
   TITLE_LEN=${#TITLE}
   BODY_LEN=${#BODY}
   if [[ ${TITLE_LEN} -gt ${MAX_TITLE_LEN} ]]; then
     gate_reject "${TITLE}" "title length ${TITLE_LEN} exceeds max ${MAX_TITLE_LEN}"
+    continue
+  fi
+  if (( ${#BODY_WITHOUT_AC} + ${#AC} > MAX_BODY_LEN )); then
+    gate_reject "${TITLE}" "body and acceptance criteria length exceeds max ${MAX_BODY_LEN}"
     continue
   fi
   if [[ ${BODY_LEN} -gt ${MAX_BODY_LEN} ]]; then
@@ -2269,13 +2314,13 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
   AC_VALUE=""
   if [[ -n "${AC_FIELD}" && "${AC}" =~ [^[:space:]] ]]; then
     AC_VALUE=$(printf '%s' "${AC}" | tracker_acceptance_value)
+    # Append a distinct ADF block that can be removed in the same Jira edit
+    # that sets the custom field. If that edit fails, the checklist stays here.
+    FULL_BODY="${BANNER}${BODY_WITHOUT_AC}"$'\n\n## Acceptance criteria\n\n'"$(sed 's/^/> /' <<< "${AC}")"
   fi
   ACTIVITY_VALUE=""
   if [[ -n "${ACTIVITY_FIELD}" ]] && jq -e ".new_issues[${i}] | has(\"activity_type\")" "${RESULT_FILE}" >/dev/null; then
-    # A sentinel preserves trailing newlines, which must not match an option.
-    ACTIVITY=$(jq -rj "(.new_issues[${i}].activity_type // \"\") + \".\"" "${RESULT_FILE}")
-    ACTIVITY="${ACTIVITY%.}"
-    if ACTIVITY_ID=$(tracker_activity_option_id "${ACTIVITY}"); then
+    if ACTIVITY_ID=$(tracker_activity_option_id "${RESULT_FILE}" "${i}"); then
       ACTIVITY_VALUE=$(jq -cn --arg id "${ACTIVITY_ID}" '{id: $id}')
     else
       warn_jira_field "proposal $((i + 1))" "${ACTIVITY_FIELD}" "empty or unmatched Activity Type"
@@ -2306,26 +2351,42 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
       fi
     fi
     CREATE_RC=0
-    ISSUE_URL=$(printf '%s' "${FULL_BODY}" | forge_create_issue "${SCRIBE_REPO}" "${TITLE}" "${LABELS}" "${PROVENANCE_LABEL}") || CREATE_RC=$?
+    if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+      CREATED=$(printf '%s' "${FULL_BODY}" | tracker_create_issue "${SCRIBE_REPO}" "${TITLE}" "${LABELS}" "${PROVENANCE_LABEL}") || CREATE_RC=$?
+    else
+      ISSUE_URL=$(printf '%s' "${FULL_BODY}" | forge_create_issue "${SCRIBE_REPO}" "${TITLE}" "${LABELS}" "${PROVENANCE_LABEL}") || CREATE_RC=$?
+    fi
     if [[ ${CREATE_RC} -ne 0 && ${CREATE_RC} -ne 2 ]]; then
       echo "    ERROR: forge_create_issue failed (exit ${CREATE_RC})"
       unset "NEW_ISSUE_TITLES[$((${#NEW_ISSUE_TITLES[@]} - 1))]"
       CREATE_FAILURES=$((CREATE_FAILURES + 1))
       continue
     fi
+    if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+      ISSUE_URL=$(jq -r '.url' <<< "${CREATED}")
+      ISSUE_KEY=$(jq -r '.key' <<< "${CREATED}")
+    fi
     echo "    Created: ${ISSUE_URL}"
     NEW_ISSUE_URLS+=("${ISSUE_URL}")
     # Exit code 2 means the issue was created but the label PUT failed.
     if [[ ${CREATE_RC} -eq 2 ]]; then
       JIRA_LABEL_FAILURES=$((JIRA_LABEL_FAILURES + 1))
-      # Extract issue key from URL (e.g. PROJ-100 from .../browse/PROJ-100)
-      JIRA_LABEL_FAILURE_KEYS+=("${ISSUE_URL##*/}")
+      JIRA_LABEL_FAILURE_KEYS+=("${ISSUE_KEY}")
     fi
-    if [[ -n "${AC_VALUE}" ]]; then
-      write_jira_field "${ISSUE_URL##*/}" "${AC_FIELD}" "${AC_VALUE}"
-    fi
-    if [[ -n "${ACTIVITY_VALUE}" ]]; then
-      write_jira_field "${ISSUE_URL##*/}" "${ACTIVITY_FIELD}" "${ACTIVITY_VALUE}"
+    if [[ -n "${AC_VALUE}${ACTIVITY_VALUE}" ]]; then
+      if ! jq -e '.same_site' <<< "${CREATED}" >/dev/null; then
+        [[ -z "${AC_VALUE}" ]] || warn_jira_field "${ISSUE_KEY}" "${AC_FIELD}" "Jira site could not be verified"
+        [[ -z "${ACTIVITY_VALUE}" ]] || warn_jira_field "${ISSUE_KEY}" "${ACTIVITY_FIELD}" "Jira site could not be verified"
+      else
+        if [[ -n "${AC_VALUE}" ]]; then
+          if DESCRIPTION=$(tracker_description_without_fallback "${ISSUE_KEY}"); then
+            write_jira_field "${ISSUE_KEY}" "${AC_FIELD}" "${AC_VALUE}" "${DESCRIPTION}"
+          else
+            warn_jira_field "${ISSUE_KEY}" "${AC_FIELD}" "could not read description fallback"
+          fi
+        fi
+        [[ -z "${ACTIVITY_VALUE}" ]] || write_jira_field "${ISSUE_KEY}" "${ACTIVITY_FIELD}" "${ACTIVITY_VALUE}"
+      fi
     fi
   fi
 done

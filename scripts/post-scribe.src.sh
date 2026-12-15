@@ -213,7 +213,7 @@ contains_suspicious_unicode() {
 legacy_acceptance_section() {
   awk -v mode="$1" '
     tolower($0) ~ /^ ? ? ?##[[:blank:]]+acceptance criteria[[:space:]]*$/ { ac = 1; next }
-    /^ ? ? ?#{1,2}[[:blank:]]/ { ac = 0 }
+    /^ ? ? ?##?[[:blank:]]/ { ac = 0 }
     (mode == "extract" && ac) || (mode == "strip" && !ac) { print }
   '
 }
@@ -343,8 +343,10 @@ warn_jira_field() {
 }
 
 write_jira_field() {
-  local key="$1" field="$2" value="$3"
-  if ! tracker_put_custom_field "${key}" "${field}" "${value}"; then
+  local key="$1" field="$2" value="$3" description="${4:-null}" payload
+  if ! payload=$(jq -ec --arg field "${field}" --slurpfile description <(printf '%s' "${description}") \
+    '{fields: ({($field): .} + (if $description[0] == null then {} else {description: $description[0]} end))}' <<< "${value}") ||
+    ! tracker_put_fields "${key}" "${payload}"; then
     warn_jira_field "${key}" "${field}" "PUT failed"
   fi
 }
@@ -562,35 +564,33 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
     continue
   fi
 
-  if [[ -n "${AC_FIELD}" && ! "${AC}" =~ [^[:space:]] ]]; then
-    AC=$(legacy_acceptance_section extract <<< "${BODY}")
-  fi
-  if [[ ${#AC} -gt ${MAX_BODY_LEN} ]]; then
-    gate_reject "${TITLE}" "acceptance criteria length exceeds max ${MAX_BODY_LEN}"
-    continue
-  fi
   if [[ "${BODY}" == *'```'* || "${AC}" == *'```'* ]]; then
     gate_reject "${TITLE}" "issue body contains code block (unexpected in meeting summary)"
     continue
   fi
 
-  if [[ -n "${AC_FIELD}" ]]; then
-    BODY=$(legacy_acceptance_section strip <<< "${BODY}")
-  elif [[ "${AC}" =~ [^[:space:]] ]]; then
-    BODY=$(legacy_acceptance_section strip <<< "${BODY}")
+  BODY_WITHOUT_AC=$(legacy_acceptance_section strip <<< "${BODY}")
+  if [[ "${AC}" =~ [^[:space:]] ]]; then
+    BODY="${BODY_WITHOUT_AC}"
     AC_SECTION=$'## Acceptance criteria\n'"${AC}"$'\n\n'
     if [[ "${BODY}" == *$'\n## Related\n'* ]]; then
       BODY="${BODY%%$'\n## Related\n'*}"$'\n'"${AC_SECTION}"$'## Related\n'"${BODY#*$'\n## Related\n'}"
     else
       BODY+=$'\n\n'"${AC_SECTION%$'\n\n'}"
     fi
+  else
+    AC=$(legacy_acceptance_section extract <<< "${BODY}")
   fi
 
-  # Gate: lengths (description includes the criteria on the disabled path).
+  # Gate the same combined content and rendered description for every route.
   TITLE_LEN=${#TITLE}
   BODY_LEN=${#BODY}
   if [[ ${TITLE_LEN} -gt ${MAX_TITLE_LEN} ]]; then
     gate_reject "${TITLE}" "title length ${TITLE_LEN} exceeds max ${MAX_TITLE_LEN}"
+    continue
+  fi
+  if (( ${#BODY_WITHOUT_AC} + ${#AC} > MAX_BODY_LEN )); then
+    gate_reject "${TITLE}" "body and acceptance criteria length exceeds max ${MAX_BODY_LEN}"
     continue
   fi
   if [[ ${BODY_LEN} -gt ${MAX_BODY_LEN} ]]; then
@@ -614,13 +614,13 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
   AC_VALUE=""
   if [[ -n "${AC_FIELD}" && "${AC}" =~ [^[:space:]] ]]; then
     AC_VALUE=$(printf '%s' "${AC}" | tracker_acceptance_value)
+    # Append a distinct ADF block that can be removed in the same Jira edit
+    # that sets the custom field. If that edit fails, the checklist stays here.
+    FULL_BODY="${BANNER}${BODY_WITHOUT_AC}"$'\n\n## Acceptance criteria\n\n'"$(sed 's/^/> /' <<< "${AC}")"
   fi
   ACTIVITY_VALUE=""
   if [[ -n "${ACTIVITY_FIELD}" ]] && jq -e ".new_issues[${i}] | has(\"activity_type\")" "${RESULT_FILE}" >/dev/null; then
-    # A sentinel preserves trailing newlines, which must not match an option.
-    ACTIVITY=$(jq -rj "(.new_issues[${i}].activity_type // \"\") + \".\"" "${RESULT_FILE}")
-    ACTIVITY="${ACTIVITY%.}"
-    if ACTIVITY_ID=$(tracker_activity_option_id "${ACTIVITY}"); then
+    if ACTIVITY_ID=$(tracker_activity_option_id "${RESULT_FILE}" "${i}"); then
       ACTIVITY_VALUE=$(jq -cn --arg id "${ACTIVITY_ID}" '{id: $id}')
     else
       warn_jira_field "proposal $((i + 1))" "${ACTIVITY_FIELD}" "empty or unmatched Activity Type"
@@ -651,26 +651,42 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
       fi
     fi
     CREATE_RC=0
-    ISSUE_URL=$(printf '%s' "${FULL_BODY}" | forge_create_issue "${SCRIBE_REPO}" "${TITLE}" "${LABELS}" "${PROVENANCE_LABEL}") || CREATE_RC=$?
+    if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+      CREATED=$(printf '%s' "${FULL_BODY}" | tracker_create_issue "${SCRIBE_REPO}" "${TITLE}" "${LABELS}" "${PROVENANCE_LABEL}") || CREATE_RC=$?
+    else
+      ISSUE_URL=$(printf '%s' "${FULL_BODY}" | forge_create_issue "${SCRIBE_REPO}" "${TITLE}" "${LABELS}" "${PROVENANCE_LABEL}") || CREATE_RC=$?
+    fi
     if [[ ${CREATE_RC} -ne 0 && ${CREATE_RC} -ne 2 ]]; then
       echo "    ERROR: forge_create_issue failed (exit ${CREATE_RC})"
       unset "NEW_ISSUE_TITLES[$((${#NEW_ISSUE_TITLES[@]} - 1))]"
       CREATE_FAILURES=$((CREATE_FAILURES + 1))
       continue
     fi
+    if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+      ISSUE_URL=$(jq -r '.url' <<< "${CREATED}")
+      ISSUE_KEY=$(jq -r '.key' <<< "${CREATED}")
+    fi
     echo "    Created: ${ISSUE_URL}"
     NEW_ISSUE_URLS+=("${ISSUE_URL}")
     # Exit code 2 means the issue was created but the label PUT failed.
     if [[ ${CREATE_RC} -eq 2 ]]; then
       JIRA_LABEL_FAILURES=$((JIRA_LABEL_FAILURES + 1))
-      # Extract issue key from URL (e.g. PROJ-100 from .../browse/PROJ-100)
-      JIRA_LABEL_FAILURE_KEYS+=("${ISSUE_URL##*/}")
+      JIRA_LABEL_FAILURE_KEYS+=("${ISSUE_KEY}")
     fi
-    if [[ -n "${AC_VALUE}" ]]; then
-      write_jira_field "${ISSUE_URL##*/}" "${AC_FIELD}" "${AC_VALUE}"
-    fi
-    if [[ -n "${ACTIVITY_VALUE}" ]]; then
-      write_jira_field "${ISSUE_URL##*/}" "${ACTIVITY_FIELD}" "${ACTIVITY_VALUE}"
+    if [[ -n "${AC_VALUE}${ACTIVITY_VALUE}" ]]; then
+      if ! jq -e '.same_site' <<< "${CREATED}" >/dev/null; then
+        [[ -z "${AC_VALUE}" ]] || warn_jira_field "${ISSUE_KEY}" "${AC_FIELD}" "Jira site could not be verified"
+        [[ -z "${ACTIVITY_VALUE}" ]] || warn_jira_field "${ISSUE_KEY}" "${ACTIVITY_FIELD}" "Jira site could not be verified"
+      else
+        if [[ -n "${AC_VALUE}" ]]; then
+          if DESCRIPTION=$(tracker_description_without_fallback "${ISSUE_KEY}"); then
+            write_jira_field "${ISSUE_KEY}" "${AC_FIELD}" "${AC_VALUE}" "${DESCRIPTION}"
+          else
+            warn_jira_field "${ISSUE_KEY}" "${AC_FIELD}" "could not read description fallback"
+          fi
+        fi
+        [[ -z "${ACTIVITY_VALUE}" ]] || write_jira_field "${ISSUE_KEY}" "${ACTIVITY_FIELD}" "${ACTIVITY_VALUE}"
+      fi
     fi
   fi
 done

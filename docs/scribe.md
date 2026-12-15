@@ -245,31 +245,31 @@ env:
 
 - `SCRIBE_JIRA_ACCEPTANCE_FIELD` targets a Jira textarea field. Scribe routes
   the separately emitted criteria (or the legacy `## Acceptance criteria`
-  section) to that field as Atlassian Document Format (ADF), leaving them out
-  of the description. The same sensitive-content, suspicious-Unicode and
-  15,000-character gates apply. When unset, or on GitHub/GitLab, criteria stay
-  in the description.
+  section) to that field as an Atlassian Document Format (ADF) list. Checked
+  and unchecked markers remain visible as symbols, not interactive tasks.
+  Scribe keeps the checklist in the initial description and removes it only
+  in the same Jira edit that sets the field. The same sensitive-content,
+  suspicious-Unicode and 15,000-character gates apply. When unset, or on
+  GitHub/GitLab, criteria stay in the description.
 - `SCRIBE_JIRA_ACTIVITY_TYPE_FIELD` targets a Jira single-select field. Scribe
   matches the emitted label exactly to an enabled option from the configured
-  project and issue type's create metadata, cached for the run. It considers
-  reactive work first (Incidents & Support, Security & Compliance, Quality /
-  Stability / Reliability), then proactive work (Future Sustainability for
-  CI/tooling/productivity, Product / Portfolio Work for spikes and product
-  work). Associate Wellness & Development is reserved for training/onboarding.
+  project and issue type's create metadata, cached for the run. The
+  [Scribe prompt](../agents/scribe.md#new-issue-body-format) defines the
+  priority order and tie-breaks.
   Ambiguous work omits the label; a supplied blank, unknown or `Uncategorized`
   label is skipped with a warning. When unset, no Activity Type is written.
 
 Fields must be editable on the new issue. Each is written independently after
-creation, so Jira rejecting one cannot block the other or fail the run. Field
-warnings appear in logs, the step summary and Slack (when configured). Dry
+creation, so Jira rejecting one cannot block the other or fail the run. Scribe
+retries transient edit failures without retrying issue creation. It skips field
+writes if the runner's Jira REST endpoint cannot be verified against the site
+in the URL returned by Fullsend. Field warnings appear in logs, the step
+summary and Slack (when configured). Dry
 runs show the planned field routing without creating or updating issues.
 
-If Jira rejects the Acceptance Criteria write, the created issue has no
-checklist in either the field or the description. Scribe does not restore the
-description, and rerunning skips the existing issue as a duplicate. After
-correcting the field configuration or permissions, recover the checklist from
-the private, validated `agent-result.json` and manually update the issue named
-in the warning.
+If Jira rejects the Acceptance Criteria edit, the checklist remains in the
+description. After correcting field configuration or permissions, move it
+manually; rerunning skips the existing issue as a duplicate.
 
 Meeting-derived content is sensitive. Run Jira-backed scribe in a private
 deployment and keep CI logs and artifacts private, including on dry-runs.

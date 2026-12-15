@@ -40,12 +40,14 @@ for forge in github gitlab jira; do
       fullsend() { cat >/dev/null; echo '{"key":"PROJ-1","url":"https://example.atlassian.net/browse/PROJ-1"}'; }
       jira_auth_fullsend() { local cmd="$1"; shift 3; "${cmd}" "$@"; }
       _scribe_jira_api_with_status() { printf '%s\n' "$*" >>"${payload_log}"; }
+      printf 'Issue body' | tracker_create_issue org/repo Title "${attack}" meeting-notes >/dev/null
     elif [[ "${forge}" == github ]]; then
       gh() { printf '%s\n' "$*" >>"${payload_log}"; echo 'https://github.com/org/repo/issues/1'; }
+      printf 'Issue body' | forge_create_issue org/repo Title "${attack}" meeting-notes >/dev/null
     else
       _gitlab_api() { printf '%s\n' "$*" >>"${payload_log}"; echo '{"web_url":"https://gitlab.com/org/repo/-/issues/1"}'; }
+      printf 'Issue body' | forge_create_issue org/repo Title "${attack}" meeting-notes >/dev/null
     fi
-    printf 'Issue body' | forge_create_issue org/repo Title "${attack}" meeting-notes >/dev/null
   )
   # Forge labels retain legitimate spaces and Unicode; Jira keeps its narrower
   # syntax and configured allowlist.
@@ -114,7 +116,7 @@ payload_log=$(mktemp)
   fullsend() { cat >/dev/null; echo '{"key":"PROJ-1","url":"https://example.atlassian.net/browse/PROJ-1"}'; }
   jira_auth_fullsend() { local cmd="$1"; shift 3; "${cmd}" "$@"; }
   _scribe_jira_api_with_status() { printf '%s\n' "$*" >>"${payload_log}"; }
-  printf 'Issue body' | forge_create_issue org/repo Title '' fs:scribe:meeting-notes >/dev/null
+  printf 'Issue body' | tracker_create_issue org/repo Title '' fs:scribe:meeting-notes >/dev/null
 )
 if [[ "$(cat "${payload_log}")" == *'"add": "fs:scribe:meeting-notes"'* ]]; then
   echo "PASS: jira/provenance label written when proposed labels are empty"

@@ -41,7 +41,8 @@ if [[ "\$1" == "issues" ]] && [[ "\$2" == "create" ]]; then
   fi
   # Read --body from stdin if present (consume it so pipe doesn't break)
   cat > "${ISSUE_BODY}"
-  echo '{"number":100,"key":"PROJ-100","title":"mock title","url":"https://mock.atlassian.net/browse/PROJ-100"}'
+  jq -cn --arg site "\${JIRA_MOCK_CREATE_SITE:-https://mock.atlassian.net}" \
+    '{number:100,key:"PROJ-100",url:(\$site + "/browse/PROJ-100")}'
   exit 0
 fi
 exit 1
@@ -67,6 +68,14 @@ fi
 echo "gh \$*" >> "${GH_LOG}"
 MOCKEOF
 chmod +x "${MOCK_BIN}/gh"
+
+# Retry tests verify backoff without waiting.
+cat > "${MOCK_BIN}/sleep" <<MOCKEOF
+#!/usr/bin/env bash
+if [[ -z "\${JIRA_MOCK_TRANSIENT:-}" ]]; then exec /bin/sleep "\$@"; fi
+echo "sleep \$*" >> "${CURL_LOG}"
+MOCKEOF
+chmod +x "${MOCK_BIN}/sleep"
 
 cat > "${MOCK_BIN}/curl" <<MOCKEOF
 #!/usr/bin/env bash
@@ -151,14 +160,29 @@ if [[ "\${URL}" == *"atlassian.net/rest/api/3"* ]]; then
         echo '{"issues":[{"key":"PROJ-3","fields":{"summary":"Add dark mode toggle"}}],"nextPageToken":"p2","isLast":false}'
       fi
       ;;
+    */serverInfo)
+      jq -cn --arg site "\${JIRA_MOCK_REST_SITE:-https://mock.atlassian.net}" '{baseUrl:\$site}'
+      ;;
+    */issue/PROJ-100\?fields=description)
+      printf '%s' '{"fields":{"description":{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"Related notes"}]},{"type":"heading","attrs":{"level":2},"content":[{"type":"text","text":"Acceptance criteria"}]},{"type":"blockquote","content":[{"type":"paragraph","content":[{"type":"text","text":"Checklist fallback"}]}]}]}}}'
+      ;;
     */issue/PROJ-*)
       if [[ " \$* " == *' --data-binary @- '* ]]; then
         DATA="\$(cat)"
         printf 'CUSTOM_PUT_DATA=%s\n' "\$(jq -c . <<< "\${DATA}")" >> "${CURL_LOG}"
         if [[ -n "\${JIRA_MOCK_CUSTOM_FAIL:-}" && "\${DATA}" == *"\"\${JIRA_MOCK_CUSTOM_FAIL}\""* ]]; then
-          printf '{"errors":{"field":"mock rejection; response content must not leak"}}\n400'
+          echo 'response content must not leak' >&2
+          printf '400'
+        elif [[ "\${DATA}" == *'"customfield_10718"'* && -n "\${JIRA_MOCK_TRANSIENT:-}" ]]; then
+          ATTEMPT=\$(grep -c '^CUSTOM_PUT_DATA=.*"customfield_10718"' "${CURL_LOG}")
+          case "\${JIRA_MOCK_TRANSIENT}:\${ATTEMPT}" in
+            recover:1) exit 28 ;;
+            recover:2) printf '429' ;;
+            exhaust:*) printf '503' ;;
+            *) printf '204' ;;
+          esac
         else
-          printf '\n204'
+          printf '204'
         fi
         exit 0
       fi
@@ -1417,7 +1441,7 @@ assert_fields_test() {
 
 JIRA_FIELDS_ISSUE=$(jq -c '.new_issues[0] += {
   body: "## Problem\nAdd a dark mode.\n\n## Related\nSource: meeting notes",
-  acceptance_criteria: "- [ ] Dark & light modes work\n- [ ] Selection persists",
+  acceptance_criteria: "- [ ] Dark & light modes work\n- [x] Selection persists",
   activity_type: "Future Sustainability"
 }' <<< "${JIRA_NEW_ISSUE}")
 run_test_stdout "jira/custom-fields-disabled" "${JIRA_FIELDS_ISSUE}" "Created:"
@@ -1433,15 +1457,22 @@ assert_no_writes "jira/custom-fields-dry-run-no-writes"
 SCRIBE_JIRA_LABELS='meeting-notes,team-a,split,left' run_test_stdout "jira/custom-fields-enabled" \
   "$(jq -c '.new_issues[0].labels = ["meeting-notes", "team-a", "split,left"]' <<< "${JIRA_FIELDS_ISSUE}")" "Created:"
 assert_fields_test "enabled-keeps-allowed-labels-without-splitting" grep -qFx 'LABEL_PUT_DATA={"update":{"labels":[{"add":"meeting-notes"},{"add":"team-a"}]}}' "${CURL_LOG}"
-assert_fields_test "enabled-body-omits-ac" test "$(grep -cF -- '- [ ] Dark & light modes work' "${ISSUE_BODY}")" -eq 0
+assert_fields_test "enabled-create-keeps-ac" grep -qF -- '> - [ ] Dark & light modes work' "${ISSUE_BODY}"
 assert_fields_test "enabled-body-keeps-related" grep -qF '## Related' "${ISSUE_BODY}"
 assert_fields_test "activity-payload-uses-configured-id" grep -qFx 'CUSTOM_PUT_DATA={"fields":{"customfield_10464":{"id":"951"}}}' "${CURL_LOG}"
-assert_fields_test "acceptance-payload-is-adf" grep -qFx 'CUSTOM_PUT_DATA={"fields":{"customfield_10718":{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"- [ ] Dark & light modes work"}]},{"type":"paragraph","content":[{"type":"text","text":"- [ ] Selection persists"}]}]}}}' "${CURL_LOG}"
+assert_fields_test "acceptance-edit-sets-adf-list-and-removes-fallback" jq -e '
+  .fields.customfield_10718.content[0] as $list |
+  $list.type == "bulletList" and
+  [$list.content[].content[0].content[0].text] == ["☐ Dark & light modes work", "☑ Selection persists"] and
+  .fields.description.content == [{type:"paragraph",content:[{type:"text",text:"Related notes"}]}]
+' < <(sed -n 's/^CUSTOM_PUT_DATA=\(.*"customfield_10718".*\)$/\1/p' "${CURL_LOG}")
 
-LEGACY_FIELDS_ISSUE=$(jq -c '.new_issues[0] |= (del(.acceptance_criteria, .activity_type) | .body |= sub("## Related"; "  ## Acceptance Criteria\n- [ ] Legacy checklist\n\n  ## Related"))' <<< "${JIRA_FIELDS_ISSUE}")
+LEGACY_FIELDS_ISSUE=$(jq -c '.new_issues[0] |= (del(.acceptance_criteria, .activity_type) | .body |= sub("## Related"; "  ## Acceptance Criteria\n### Nested heading\n- [ ] Legacy checklist\n\n  ## Related"))' <<< "${JIRA_FIELDS_ISSUE}")
 run_test_stdout "jira/legacy-acceptance-section" "${LEGACY_FIELDS_ISSUE}" "Created:"
 assert_fields_test "legacy-criteria-moved" grep -qE '^CUSTOM_PUT_DATA=.*Legacy checklist' "${CURL_LOG}"
-assert_fields_test "legacy-section-stripped" test "$(grep -ci 'Acceptance Criteria' "${ISSUE_BODY}")" -eq 0
+assert_fields_test "nested-heading-kept-in-criteria" grep -qE '^CUSTOM_PUT_DATA=.*Nested heading' "${CURL_LOG}"
+assert_fields_test "legacy-related-not-moved" test "$(grep -cE '^CUSTOM_PUT_DATA=.*Source: meeting notes' "${CURL_LOG}")" -eq 0
+assert_fields_test "legacy-create-has-one-checklist" test "$(grep -c 'Legacy checklist' "${ISSUE_BODY}")" -eq 1
 assert_fields_test "legacy-related-section-retained" grep -qF '## Related' "${ISSUE_BODY}"
 assert_fields_test "omitted-activity-no-warning" test "$(grep -c 'WARNING: Jira custom field skipped' "${TMPDIR}/stdout.log")" -eq 0
 
@@ -1450,6 +1481,11 @@ for label in 'Invented label' '' 'Uncategorized' 'Incidents & Support' $'Future 
   run_test_stdout "jira/invalid-activity-${label:-blank}" "${BAD_ACTIVITY}" 'empty or unmatched Activity Type'
   assert_fields_test "invalid-activity-no-write-${label:-blank}" test "$(grep -c '^CUSTOM_PUT_DATA=' "${CURL_LOG}")" -eq 1
 done
+
+NUL_ACTIVITY=$(jq -c '.new_issues[0].activity_type = "Future\u0000 Sustainability"' <<< "${JIRA_FIELDS_ISSUE}")
+run_test_stdout "jira/embedded-nul-activity" "${NUL_ACTIVITY}" 'empty or unmatched Activity Type'
+assert_fields_test "nul-activity-keeps-acceptance-only" test "$(grep -c '^CUSTOM_PUT_DATA=.*"customfield_10718"' "${CURL_LOG}")" -eq 1
+assert_fields_test "nul-activity-not-written" test "$(grep -c '^CUSTOM_PUT_DATA=.*"customfield_10464"' "${CURL_LOG}")" -eq 0
 
 MIXED_AC=$(jq -c '.new_issues[0].acceptance_criteria = "- [ ] Updated checklist"' <<< "${LEGACY_FIELDS_ISSUE}")
 SCRIBE_JIRA_ACCEPTANCE_FIELD='' run_test_stdout "jira/mixed-format-criteria-disabled" "${MIXED_AC}" "Created:"
@@ -1466,6 +1502,33 @@ for bad_ac in 'example@example.com' $'invisible\u200b' "$(printf '%15001s' x)"; 
   assert_no_writes "jira/unsafe-criteria-no-writes"
 done
 
+OVERSIZED_ISSUE=$(jq -c '.new_issues[0] += {body:("b" * 10000),acceptance_criteria:("a" * 5001)}' <<< "${JIRA_FIELDS_ISSUE}")
+for ac_field in customfield_10718 ''; do
+  SCRIBE_JIRA_ACCEPTANCE_FIELD="${ac_field}" run_test_stdout "jira/combined-length-${ac_field:-disabled}" "${OVERSIZED_ISSUE}" 'body and acceptance criteria length exceeds max 15000'
+  assert_no_writes "jira/combined-length-${ac_field:-disabled}-no-writes"
+done
+
+JIRA_MOCK_CREATE_SITE=https://other.atlassian.net run_test_stdout "jira/mismatched-create-site" "${JIRA_FIELDS_ISSUE}" 'Created: https://other.atlassian.net/browse/PROJ-100'
+assert_fields_test "mismatched-create-site-warns" grep -qF 'Jira site could not be verified' "${TMPDIR}/stdout.log"
+assert_fields_test "same-key-on-other-site-no-put" test "$(grep -c -- '--request PUT' "${CURL_LOG}")" -eq 0
+assert_fields_test "mismatched-site-keeps-fallback" grep -qF -- '> - [ ] Dark & light modes work' "${ISSUE_BODY}"
+JIRA_API_URL=https://mock-gateway.atlassian.net JIRA_MOCK_REST_SITE=https://other.atlassian.net \
+  run_test_stdout "jira/mismatched-gateway" "${JIRA_FIELDS_ISSUE}" 'Jira site could not be verified'
+assert_fields_test "mismatched-gateway-no-put" test "$(grep -c -- '--request PUT' "${CURL_LOG}")" -eq 0
+
+for transient in recover exhaust; do
+  JIRA_MOCK_TRANSIENT="${transient}" run_test_stdout "jira/retry-${transient}" "${JIRA_FIELDS_ISSUE}" 'Created:'
+  assert_fields_test "retry-${transient}-one-create" test "$(grep -c 'fullsend issues create --tracker' "${FULLSEND_LOG}")" -eq 1
+  assert_fields_test "retry-${transient}-replays-payload" test "$(grep '^CUSTOM_PUT_DATA=.*"customfield_10718"' "${CURL_LOG}" | sort | uniq -c | awk '{print $1}')" = 3
+  assert_fields_test "retry-${transient}-backs-off" grep -qFx 'sleep 2' "${CURL_LOG}"
+  assert_fields_test "retry-${transient}-activity-independent" test "$(grep -c '^CUSTOM_PUT_DATA=.*"customfield_10464"' "${CURL_LOG}")" -eq 1
+  if [[ "${transient}" == exhaust ]]; then
+    assert_fields_test "retry-exhaustion-warns" grep -qF 'customfield_10718 (PUT failed)' "${TMPDIR}/stdout.log"
+  else
+    assert_fields_test "retry-success-no-warning" test "$(grep -cF 'customfield_10718 (PUT failed)' "${TMPDIR}/stdout.log")" -eq 0
+  fi
+done
+
 for failed_field in customfield_10718 customfield_10464; do
   SUMMARY_FILE="${TMPDIR}/summary-${failed_field}.md"
   GITHUB_STEP_SUMMARY="${SUMMARY_FILE}" SCRIBE_SLACK_WEBHOOK_URL="https://hooks.slack.com/mock" \
@@ -1474,6 +1537,7 @@ for failed_field in customfield_10718 customfield_10464; do
   assert_fields_test "slack-reports-${failed_field}" grep -qE "^SLACK_PAYLOAD=.*PROJ-100: ${failed_field} \(PUT failed\)" "${CURL_LOG}"
   assert_fields_test "both-writes-attempted-after-${failed_field}-rejection" test "$(grep -c '^CUSTOM_PUT_DATA=' "${CURL_LOG}")" -eq 2
   assert_fields_test "no-response-leak-${failed_field}" test "$(grep -cF 'response content must not leak' "${TMPDIR}/stdout.log")" -eq 0
+  assert_fields_test "create-checklist-survives-${failed_field}-rejection" grep -qF -- '> - [ ] Dark & light modes work' "${ISSUE_BODY}"
 done
 unset SCRIBE_JIRA_ACCEPTANCE_FIELD SCRIBE_JIRA_ACTIVITY_TYPE_FIELD
 
