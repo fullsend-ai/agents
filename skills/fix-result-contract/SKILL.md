@@ -1,15 +1,13 @@
 ---
 name: fix-result-contract
 description: >-
-  Use when writing or validating the fix agent's agent-result.json output.
-  Canonical owner of the JSON handoff contract: schema requirements, the
-  fullsend-check-output validation loop, partial-work behavior, failure
-  handling, optional PR/MR title and description proposals (pr_title,
-  pr_body), and validation-retry semantics — including carry-forward of
-  rebased_onto_target, merged_target, conflict_update, history_rewritten,
-  and the PR metadata fields when the runner clears the output directory
-  between retries. Invoked from the fix-review skill's step 9 (Produce structured
-  output) and referenced by agents/fix.md and fix-history-rewrite.
+  Use when writing or validating the fix agent's agent-result.json
+  output. Canonical owner of the JSON handoff contract: schema
+  requirements, the fullsend-check-output validation loop, partial-work
+  behavior, failure handling, optional pr_title/pr_body proposals, and
+  validation-retry semantics including field carry-forward. Invoked from
+  the fix-review skill's step 9 (Produce structured output) and
+  referenced by agents/fix.md and fix-history-rewrite.
 ---
 
 # Fix Result Contract
@@ -88,18 +86,16 @@ accurate. The post-script leaves an omitted field unchanged.
   in your text. Do not add closing references to other issues. Close
   every code fence and HTML comment you open: a body that could hide the
   appended sections is not applied.
-- `pr_body` and the repo's PR template: if the repo has a pull request
-  template (for example `.github/pull_request_template.md` or a template
-  directory), read it in full, HTML comments included, before writing the
-  replacement. Keep its visible section structure and follow its comment
-  guidance, as the code agent did (code-implementation step 10d): fill
-  each section per the guidance, include a commented-out optional section
-  only when it applies, and never copy the comment markers. When several
-  templates exist, keep the one matching the existing description's
-  structure. Do not drop sections or guidance the current description
-  followed. Pipeline rules win over the template: no closing reference
-  (even for a `Fixes #N` line), no `### Post-script verification`
-  section, and no secrets.
+- `pr_body` and the repo's PR template (e.g.
+  `.github/pull_request_template.md` or a template directory): read it
+  in full, HTML comments included, and follow code-implementation step
+  10d — keep its visible
+  section structure, fill each section per its comment guidance, include
+  an optional section only when it applies, and never copy comment
+  markers. With several templates, keep the one matching the current
+  description. Do not drop sections or guidance the current description
+  followed. Pipeline rules win: no closing reference (even `Fixes #N`),
+  no `### Post-script verification`, no secrets.
 - Each proposed field needs the SHA-256 of the exact current value you
   based it on: `pr_title_base_sha256` or `pr_body_base_sha256`. Hash
   the value as returned by the forge, with no trailing newline added. If
@@ -186,32 +182,21 @@ On a validation retry:
   conflicting changes. The `fix-review` skill's "follow these steps in
   order" applies to a first iteration; on a validation retry, correcting
   the reported failure is the whole job.
-- If a prior iteration in this run set `rebased_onto_target: true` (see
-  "How to rebase" in the `fix-history-rewrite` skill) and that rebase's
-  result still needs publishing, carry the field forward into this
-  iteration's `agent-result.json` even though no `git rebase` is
-  re-run. The runner clears the output directory between iterations, so
-  a rewritten `agent-result.json` that drops the field is
-  indistinguishable from a run that never rebased — the post-script
-  fails closed and replays local commits onto the stale remote PR tip,
-  silently undoing the rebase.
-- If a prior iteration in this run set `merged_target: true` or wrote a
-  `conflict_update` object (see "Reconcile forge-reported merge
-  conflicts" in `agents/fix.md`) and that reconciliation still needs
-  publishing, carry those fields forward the same way. Dropping
-  `merged_target` makes the post-script replay onto the remote PR tip
-  and drop the merge commit.
-- If a prior iteration in this run set `history_rewritten: true` (see
-  "Rewrite fix-agent history" in the `fix-history-rewrite` skill) and
-  that squash/reset still needs publishing, carry the field forward the
-  same way. Dropping it makes the post-script replay local commits onto
-  the pre-rewrite remote PR tip and silently undo the squash or reset.
-- If a prior iteration in this run proposed `pr_title` or `pr_body` (see
-  "Propose PR/MR metadata" above), carry those fields and their
-  `pr_title_base_sha256` / `pr_body_base_sha256` forward unchanged.
-  Dropping them silently discards the metadata update. Do not recompute
-  the base hashes from a re-read. The hashes must describe the value the
-  proposal was based on.
+- Carry forward, unchanged, every publishing field a prior iteration in
+  this run set that still needs publishing: `rebased_onto_target`,
+  `merged_target`, `conflict_update`, `history_rewritten`, and
+  `pr_title`/`pr_body` with their `pr_title_base_sha256` /
+  `pr_body_base_sha256`. Do not re-run the operation, and do not
+  recompute the hashes from a re-read — they must describe the value the
+  proposal was based on. Because the runner clears the output directory,
+  a rewritten `agent-result.json` that drops one is indistinguishable
+  from a run that never did the work: the post-script fails closed,
+  replays local commits onto the stale (pre-rewrite) remote PR tip, and
+  silently undoes the rebase, merge commit, squash or reset — or
+  silently discards the metadata update. See "How to rebase" and
+  "Rewrite fix-agent history" in `fix-history-rewrite`, "Reconcile
+  forge-reported merge conflicts" in `agents/fix.md`, and "Propose PR/MR
+  metadata" above.
 
 ## Constraints
 
