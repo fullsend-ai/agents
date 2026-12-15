@@ -65,6 +65,34 @@ human instructions and CI fixes. The post-script posts the action's
 `description` (fixed) or `reason` (declined) as a reply in the finding's
 thread, so write it for that reader. See the `finding-ids` skill.
 
+## Write prose fields as Markdown
+
+Prose fields are GitHub/GitLab-flavored Markdown, posted unescaped.
+Backtick tag names, identifiers, paths and shell snippets (`` `<h2>` ``);
+escape a literal `<` meant as text (`\<`). Close every code fence, HTML
+comment and HTML element you open — an unclosed one hides the rest of the
+comment, including the Next steps footer. `summary` may use block-level Markdown. Every other prose field is
+spliced into a line the post-script builds:
+
+```
+{i}. **{finding}** (`{path}`) [`{finding_id}`, {disposition}]: {description|reason}
+{i}. **{job}** ({classification}, `{status}`): {diagnosis} {remediation}
+> **Strategy change:** {strategy_change}
+- {description} (alternatives: {alternatives, ", "-joined}; rationale: {rationale})
+```
+
+The last line is a bullet in a collapsed `<details>` list of decision
+points. So write **inline Markdown only**: one paragraph on one line,
+with nothing that starts a new block (heading, fence, list marker,
+blockquote, table, thematic break, four-space indent or HTML block). Do
+not indent to fit the slot; the post-script owns the prefix and its
+width varies.
+
+Write each field for its slot: `diagnosis` and `remediation` are joined
+into one line, and a decision point's three fields become one sentence
+(don't restate the decision in `rationale`). `description`/`reason` are
+also posted as the reply in the finding's review thread.
+
 ## Propose PR/MR metadata
 
 Optional `pr_title` and `pr_body` let the post-script replace the PR/MR
