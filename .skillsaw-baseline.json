@@ -1,7 +1,7 @@
 {
   "version": "1",
   "generated_by": "skillsaw 0.18.0",
-  "generated_at": "2026-12-15T14:35:24.678681+00:00",
+  "generated_at": "2026-12-15T18:58:59.322636+00:00",
   "violations": [
     {
       "fingerprint": "34efa8521ae07039",
@@ -80,18 +80,18 @@
       "fingerprint": "0285e1a7243ebead",
       "rule_id": "context-budget",
       "file_path": "skills/pr-review/SKILL.md",
-      "message": "Estimated 16,935 tokens exceeds skill error limit of 6,000",
+      "message": "Estimated 17,235 tokens exceeds skill error limit of 6,000",
       "severity": "error",
-      "value": 16935,
+      "value": 17235,
       "baseline_mode": "ceiling"
     },
     {
       "fingerprint": "3841c25d67e33e68",
       "rule_id": "context-budget",
       "file_path": "skills/pr-risk-assessment/SKILL.md",
-      "message": "Estimated 4,096 tokens exceeds skill warn limit of 3,000",
+      "message": "Estimated 4,098 tokens exceeds skill warn limit of 3,000",
       "severity": "warning",
-      "value": 4096,
+      "value": 4098,
       "baseline_mode": "ceiling"
     }
   ]
