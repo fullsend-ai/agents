@@ -841,41 +841,48 @@ synthesis, the orchestrator MUST:
    patterns, trust those references. Use `Read` or `Grep` only for
    files or lines that no subagent examined.
 
-#### 6a. Group findings by file and line range
+#### 6a–6c. Merge findings (`scripts/merge-findings.sh`)
 
-Group all findings by file path and overlapping line ranges. Findings
-within 5 lines of each other in the same file are in the same group.
-Findings with no file (e.g., PR metadata findings) form their own
-group.
+Grouping (6a), the
+[category remap](references/re-review.md#3a-group-prior-findings-by-review-dimension)
+and merge (6b), and cross-references (6c) run in the merge script; its
+header comment is the authoritative rule list. Never merge by hand.
+Write each step 5 dimension's findings (or its `sub-agent-failure`
+finding) to a file labelled with the persona name, which becomes each
+finding's `dimension`. Substitute the config directory as in step 4
+item 2:
 
-#### 6b. Merge identical-category findings
+```bash
+MERGED_FILE=$(mktemp)
+MERGE_REPORT_FILE=$(mktemp)
+bash "${CLAUDE_CONFIG_DIR}/skills/pr-review/scripts/merge-findings.sh" \
+  --output "${MERGED_FILE}" --report "${MERGE_REPORT_FILE}" \
+  correctness=/tmp/findings-correctness.json security=/tmp/findings-security.json
+```
 
-First, apply the category remap in
-[the re-review procedure](references/re-review.md#3a-group-prior-findings-by-review-dimension)
-(per-persona `categories`).
+`MERGED_FILE` is the finding set for 6d–6f. A merge keeps the
+highest-severity finding's description; correctness and security
+findings never merge, and each other category in a group gets a
+"See also" line:
 
-Within each group, merge findings that have
+```json
+{"severity": "high", "category": "injection-vuln", "file": "a.go", "line": 12, "dimension": "security",
+ "description": "S1\n\nSee also: [logic-error] finding at this location."}
+```
 
-- **Same category** AND **same location** (same file + overlapping
-  lines within the group)
+Review `MERGE_REPORT_FILE` (stray-category remaps and merges) before 6d:
 
-When merging
+```json
+{"remaps": [{"dimension": "correctness", "severity": "high", "file": "a.go", "line": 15,
+             "from": "weird-cat", "to": "logic-error", "reason": "category not in the persona categories"}],
+ "merges": [{"kept": {"dimension": "correctness", "severity": "high", "category": "logic-error", "file": "a.go", "line": 15},
+             "merged": [{"dimension": "correctness", "severity": "medium", "category": "logic-error", "file": "a.go", "line": 10}]}]}
+```
 
-- Keep the **higher** severity, and that finding's `dimension`
-- Combine descriptions if they add complementary detail
-- Keep the more specific remediation
-- Preserve `actionable: true` if either finding had it
-
-#### 6c. Preserve distinct-category findings
-
-Within each group, findings with **different** categories remain as
-separate entries even if they reference the same code. Cross-reference
-them by adding a note: "See also: [{other-category}] finding at this
-location."
-
-**When Correctness and Security findings cover the same code, ALWAYS
-keep both** — they serve different remediation audiences. A logic error
-and an auth bypass on the same line are two distinct findings.
+Exit 3 names a dimension with malformed findings: replace its file
+with its step 5 `sub-agent-failure` finding (reason: malformed
+findings) and rerun. A missing script or any other failure is a
+failure result with reason `tool-failure`.
 
 #### 6d. Challenger pass (dedicated sub-agent)
 

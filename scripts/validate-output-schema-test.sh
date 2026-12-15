@@ -877,69 +877,11 @@ run_test_custom_filename "review-every-listed-category-valid" \
   "${REVIEW_SCHEMA}" \
   "true"
 
-# The category taxonomy is duplicated in the schema, the pre-review and
-# post-review projection allowlists, and the re-review dimension table. All
-# copies must agree, otherwise a schema-valid finding can still break the
-# projection.
-
-# Print the quoted strings inside a jq `def <name>:` block, one per line,
-# ignoring `type == "string"` guards.
-jq_def_strings() {
-  local file="$1" name="$2"
-  awk -v def="def ${name}:" '
-    index($0, def) { found = 1 }
-    found { gsub(/type == "string"/, ""); print }
-    found && /\);/ { exit }
-  ' "${file}" | grep -oE '"[a-z-]+"' | tr -d '"' | sort
-}
-
-assert_same_set() {
-  local test_name="$1" expected="$2" actual="$3"
-  if [[ -z "${expected}" || -z "${actual}" ]]; then
-    echo "FAIL: ${test_name} — could not extract a category list"
-    FAILURES=$((FAILURES + 1))
-  elif [[ "${expected}" == "${actual}" ]]; then
-    echo "PASS: ${test_name}"
-  else
-    echo "FAIL: ${test_name} — category sets differ"
-    diff <(printf '%s\n' "${expected}") <(printf '%s\n' "${actual}") || true
-    FAILURES=$((FAILURES + 1))
-  fi
-}
-
-SCHEMA_CATEGORIES="$(jq -r '."$defs".finding.properties.category.enum[]' "${REVIEW_SCHEMA}" | sort)"
-PRE_REVIEW_ALLOWED="$(jq_def_strings "${SCRIPT_DIR}/pre-review.src.sh" allowed_category)"
-POST_REVIEW_ALLOWED="$(jq_def_strings "${SCRIPT_DIR}/post-review.src.sh" allowed_category)"
-# post-review treats these as non-dimensional; sub-agent-failure is matched
-# separately in non_dimensional_finding.
-POST_REVIEW_NON_DIMENSIONAL="$( (jq_def_strings "${SCRIPT_DIR}/post-review.src.sh" non_dimensional_category; echo "sub-agent-failure") | sort)"
-RE_REVIEW_TABLE="$(awk '
-  /^\| Dimension / { found = 1; next }
-  found && !/^\|/ { exit }
-  found { print }
-' "${SCRIPT_DIR}/../skills/pr-review/references/re-review.md" | grep -oE '`[a-z-]+`' | tr -d '`' | sort)"
-
-assert_same_set "category-allowlist-pre-matches-post" \
-  "${PRE_REVIEW_ALLOWED}" "${POST_REVIEW_ALLOWED}"
-assert_same_set "category-allowlist-matches-re-review-table" \
-  "${PRE_REVIEW_ALLOWED}" "${RE_REVIEW_TABLE}"
-assert_same_set "category-schema-enum-matches-allowlist-plus-non-dimensional" \
-  "${SCHEMA_CATEGORIES}" "$(printf '%s\n%s\n' "${PRE_REVIEW_ALLOWED}" "${POST_REVIEW_NON_DIMENSIONAL}" | sort)"
-
-# The pr-review personas declare their categories in frontmatter; the skill
-# builds each persona's allowed set from it. Together the upstream personas
-# must cover exactly the re-review table.
-PERSONA_CATEGORIES="$(for persona in "${SCRIPT_DIR}"/../skills/pr-review/sub-agents/*.md; do
-  awk '
-    NR == 1 && /^---$/ { in_fm = 1; next }
-    in_fm && /^---$/ { exit }
-    in_fm && /^categories:/ { in_cat = 1; next }
-    in_fm && in_cat && /^  - / { sub(/^  - /, ""); print; next }
-    in_fm && in_cat { in_cat = 0 }
-  ' "${persona}"
-done | sort)"
-assert_same_set "persona-frontmatter-categories-match-re-review-table" \
-  "${RE_REVIEW_TABLE}" "${PERSONA_CATEGORIES}"
+# Every copy of the category taxonomy (schema enum, the pre-review and
+# post-review allowlists, the re-review table, persona frontmatter) must match
+# skills/pr-review/references/category-dimensions.tsv, otherwise a
+# schema-valid finding can still break the projection. That drift check lives
+# in scripts/merge-findings-test.sh.
 
 # --- review-result.schema.json finding dimension ---
 # dimension is optional: results and playback fixtures without it stay valid.
