@@ -2195,10 +2195,15 @@ def ent_close: "&(?:gt;?|#0*62(?![0-9]);?|#x0*3e(?![0-9a-f]);?)";
 def ent_slash: "&#(?:0*47(?![0-9])|x0*2f(?![0-9a-f]));?";
 def hexval: explode | reduce .[] as $c (0; . * 16 + (if $c >= 97 then $c - 87 else $c - 48 end));
 def printable: if . >= 32 and . <= 126 then [.] | implode else "" end;
-def has_marker: ascii_downcase | gsub(zero_width; "") | gsub(ent_open; "<"; "i")
-  | gsub(ent_close; ">"; "i") | gsub(ent_slash; "/"; "i")
-  | gsub("&#x0*(?<h>[0-9a-f]{1,6});?"; .h | hexval | printable)
-  | gsub("&#0*(?<d>[0-9]{1,7});?"; .d | tonumber | printable)
+# One decoding pass over the normalised copy only: &amp;, the < > / entities,
+# and numeric or hex entities for printable ASCII (32..126; others dropped).
+def ent_decode: gsub("&amp;"; "&"; "i") | gsub(ent_open; "<"; "i") | gsub(ent_close; ">"; "i")
+  | gsub(ent_slash; "/"; "i")
+  | gsub("&#x0*(?<h>[0-9a-f]{1,6});?"; .h | ascii_downcase | hexval | printable; "i")
+  | gsub("&#0*(?<d>[0-9]{1,7});?"; .d | tonumber | printable);
+# Decode before lowercasing (an entity can decode to an upper-case letter), and
+# three passes so double-encoded forms such as &#38;#x75; or &amp;#117; settle.
+def has_marker: gsub(zero_width; "") | ent_decode | ent_decode | ent_decode | ascii_downcase
   | gsub("[^a-z0-9]"; "")
   | contains("untrustedpriorreviewdata");
 def neutral: if has_marker then

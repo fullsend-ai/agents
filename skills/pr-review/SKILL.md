@@ -190,7 +190,8 @@ blocks hand-rolled `[ ]` and one-line `if` fetches.
 
 It writes `/sandbox/workspace/pr-head.manifest` beside the tree, one
 `<status> <path>` per line: `ok`, `too-large` (>2 MB), `binary`, `failed`,
-`removed`, or `unsafe` (JSON-quoted paths with a control character, leading `/`, or `..`;
+`removed`, or `unsafe` (JSON-quoted paths with a control, line-separator or format character,
+leading `/`, or `..`;
 never fetch). Only `ok` files are verifiable; contexts carry manifest lines,
 never contents—sub-agents Read the tree.
 
