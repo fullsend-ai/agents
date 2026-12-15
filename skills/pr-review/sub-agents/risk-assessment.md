@@ -31,19 +31,25 @@ The invocation examples use Claude's config directory. On Pi, replace
 `CLAUDE_CONFIG_DIR` with `PI_CODING_AGENT_DIR`; on Codex, with
 `CODEX_HOME`. The same substitution applies to every invocation below.
 
-1. Run the Tier 1 metadata script and capture its output to a
-   per-run-unique temporary file:
+1. Run the Tier 1 metadata script and write the changed-file lists,
+   each to a per-run-unique temporary file (always, before step 2):
    ```bash
    TIER1_FILE="$(mktemp /tmp/risk-tier1.XXXXXX.input)"
    bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-tier1.sh" > "${TIER1_FILE}"
+   SAMPLE_FILE="$(mktemp /tmp/risk-score-sample.XXXXXX.input)"
+   PR_FILES_FILE="$(mktemp /tmp/risk-pr-files.XXXXXX.input)"
+   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-files.sh" "${SAMPLE_FILE}" "${PR_FILES_FILE}"
    ```
-   Pass the file to `risk-score.sh` unmodified, including any UNKNOWN
-   values.
+   Pass the Tier 1 file to `risk-score.sh` unmodified, including any
+   UNKNOWN values.
 
 2. Evaluate Tier 2 (git history) signals per the linked skill's Tier 2
-   procedure: run its git log commands on the changed files listed in
-   the context package — when the PR exceeds the per-file cap, select
-   the file set with `risk-score.sh --sample` first. Average the
+   procedure: run its git log commands in a
+   `while IFS= read -r f; do ...; done < "${PR_FILES_FILE}"` loop, never
+   typing a file name. When the PR exceeds the per-file cap (more than 20
+   changed files), first run
+   `bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-score.sh" --sample "${SAMPLE_FILE}" > "${SAMPLE_FILE}.paths"`
+   and loop over `"${SAMPLE_FILE}.paths"` instead. Average the
    per-file results per dimension and write the **unrounded** averages
    (the script rounds them before banding) to a temporary tier2 file as `DIMENSION=value` lines; if no changed
    file exists in git history, write only `ALL_FILES_NEW=true`; if the
