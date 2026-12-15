@@ -90,9 +90,11 @@
 #   entities, zero-width or punctuation inside) has its zero-width characters
 #   removed and its angle brackets turned into [ ] before rendering; the
 #   fence-count check stays as the backstop.
-#   File names that contain control characters (a newline, for example) are
-#   shown JSON-quoted, as pr-head.manifest already does, so one name stays on
-#   one line of the prompt. A missing or malformed required file fails closed.
+#   File names that contain control, line/paragraph-separator or format
+#   characters (a newline, U+2028, a bidi override, for example) are shown
+#   JSON-quoted with those characters as \uXXXX escapes, and the same escapes
+#   are applied to pr-head.manifest lines, so one name stays on one visible
+#   line of the prompt and matches its head line. A missing or malformed required file fails closed.
 #
 # Sibling resolution:
 #   SKILL_DIR is derived from BASH_SOURCE[0] — "${BASH_SOURCE%/*}/.." — so the
@@ -2191,21 +2193,33 @@ def zero_width: "[\u200b-\u200d\u2060\ufeff]";
 def ent_open: "&(?:lt;?|#0*60(?![0-9]);?|#x0*3c(?![0-9a-f]);?)";
 def ent_close: "&(?:gt;?|#0*62(?![0-9]);?|#x0*3e(?![0-9a-f]);?)";
 def ent_slash: "&#(?:0*47(?![0-9])|x0*2f(?![0-9a-f]));?";
+def hexval: explode | reduce .[] as $c (0; . * 16 + (if $c >= 97 then $c - 87 else $c - 48 end));
+def printable: if . >= 32 and . <= 126 then [.] | implode else "" end;
 def has_marker: ascii_downcase | gsub(zero_width; "") | gsub(ent_open; "<"; "i")
-  | gsub(ent_close; ">"; "i") | gsub(ent_slash; "/"; "i") | gsub("[^a-z0-9]"; "")
+  | gsub(ent_close; ">"; "i") | gsub(ent_slash; "/"; "i")
+  | gsub("&#x0*(?<h>[0-9a-f]{1,6});?"; .h | hexval | printable)
+  | gsub("&#0*(?<d>[0-9]{1,7});?"; .d | tonumber | printable)
+  | gsub("[^a-z0-9]"; "")
   | contains("untrustedpriorreviewdata");
 def neutral: if has_marker then
     gsub(zero_width; "") | gsub(ent_open; "["; "i") | gsub(ent_close; "]"; "i")
     | gsub(ent_slash; "/"; "i")
-    | gsub("[\\p{Ps}\\p{Pi}<\uff1c\ufe64\u2264\u226a\u22d8]"; "[")
-    | gsub("[\\p{Pe}\\p{Pf}>\uff1e\ufe65\u2265\u226b\u22d9]"; "]")
+    | gsub("[\\p{Ps}\\p{Pi}<\uff1c\ufe64\u2264\u226a\u22d8\u02c2\u1438\u16b2]"; "[")
+    | gsub("[\\p{Pe}\\p{Pf}>\uff1e\ufe65\u2265\u226b\u22d9\u02c3\u1433]"; "]")
     | gsub("\\p{Sm}"; "[")
   else . end;
-def shown: if test("[[:cntrl:]]") then @json else . end;
+def hex4: [(. / 4096 | floor) % 16, (. / 256 | floor) % 16, (. / 16 | floor) % 16, . % 16]
+  | map(if . < 10 then . + 48 else . + 87 end) | implode;
+def ucode: if . > 65535 then (. - 65536) as $v
+  | "\\u" + ((55296 + ($v / 1024 | floor)) | hex4) + "\\u" + ((56320 + ($v % 1024)) | hex4)
+  else "\\u" + hex4 end;
+def esc_extra: gsub("(?<c>[\\p{Cc}\\p{Zl}\\p{Zp}\\p{Cf}])"; .c | explode[0] | ucode);
+def shown: if test("[\\p{Cc}\\p{Zl}\\p{Zp}\\p{Cf}]") then @json | esc_extra else . end;
 def lines: split("\n") | map(select(length > 0));
-def oneline: gsub("[[:cntrl:]]"; " ");
+def oneline: gsub("[\\p{Cc}\\p{Zl}\\p{Zp}\\p{Cf}]"; " ");
 ($derived[0]) as $p |
 ($triage[0]) as $t |
+($p.head | map(esc_extra)) as $head |
 ($p.files | map(.file | shown)) as $all_files |
 {
   version: 1,
@@ -2220,13 +2234,13 @@ def oneline: gsub("[[:cntrl:]]"; " ");
       changed_files_stats: [$p.files[] | {file: (.file | shown), additions, deletions}],
       pr_metadata: {title: $p.title, author: $p.author, labels: $p.labels,
                     is_draft: $p.is_draft, pr_body_path: $body_path} }
-    + (if ($p.head | length) == 0 then {}
-       elif $t == null then {pr_head_manifest: $p.head}
+    + (if ($head | length) == 0 then {}
+       elif $t == null then {pr_head_manifest: $head}
        else
          ([$t.security_critical_files[]
            | {key: (.file | shown), value: ((.reason // "") | tostring | oneline | .[0:200])}]
           | from_entries) as $crit
-         | [$p.head[] | {line: ., path: ((capture("^[^ ]+ (?<p>.*)$") // {p: ""}).p)}] as $hl
+         | [$head[] | {line: ., path: ((capture("^[^ ]+ (?<p>.*)$") // {p: ""}).p)}] as $hl
          | { pr_head_security_critical:
                [$hl[] | select(.path as $x | $crit | has($x)) | "\(.line) — \($crit[.path])"],
              pr_head_standard: [$hl[] | select(.path as $x | $crit | has($x) | not) | .line],

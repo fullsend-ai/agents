@@ -199,7 +199,7 @@ Collect bare `#N` and same-repository issue URLs from the title, body
 file (`pr-body.txt` GitHub, `mr-body.txt` GitLab), and commits; match
 host/repository to PR, extract and deduplicate the issue numbers; write them as
 digits only (no `#`), one per line, with your file-writing tool to
-`/sandbox/workspace/issue-numbers.txt`, then run forge
+`/sandbox/workspace/issue-numbers.txt` (empty when there are none), then run forge
 **"Issue context"** commands.
 
 [Verify PR claims and dependencies](references/dependency-scope.md).

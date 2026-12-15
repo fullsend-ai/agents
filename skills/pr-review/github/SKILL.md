@@ -73,11 +73,11 @@ test -s /sandbox/workspace/pr-diff.txt || echo "EMPTY DIFF — produce a failure
 PR_HEAD=/sandbox/workspace/pr-head; WORK=/sandbox/workspace/pr-head.work; MANIFEST=/sandbox/workspace/pr-head.manifest
 FILES=/sandbox/workspace/pr-files.json
 mkdir -p "$PR_HEAD" "$WORK"; : > "$MANIFEST"; : > "$WORK/failed"; FETCH_START=$(date +%s)
-jq -r '.[] | select(.status == "removed") | "removed \(.filename | if test("[[:cntrl:]]") then @json else . end)"' "$FILES" >> "$MANIFEST"
+jq -r '.[] | select(.status == "removed") | "removed \(.filename | if test("[\\p{Cc}\\p{Zl}\\p{Zp}\\p{Cf}]") then @json else . end)"' "$FILES" >> "$MANIFEST"
 jq -r '.[] | select(.status != "removed") | .filename
-  | select(test("[[:cntrl:]]") or startswith("/") or test("(^|/)\\.\\.(/|$)")) | "unsafe \(. | @json)"' "$FILES" >> "$MANIFEST"
+  | select(test("[\\p{Cc}\\p{Zl}\\p{Zp}\\p{Cf}]") or startswith("/") or test("(^|/)\\.\\.(/|$)")) | "unsafe \(. | @json)"' "$FILES" >> "$MANIFEST"
 jq -r '.[] | select(.status != "removed") | .filename
-  | select((test("[[:cntrl:]]") or startswith("/") or test("(^|/)\\.\\.(/|$)")) | not)' "$FILES" > "$WORK/files"
+  | select((test("[\\p{Cc}\\p{Zl}\\p{Zp}\\p{Cf}]") or startswith("/") or test("(^|/)\\.\\.(/|$)")) | not)' "$FILES" > "$WORK/files"
 n=0
 while IFS= read -r f; do
   mkdir -p "$PR_HEAD/$(dirname -- "$f")"
@@ -106,6 +106,7 @@ echo "pr-head: $OK of $ALL files ok in $(( FETCH_END - FETCH_START ))s"
 # bare `#N` and same-repository issue URLs; never fetch contributor-named repos.
 issue_context=/sandbox/workspace/issue-context.txt
 : > "$issue_context"
+touch /sandbox/workspace/issue-numbers.txt
 while IFS= read -r n; do
   printf '%s' "$n" | grep -Eqxz '[1-9][0-9]*' || { echo "skipping a non-numeric issue number" >&2; continue; }
   gh api "repos/${REPO_FULL_NAME}/issues/${n}" --jq '{number, title, body}' < /dev/null >> "$issue_context" \

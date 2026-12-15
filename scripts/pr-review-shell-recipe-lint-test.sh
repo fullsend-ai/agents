@@ -140,10 +140,15 @@ for forge in github gitlab; do
   skill="${REPO_ROOT}/skills/pr-review/${forge}/SKILL.md"
   if grep -qF 'test("\n")' "${skill}"; then
     fail "${forge}: head-tree recipe quotes only newlines"
-  elif [ "$(grep -cF 'test("[[:cntrl:]]")' "${skill}")" -ge 3 ]; then
-    pass "${forge}: head-tree recipe quotes any control character"
+  elif [ "$(grep -cF 'test("[\\p{Cc}\\p{Zl}\\p{Zp}\\p{Cf}]")' "${skill}")" -ge 3 ]; then
+    pass "${forge}: head-tree recipe quotes control, separator and format characters"
   else
     fail "${forge}: head-tree recipe quoting gate not found"
+  fi
+  if grep -qxF 'touch /sandbox/workspace/issue-numbers.txt' "${skill}"; then
+    pass "${forge}: issue loop works when no issue numbers were written"
+  else
+    fail "${forge}: issue loop reads issue-numbers.txt without creating it"
   fi
 done
 
