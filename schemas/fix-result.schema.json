@@ -132,7 +132,7 @@
     "summary": {
       "type": "string",
       "maxLength": 4096,
-      "description": "Summary of what the fix agent did, posted at the top of the PR/MR summary comment. GitHub/GitLab-flavored Markdown, posted without escaping: put tag names, identifiers, paths and shell snippets in backticks, and escape a literal < meant as text (\\<). May use block-level Markdown. Close every code fence, HTML comment and HTML element you open: an unclosed one hides the rest of the comment, including the Next steps footer. Every other prose field is inline Markdown spliced into a list item, bullet or quote: one paragraph on one line, nothing that starts a new block (heading, fence, list marker, blockquote, table, thematic break, four-space indent or HTML block); do not indent to fit the slot."
+      "description": "Summary of what the fix agent did, posted at the top of the PR/MR summary comment. GitHub/GitLab-flavored Markdown, posted without escaping: put tag names, identifiers, paths and shell snippets in backticks, and escape a literal < meant as text (\\<). May use block-level Markdown. Close every code fence, HTML comment and HTML element you open: an unclosed one hides the rest of the comment, including the Next steps footer. The comment's other prose fields are inline Markdown spliced into a list item, bullet or quote: one paragraph on one line, nothing that starts a new block (heading, fence, list marker, blockquote, table, thematic break, four-space indent or HTML block); do not indent to fit the slot."
     },
     "strategy_change": {
       "type": ["string", "null"],
@@ -213,7 +213,7 @@
       "minLength": 1,
       "maxLength": 8000,
       "pattern": "\\S",
-      "description": "Optional replacement PR/MR description. Set only when this run made the current description materially inaccurate. Requires pr_body_base_sha256. The post-script keeps the existing issue-closing reference and post-script verification section, drops any copies of them from this text, and applies it only after schema validation and the secret scan pass and the live body still matches pr_body_base_sha256."
+      "description": "Optional replacement PR/MR description. Set only when this run made the current description materially inaccurate. Requires pr_body_base_sha256. The post-script keeps the existing issue-closing reference and post-script verification section, drops any copies of them from this text, and applies it only after schema validation and the secret scan pass and the live body still matches pr_body_base_sha256. Block-level GitHub/GitLab-flavored Markdown — keep the repo's PR template section structure. The inline-Markdown rule for the summary comment's fields does not apply here."
     },
     "pr_body_base_sha256": {
       "type": "string",

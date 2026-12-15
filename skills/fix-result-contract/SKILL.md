@@ -71,7 +71,7 @@ Prose fields are GitHub/GitLab-flavored Markdown, posted unescaped.
 Backtick tag names, identifiers, paths and shell snippets (`` `<h2>` ``);
 escape a literal `<` meant as text (`\<`). Close every code fence, HTML
 comment and HTML element you open — an unclosed one hides the rest of the
-comment, including the Next steps footer. `summary` may use block-level Markdown. Every other prose field is
+comment, including the Next steps footer. `summary` may use block-level Markdown. The comment's other prose fields are
 spliced into a line the post-script builds:
 
 ```
@@ -92,6 +92,8 @@ Write each field for its slot: `diagnosis` and `remediation` are joined
 into one line, and a decision point's three fields become one sentence
 (don't restate the decision in `rationale`). `description`/`reason` are
 also posted as the reply in the finding's review thread.
+
+`pr_title` and `pr_body` are different — see "Propose PR/MR metadata" below.
 
 ## Propose PR/MR metadata
 
