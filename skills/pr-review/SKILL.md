@@ -580,9 +580,10 @@ For each selected sub-agent, assemble a context package containing:
 - `pr_body_path`: absolute path to the step-2 body,
   `/sandbox/workspace/pr-body.txt` (GitHub) or `/sandbox/workspace/mr-body.txt` (GitLab)
 - `issue_context`: the forge "Issue context" commands write the
-  fetched title/body/comments to `/sandbox/workspace/issue-context.txt`; the
-  composer passes `{path, available, evidence}` — `evidence` is its
-  first 4,000 characters, which the risk scorer reads inline;
+  fetched title/body/comments to `/sandbox/workspace/issue-context.txt` and the
+  fetch status beside it; the composer passes `{path, available, incomplete,} . "\n" .
+  q{  evidence}` — `evidence` is its first 4,000 characters, which the risk scorer
+  reads inline;
   `commit_messages`: untrusted path or omitted;
   `commit_messages_available` and `commit_messages_incomplete`:
   forge status; omit all on an unsupported forge

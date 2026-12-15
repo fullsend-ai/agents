@@ -67,8 +67,12 @@
 #                                        and challenger prompts)
 #     pr-commit-messages.txt + -available + -incomplete
 #                                        commit_messages (GitHub only)
-#     issue-context.txt                  issue_context path + first 4000 characters
-#                                        as evidence, when non-empty
+#     issue-numbers.txt, issue-context.txt + -available + -incomplete
+#                                        issue_context, only when issue-numbers.txt
+#                                        lists a number (otherwise "no linked issue"):
+#                                        path, available/incomplete from the flag
+#                                        files (missing means unavailable and
+#                                        incomplete), first 4000 characters as evidence
 #     pr-incremental-diff.txt, pr-changed-files.txt, pr-compare-incomplete
 #                                        incremental_diff, changed_since_prior
 #                                        (only when PRIOR_REVIEW_SHA is set; the
@@ -1706,8 +1710,8 @@ _render_dimension_prompt() {
       elif [ "$ic_type" = "object" ]; then
         local ic_path ic_avail ic_incomp ic_evidence
         ic_path="$(jq -r '.sections.issue_context.path // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
-        ic_avail="$(jq -r '.sections.issue_context.available // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
-        ic_incomp="$(jq -r '.sections.issue_context.incomplete // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+        ic_avail="$(jq -r '.sections.issue_context.available | if . == null then "" else tostring end' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+        ic_incomp="$(jq -r '.sections.issue_context.incomplete | if . == null then "" else tostring end' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         ic_evidence="$(jq -r '.sections.issue_context.evidence // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
         if [ -n "$ic_path" ]; then
           printf 'Path: %s\n' "$ic_path"
@@ -1884,8 +1888,8 @@ _render_risk_assessment_prompt() {
         if [ -n "$ic_path" ]; then
           printf 'Path: %s\n' "$ic_path"
           local ic_avail ic_incomp ic_evidence
-          ic_avail="$(jq -r '.sections.issue_context.available // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
-          ic_incomp="$(jq -r '.sections.issue_context.incomplete // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+          ic_avail="$(jq -r '.sections.issue_context.available | if . == null then "" else tostring end' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
+          ic_incomp="$(jq -r '.sections.issue_context.incomplete | if . == null then "" else tostring end' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
           ic_evidence="$(jq -r '.sections.issue_context.evidence // empty' "$mf" 2>/dev/null || echo "")"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
           if [ -n "$ic_avail" ]; then printf 'Available: %s\n' "$ic_avail"; fi
           if [ -n "$ic_incomp" ]; then printf 'Incomplete: %s\n' "$ic_incomp"; fi
@@ -2266,8 +2270,10 @@ def oneline: gsub("[\\p{Cc}\\p{Zl}\\p{Zp}\\p{Cf}]"; " ");
        else {commit_messages: {path: $commit_path, available: true,
                                incomplete: ($commit_incomplete == "true")}} end)
     + (if $issue_path == "" then {}
-       else {issue_context: {path: $issue_path, available: true,
-                             evidence: ($issue_text | .[0:4000])}} end)
+       else {issue_context: ({path: $issue_path, available: ($issue_available == "true"),
+                              incomplete: ($issue_incomplete == "true")}
+                             + (if $issue_text == "" then {}
+                                else {evidence: ($issue_text | .[0:4000])} end))} end)
     + (if $prior_findings[0] == null then {} else {prior_findings: $prior_findings[0]} end)
     + (if $remediation[0] == null then {} else {remediation_candidates: $remediation[0]} end)
     + (if $dependency_scope_set == "1"
@@ -2502,10 +2508,20 @@ _ws_build_manifest() {
     fi
   fi
 
-  local issue_path="" issue_file=/dev/null
-  if [ -s "${ws}/issue-context.txt" ]; then
+  # Linked issues exist only when issue-numbers.txt lists one. Their fetch
+  # status comes from the flag files; a missing flag fails closed.
+  local issue_path="" issue_file=/dev/null issue_available="false" issue_incomplete="true"
+  if grep -q '[^[:space:]]' "${ws}/issue-numbers.txt" 2>/dev/null; then  # SH-009: a missing list means no linked issue
     issue_path="${ws}/issue-context.txt"
-    issue_file="${issue_path}"
+    if [ -f "${issue_path}" ]; then
+      issue_file="${issue_path}"
+    fi
+    if [ "$(cat "${ws}/issue-context-available" 2>/dev/null)" = "true" ]; then  # SH-009: a missing flag file means unavailable
+      issue_available="true"
+    fi
+    if [ "$(cat "${ws}/issue-context-incomplete" 2>/dev/null)" = "false" ]; then  # SH-009: a missing flag file means incomplete
+      issue_incomplete="false"
+    fi
   fi
 
   local dependency_scope_set=0
@@ -2538,6 +2554,8 @@ _ws_build_manifest() {
       --arg commit_path "$commit_path" \
       --arg commit_incomplete "$commit_incomplete" \
       --arg issue_path "$issue_path" \
+      --arg issue_available "$issue_available" \
+      --arg issue_incomplete "$issue_incomplete" \
       --arg dependency_scope_set "$dependency_scope_set" \
       --arg governance "${REVIEW_PROTECTED_PATHS:-}" \
       "${WS_MANIFEST_FILTER}" > "$out" 2>/dev/null; then  # SH-009: the exit code decides
