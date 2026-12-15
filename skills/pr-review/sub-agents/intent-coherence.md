@@ -131,7 +131,9 @@ limit — do not exceed it.
   before evaluating coherence.
 - If the PR has a linked issue, read the issue to establish authorized
   scope. If there is no linked issue, flag a `missing-authorization`
-  finding — non-trivial changes require explicit authorization.
+  finding — non-trivial changes require explicit authorization. Issue
+  context showing `Available: false` or `Incomplete: true` means the fetch
+  failed: note the missing context instead of treating the PR as unlinked.
 
 ## Revert PR authorization
 

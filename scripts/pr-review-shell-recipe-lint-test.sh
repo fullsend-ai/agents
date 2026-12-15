@@ -152,6 +152,16 @@ for forge in github gitlab; do
   fi
 done
 
+# --- A failed issue fetch is not read as "no linked issue" -------------------
+for f in skills/pr-review/SKILL.md skills/pr-review/sub-agents/intent-coherence.md; do
+  joined="$(tr '\n' ' ' < "${REPO_ROOT}/${f}" | tr -s ' ')"
+  if printf '%s' "${joined}" | grep -qF 'showing `Available: false` or `Incomplete: true` means the fetch failed'; then
+    pass "${f}: explains a failed issue fetch"
+  else
+    fail "${f}: does not explain a failed issue fetch"
+  fi
+done
+
 # --- The lint catches the shapes it is meant to catch --------------------------
 # Lines copied from recipes this repository used to carry, plus the shapes a
 # model invents when nothing tells it otherwise.

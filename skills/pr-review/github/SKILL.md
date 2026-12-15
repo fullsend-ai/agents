@@ -104,25 +104,28 @@ echo "pr-head: $OK of $ALL files ok in $(( FETCH_END - FETCH_START ))s"
 # Linked issues from the PR repository, written to issue-context.txt for the
 # composer, from the numbers step 2b writes to issue-numbers.txt. Step 2b resolves
 # bare `#N` and same-repository issue URLs; never fetch contributor-named repos.
-# The -available / -incomplete files record the fetch status, as for commit messages.
-issue_context=/sandbox/workspace/issue-context.txt
+# The -available / -incomplete files record the fetch status, as for commit messages;
+# each response is staged in /tmp and appended only when its request succeeded.
+issue_context=/sandbox/workspace/issue-context.txt; fetched=/tmp/issue-fetch.json
 : > "$issue_context"
 touch /sandbox/workspace/issue-numbers.txt
 ok=0; failed=0
-while IFS= read -r n; do
+while IFS= read -r n || test -n "$n"; do
+  printf '%s' "$n" | grep -q '[^[:space:]]' || continue
   printf '%s' "$n" | grep -Eqxz '[1-9][0-9]*' || { echo "skipping a non-numeric issue number" >&2; failed=$(( failed + 1 )); continue; }
-  if gh api "repos/${REPO_FULL_NAME}/issues/${n}" --jq '{number, title, body}' < /dev/null >> "$issue_context"; then
-    ok=$(( ok + 1 ))
+  if gh api "repos/${REPO_FULL_NAME}/issues/${n}" --jq '{number, title, body}' < /dev/null > "$fetched"; then
+    cat "$fetched" >> "$issue_context"; ok=$(( ok + 1 ))
   else
     failed=$(( failed + 1 )); echo "issue ${n}: fetch failed" >&2
   fi
   if gh api --paginate "repos/${REPO_FULL_NAME}/issues/${n}/comments" \
-    --jq 'map({author: .user.login, body})' < /dev/null >> "$issue_context"; then
-    ok=$(( ok + 1 ))
+    --jq 'map({author: .user.login, body})' < /dev/null > "$fetched"; then
+    cat "$fetched" >> "$issue_context"; ok=$(( ok + 1 ))
   else
     failed=$(( failed + 1 )); echo "issue ${n}: comments fetch failed" >&2
   fi
 done < /sandbox/workspace/issue-numbers.txt
+: > "$fetched"
 { test "$ok" -gt 0 && echo true || echo false; } > /sandbox/workspace/issue-context-available
 { test "$failed" -gt 0 && echo true || echo false; } > /sandbox/workspace/issue-context-incomplete
 ```

@@ -637,6 +637,16 @@ check "issue status: every fetch failing renders unavailable" \
   test "$(printf '%s\n' "${OUT}" | grep -E '^(Available|Incomplete):' | tr '\n' ' ')" = "Available: false Incomplete: true "
 check "issue status: a failed fetch is not rendered as no linked issue" test "$(printf '%s\n' "${OUT}" | grep -c 'no linked issue')" -eq 0
 check "issue status: a failed fetch still names the path" grep -qxF "Path: ${IC}/issue-context.txt" "${WORK}/ic-failed.prompt"
+WS_SAVED="${WS}"
+WS="${IC}"
+compose ic-risk --agent risk-assessment --runtime-kind none
+WS="${WS_SAVED}"
+check "issue status: risk-assessment shows the failed fetch" \
+  test "$(section "${WORK}/ic-risk.prompt" '### Issue context' | grep -E '^(Available|Incomplete):' | tr '\n' ' ')" = "Available: false Incomplete: true "
+printf '%s\n' false > "${IC}/issue-context-incomplete"
+OUT="$(issue_section ic-falsefalse)"
+check "issue status: unavailable with incomplete=false still renders incomplete" \
+  test "$(printf '%s\n' "${OUT}" | grep -E '^(Available|Incomplete):' | tr '\n' ' ')" = "Available: false Incomplete: true "
 rm -f "${IC}/issue-context-available" "${IC}/issue-context-incomplete"
 printf '%s\n' 'partial text' > "${IC}/issue-context.txt"
 OUT="$(issue_section ic-noflags)"
@@ -654,7 +664,7 @@ printf '%s\n' '#!/usr/bin/env bash' \
   'for a in "$@"; do case "$a" in */issues/9|*/issues/9/*|*/issues/7/comments) exit 1 ;; esac; done' \
   'echo "{\"number\": 1}"' > "${STUB}/gh"
 printf '%s\n' '#!/usr/bin/env bash' \
-  'for a in "$@"; do case "$a" in */issues/9|*/issues/9/*|*/issues/7/notes) exit 22 ;; */notes) echo "[]"; exit 0 ;; */issues/*) echo "{\"iid\": 1}"; exit 0 ;; esac; done' \
+  'for a in "$@"; do case "$a" in */issues/9|*/issues/9/*|*/issues/7/notes*) exit 22 ;; */notes*) echo "[]"; exit 0 ;; */issues/*) echo "{\"iid\": 1}"; exit 0 ;; esac; done' \
   'exit 22' > "${STUB}/curl"
 chmod +x "${STUB}/gh" "${STUB}/curl"
 # run_issue_recipe FORGE NUMBERS... - print "available incomplete" after the recipe runs.
@@ -663,9 +673,11 @@ run_issue_recipe() {
   shift
   rm -rf "${dir}"
   mkdir -p "${dir}"
-  if [ "$#" -gt 0 ]; then printf '%s\n' "$@" > "${dir}/issue-numbers.txt"; fi
+  if [ -n "${RAW_NUMBERS+x}" ]; then printf '%s' "${RAW_NUMBERS}" > "${dir}/issue-numbers.txt"
+  elif [ "$#" -gt 0 ]; then printf '%s\n' "$@" > "${dir}/issue-numbers.txt"; fi
   extract_issue_block "${REPO_ROOT}/skills/pr-review/${forge}/SKILL.md" \
     | sed -e "s#/sandbox/workspace#${dir}#g" -e "s#/tmp/gitlab-api.curlrc#${dir}/curlrc#g" \
+      -e "s#/tmp/issue-fetch.json#${dir}/issue-fetch.json#g" \
       -e 's#<GITLAB_HOST>#gitlab.example.com#g; s#<REPO_ENCODED>#grp%2Fproj#g' > "${dir}/block.sh"
   (cd "${dir}" && env PATH="${STUB}:${PATH}" REPO_FULL_NAME=org/repo GITLAB_TOKEN=x bash block.sh > /dev/null 2>&1)
   printf '%s %s\n' "$(cat "${dir}/issue-context-available" 2>/dev/null)" "$(cat "${dir}/issue-context-incomplete" 2>/dev/null)"
@@ -677,6 +689,12 @@ for forge in github gitlab; do
   check "issue recipe (${forge}): every fetch fails" test "$(run_issue_recipe "${forge}" 9)" = "false true"
   check "issue recipe (${forge}): a non-numeric line counts as incomplete" test "$(run_issue_recipe "${forge}" 5 'x;y')" = "true true"
   check "issue recipe (${forge}): no numbers file" test "$(run_issue_recipe "${forge}")" = "false false"
+  check "issue recipe (${forge}): a last line without a newline is read" \
+    test "$(RAW_NUMBERS='5' run_issue_recipe "${forge}")" = "true false"
+  check "issue recipe (${forge}): only a non-numeric line" test "$(run_issue_recipe "${forge}" 'x')" = "false true"
+  check "issue recipe (${forge}): blank lines are skipped" test "$(run_issue_recipe "${forge}" 5 '' '  ')" = "true false"
+  check "issue recipe (${forge}): the staging file is cleared after the loop" \
+    test ! -s "${WORK}/recipe-${forge}/issue-fetch.json"
 done
 check "issue status: no marker file was created" no_marker
 

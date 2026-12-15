@@ -581,8 +581,8 @@ For each selected sub-agent, assemble a context package containing:
   `/sandbox/workspace/pr-body.txt` (GitHub) or `/sandbox/workspace/mr-body.txt` (GitLab)
 - `issue_context`: the forge "Issue context" commands write the
   fetched title/body/comments to `/sandbox/workspace/issue-context.txt` and the
-  fetch status beside it; the composer passes `{path, available, incomplete,} . "\n" .
-  q{  evidence}` — `evidence` is its first 4,000 characters, which the risk scorer
+  fetch status beside it; the composer passes `{path, available, incomplete,
+  evidence}` — `evidence` is its first 4,000 characters, which the risk scorer
   reads inline;
   `commit_messages`: untrusted path or omitted;
   `commit_messages_available` and `commit_messages_incomplete`:
@@ -1089,7 +1089,9 @@ This is not optional — the `review-result.schema.json` schema rejects
 so omitting the finding is the only way an approval can slip through.
 Always emit the finding.
 
-1. **Insufficient context** — the PR has no linked issue, or the PR
+1. **Insufficient context** — the PR has no linked issue (issue context
+   showing `Available: false` or `Incomplete: true` means the fetch failed:
+   say the issue could not be read), or the PR
    description does not explain why the protected files are being
    changed: raise a **high** finding with category `protected-path`.
    The description MUST list the affected protected files and state

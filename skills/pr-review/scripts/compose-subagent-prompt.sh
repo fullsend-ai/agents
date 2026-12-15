@@ -2519,7 +2519,9 @@ _ws_build_manifest() {
     if [ "$(cat "${ws}/issue-context-available" 2>/dev/null)" = "true" ]; then  # SH-009: a missing flag file means unavailable
       issue_available="true"
     fi
-    if [ "$(cat "${ws}/issue-context-incomplete" 2>/dev/null)" = "false" ]; then  # SH-009: a missing flag file means incomplete
+    # incomplete may be false only when the context is available.
+    if [ "${issue_available}" = "true" ] \
+      && [ "$(cat "${ws}/issue-context-incomplete" 2>/dev/null)" = "false" ]; then  # SH-009: a missing flag file means incomplete
       issue_incomplete="false"
     fi
   fi

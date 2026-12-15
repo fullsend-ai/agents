@@ -144,12 +144,13 @@ OLDMASK=$(umask); umask 077; printf 'header = "PRIVATE-TOKEN: %s"\n' "${GITLAB_T
 # Linked issues, written to issue-context.txt for the composer. Step 2b
 # resolves bare `#N` and same-repository issue URLs only and writes the
 # numbers to issue-numbers.txt. The -available / -incomplete files record the
-# fetch status; each response goes to a file first so a failed request counts.
-issue_context=/sandbox/workspace/issue-context.txt; fetched=/sandbox/workspace/issue-fetch.json
+# fetch status; each response is staged in /tmp first so a failed request counts.
+issue_context=/sandbox/workspace/issue-context.txt; fetched=/tmp/issue-fetch.json
 : > "$issue_context"
 touch /sandbox/workspace/issue-numbers.txt
 ok=0; failed=0
-while IFS= read -r n; do
+while IFS= read -r n || test -n "$n"; do
+  printf '%s' "$n" | grep -q '[^[:space:]]' || continue
   printf '%s' "$n" | grep -Eqxz '[1-9][0-9]*' || { echo "skipping a non-numeric issue number" >&2; failed=$(( failed + 1 )); continue; }
   if curl --fail --silent --show-error -K /tmp/gitlab-api.curlrc \
       "https://<GITLAB_HOST>/api/v4/projects/<REPO_ENCODED>/issues/${n}" < /dev/null > "$fetched" \
@@ -159,13 +160,14 @@ while IFS= read -r n; do
     failed=$(( failed + 1 )); echo "issue ${n}: fetch failed" >&2
   fi
   if curl --fail --silent --show-error -K /tmp/gitlab-api.curlrc \
-      "https://<GITLAB_HOST>/api/v4/projects/<REPO_ENCODED>/issues/${n}/notes" < /dev/null > "$fetched" \
+      "https://<GITLAB_HOST>/api/v4/projects/<REPO_ENCODED>/issues/${n}/notes?per_page=100" < /dev/null > "$fetched" \
     && jq 'map({author: .author.username, body})' "$fetched" >> "$issue_context"; then
     ok=$(( ok + 1 ))
   else
     failed=$(( failed + 1 )); echo "issue ${n}: notes fetch failed" >&2
   fi
 done < /sandbox/workspace/issue-numbers.txt
+: > "$fetched"
 { test "$ok" -gt 0 && echo true || echo false; } > /sandbox/workspace/issue-context-available
 { test "$failed" -gt 0 && echo true || echo false; } > /sandbox/workspace/issue-context-incomplete
 
