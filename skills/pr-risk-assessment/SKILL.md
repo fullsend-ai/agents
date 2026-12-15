@@ -176,8 +176,10 @@ replace `CLAUDE_CONFIG_DIR` with `PI_CODING_AGENT_DIR`; on Codex, with
 
 1. **Find the Tier 1 signals file:** use
    `/sandbox/workspace/risk-tier1-signals.env` as `TIER1_FILE` if it is
-   non-empty. Otherwise (`risk-score.sh` rejects a missing or empty
-   file) write an all-`UNKNOWN` one and set `degraded` to
+   non-empty and holds at least one signal that is not `UNKNOWN`. If
+   the file is missing, empty, or its signals are all `UNKNOWN`
+   (`risk-score.sh` rejects a missing or empty file), Tier 1
+   collection failed: write an all-`UNKNOWN` one and set `degraded` to
    `"tier1-input-missing"`:
    ```bash
    TIER1_FILE="$(mktemp /tmp/risk-tier1.XXXXXX.input)"
