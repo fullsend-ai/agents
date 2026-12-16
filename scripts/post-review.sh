@@ -1638,7 +1638,7 @@ LABEL_GUARD_SH_LOADED=1
 LABEL_RESERVED_OR_LEGACY_RE='^(fs:|risk/|fullsend-fix-budget/)|^(ready-for-triage|ready-to-code|ready-for-review|skip-triage|needs-info|duplicate|blocked|triaged|question|not-planned|completed|pr-open|ready-for-merge|requires-manual-review|rejected|fullsend-no-fix|fullsend-fix|needs-human|code-agent-failed|fix-agent-failed|meeting-notes|bug|documentation|feature)$'
 
 label_has_edge_whitespace() {
-  [[ "$1" =~ ^[[:space:]]|[[:space:]]$ ]]
+  [[ "$1" =~ (^[[:space:]]|[[:space:]]$) ]]
 }
 
 label_has_double_colon() {
@@ -2971,9 +2971,17 @@ if [[ "${HAS_RISK}" == "true" ]]; then
       critical) RISK_COLOR="B60205" ;;
     esac
 
-    echo "Applying risk/${RISK_LEVEL} label"
-    forge_create_label "risk/${RISK_LEVEL}" "PR risk: ${RISK_LEVEL}" "${RISK_COLOR}"
-    forge_add_label_edit "risk/${RISK_LEVEL}"
+    echo "Applying fs:review:risk/${RISK_LEVEL} label"
+    forge_create_label "fs:review:risk/${RISK_LEVEL}" "PR risk: ${RISK_LEVEL}" "${RISK_COLOR}"
+    forge_add_label_edit "fs:review:risk/${RISK_LEVEL}"
+
+    # Label writes are best effort. Retire the same-tier legacy label only
+    # after the forge confirms that its replacement is on the PR.
+    if risk_labels=$(forge_get_pr_labels) &&
+      grep -Fxq "fs:review:risk/${RISK_LEVEL}" <<< "${risk_labels}" &&
+      grep -Fxq "risk/${RISK_LEVEL}" <<< "${risk_labels}"; then
+      forge_remove_label_edit "risk/${RISK_LEVEL}"
+    fi
 
     # Post sticky risk comment
     RISK_RATIONALE=$(jq -r '(.risk_assessment.rationale // "No rationale provided.")[0:2000]' "${RESULT_FILE}" \
@@ -3657,12 +3665,12 @@ fi
 # labels in the loop that follows.
 OUTCOME_LABEL=""
 if [ "${ACTION}" = "approve" ] && [ "${DOWNGRADED}" = "false" ] && [ "${PR_IS_DRAFT}" != "true" ]; then
-  OUTCOME_LABEL="ready-for-merge"
+  OUTCOME_LABEL="fs:review:ready-for-merge"
 elif { [ "${ACTION}" = "approve" ] && { [ "${DOWNGRADED}" = "true" ] || [ "${PR_IS_DRAFT}" = "true" ]; }; } || \
      [ "${ACTION}" = "comment" ]; then
-  OUTCOME_LABEL="requires-manual-review"
+  OUTCOME_LABEL="fs:review:manual-review"
 elif [ "${ACTION}" = "reject" ]; then
-  OUTCOME_LABEL="rejected"
+  OUTCOME_LABEL="fs:review:rejected"
 fi
 
 # Remove stale outcome labels from prior runs, skipping the label we are
@@ -3694,29 +3702,29 @@ if [ "${ACTION}" = "failure" ]; then
   exit 1
 fi
 
-if [ "${OUTCOME_LABEL}" = "ready-for-merge" ]; then
-  echo "Approve disposition — applying ready-for-merge label"
-  forge_create_label "ready-for-merge" "All reviewers approved — ready to merge" "0E8A16"
-  forge_add_label_edit "ready-for-merge"
-elif [ "${OUTCOME_LABEL}" = "requires-manual-review" ]; then
+if [ "${OUTCOME_LABEL}" = "fs:review:ready-for-merge" ]; then
+  echo "Approve disposition — applying fs:review:ready-for-merge label"
+  forge_create_label "fs:review:ready-for-merge" "All reviewers approved — ready to merge" "0E8A16"
+  forge_add_label_edit "fs:review:ready-for-merge"
+elif [ "${OUTCOME_LABEL}" = "fs:review:manual-review" ]; then
   if [ "${PR_IS_DRAFT}" = "true" ] && [ "${ACTION}" = "approve" ]; then
-    echo "PR is a draft — skipping ready-for-merge, applying requires-manual-review"
+    echo "PR is a draft — skipping fs:review:ready-for-merge, applying fs:review:manual-review"
   else
-    echo "Review requires human judgment — applying requires-manual-review label"
+    echo "Review requires human judgment — applying fs:review:manual-review label"
   fi
-  forge_create_label "requires-manual-review" "Review requires human judgment" "FBCA04"
-  forge_add_label_edit "requires-manual-review"
-elif [ "${OUTCOME_LABEL}" = "rejected" ]; then
+  forge_create_label "fs:review:manual-review" "Review requires human judgment" "FBCA04"
+  forge_add_label_edit "fs:review:manual-review"
+elif [ "${OUTCOME_LABEL}" = "fs:review:rejected" ]; then
   if [ "${CLOSE_ON_REJECT}" = "true" ]; then
     echo "Reject disposition — closing PR and applying label"
   else
     echo "Reject disposition — leaving PR open (REVIEW_CLOSE_ON_REJECT=false)"
   fi
-  forge_create_label "rejected" "Approach rejected by review agent" "B60205"
+  forge_create_label "fs:review:rejected" "Approach rejected by review agent" "B60205"
   if [ "${CLOSE_ON_REJECT}" = "true" ]; then
     forge_close_pr "Closed by review agent: approach rejected."
   fi
-  forge_add_label_edit "rejected"
+  forge_add_label_edit "fs:review:rejected"
 elif [ "${ACTION}" = "request-changes" ]; then
   echo "Request-changes disposition — no outcome label (fix agent triggers on event)"
 fi

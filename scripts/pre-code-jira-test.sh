@@ -560,7 +560,7 @@ run_skip_test "human-pr-with-jira-url-skips" \
 if grep -qF -- "--marker <!-- fullsend:pre-code-jira-skip -->" "${FULLSEND_CALLS}" 2>/dev/null \
    && grep -qF -- "--number 42" "${FULLSEND_CALLS}" \
    && grep -qF "https://github.com/test-org/test-repo/pull/7" "${FULLSEND_CALLS}" \
-   && grep -qF "close every pull request listed above, then add the \`ready-to-code\` label again. If the label is still on the issue, remove it first." "${FULLSEND_CALLS}" \
+   && grep -qF "close every pull request listed above, then add the \`fs:code:ready\` label again. If the label is still on the issue, remove it first." "${FULLSEND_CALLS}" \
    && ! grep -qF "/fs-code" "${FULLSEND_CALLS}"; then
   echo "PASS: human-pr-skip-posts-sticky-jira-comment"
 else
@@ -695,7 +695,7 @@ run_skip_test "issue-with-children-skips" \
   "MOCK_JIRA_CHILDREN=${HAS_CHILDREN}"
 
 # On Jira the skip comment asks for the label on the child issues.
-if grep -qF "Add the \`ready-to-code\` label to the child issues instead. If a child already has it, remove it first." "${FULLSEND_CALLS}" \
+if grep -qF "Add the \`fs:code:ready\` label to the child issues instead. If a child already has it, remove it first." "${FULLSEND_CALLS}" \
    && ! grep -qF "/fs-code" "${FULLSEND_CALLS}"; then
   echo "PASS: child-issue-skip-comment-asks-for-child-labels"
 else

@@ -647,7 +647,7 @@ post_noop_comment() {
     fi
     issue_ref="${WORK_ITEM_KEY}"
     # On Jira a label is how to ask for the code agent (fullsend ADR 0096).
-    retry_hint="If appropriate, retry by adding the \`ready-to-code\` label again, removing it first if it is still on the issue."
+    retry_hint="If appropriate, retry by adding the \`fs:code:ready\` label again, removing it first if it is still on the issue."
   else
     issue_ref="issue #$(_sanitize_workflow_value "${ISSUE_NUMBER}")"
     _post_failure_ensure_token
@@ -1556,8 +1556,8 @@ forge_write_output "pr_url" "${PR_URL}"
 # .github/scripts/check-e2e-authorization-test.sh for trusted-actor rules.
 # Note: variable name is PR_NUMBER_FROM_URL (not PR_NUMBER) to avoid SC2153.
 PR_NUMBER_FROM_URL="${PR_URL##*/}"
-forge_ensure_label "ready-for-review"
-forge_add_label "ready-for-review" "pr" "${PR_NUMBER_FROM_URL}"
+forge_ensure_label "fs:review:ready"
+forge_add_label "fs:review:ready" "pr" "${PR_NUMBER_FROM_URL}"
 
 # ---------------------------------------------------------------------------
 # 9. Auto-merge

@@ -5,7 +5,7 @@ fixture:
   # The code agent runs only on an issue triage has marked ready
   # (skills/code-implementation: no ready-to-code label, stop).
   labels:
-    - ready-to-code
+    - fs:code:ready
   body: |
     ## Bug Report
 

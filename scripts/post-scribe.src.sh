@@ -493,7 +493,7 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
   TITLE=$(jq -r ".new_issues[${i}].title" "${RESULT_FILE}")
   BODY=$(jq -r ".new_issues[${i}].body" "${RESULT_FILE}")
   CONFIDENCE=$(jq -r ".new_issues[${i}].confidence" "${RESULT_FILE}")
-  LABELS=$(jq -c ".new_issues[${i}].labels // [\"meeting-notes\"]" "${RESULT_FILE}")
+  LABELS=$(jq -c ".new_issues[${i}].labels // [\"fs:scribe:meeting-notes\"]" "${RESULT_FILE}")
   LABEL_TEXT=$(jq -r 'join(",")' <<<"${LABELS}")
 
   # Content gates run before any gate that prints the title, and reject
@@ -512,14 +512,14 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
     continue
   fi
 
-  # Preserve the legacy provenance/default separately from contextual model
+  # Apply canonical provenance separately from contextual model
   # labels. An explicit empty list still requests no labels, and Jira's
   # operator allowlist still decides whether provenance is applied.
   PROVENANCE_LABEL=""
-  if jq -e 'index("meeting-notes") != null' <<<"${LABELS}" >/dev/null; then
-    PROVENANCE_LABEL="meeting-notes"
+  if jq -e 'index("meeting-notes") != null or index("fs:scribe:meeting-notes") != null' <<<"${LABELS}" >/dev/null; then
+    PROVENANCE_LABEL="fs:scribe:meeting-notes"
   fi
-  LABELS=$(jq -c 'map(select(. != "meeting-notes"))' <<<"${LABELS}")
+  LABELS=$(jq -c 'map(select(. != "meeting-notes" and . != "fs:scribe:meeting-notes"))' <<<"${LABELS}")
 
   # Gate: confidence
   if ! is_valid_confidence "${CONFIDENCE}"; then
