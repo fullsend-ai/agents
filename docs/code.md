@@ -364,7 +364,8 @@ vars. Key differences from single-forge setup:
   - It stages the work item's document attachments, and its immediate
     parent's, on the runner in a per-CI-job directory and delivers
     them to the sandbox; see
-    [Jira document attachments](#jira-document-attachments).  - The overlay composes with the target-forge overlay (GitHub or GitLab)
+    [Jira document attachments](#jira-document-attachments).
+  - The overlay composes with the target-forge overlay (GitHub or GitLab)
     via merge-all-matching.
 - **External work-item identity** — when the source tracker differs from the
   target forge, the code agent derives the key from `ISSUE_URL`.
