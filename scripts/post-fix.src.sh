@@ -67,6 +67,15 @@
 #   1  — validation failure or error (nothing pushed)
 set -euo pipefail
 
+# Post-fix never reads Jira. Re-exec with all Jira credential aliases
+# removed before git, repository hooks or dependency installers run.
+if [[ -n "${JIRA_API_TOKEN+x}${JIRA_API_EMAIL+x}${JIRA_API_CLIENT_ID+x}${JIRA_API_CLIENT_SECRET+x}${JIRA_TOKEN+x}${JIRA_USER_EMAIL+x}${FULLSEND_JIRA_TOKEN+x}${FULLSEND_JIRA_EMAIL+x}${FULLSEND_JIRA_CLIENT_ID+x}${FULLSEND_JIRA_CLIENT_SECRET+x}" ]]; then
+  exec env -u JIRA_API_TOKEN -u JIRA_API_EMAIL -u JIRA_API_CLIENT_ID -u JIRA_API_CLIENT_SECRET \
+    -u JIRA_TOKEN -u JIRA_USER_EMAIL -u FULLSEND_JIRA_TOKEN -u FULLSEND_JIRA_EMAIL \
+    -u FULLSEND_JIRA_CLIENT_ID -u FULLSEND_JIRA_CLIENT_SECRET \
+    "${BASH}" "${BASH_SOURCE[0]}" "$@"
+fi
+
 SCRIPT_DIR_POST="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC2034
 SCRIPT_DIR="${SCRIPT_DIR_POST}"

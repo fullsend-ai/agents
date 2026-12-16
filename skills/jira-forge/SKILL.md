@@ -95,6 +95,15 @@ so use `orderBy=-created` when you only need the latest replies.
 Gone) cause curl to exit non-zero instead of silently returning an error body
 that could be mistaken for an empty result set.
 
+## Custom issue fields
+
+Validate an installation-specific field ID against `^customfield_[0-9]+$`.
+Use the Issues recipe with `?fields=summary,description,<customfield_N>`,
+replacing the placeholder with that validated ID. Read `fields.<customfield_N>`
+and retain text or nested ADF JSON. Field IDs are not portable; absent or
+null values can mean inaccessible or empty. Report the gap while keeping
+other issue content.
+
 ## Parent Issue
 
 Jira records an issue's parent in its `parent` field: a sub-task's parent

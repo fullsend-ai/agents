@@ -29,6 +29,15 @@
 #                        trusted as a finding-thread author
 set -euo pipefail
 
+# Jira reads use the sandbox provider. Re-exec without Jira credentials
+# before forge readers, git or repository-controlled tools run.
+if [[ -n "${JIRA_API_TOKEN+x}${JIRA_API_EMAIL+x}${JIRA_API_CLIENT_ID+x}${JIRA_API_CLIENT_SECRET+x}${JIRA_TOKEN+x}${JIRA_USER_EMAIL+x}${FULLSEND_JIRA_TOKEN+x}${FULLSEND_JIRA_EMAIL+x}${FULLSEND_JIRA_CLIENT_ID+x}${FULLSEND_JIRA_CLIENT_SECRET+x}" ]]; then
+  exec env -u JIRA_API_TOKEN -u JIRA_API_EMAIL -u JIRA_API_CLIENT_ID -u JIRA_API_CLIENT_SECRET \
+    -u JIRA_TOKEN -u JIRA_USER_EMAIL -u FULLSEND_JIRA_TOKEN -u FULLSEND_JIRA_EMAIL \
+    -u FULLSEND_JIRA_CLIENT_ID -u FULLSEND_JIRA_CLIENT_SECRET \
+    "${BASH}" "${BASH_SOURCE[0]}" "$@"
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${FULLSEND_FORGE:?FULLSEND_FORGE is required — set to 'github' or 'gitlab'}"
 # shellcheck source=lib/fix-ops.lib.sh
