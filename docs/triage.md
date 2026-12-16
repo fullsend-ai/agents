@@ -21,15 +21,16 @@ operator ownership decision; their canonical counterparts remain managed by
 triage. Category selection and promotion policy are unchanged. Labels suggested through `label_actions`
 cannot modify the reserved `fs:*` namespace or legacy agent control labels.
 
-Deploy compatible readers in fullsend and any custom consumers before
-switching label writers. Updating this agents version alone does not update
-the platform's built-in dispatch workflows.
+Before switching writers, verify that the deployed dispatch workflow and
+custom CEL recognize both `ready-for-triage` and `fs:triage:ready`. Test each
+spelling on a separate issue where label dispatch is enabled. Triage applies
+`fs:triage:ready` to new child issues independently of Retro's Jira settings.
+Keep the previous writer if a destination still requires the legacy label.
 
 Before deploying canonical writers, provision the canonical label definitions
 in each GitHub target repository. Triage adds names through the issue-labels
 API; it does not create every state or category definition first. Use the
-[migration inventory](https://github.com/fullsend-ai/fullsend/blob/1aa57d753b9b17ec5e6a2768d50dc33a071ad35d/docs/guides/user/migrating-agent-labels.md)
-from [fullsend#10565](https://github.com/fullsend-ai/fullsend/pull/10565)
+[migration inventory](https://github.com/fullsend-ai/fullsend/blob/main/docs/guides/user/migrating-agent-labels.md)
 to check the labels you need.
 
 Export the issue IDs carrying the bare labels below before upgrading.

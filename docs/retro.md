@@ -181,9 +181,12 @@ manifests and runtime metrics remain unchanged.
 
 Retro now applies `fs:triage:ready` by default. Before upgrading, update Jira
 filters and automation to accept both `ready-for-triage` and `fs:triage:ready`.
-If a consumer still requires the old name, set
-`RETRO_JIRA_LABELS=ready-for-triage` until it is upgraded. An explicit empty
-value still disables labels. Applying either queue label can start work.
+If a Jira consumer still requires the old name, set
+`RETRO_JIRA_LABELS=ready-for-triage` before upgrading. Remove the override
+after verifying the [deployed readers](https://github.com/fullsend-ai/fullsend/blob/main/docs/guides/user/migrating-agent-labels.md#upgrade-readers-before-writers)
+and testing both names in your JQL filters and automation. This setting
+affects only Retro on Jira. An explicit empty value still disables labels.
+Applying either queue label can start work.
 
 Retro can deliver findings and improvement proposals to Jira Cloud instead of GitHub/GitLab; the summary comment still goes to the originating PR/MR:
 

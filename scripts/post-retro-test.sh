@@ -3262,6 +3262,17 @@ else
   echo "FAIL: jira/custom-label-policy-label-sent"
   FAILURES=$((FAILURES + 1))
 fi
+export RETRO_JIRA_LABELS="ready-for-triage"
+run_test_stdout "jira/legacy-triage-label-override" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "Created: https://mock.atlassian.net/browse/PROJ-100"
+if grep -qF -- 'fullsend issues add-label --tracker jira --project PROJ --number 100 --label ready-for-triage' "${FULLSEND_LOG}" \
+  && ! grep -qF -- '--label fs:triage:ready' "${FULLSEND_LOG}"; then
+  echo "PASS: jira/legacy-triage-label-only"
+else
+  echo "FAIL: jira/legacy-triage-label-only"
+  FAILURES=$((FAILURES + 1))
+fi
 export RETRO_JIRA_LABELS=""
 run_test_stdout "jira/empty-label-policy-no-labels" \
   "${FIXTURE_ONE_PROPOSAL}" \
