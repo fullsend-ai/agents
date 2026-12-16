@@ -155,12 +155,16 @@ judges:
       if not raw:
           return False, "fixture-state.json not found — capture-fixture.sh did not run or failed"
       state = json.loads(raw)
-      # Canonical fs:review:risk/* aliases count as the legacy risk/* labels.
-      actual = [l.lower().replace("fs:review:risk/", "risk/", 1) for l in state.get("labels", [])]
+      # Compare both sides using the same risk alias during the transition.
+      def label_key(label):
+          label = label.lower()
+          return "fs:review:" + label if label.startswith("risk/") else label
+
+      actual = [label_key(label) for label in state.get("labels", [])]
       required = outputs.get("annotations", {}).get("labels", {}).get("required", [])
       if not required:
           return True, "No required labels specified"
-      missing = [l for l in required if l.lower() not in actual]
+      missing = [l for l in required if label_key(l) not in actual]
       if missing:
           return False, f"Missing labels: {missing} (actual: {actual})"
       return True, f"All required labels present: {required}"
@@ -173,12 +177,16 @@ judges:
       if not raw:
           return False, "fixture-state.json not found — capture-fixture.sh did not run or failed"
       state = json.loads(raw)
-      # Canonical fs:review:risk/* aliases count as the legacy risk/* labels.
-      actual = [l.lower().replace("fs:review:risk/", "risk/", 1) for l in state.get("labels", [])]
+      # Compare both sides using the same risk alias during the transition.
+      def label_key(label):
+          label = label.lower()
+          return "fs:review:" + label if label.startswith("risk/") else label
+
+      actual = [label_key(label) for label in state.get("labels", [])]
       forbidden = outputs.get("annotations", {}).get("labels", {}).get("forbidden", [])
       if not forbidden:
           return True, "No forbidden labels specified"
-      present = [l for l in forbidden if l.lower() in actual]
+      present = [l for l in forbidden if label_key(l) in actual]
       if present:
           return False, f"Forbidden labels present: {present} (actual: {actual})"
       return True, f"No forbidden labels found (checked: {forbidden})"
@@ -231,7 +239,7 @@ judges:
       return True, f"Finding expectations met: required={required}, required_any={required_any}, forbidden={forbidden}"
 
   - name: risk_label_present
-    description: When risk_label_required is set, at least one risk/* label must be present
+    description: When risk_label_required is set, at least one canonical or legacy risk label must be present
     check: |
       import json
       required = outputs.get("annotations", {}).get("labels", {}).get("risk_label_required", False)
@@ -244,7 +252,7 @@ judges:
       actual = [l.lower() for l in state.get("labels", [])]
       risk_labels = [l for l in actual if l.startswith(("risk/", "fs:review:risk/"))]
       if not risk_labels:
-          return False, f"No risk/* label found (actual: {actual})"
+          return False, f"No review risk label found (actual: {actual})"
       return True, f"Risk label present: {risk_labels}"
 
   - name: expected_state

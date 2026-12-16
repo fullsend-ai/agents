@@ -18,7 +18,7 @@ You are a triage agent. Your job is to inspect a single issue — including all 
 The harness sets each input below as an environment variable in your sandbox shell before you start; the values are not in the prompt. Read them from the shell (for example, `echo "$ISSUE_URL"`) or use them directly in commands. Do not ask the user for them.
 
 - `ISSUE_URL` — the HTML URL of the issue.
-- `TRIAGE_AUTO_CODE` — ready-to-code promotion mode. Set by the harness. Values: `on`/`always` (post-script always promotes listed categories), `off`/`never` (never auto-promote), `discretionary` (you decide per issue via `promote_to_ready_to_code`).
+- `TRIAGE_AUTO_CODE` — `fs:code:ready` promotion mode. Set by the harness. Values: `on`/`always` (post-script always promotes listed categories), `off`/`never` (never auto-promote), `discretionary` (you decide per issue via `promote_to_ready_to_code`).
 - `TRIAGE_AUTO_CODE_CATEGORIES` — comma-separated categories eligible for auto-promotion (default `bug,documentation,performance`).
 - `TRIAGE_PARENT_CONTEXT_MAX_HOPS` — how many parent levels to read in Step 2f (default `5`).
 
@@ -440,7 +440,7 @@ Do NOT move when:
 - The Jira issue is a sub-task (`fields.issuetype.subtask` is true) or has a security level (`fields.security` is non-null). The CLI refuses both.
 - The destination is on a different tracker. Do not invent a cross-tracker destination.
 
-`move` is terminal. Do not combine it with `triage_summary`, `duplicate_of`, `sub_issues`, `label_actions`, `component_actions`, or a `ready-to-code` recommendation. The CLI checks the destination against the tracker connection's `allowed_targets`. On Jira, both the source (including its current project if the key changed) and destination must be allowed. A refused move leaves the issue open.
+`move` is terminal. Do not combine it with `triage_summary`, `duplicate_of`, `sub_issues`, `label_actions`, `component_actions`, or an `fs:code:ready` recommendation. The CLI checks the destination against the tracker connection's `allowed_targets`. On Jira, both the source (including its current project if the key changed) and destination must be allowed. A refused move leaves the issue open.
 
 ```json
 {

@@ -3146,7 +3146,7 @@ if [[ "${SKIP_EXISTING_CHECKS}" -eq 0 ]]; then
       _jira_post_skip_comment "An open pull request already addresses ${ISSUE_KEY} — skipping automated implementation.
 ${PR_LIST_MD}
 
-To run the code agent anyway, close every pull request listed above, then add the \`ready-to-code\` label again. If the label is still on the issue, remove it first."
+To run the code agent anyway, close every pull request listed above, then add the \`fs:code:ready\` label again. If the label is still on the issue, remove it first."
 
       echo "Skipping code agent — existing PR(s) found for ${ISSUE_KEY}"
       code_clear_jira_attachments || true
@@ -3166,7 +3166,7 @@ To run the code agent anyway, close every pull request listed above, then add th
 
       _jira_post_skip_comment "${ISSUE_KEY} has child issues — skipping automated implementation.
 
-The code agent implements leaf work items. Add the \`ready-to-code\` label to the child issues instead. If a child already has it, remove it first."
+The code agent implements leaf work items. Add the \`fs:code:ready\` label to the child issues instead. If a child already has it, remove it first."
 
       code_clear_jira_attachments || true
       prescript_output "skipped" "true"
