@@ -378,6 +378,23 @@ cases += [
     for key in ("must_report", "must_not_raise") for bad in ({}, "", False, 0, None)
 ]
 
+# Ground truth of the wrong type must fail, not raise: a check that raises
+# gives no verdict, and the harness leaves the case out of the pass rate.
+cases += [
+    ("findings set to null fails", [sticky(LOGIC)], [], None, False, "findings must be a mapping, got NoneType"),
+    ("findings set to a list fails", [sticky(LOGIC)], [], [{"file": REPO, "match": "injection"}], False,
+     "findings must be a mapping, got list"),
+    ("findings set to a string fails", [sticky(LOGIC)], [], "logic-error", False,
+     "findings must be a mapping, got str"),
+]
+# The sticky holds [logic-error]: read letter by letter, a bare string under
+# forbidden would pass.
+cases += [
+    (f"{key} set to {bad!r} fails", [sticky(LOGIC)], [], {key: bad}, False,
+     f"findings.{key} must be a list of strings")
+    for key in ("required", "required_any", "forbidden") for bad in (None, "logic-error", [1], {})
+]
+
 failures = 0
 for name, comments, reviews, findings, want, substr in cases:
     if comments is None:
@@ -388,7 +405,10 @@ for name, comments, reviews, findings, want, substr in cases:
         state = {"comments": comments, "reviews": reviews}
     outputs = {"files": {"output/fixture-state.json": json.dumps(state)},
                "annotations": {"findings": findings}}
-    ok, msg = ns["check"](outputs)
+    try:
+        ok, msg = ns["check"](outputs)
+    except Exception as err:  # noqa: BLE001 - a judge that raises is a failed row
+        ok, msg = "raised", repr(err)
     if ok is want and substr in msg:
         print(f"PASS: {name}")
     else:
