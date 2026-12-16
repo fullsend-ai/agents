@@ -140,6 +140,27 @@ JIRA_CODE_ATTACHMENTS_SH_LOADED=1
 readonly _JIRA_CODE_CURL_TIMED_OUT=28
 readonly _JIRA_CODE_CURL_FILESIZE_EXCEEDED=63
 
+# jq definition: normalize a Jira ISO-8601 timestamp such as
+# 2026-11-19T21:50:20.347+0000 to UTC with millisecond precision
+# (2026-11-19T21:50:20.347Z), or null when it cannot be parsed. Values in
+# this fixed-width form compare correctly as strings; raw values with
+# different offsets do not.
+readonly _JIRA_CODE_JQ_TIME='
+  def jira_time:
+    (try (
+      capture("\\A(?<dt>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\\.(?<frac>[0-9]{1,9}))?(?<tz>Z|[+-][0-9]{2}:?[0-9]{2})\\z")
+      | (if .tz == "Z" then 0
+         else (.tz | sub(":"; "")) as $tz
+           | ((($tz[1:3] | tonumber) * 3600 + ($tz[3:5] | tonumber) * 60)
+              * (if $tz[0:1] == "-" then -1 else 1 end))
+         end) as $offset
+      | (((.frac // "") + "000")[0:3]) as $ms
+      | ((.dt + "Z") | fromdateiso8601) - $offset
+      | todate
+      | sub("Z\\z"; ".\($ms)Z")
+    ) catch null) // null;
+'
+
 _jira_code_attachment_warning() {
   printf '::warning::Could not stage Jira attachments (%s)\n' "$1"
 }
@@ -178,9 +199,10 @@ code_clear_jira_attachments() {
 # original Jira filename: case-only differences count as the same name, and
 # directory parts are dropped so archive paths stay relative. The archive
 # name is ASCII-only (to avoid filesystem Unicode normalization) and gains
-# ~<id> when two selected documents sanitize to it.
+# ~<id> when two selected documents sanitize to it. created is the selected
+# version's Jira created time, normalized by jira_time, or "-".
 _jira_code_attachment_candidates() {
-  jq -r --argjson ceiling "$2" '
+  jq -r --argjson ceiling "$2" "${_JIRA_CODE_JQ_TIME}"'
     def filename: (.filename | strings // "");
     def basename: (filename | split("/") | last // "");
     def sanitize:
@@ -215,6 +237,7 @@ _jira_code_attachment_candidates() {
                    id: numeric_id,
                    size: metadata_size,
                    duplicates: $duplicates,
+                   created: ((.created | jira_time) // "-"),
                    filename: (filename | @json)})
           | . as $documents
           | ($documents | group_by(.name | ascii_downcase)) as $groups
@@ -226,9 +249,9 @@ _jira_code_attachment_candidates() {
                       | .name = unique_name(.name; (if .id == "-" then "x\($index)" else .id end)))
                 end ]
           | sort_by(.name)[]
-          | [.name, .reason, .id, .size, .duplicates, .filename]
+          | [.name, .reason, .id, .size, .duplicates, .created, .filename]
         ),
-        ($attachments[200:][] | ["unnamed", "over limit", "-", 0, 0, (filename | @json)])
+        ($attachments[200:][] | ["unnamed", "over limit", "-", 0, 0, "-", (filename | @json)])
       )
     | join("\t")
   ' "$1"
@@ -287,6 +310,47 @@ _jira_code_download_attachment() {
   fi
   [[ "${pipe_status[0]}" -eq 0 ]] || return "${pipe_status[0]}"
   printf '%d\n' "$((size))"
+}
+
+# _jira_code_description_updated KEY PAGE_FILE — print the time of KEY's
+# latest description edit, normalized by jira_time, or nothing when the
+# description was never edited. Walks every changelog page (startAt paging,
+# as in jira-scribe-ops.lib.sh): entries come oldest first, so the latest
+# edit can be on the last page. Fails when a page cannot be read or parsed,
+# including when the staging deadline expires mid-walk: a partial walk
+# cannot tell which edit is the latest.
+_jira_code_description_updated() {
+  local key="$1" page="$2" start=0 line count last total page_latest latest=""
+  # The [[ > ]] comparison below collates by locale; the normalized times
+  # are ASCII and must compare byte-wise.
+  local LC_ALL=C
+  while :; do
+    _jira_code_api GET "/issue/${key}/changelog?startAt=${start}&maxResults=100" > "${page}" || return 1
+    line="$(jq -er "${_JIRA_CODE_JQ_TIME}"'
+      (.values | if type == "array" then . else error("invalid changelog") end) as $values
+      | [$values[]
+         | select(any(.items[]?; .field == "description" or .fieldId == "description"))
+         | .created | jira_time] as $edits
+      | if any($edits[]; . == null) then error("invalid created") else . end
+      | [($values | length),
+         (if has("isLast") then (.isLast | tostring) else "absent" end),
+         ((.total | numbers | floor) // "-"),
+         ($edits | max // "-")]
+      | map(tostring) | join("\t")
+    ' "${page}")" || return 1
+    IFS=$'\t' read -r count last total page_latest <<< "${line}"
+    if [[ "${page_latest}" != "-" && "${page_latest}" > "${latest}" ]]; then
+      latest="${page_latest}"
+    fi
+    start=$((start + count))
+    # Without a total or isLast marker the response is a single page.
+    if (( count == 0 )) || [[ "${last}" == true ]] ||
+       [[ "${total}" == "-" && "${last}" == absent ]] ||
+       { [[ "${total}" != "-" ]] && (( start >= total )); }; then
+      break
+    fi
+  done
+  printf '%s\n' "${latest}"
 }
 
 _jira_code_contains_private_key() {
@@ -410,7 +474,7 @@ _jira_code_stage_attachments() (
 
   phase=archive
   local prefix total=0
-  local name reason id metadata_size duplicates filename path size lines limit cap_reason
+  local name reason id metadata_size duplicates created filename path size lines limit cap_reason
   local download="${work}/download" without_nuls scan_status=0
   for source in issue parent; do
     if [[ "${source}" == issue ]]; then
@@ -423,7 +487,7 @@ _jira_code_stage_attachments() (
     fi
 
     mkdir -p -- "${work}/files/${prefix}" || return 1
-    while IFS=$'\t' read -r name reason id metadata_size duplicates filename; do
+    while IFS=$'\t' read -r name reason id metadata_size duplicates created filename; do
       if [[ "${reason}" == "-" ]] && (( SECONDS >= deadline )); then
         reason="time limit"
       elif [[ "${reason}" == "-" ]]; then
@@ -474,8 +538,10 @@ _jira_code_stage_attachments() (
               printf '%s\n' "${path}" >> "${members}" || return 1
               jq -cn --arg source "${source}" --arg key "${key}" --argjson filename "${filename}" \
                 --arg path "${path}" --argjson size "${size}" --argjson lines "${lines}" --argjson duplicates "${duplicates}" \
+                --arg created "${created}" \
                 '{source: $source, key: $key, filename: $filename, path: $path,
-                  size: $size, line_count: $lines, duplicates_skipped: $duplicates}' >> "${documents}" || return 1
+                  size: $size, line_count: $lines, duplicates_skipped: $duplicates,
+                  created: (if $created == "-" then null else $created end)}' >> "${documents}" || return 1
               total=$((total + size))
               continue
             fi
@@ -493,10 +559,39 @@ _jira_code_stage_attachments() (
     done < "${candidates}.${source}"
   done
 
+  # Description edit times come after the downloads, so a long changelog
+  # never costs a document its share of the deadline. Each side compares
+  # against its own description, and a side's changelog is read only when it
+  # has a staged document with a created time: with none, there is nothing to
+  # compare. A failed or timed-out lookup only warns and leaves the value
+  # null: it is not a lookup error, which would report good staged documents
+  # as unavailable context.
+  phase=changelog
+  local description_updated="" parent_description_updated="" has_created
+  if has_created="$(jq -s --arg source issue 'any(.[]; .source == $source and .created != null)' "${documents}")" &&
+     [[ "${has_created}" == true ]] &&
+     ! description_updated="$(_jira_code_description_updated "${issue_key}" "${work}/changelog.json")"; then
+    description_updated=""
+    _jira_code_attachment_warning "issue description changelog"
+  fi
+  if [[ -n "${parent_key}" ]] &&
+     has_created="$(jq -s --arg source parent 'any(.[]; .source == $source and .created != null)' "${documents}")" &&
+     [[ "${has_created}" == true ]] &&
+     ! parent_description_updated="$(_jira_code_description_updated "${parent_key}" "${work}/changelog.json")"; then
+    parent_description_updated=""
+    _jira_code_attachment_warning "parent description changelog"
+  fi
+
+  phase=archive
   jq -n --arg issue_key "${issue_key}" --arg parent_key "${parent_key}" \
+    --arg description_updated "${description_updated}" \
+    --arg parent_description_updated "${parent_description_updated}" \
     --slurpfile documents "${documents}" --slurpfile unavailable "${unavailable}" \
     --slurpfile lookup_errors "${lookup_errors}" \
-    '{issue_key: $issue_key, parent_key: (if $parent_key == "" then null else $parent_key end),
+    'def nullable: if . == "" then null else . end;
+     {issue_key: $issue_key, parent_key: ($parent_key | nullable),
+      description_updated: ($description_updated | nullable),
+      parent_description_updated: ($parent_description_updated | nullable),
       documents: $documents, unavailable: $unavailable, lookup_errors: $lookup_errors}' > "${work}/manifest.json" || return 1
   # Archive only explicit, regular files from our private tree. No directory
   # entries or host-specific AppleDouble files, even with BSD tar on macOS.
@@ -534,7 +629,8 @@ _jira_code_stage_attachments() (
 )
 
 # code_stage_jira_attachments ISSUE_KEY — fetch the issue's documents and its
-# immediate parent's, then publish manifest.json and attachments.tar for this
+# immediate parent's, with each side's last description edit time, then
+# publish manifest.json and attachments.tar for this
 # CI job under RUNNER_TEMP; harness/code.yaml mounts both into the sandbox.
 # Never fails the run: failures warn and leave no staging directory.
 code_stage_jira_attachments() {
