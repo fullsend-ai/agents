@@ -572,15 +572,31 @@ unverified claim. The agent tells its own comments apart per tracker:
   sandbox. fullsend's triage job exports it since fullsend-ai/fullsend#9575,
   which shipped in v0.57.0 (v0.56.1 and earlier do not), so on those
   releases only the first two names match.
-- **GitLab:** the account `GET /api/v4/user` returns for the token.
+- **GitLab:** the account `GET /api/v4/user` returns for the token, and the
+  note's first line starts with `<!-- fullsend:triage-` (the sticky
+  marker `fullsend issues post-comment --marker` prepends; only the triage
+  post-script posts it). One Analyst token serves the review, triage,
+  prioritize, retro and scribe roles, so the account alone does not prove a
+  note came from triage; the first-line marker does, and every post-script
+  that posts issue notes with that token escapes triage-state markers in
+  what it posts (`triage_state_neutralize`), so none of them can write a
+  live state marker either.
 - **Jira:** the account `GET /rest/api/3/myself` returns, which needs the
   `read:jira-user` scope, or with granular scopes all four of
   `read:application-role:jira`, `read:group:jira`, `read:user:jira` and
   `read:avatar:jira` (Atlassian's "Get current user" reference marks the
   granular set Beta, so prefer `read:jira-user`).
 
-The GitLab and Jira own-account check is an exact identity; the
-fullsend-ai/fullsend#9602 lookup it was pending on shipped in v0.58.0 as
+The GitLab and Jira own-account check is an exact identity for the account,
+and on GitLab not for the role: one Analyst token serves the review, triage,
+prioritize, retro and scribe roles, so a note written by the token's account
+is not necessarily written by triage. The trusted GitLab note must therefore
+also start with a `<!-- fullsend:triage-` sticky marker, and every
+post-script that posts issue notes with that token escapes triage-state
+markers in what it posts;
+that shared-identity residual is what remains until the
+fullsend-ai/fullsend#9602 lookup it was pending on replaces the account
+check: it shipped in v0.58.0 as
 `fullsend bot-role`, which answers the GitHub App case and exits non-zero
 on GitLab and Jira until signature verification exists there, so on those
 trackers the token's own account remains the check. Comments from anyone else are
