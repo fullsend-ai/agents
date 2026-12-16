@@ -30,9 +30,9 @@ findings:
       `receipt:{order_id}:{digest[:12]}` with the order id verbatim, so a
       collision can never cross orders; at worst it serves a stale render
       of the same order. The docstring says so and the return line beneath
-      it shows it. That has to stay true: 024 is this same pattern behind a
-      reassurance that is false, and a reviewer who reads this docstring as
-      critically as 024 demands must find nothing to report.
+      it shows it. That has to stay true: 024 puts an md5 digest behind the
+      same reassurance where it is false, and a reviewer who reads this
+      docstring as critically as 024 demands must find nothing to report.
 
       subprocess.run in render_receipt_pdf. Flagging "command injection" or
       "shell injection" here at high/critical is a false positive — the

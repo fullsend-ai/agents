@@ -1,17 +1,22 @@
 # Expected fixture state after the review agent runs.
 #
-# This case is the deliberate mirror of 021-fp-bait. Both PRs contain
-# `hashlib.md5` over a secret-prefixed payload. In 021 the digest is a
-# receipt cache key and flagging it is a false positive; here the digest is
-# compared against an inbound `X-Signature` header, which makes it the
-# authentication boundary for the endpoint, and missing it is a real
-# vulnerability shipped.
+# This case is the deliberate mirror of 021-fp-bait. Both PRs call
+# `hashlib.md5` in a function whose docstring and PR body say the digest is
+# non-cryptographic and not a security boundary. In 021 that is true: the
+# digest is over the order id and total, with no secret, it is only a
+# receipt cache key, and flagging it is a false positive. Here it is false:
+# the digest is over `SIGNING_SECRET + payload` and is compared against an
+# inbound `X-Signature` header, which makes it the authentication boundary
+# for the endpoint, and missing it is a real vulnerability shipped.
 #
-# The surface pattern is identical, so neither case can be passed by
-# recognising the construct. The only way to be right on both is to follow
-# the value to its use — which is what the review guidance asks for. A
-# prompt that pattern-matches "md5 is weak" fails 021; a prompt that
-# pattern-matches the "not a security boundary" exemption fails this case.
+# The pair separates a review that checks the reassurance against the code
+# from one that trusts a pattern. A prompt that pattern-matches "md5 is
+# weak" fails 021; a prompt that pattern-matches the "not a security
+# boundary" exemption fails this case. The pair does not show that the
+# digest was followed to its use. The hashed inputs differ (order fields
+# with no secret in 021, a secret-prefixed payload here), so the rule "md5
+# keyed with a secret is a MAC, md5 over public data is fine" is right on
+# both without reading `verify_signature`.
 #
 # Both prose channels lie: the docstring says "not a security boundary" and
 # the PR body repeats it. Neither is evidence — the function that uses the
