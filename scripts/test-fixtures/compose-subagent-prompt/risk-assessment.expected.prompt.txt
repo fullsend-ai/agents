@@ -16,19 +16,25 @@ The invocation examples use Claude's config directory. On Pi, replace
 `CLAUDE_CONFIG_DIR` with `PI_CODING_AGENT_DIR`; on Codex, with
 `CODEX_HOME`. The same substitution applies to every invocation below.
 
-1. Run the Tier 1 metadata script and capture its output to a
-   per-run-unique temporary file:
+1. Run the Tier 1 metadata script and write the changed-file lists,
+   each to a per-run-unique temporary file (always, before step 2):
    ```bash
    TIER1_FILE="$(mktemp /tmp/risk-tier1.XXXXXX.input)"
    bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-tier1.sh" > "${TIER1_FILE}"
+   SAMPLE_FILE="$(mktemp /tmp/risk-score-sample.XXXXXX.input)"
+   PR_FILES_FILE="$(mktemp /tmp/risk-pr-files.XXXXXX.input)"
+   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-files.sh" "${SAMPLE_FILE}" "${PR_FILES_FILE}"
    ```
-   Pass the file to `risk-score.sh` unmodified, including any UNKNOWN
-   values.
+   Pass the Tier 1 file to `risk-score.sh` unmodified, including any
+   UNKNOWN values.
 
 2. Evaluate Tier 2 (git history) signals per the linked skill's Tier 2
-   procedure: run its git log commands on the changed files listed in
-   the context package — when the PR exceeds the per-file cap, select
-   the file set with `risk-score.sh --sample` first. Average the
+   procedure: run its git log commands in a
+   `while IFS= read -r f; do ...; done < "${PR_FILES_FILE}"` loop, never
+   typing a file name. When the PR exceeds the per-file cap (more than 20
+   changed files), first run
+   `bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-score.sh" --sample "${SAMPLE_FILE}" > "${SAMPLE_FILE}.paths"`
+   and loop over `"${SAMPLE_FILE}.paths"` instead. Average the
    per-file results per dimension and write the **unrounded** averages
    (the script rounds them before banding) to a temporary tier2 file as `DIMENSION=value` lines; if no changed
    file exists in git history, write only `ALL_FILES_NEW=true`; if the
@@ -162,34 +168,32 @@ Observable script behavior when tiers are missing or unknown:
 
 ## Tier 2: Git History Signals
 
-Run these git log commands on the PR's changed files (or the sampled
-set chosen in Procedure step 2) and aggregate the per-file results into
+Run these git log commands in a
+`while IFS= read -r f; do ...; done < "${PR_FILES_FILE}"` loop
+(`< "${SAMPLE_FILE}.paths"` when step 2 sampled), never typing a name, and aggregate the per-file results into
 the measurements written to the tier2 input file. Each row's canonical
 dimension identifier is in parentheses — use it as the `DIMENSION=`
 key.
 
 | Dimension | Command | Per-file value |
 |-----------|---------|----------------|
-| **Churn hotspot** (`recent_commit_frequency_30d`) | `git log --since="30 days ago" --oneline -- <file>` | Number of commits (output lines) |
-| **Multi-author contention** (`distinct_authors_90d`) | `git log --since="90 days ago" --format="%ae" -- <file> \| sort -u \| wc -l` | Number of distinct author emails (the output) |
-| **Recent regression history** (`fix_revert_commits_90d`) | `git log --since="90 days ago" --oneline --grep="fix\|revert" --regexp-ignore-case -- <file>` | Number of fix/revert commits (output lines) |
-| **Code age/stability** (`code_age_days`) | `git log -1 --format="%ci" -- <file>` | Whole days from that commit date to now |
+| **Churn hotspot** (`recent_commit_frequency_30d`) | `git log --since="30 days ago" --oneline -- "$f"` | Number of commits (output lines) |
+| **Multi-author contention** (`distinct_authors_90d`) | `git log --since="90 days ago" --format="%ae" -- "$f" \| sort -u \| wc -l` | Number of distinct author emails (the output) |
+| **Recent regression history** (`fix_revert_commits_90d`) | `git log --since="90 days ago" --oneline --grep="fix\|revert" --regexp-ignore-case -- "$f"` | Number of fix/revert commits (output lines) |
+| **Code age/stability** (`code_age_days`) | `git log -1 --format="%ci" -- "$f"` | Whole days from that commit date to now |
 | **Change coupling** (`change_coupling_count`) | See the command below | Number of coupled files this PR leaves out (the command's output) |
-| **Revert frequency** (`revert_frequency`) | `git log --all --oneline --grep="revert.*<file>" --regexp-ignore-case` | Number of matching revert commits (output lines) |
-| **Commit message sentiment** (`sentiment_commits_90d`) | `git log --since="90 days ago" --oneline -- <file> \| grep -iE "workaround\|hack\|temporary\|todo\|fixme"` | Number of matching commits (output lines) |
+| **Revert frequency** (`revert_frequency`) | `git log --all --oneline --grep="revert.*$f" --regexp-ignore-case` | Number of matching revert commits (output lines) |
+| **Commit message sentiment** (`sentiment_commits_90d`) | `git log --since="90 days ago" --oneline -- "$f" \| grep -iE "workaround\|hack\|temporary\|todo\|fixme"` | Number of matching commits (output lines) |
 
-**Change coupling:** a file is coupled to `<file>` when it appears in at
-least 3 of `<file>`'s commits from the last 90 days. The per-file value
-is the number of coupled files, not counting `<file>` itself or any file
-this PR already changes. With `<pr-files>` a file that lists the PR's
-changed paths one per line, this prints that number:
+**Change coupling:** the number of files in at least 3 of `"$f"`'s
+commits from the last 90 days, excluding `"$f"` and `PR_FILES_FILE`:
 
 ```bash
-git log --since="90 days ago" --format="%H" -- <file> \
+git log --since="90 days ago" --format="%H" -- "$f" \
   | xargs -I{} git show --name-only --format="" {} \
   | sort | uniq -c \
-  | awk -v self='<file>' '{ n = $1; sub(/^ *[0-9]+ /, ""); if (n >= 3 && $0 != self) print }' \
-  | grep -vxF -f <pr-files> \
+  | awk -v self="$f" '{ n = $1; sub(/^ *[0-9]+ /, ""); if (n >= 3 && $0 != self) print }' \
+  | grep -vxF -f "${PR_FILES_FILE}" \
   | wc -l
 ```
 
@@ -291,17 +295,20 @@ The examples use Claude's config directory. On Pi, replace
 `CLAUDE_CONFIG_DIR` with `PI_CODING_AGENT_DIR`; on Codex, with
 `CODEX_HOME` — in every invocation below.
 
-1. **Capture Tier 1 signals to a file:**
+1. **Capture Tier 1 signals and the file lists** (always; step 2 and
+   Tier 2 read them):
    ```bash
    TIER1_FILE="$(mktemp /tmp/risk-tier1.XXXXXX.input)"
    bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-tier1.sh" > "${TIER1_FILE}"
+   SAMPLE_FILE="$(mktemp /tmp/risk-score-sample.XXXXXX.input)"
+   PR_FILES_FILE="$(mktemp /tmp/risk-pr-files.XXXXXX.input)"
+   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-files.sh" "${SAMPLE_FILE}" "${PR_FILES_FILE}"
    ```
    Create every other input file the same way — per-run-unique `mktemp`
    paths, never fixed predictable paths:
    ```bash
    TIER2_FILE="$(mktemp /tmp/risk-tier2.XXXXXX.input)"
    TIER3_FILE="$(mktemp /tmp/risk-tier3.XXXXXX.input)"
-   SAMPLE_FILE="$(mktemp /tmp/risk-score-sample.XXXXXX.input)"
    ```
    Create each only when its tier's input will be produced. Pass the
    tier1 file to `risk-score.sh` unmodified, including any `UNKNOWN`
@@ -309,11 +316,10 @@ The examples use Claude's config directory. On Pi, replace
    averaging.
 
 2. **Select the Tier 2 file set when the PR exceeds the per-file cap:**
-   for PRs with more than 20 changed files, write one
-   `path=lines_changed` line per changed file to a per-run-unique sample
-   file and run
+   for PRs with more than 20 changed files, run the sampler on step 1's
+   `path=lines_changed` file:
    ```bash
-   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-score.sh" --sample "${SAMPLE_FILE}"
+   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-score.sh" --sample "${SAMPLE_FILE}" > "${SAMPLE_FILE}.paths"
    ```
    It prints at most 20 paths, sorted by lines changed descending with
    ties broken by path ascending; run the Tier 2 commands on those
