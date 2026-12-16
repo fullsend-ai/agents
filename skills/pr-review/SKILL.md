@@ -300,7 +300,7 @@ public API surface.
      the complete patch-bearing incremental diff, including unmatched files and
      extra edits within candidate files; files without usable patch bodies remain
      unanchored. When this is its only qualification, assign a
-     custom `trivial` scope constraint (≤5 tool calls) from step 3e's
+     custom `trivial` scope constraint from step 3e's
      re-review override.
    - `docs-currency` — re-qualifies only if `changed_since_prior`
      includes documentation files (not merely because the repository
@@ -323,8 +323,8 @@ public API surface.
    (`always: true` personas) — `correctness` always
    dispatches at full scope regardless of prior findings or change size
    (safety-critical, step 5).
-   `style-conventions` dispatches with a `trivial` scope constraint (≤5 tool
-   calls) regardless of change size. Any other `always: true` persona
+   `style-conventions` dispatches with a `trivial` scope constraint
+   regardless of change size. Any other `always: true` persona
    dispatches at normal scope. `intent-coherence`, when it re-qualifies
    only through the remediation-candidate or unmatched-delta rule, uses the
    intent-specific `trivial` constraint defined in the re-review override below.
@@ -564,6 +564,9 @@ For each selected sub-agent, assemble a context package containing:
 - `head_sha`: step 1 SHA for findings/anchoring
 - `repo_full_name`: `owner/repo`
 - `changed_files`: list of relative file paths modified
+- `change_size`: whole-PR `FILE_COUNT` and `LINE_COUNT`, rendered by
+  the composer as `### Change size`; sub-agents branch on it, never on
+  their own count
 - `prior_findings`: structured projection (`severity`, `category`, `file`,
   optional `line`, `id`, and `status`) for this dimension only (from 3a);
   v2 may use null `file` for PR-level context, never path-matched or
@@ -604,7 +607,7 @@ renders the constraint block from the level:
 | Change classification                                      | `scope_constraint` level |
 |------------------------------------------------------------|--------------------------|
 | Mechanical / value-only (digest bump, version bump, hash swap, URL update, feature flag toggle) | `trivial` |
-| Small non-mechanical (under 20 changed lines, structural)  | `small` |
+| Small non-mechanical (`LINE_COUNT` under 20, structural)   | `small` |
 | Standard / large                                           | `none` (sub-agent uses its own exploration budget) |
 
 **Re-review override:** When the re-review dispatch rule (step 3c)
@@ -901,9 +904,25 @@ sub-agent to adversarially challenge the findings with fresh context.
 The challenger has not seen the orchestrator's synthesis — it receives
 only the raw findings and the diff, preserving context isolation.
 
-**Skip when there is nothing to adjudicate.** The challenger receives
-the merged finding set from steps 6a–6c minus `sub-agent-failure`
-findings (always withheld, step 2); if that leaves nothing, skip the
+**Split the challenger's input (`scripts/check-findings-size.sh`).**
+Never split by hand or estimate the size yourself; its header has the
+rules. Substitute the config directory as in step 4 item 2:
+
+```bash
+bash "${CLAUDE_CONFIG_DIR}/skills/pr-review/scripts/check-findings-size.sh" \
+  --findings "${MERGED_FILE}" \
+  --challenge /sandbox/workspace/challenger-findings.json \
+  --withheld /sandbox/workspace/challenger-withheld.json
+```
+
+`sub-agent-failure` findings are always withheld and re-appended
+unchanged after step 3 (line-less gaps, not adjudicable). Above
+320 000 bytes (about 80 000 tokens) the script also withholds `low`
+and `info` findings, re-appended unchallenged after step 3. Script
+missing or non-zero exit: item 4 fallback.
+
+**Skip when there is nothing to adjudicate.** If
+`challenger-findings.json` is `[]`, skip the
 challenger dispatch — and only the dispatch. Continue through steps 6e,
 6e-1, and 6f as usual: the orchestrator-only checks (6e) run after the
 challenger and can add findings of their own (protected paths, scope
@@ -932,12 +951,9 @@ wait: under 240, close it; with no `completed` message, apply item 4.
    (`scripts/compose-subagent-prompt.sh`, invoked exactly as step 4
    items 1–2 document — same output files, invocation, and
    substitution preamble) with `--agent challenger` and
-   `--findings /sandbox/workspace/challenger-findings.json`: write
-   that file first with your file-writing tool — the merged finding
-   set from steps 6a–6c as a JSON array, each
-   finding keeping its `dimension`, EXCLUDING `sub-agent-failure`
-   findings (always withheld) and, when the size guard below
-   triggers, the `low` and `info` findings. The composer adds the
+   `--findings /sandbox/workspace/challenger-findings.json` (the size
+   guard's output: 6a–6c findings with their `dimension`, EXCLUDING
+   `sub-agent-failure` findings and size-withheld ones). The composer adds the
    full-PR context sections (`diff_path`, the full `pr_head_manifest`,
    the full `changed_files` list, `pr_metadata`) from the workspace;
    after `SCOPED`, pass `--dep-scope full` and
@@ -955,13 +971,7 @@ wait: under 240, close it; with no `completed` message, apply item 4.
    `run_in_background: false` (step 4); Codex: once its children
    close.
 
-   **Prompt size guard:** If the findings JSON alone exceeds 80 000
-   tokens, withhold `low` and `info` findings from the challenger's
-   input and re-append them, unchallenged, after step 3. `sub-agent-failure`
-   findings are always withheld from the challenger's input and re-appended
-   unchanged after step 3; they are line-less, non-actionable gaps the
-   challenger cannot adjudicate against the diff. The diff and files are read
-   from disk, not pasted.
+   The diff and files are read from disk, not pasted.
 
 3. Consume the challenger's output. The challenger returns a **different
    format** from dimension sub-agents: an object with
@@ -995,7 +1005,8 @@ wait: under 240, close it; with no `completed` message, apply item 4.
      do not emit them. Keep each input's `id` and `dimension` on its
      finding (`merged`: those of its top-level input).
    - Replace the challenged subset with `adjudicated_findings`, then
-     re-append withheld findings (the size-withheld `low`/`info` findings and
+     re-append withheld findings exactly as `challenger-withheld.json`
+     lists them (the size-withheld `low`/`info` findings and
      the `sub-agent-failure` findings, never challenged).
    - Log `removed_findings`, but exclude them from the final review.
 
