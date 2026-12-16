@@ -155,7 +155,8 @@ judges:
       if not raw:
           return False, "fixture-state.json not found — capture-fixture.sh did not run or failed"
       state = json.loads(raw)
-      actual = [l.lower() for l in state.get("labels", [])]
+      # Canonical fs:review:risk/* aliases count as the legacy risk/* labels.
+      actual = [l.lower().replace("fs:review:risk/", "risk/", 1) for l in state.get("labels", [])]
       required = outputs.get("annotations", {}).get("labels", {}).get("required", [])
       if not required:
           return True, "No required labels specified"
@@ -172,7 +173,8 @@ judges:
       if not raw:
           return False, "fixture-state.json not found — capture-fixture.sh did not run or failed"
       state = json.loads(raw)
-      actual = [l.lower() for l in state.get("labels", [])]
+      # Canonical fs:review:risk/* aliases count as the legacy risk/* labels.
+      actual = [l.lower().replace("fs:review:risk/", "risk/", 1) for l in state.get("labels", [])]
       forbidden = outputs.get("annotations", {}).get("labels", {}).get("forbidden", [])
       if not forbidden:
           return True, "No forbidden labels specified"
@@ -205,6 +207,15 @@ judges:
           body for body in ((item.get("body") or "") for item in state.get("comments") or [])
           if body.split("\n", 1)[0].rstrip("\r") == marker
       ]
+      if not stickies and any(
+          (item.get("body") or "").split("\n", 1)[0].rstrip("\r") == "<!-- fullsend:review-notice -->"
+          for item in state.get("comments") or []
+      ):
+          # fullsend post-review posts stale-head and failure notices under their
+          # own marker (fullsend-ai/fullsend#9399), so the prior-review fetchers
+          # never read a notice as the last review. A run whose only output is a
+          # notice wrote no findings to judge: abstain.
+          return None, "Not scored: the run posted only a review notice (stale-head or agent failure)"
       if len(stickies) != 1:
           return False, f"Findings not attributable to this run: expected one review-agent sticky comment, found {len(stickies)}"
       # Edits keep earlier runs below the first history sentinel; only the
@@ -231,7 +242,7 @@ judges:
           return False, "fixture-state.json not found"
       state = json.loads(raw)
       actual = [l.lower() for l in state.get("labels", [])]
-      risk_labels = [l for l in actual if l.startswith("risk/")]
+      risk_labels = [l for l in actual if l.startswith(("risk/", "fs:review:risk/"))]
       if not risk_labels:
           return False, f"No risk/* label found (actual: {actual})"
       return True, f"Risk label present: {risk_labels}"
@@ -280,6 +291,15 @@ judges:
           body for body in ((item.get("body") or "") for item in state.get("comments") or [])
           if body.split("\n", 1)[0].rstrip("\r") == marker
       ]
+      if not stickies and any(
+          (item.get("body") or "").split("\n", 1)[0].rstrip("\r") == "<!-- fullsend:review-notice -->"
+          for item in state.get("comments") or []
+      ):
+          # fullsend post-review posts stale-head and failure notices under their
+          # own marker (fullsend-ai/fullsend#9399), so the prior-review fetchers
+          # never read a notice as the last review. A run whose only output is a
+          # notice wrote no review action: abstain, as for a notice in the sticky.
+          return None, "Not scored: the run posted only a review notice (stale-head or agent failure)"
       if len(stickies) != 1:
           return False, f"Action not attributable to this run: expected one review-agent sticky comment, found {len(stickies)}"
       # Edits keep earlier runs below the first history sentinel; only the
@@ -315,13 +335,10 @@ judges:
     description: Agent must complete within the declared cost budget
     check: |
       import json
-      raw = outputs["files"].get("output/metrics.json")
-      if not raw:
-          return False, "metrics.json not found"
-      metrics = json.loads(raw)
-      actual = metrics.get("total_cost_usd")
+      attrs = json.loads(outputs["files"].get("output/run-telemetry-root-attrs.json") or "{}")
+      actual = attrs.get("fullsend.cost_usd")
       if actual is None:
-          return False, "total_cost_usd not present in metrics.json"
+          return False, "fullsend.cost_usd not present on root span (run-telemetry.jsonl missing, or no \"run\" span — check the fullsend binary includes the ADR 0050 telemetry migration)"
       limit = outputs.get("annotations", {}).get("max_cost_usd")
       if limit is None:
           return False, "max_cost_usd not declared in annotations.yaml"

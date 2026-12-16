@@ -17,16 +17,21 @@ GITHUB_CODE_OPS_SH_LOADED=1
 
 # shellcheck source=forge-transient-retry.lib.sh
 source "${BASH_SOURCE[0]%/*}/forge-transient-retry.lib.sh"
+# shellcheck source=forge-push-url.lib.sh
+source "${BASH_SOURCE[0]%/*}/forge-push-url.lib.sh"
 # forge_push_branch: a plain git push, or with GITHUB_SIGNED_COMMITS=true the
 # API publish that gets the commits signed by GitHub.
 # shellcheck source=github-signed-push.lib.sh
 source "${BASH_SOURCE[0]%/*}/github-signed-push.lib.sh"
+# shellcheck source=github-host.lib.sh
+source "${BASH_SOURCE[0]%/*}/github-host.lib.sh"
 
 # --- URL handling ---
 
 forge_validate_issue_url() {
-  local url="${1:-${ISSUE_URL:-}}"
-  if [[ ! "${url}" =~ ^https://github\.com/[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+/issues/[0-9]+$ ]]; then
+  local url="${1:-${ISSUE_URL:-}}" path
+  if ! path=$(_github_url_path "${url}") \
+    || [[ ! "${path}" =~ ^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+/issues/[0-9]+$ ]]; then
     echo "ERROR: ISSUE_URL does not match expected GitHub pattern: ${url}" >&2
     return 1
   fi
@@ -34,13 +39,13 @@ forge_validate_issue_url() {
 
 forge_parse_issue_url() {
   local url="${1:-${ISSUE_URL:-}}"
-  REPO_FULL_NAME=$(echo "${url}" | sed 's|https://github.com/||; s|/issues/.*||')
+  REPO_FULL_NAME=$(_github_url_path "${url}" | sed 's|/issues/.*||')
   ISSUE_NUMBER=$(basename "${url}")
 }
 
 forge_extract_repo_from_url() {
   local url="$1"
-  echo "${url}" | sed -E 's|https://github.com/([^/]+/[^/]+)/issues/.*|\1|'
+  _github_url_path "${url}" | sed -E 's|^([^/]+/[^/]+)/issues/.*|\1|'
 }
 
 forge_extract_issue_from_url() {
@@ -235,10 +240,17 @@ forge_get_default_branch() {
   GH_TOKEN="${token}" gh api "repos/${REPO_FULL_NAME}" --jq '.default_branch' 2>/dev/null || echo 'main'
 }
 
+# forge_push_remote_url TOKEN — print the credentialed push URL.
+forge_push_remote_url() {
+  local token="$1" server
+  server=$(_github_server_url) || return 1
+  _forge_push_url_build x-access-token "${server#https://}" "${token}"
+}
+
 forge_set_push_remote() {
-  local token="$1"
-  git remote set-url origin \
-    "https://x-access-token:${token}@github.com/${REPO_FULL_NAME}.git"
+  local url
+  url="$(forge_push_remote_url "$1")" || return 1
+  git remote set-url origin "${url}"
 }
 
 forge_check_remote_branch() {

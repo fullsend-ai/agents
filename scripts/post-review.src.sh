@@ -43,11 +43,18 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/review-ops.lib.sh
 source "${SCRIPT_DIR}/lib/review-ops.lib.sh"
+# shellcheck source=lib/label-guard.lib.sh
+source "${SCRIPT_DIR}/lib/label-guard.lib.sh"
+# shellcheck source=lib/review-categories.lib.sh
+source "${SCRIPT_DIR}/lib/review-categories.lib.sh"
 
 forge_validate_pr_url
 forge_parse_pr_url
 
-echo "::add-mask::${REVIEW_TOKEN}"
+# ::add-mask:: is GHA-specific; skip elsewhere to avoid printing the token
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+  echo "::add-mask::${REVIEW_TOKEN}"
+fi
 
 # Temp file cleanup: accumulate files to remove on exit so later traps
 # don't overwrite earlier ones.
@@ -87,7 +94,10 @@ fi
 # Resolve still-open GitHub review threads whose only comments are
 # outdated inline comments authored by the review agent. A later push
 # marks those threads isOutdated; leaving them unresolved keeps them
-# in the PR's unresolved-review state. Best-effort (GitLab no-op).
+# in the PR's unresolved-review state. Best-effort (GitLab no-op). A thread
+# that cannot be resolved is kept in OUTDATED_THREAD_FAILURES ({url, reason})
+# and listed in the PR notice once the review is published.
+OUTDATED_THREAD_FAILURES='[]'
 forge_resolve_outdated_review_threads
 
 # Find the agent result — prefer the validated iteration when set.
@@ -606,6 +616,23 @@ case "${REVIEW_FINDING_SEVERITY_THRESHOLD}" in
      exit 1 ;;
 esac
 
+# ---------------------------------------------------------------------------
+# REVIEW_CLOSE_ON_REJECT — whether the reject verdict closes the PR.
+# Default "true" (historic behavior). "false" leaves the PR open: the
+# rejected label and the sticky prior-reject ledger hold still apply,
+# but a human decides the fate of the PR. Fail closed on any other
+# value. Unset-only default: an explicitly empty value fails validation,
+# consistent with the documented fail-closed behavior.
+# ---------------------------------------------------------------------------
+CLOSE_ON_REJECT="${REVIEW_CLOSE_ON_REJECT-true}"
+if [[ ! "${CLOSE_ON_REJECT}" =~ ^(true|false)$ ]]; then
+  SAFE_CLOSE_ON_REJECT=$(printf '%s' "${CLOSE_ON_REJECT}" | tr -dc '[:print:]')
+  SAFE_CLOSE_ON_REJECT="${SAFE_CLOSE_ON_REJECT//::/}"
+  SAFE_CLOSE_ON_REJECT="${SAFE_CLOSE_ON_REJECT//%/%25}"
+  echo "::error::REVIEW_CLOSE_ON_REJECT='${SAFE_CLOSE_ON_REJECT}' is invalid (expected true|false)"
+  exit 1
+fi
+
 severity_rank() {
   case "$1" in
     info)     echo 0 ;;
@@ -1069,34 +1096,16 @@ fi
 # (e.g. area/api, priority/high). Validate them here so the label reason
 # appears in the review body. Actual label API calls happen after posting.
 # ---------------------------------------------------------------------------
-REVIEW_CONTROL_LABELS=(
-  "ready-for-merge" "requires-manual-review" "rejected"
-  "ready-for-review" "fullsend-no-fix" "fullsend-fix"
-)
-
 is_control_label() {
-  # Forges match label names case-insensitively, so compare lowercased.
-  local label="${1,,}"
-  for cl in "${REVIEW_CONTROL_LABELS[@]}"; do
-    if [[ "${cl}" == "${label}" ]]; then
-      return 0
-    fi
-  done
-  # Pipeline-managed label prefixes
-  if [[ "${label}" == risk/* ]]; then
-    return 0
-  fi
-  # Maintainer-set per-PR fix budget (issue #1680)
-  if [[ "${label}" == fullsend-fix-budget/* ]]; then
-    return 0
-  fi
-  return 1
+  label_is_reserved_or_legacy_control "$1"
 }
 
 remove_stale_risk_labels() {
   local keep="${1:-}"
-  for stale_risk in "risk/low" "risk/moderate" "risk/elevated" "risk/high" "risk/critical"; do
-    [[ -n "${keep}" && "risk/${keep}" == "${stale_risk}" ]] && continue
+  for stale_risk in "risk/low" "risk/moderate" "risk/elevated" "risk/high" "risk/critical" \
+    "fs:review:risk/low" "fs:review:risk/moderate" "fs:review:risk/elevated" \
+    "fs:review:risk/high" "fs:review:risk/critical"; do
+    [[ -n "${keep}" && ( "risk/${keep}" == "${stale_risk}" || "fs:review:risk/${keep}" == "${stale_risk}" ) ]] && continue
     forge_remove_label_edit "${stale_risk}"
   done
 }
@@ -1131,8 +1140,8 @@ if [[ "${HAS_LABEL_ACTIONS}" == "true" ]]; then
     # Leading/trailing whitespace is rejected: forges (notably GitLab) trim
     # it, so " fullsend-fix-budget/2" would evade is_control_label yet still
     # act on the real control label.
-    if [[ "${LA_LABEL}" == *::* || "${LA_LABEL}" == " "* || "${LA_LABEL}" == *" " \
-          || ! "${LA_LABEL}" =~ ^[a-zA-Z0-9._/:\ +\-]+$ ]]; then
+    if label_has_edge_whitespace "${LA_LABEL}" || label_has_double_colon "${LA_LABEL}" \
+        || [[ ! "${LA_LABEL}" =~ ^[a-zA-Z0-9._/:\ +\-]+$ ]]; then
       echo "::warning::Refused label '${LA_LABEL_SHOWN}' -- contains invalid characters, a double colon, or leading/trailing whitespace"
       continue
     fi
@@ -1589,17 +1598,8 @@ case "${ACTION}" in
     fi
     ;;
 esac
-PRIOR_FINDINGS_PROJECTION="$(jq -c --slurpfile unfiltered "${UNFILTERED_RESULT_FILE}" --argjson prior "${PRIOR_LEDGER}" --argjson effective "${LEDGER_EFFECTIVE}" --arg ledger_action "${LEDGER_ACTION}" '
-  def allowed_category:
-    IN(
-      "logic-error", "nil-deref", "off-by-one", "edge-case", "api-contract", "missing-test", "test-inadequate", "pattern-violation", "test-weakened", "test-removed", "mock-loosened", "assertion-weakened", "coverage-reduced", "test-poisoning", "split-payload", "stale-reference",
-      "auth-bypass", "rbac-violation", "data-exposure", "privilege-escalation", "injection-vuln", "sandbox-escape", "xss", "ssrf", "insecure-deserialization", "prompt-injection", "unicode-steganography", "bidi-override", "homoglyph-attack", "instruction-smuggling", "fail-open", "permission-expansion", "permission-reduction", "role-escalation", "workflow-permission", "secret-exposure",
-      "scope-exceeded", "tier-mismatch", "unauthorized-change", "scope-creep", "missing-authorization", "misleading-label", "design-direction", "complexity-ratio", "misplaced-abstraction", "architectural-conflict", "design-smell", "over-engineering", "under-engineering", "scope-bundling",
-      "naming-convention", "error-handling-idiom", "api-shape", "code-organization", "doc-style", "pattern-inconsistency",
-      "stale-doc", "missing-doc", "incorrect-doc", "incomplete-doc",
-      "breaking-api", "breaking-schema", "breaking-config", "breaking-cli", "missing-deprecation", "missing-version-bump", "backward-incompatible",
-      "uxd-evaluate-code-heuristics"
-    );
+PRIOR_FINDINGS_PROJECTION="$(jq -c --slurpfile unfiltered "${UNFILTERED_RESULT_FILE}" --argjson prior "${PRIOR_LEDGER}" --argjson effective "${LEDGER_EFFECTIVE}" --arg ledger_action "${LEDGER_ACTION}" --argjson allowed_categories "$(review_dimension_categories_json)" '
+  def allowed_category: IN($allowed_categories[]);
   def safe_path:
     type == "string" and length > 0 and . != "N/A" and
     test("^[ -~]+$") and
@@ -1700,6 +1700,30 @@ LEAKED_FINDING_IDS="$(jq -r --argjson known "${KNOWN_FINDING_IDS}" '
 if [[ -n "${LEAKED_FINDING_IDS}" ]]; then
   echo "::warning::Removed finding id(s) ${LEAKED_FINDING_IDS} from the posted review text; ids stay in the ledger only"
 fi
+
+# Work out the review threads of prior findings this review settled: an open
+# prior id whose effective status is resolved_by_change (rationale and
+# evidence given, and no current finding carries the id). open and
+# reclassified ids keep their threads open. Only when the projection is
+# written, so the ledger records the closure the thread reply explains.
+# The threads are NOT touched here: they are reconciled only after
+# forge_post_review succeeds (see below), so a failed or stale-head
+# publication never leaves threads closed while the published ledger
+# still lists the findings as open. The prior ids this review keeps open
+# (open or reclassified) are collected too: each review run posts an open
+# finding again, so their older duplicate threads are reconciled as well.
+FINDING_THREADS_SETTLED='[]'
+FINDING_THREADS_OPEN='[]'
+if [[ -n "${PRIOR_FINDINGS_PROJECTION}" ]]; then
+  FINDING_THREADS_SETTLED="$(jq -c --argjson effective "${LEDGER_EFFECTIVE}" '
+    (.dispositions // []) as $given
+    | [ $effective[] | select(.status == "resolved_by_change") | .id as $id
+        | ($given | map(select(type == "object" and .id == $id)) | last) as $d
+        | {id: $id, rationale: ($d.rationale // ""), evidence: ($d.evidence // "")} ]
+  ' "${RESULT_FILE}")"
+  FINDING_THREADS_OPEN="$(jq -c '[ .[] | select(.status | IN("open", "reclassified")) | .id ]' <<< "${LEDGER_EFFECTIVE}")"
+fi
+
 TMP_RESULT="$(mktemp)"
 CLEANUP_FILES+=("${TMP_RESULT}")
 jq --arg marker "${PROJECTION_MARKER}" --argjson known_ids "${KNOWN_FINDING_IDS}" '
@@ -1797,6 +1821,103 @@ elif [ "${POST_REVIEW_EXIT}" -ne 0 ]; then
 fi
 
 # ---------------------------------------------------------------------------
+# Finding threads: resolve the threads of prior findings this review settled,
+# only now that the review carrying the matching ledger is published. A
+# failed or stale-head publication exits above, so it never leaves threads
+# closed while the published ledger still lists those findings as open; a
+# rerun settles them against that ledger. forge_reconcile_finding_threads
+# re-reads each thread, posts an explanation, then resolves it. When one
+# finding owns several open threads (each review run posts an open finding
+# again), the thread the latest run started is the current one: the older
+# copies are explained and resolved as superseded, and an open finding's
+# current thread stays open. When the threads' history does not single out
+# the current one, none is resolved. It leaves open human-owned matches,
+# those unclear duplicates, changed-head threads, and threads anyone else
+# commented in. Those are listed, each with a link and a next step and
+# without ids, in a separate comment. Forge errors never fail the review.
+# ---------------------------------------------------------------------------
+if jq -e 'length > 0' <<< "${FINDING_THREADS_SETTLED}" >/dev/null 2>&1 \
+    || jq -e 'length > 0' <<< "${FINDING_THREADS_OPEN}" >/dev/null 2>&1; then
+  FINDING_THREAD_ENTRIES="$(forge_reconcile_finding_threads "${FINDING_THREADS_SETTLED}" "$(jq -r '.head_sha // empty' "${RESULT_FILE}")" "${FINDING_THREADS_OPEN}")" \
+    || FINDING_THREAD_ENTRIES='[]'
+  jq -e 'type == "array"' <<< "${FINDING_THREAD_ENTRIES}" >/dev/null 2>&1 || FINDING_THREAD_ENTRIES='[]'
+  FINDING_THREADS_LOG="$(jq -r 'group_by(.status) | map("\(.[0].status) (\(length))") | join(", ")' <<< "${FINDING_THREAD_ENTRIES}")"
+  if [[ -n "${FINDING_THREADS_LOG}" ]]; then
+    echo "Finding threads of prior findings: ${FINDING_THREADS_LOG}"
+  fi
+  FINDING_THREADS_NOTICE="$(jq -r '
+    def what:
+      {
+        "fetch-failed": ["the review threads could not be read", "resolve the thread manually if the change fixed the finding"],
+        "incomplete": ["the thread could not be read completely", "check the thread and resolve it manually if the change fixed the finding"],
+        "human-owned": ["the thread was not started by the review bot", "resolve it manually if the change fixed the finding"],
+        "ambiguous": ["more than one open thread carries this finding, and their history does not show which one is current", "resolve the threads the change fixed manually"],
+        "ambiguous-open": ["more than one open thread carries this open finding, and their history does not show which one is current", "keep one thread open for the finding and resolve the other copies manually"],
+        "open-current-resolved": ["the newest thread of this open finding is already resolved, so this older open copy was left alone", "reopen the newest thread, or keep this one open and resolve the other copies manually"],
+        "open-current-unreadable": ["the newest thread of this open finding could not be re-read, so this older open copy was left alone", "confirm the newest thread is open before resolving this copy; if it is resolved, reopen it or keep this one open"],
+        "open-fetch-failed": ["the review threads could not be read, so older copies of this open finding could not be checked", "look for older copies of this finding, keep one thread open and resolve the other copies manually"],
+        "open-incomplete": ["the review threads could not be read completely, so older copies of this open finding could not be checked", "look for older copies of this finding, keep one thread open and resolve the other copies manually"],
+        "changed-head": ["the PR head moved after this review", "confirm the latest commit keeps the fix, then resolve the thread manually"],
+        "other-comment": ["someone other than the review bot commented in the thread", "answer the comment, then resolve the thread when settled"],
+        "not-resolvable": ["the review bot cannot resolve this thread", "resolve it manually"],
+        "reply-failed": ["the explanation could not be posted, so the thread was left open", "resolve it manually"],
+        "resolve-failed": ["the explanation was posted, but the thread could not be resolved", "resolve it manually"],
+        "stale-fetch-failed": ["this older copy of a finding thread could not be re-read", "resolve it manually; a newer thread carries the same finding"],
+        "stale-incomplete": ["this older copy of a finding thread could not be read completely", "check it, then resolve it manually; a newer thread carries the same finding"],
+        "stale-changed-head": ["this older copy of a finding thread was left open because the PR head moved after this review", "resolve it manually; a newer thread carries the same finding"],
+        "stale-other-comment": ["someone other than the review bot commented in this older copy of a finding thread", "answer the comment, then resolve the thread; a newer thread carries the same finding"],
+        "stale-not-resolvable": ["the review bot cannot resolve this older copy of a finding thread", "resolve it manually; a newer thread carries the same finding"],
+        "stale-reply-failed": ["the explanation could not be posted in this older copy of a finding thread, so it was left open", "resolve it manually; a newer thread carries the same finding"],
+        "stale-resolve-failed": ["the explanation was posted in this older copy of a finding thread, but it could not be resolved", "resolve it manually"]
+      }[.status];
+    ([ .[] | select(.status == "resolved") ]) as $done
+    | ([ .[] | select(.status == "superseded") ]) as $superseded
+    | ([ .[] | select(what != null) ]) as $open
+    | [ (if ($done | length) > 0 then
+           "**Finding threads:** resolved \($done | length) earlier finding thread(s) this change fixed: "
+           + ([ $done | to_entries[] | "[\(.key + 1)](\(.value.url))" ] | join(", ")) + "."
+         else empty end),
+        (if ($superseded | length) > 0 then
+           "**Duplicate finding threads:** resolved \($superseded | length) older copy(ies) of a finding that a newer thread carries: "
+           + ([ $superseded | to_entries[] | "[\(.key + 1)](\(.value.url))" ] | join(", ")) + "."
+         else empty end),
+        (if ($open | length) > 0 then
+           "**Finding threads left open (\($open | length)):**\n"
+           + ([ $open | to_entries[] | (.value | what) as $w
+                # A code span keeps the forge error text from rendering as Markdown or HTML.
+                | ((.value.reason // "") | gsub("`"; "\u0027")) as $reason
+                | "\(.key + 1). [Thread](\(.value.url)): \($w[0])."
+                  + (if $reason == "" then "" else " **Reason:** `\($reason)`." end)
+                  + " **Next step:** \($w[1])." ] | join("\n"))
+         else empty end) ]
+    | join("\n\n")
+  ' <<< "${FINDING_THREAD_ENTRIES}")"
+fi
+
+# Outdated threads the sweep above could not resolve. The finding threads
+# notice does not cover them, so list each one here with its link, the
+# sanitized reason and the manual next step.
+jq -e 'type == "array"' <<< "${OUTDATED_THREAD_FAILURES}" >/dev/null 2>&1 || OUTDATED_THREAD_FAILURES='[]'
+OUTDATED_THREADS_NOTICE="$(jq -r --arg pr_url "${PR_URL}" '
+  if length == 0 then empty else
+    "**Outdated review threads left open (\(length)):**\n"
+    + ([ to_entries[]
+         # A code span keeps the forge error text from rendering as Markdown or HTML.
+         | ((.value.reason // "") | gsub("`"; "\u0027")) as $reason
+         | "\(.key + 1). [Thread](\(if (.value.url // "") == "" then $pr_url else .value.url end)): the review bot could not resolve this outdated thread."
+           + (if $reason == "" then "" else " **Reason:** `\($reason)`." end)
+           + " **Next step:** resolve it manually." ] | join("\n"))
+  end
+' <<< "${OUTDATED_THREAD_FAILURES}")"
+if [[ -n "${OUTDATED_THREADS_NOTICE}" ]]; then
+  FINDING_THREADS_NOTICE="${FINDING_THREADS_NOTICE:+${FINDING_THREADS_NOTICE}$'\n\n'}${OUTDATED_THREADS_NOTICE}"
+fi
+if [[ -n "${FINDING_THREADS_NOTICE:-}" ]]; then
+  forge_post_comment "${FINDING_THREADS_NOTICE}" \
+    || echo "::warning::Failed to post the finding thread notice"
+fi
+
+# ---------------------------------------------------------------------------
 # Outcome labels: apply labels based on the review action.
 # Labels are created if missing, matching the needs-human pattern in
 # post-fix.sh.
@@ -1827,7 +1948,8 @@ fi
 # stale ready-for-merge/requires-manual-review/rejected label from an
 # earlier run whose review did complete, and a failed run must not leave
 # that stale label in place (#1612).
-for stale_label in "ready-for-merge" "requires-manual-review" "rejected"; do
+for stale_label in "ready-for-merge" "requires-manual-review" "rejected" \
+  "fs:review:ready-for-merge" "fs:review:manual-review" "fs:review:rejected"; do
   [ "${stale_label}" = "${OUTCOME_LABEL}" ] && continue
   forge_remove_label_edit "${stale_label}"
 done
@@ -1859,9 +1981,15 @@ elif [ "${OUTCOME_LABEL}" = "requires-manual-review" ]; then
   forge_create_label "requires-manual-review" "Review requires human judgment" "FBCA04"
   forge_add_label_edit "requires-manual-review"
 elif [ "${OUTCOME_LABEL}" = "rejected" ]; then
-  echo "Reject disposition — closing PR and applying label"
+  if [ "${CLOSE_ON_REJECT}" = "true" ]; then
+    echo "Reject disposition — closing PR and applying label"
+  else
+    echo "Reject disposition — leaving PR open (REVIEW_CLOSE_ON_REJECT=false)"
+  fi
   forge_create_label "rejected" "Approach rejected by review agent" "B60205"
-  forge_close_pr "Closed by review agent: approach rejected."
+  if [ "${CLOSE_ON_REJECT}" = "true" ]; then
+    forge_close_pr "Closed by review agent: approach rejected."
+  fi
   forge_add_label_edit "rejected"
 elif [ "${ACTION}" = "request-changes" ]; then
   echo "Request-changes disposition — no outcome label (fix agent triggers on event)"
