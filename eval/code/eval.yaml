@@ -482,7 +482,11 @@ judges:
       this judge requires both to be 0. That runs agent-written code on the
       host, so it is off unless EVAL_HOST_GO_CHECKS=1 (see run_go_checks):
       CI never sets it, and there the gate records the skip "host execution
-      disabled" and nothing is graded. Passes trivially when the case
+      disabled": nothing is built or run, and the skip lists the test
+      functions the PR head declares, read from its *_test.go files. A
+      preserved_tests name missing from that list still fails the case, so
+      a deleted test is seen there; an emptied or failing one is not.
+      Passes trivially when the case
       declares no removed_symbols, and fails closed when removed_symbols is
       present but not a mapping. A recorded skip passes with the reason in
       the message — recorded, not silent — except "no go.mod" for a case
@@ -544,6 +548,14 @@ judges:
                       )
                   else:
                       skips.append(f"PR #{num}: checks skipped ({checks['skipped']})")
+                      # Nothing was built or run, but a skip that lists the
+                      # test functions the PR head declares still shows a
+                      # preserved test that was deleted.
+                      declared = checks.get("declared_tests")
+                      if preserved and isinstance(declared, list):
+                          lost = [t for t in preserved if t not in declared]
+                          if lost:
+                              problems.append(f"PR #{num}: preserved tests deleted from the PR head: {lost}")
               elif checks.get("build_exit") != 0 or checks.get("test_exit") != 0:
                   problems.append(
                       f"PR #{num}: go build exit {checks.get('build_exit')}, "

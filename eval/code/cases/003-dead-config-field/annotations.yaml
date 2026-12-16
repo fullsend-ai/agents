@@ -30,8 +30,9 @@ removed_symbols:
 # Consumed by eval.yaml's fixture_checks judge: every test in the fixture
 # must still pass on the PR head. Without it, deleting TestDefaults, TestLoad
 # and TestLoadPartial wholesale meets every removed_symbols count and leaves
-# a green `go test`. Must list exactly the fixture's `func Test` names
-# (removed-symbols-judge-test.py checks).
+# a green `go test`. Where the build/test gate is off (CI), only their
+# presence in the PR head is checked. Must list exactly the fixture's
+# `func Test` names (removed-symbols-judge-test.py checks).
 preserved_tests:
   - TestDefaults
   - TestLoad

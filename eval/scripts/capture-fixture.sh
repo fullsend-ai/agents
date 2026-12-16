@@ -137,7 +137,9 @@ case_wants_pr_diff() {
 # or a
 # recorded {"skipped":reason} when there is nothing to build (no go.mod),
 # when host execution is not switched on (the default, and always in CI;
-# see below) or when there is nothing to build WITH (no go toolchain) —
+# see below; that skip also carries "declared_tests", the test functions
+# found by reading the PR head's *_test.go files) or when there is nothing
+# to build WITH (no go toolchain) —
 # recorded rather than silent so the fixture_checks judge message shows why
 # nothing was graded.
 run_go_checks() {
@@ -166,7 +168,18 @@ run_go_checks() {
   # podman the job already installs, with --network none and a read-only
   # mount, is what would let CI switch it on.
   if [[ "${EVAL_HOST_GO_CHECKS:-}" != "1" ]]; then
-    printf '{"skipped":"host execution disabled"}'
+    # Reading is not running: list the top-level test functions the PR head
+    # still declares, so the judge can hold preserved_tests against them
+    # without building anything. That shows a test that was deleted, not
+    # one that was emptied or no longer passes. If the listing fails the
+    # skip is recorded without it.
+    local declared
+    if declared=$(find "$dir" -type f -name '*_test.go' \
+        -exec sed -n 's/^func \(Test[A-Za-z0-9_]*\)(.*/\1/p' {} + | sort -u | jq -R . | jq -cs .); then
+      printf '{"skipped":"host execution disabled","declared_tests":%s}' "$declared"
+    else
+      printf '{"skipped":"host execution disabled"}'
+    fi
     return 0
   fi
   if ! command -v go >/dev/null 2>&1; then

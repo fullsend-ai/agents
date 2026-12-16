@@ -316,9 +316,31 @@ gated="${TMP}/gated"
 mkdir -p "$gated"
 printf 'module gated\n\ngo 1.21\n' > "${gated}/go.mod"
 for EVAL_HOST_GO_CHECKS in "" 0 true; do
-  assert_checks '{"skipped":"host execution disabled"}' "$gated" \
+  assert_checks '{"skipped":"host execution disabled","declared_tests":[]}' "$gated" \
     "EVAL_HOST_GO_CHECKS='${EVAL_HOST_GO_CHECKS}' records the host-execution skip"
 done
+
+# The skip lists the top-level test functions the checkout declares, read
+# from its *_test.go files, so fixture_checks can still see a deleted
+# preserved test. Only column-0 `func Test...(` in a *_test.go file counts.
+EVAL_HOST_GO_CHECKS=""
+printf 'package gated\n\nimport "testing"\n\nfunc TestKept(t *testing.T) {}\n\nfunc helper() {}\n\nfunc (s suite) TestMethod() {}\n\t// func TestIndented(t *testing.T) {}\n' \
+  > "${gated}/gated_test.go"
+printf 'package gated\n\nfunc TestNotInATestFile() {}\n' > "${gated}/gated.go"
+assert_checks '{"skipped":"host execution disabled","declared_tests":["TestKept"]}' "$gated" \
+  "the skip lists only top-level Test functions from *_test.go files"
+
+# On the real 003 fixture the list must name every test its preserved_tests
+# lists, or fixture_checks fails a correct fix in CI.
+declared_fixture="${TMP}/taskrunner-declared"
+cp -R "${SCRIPT_DIR}/../code/repos/taskrunner" "$declared_fixture"
+declared_json="$(run_go_checks "$declared_fixture")"
+declared_want="$(yq -o=json -I=0 '.preserved_tests | sort' "${SCRIPT_DIR}/../code/cases/003-dead-config-field/annotations.yaml")"
+if [[ "$(jq -c '.declared_tests | sort' <<<"$declared_json")" == "$declared_want" ]]; then
+  pass "taskrunner fixture declares exactly 003's preserved_tests with the gate off"
+else
+  fail "taskrunner declared_tests ${declared_json} != preserved_tests ${declared_want}"
+fi
 
 # Everything below runs real go on modules this test writes, so it opts in.
 EVAL_HOST_GO_CHECKS=1
