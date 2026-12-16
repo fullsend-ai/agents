@@ -4346,7 +4346,7 @@ post_jira_code_comment() {
 # WORK_ITEM_KEY and JIRA_BASE_URL. Shared by every Jira write and by the PR/MR
 # origin metadata, so an inconsistent identity is never published.
 validate_jira_work_item_identity() {
-  if [[ ! "${WORK_ITEM_URL}" =~ ^https://([a-zA-Z0-9.-]+\.atlassian\.net)/browse/([A-Z][A-Z0-9]*)-([0-9]+)$ ]]; then
+  if [[ ! "${WORK_ITEM_URL}" =~ ^https://([a-zA-Z0-9.-]+\.atlassian\.net)/browse/([A-Z][A-Z0-9_]*)-([0-9]+)$ ]]; then
     gha_echo error "FULLSEND_WORK_ITEM_URL is not a Jira Cloud issue URL"
     return 1
   fi

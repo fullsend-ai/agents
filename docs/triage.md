@@ -99,7 +99,15 @@ These labels are managed by the triage agent based on its assessment of the issu
 
 The `split` action decomposes an issue that bundles multiple independent concerns into separate sub-issues. The agent creates one sub-issue per independent item (in the source repo by default, or in a cross-repo target the tracker connection's `allowed_targets` allows; see [Issue filing allowlist](#issue-filing-allowlist)), posts a comment listing the new sub-issues, cleans up stale labels (`fs:triage:blocked`, `fs:triage:needs-info`, `fs:code:ready`, `fs:code:pr-open`), and closes the original issue with reason "completed". Each sub-issue is then triaged independently. On Jira, neither the new sub-issue nor the `fs:triage:ready` label the post-script adds to it starts triage: fullsend's poller drops the events of bot accounts, its own included, before matching. The split comment asks a person to add the label to each sub-issue, removing it first if the sub-issue already has it.
 
-The `move` action moves an issue filed in the wrong repository to the repository on the same tracker where the work belongs (`move_to.target`: `owner/repo` on GitHub, the full project path on GitLab). The post-script runs `fullsend issues move`, which creates a copy in the destination and closes the source with a cross-link (close-and-recreate). It then posts a comment on the source linking the new issue and cleans up stale labels (`fs:triage:blocked`, `fs:triage:needs-info`, `fs:code:ready`, `fs:code:pr-open`). It never applies `fs:code:ready` to either issue, and it does not start triage on the destination. The destination policy is the CLI's: the tracker connection's `allowed_targets` (see [Issue filing allowlist](#issue-filing-allowlist)); the post-script only rejects a target that is empty, the source repository itself, or not a project path. A destination the CLI refuses is reported in the comment and the issue stays open. Any other failure posts an error comment and fails the step; running `/fs-triage` again retries the move, and the CLI resumes a partly finished move instead of opening a second issue. Moves are GitHub and GitLab only: on Jira, a `move` result fails the step without changing the issue.
+The `move` action relocates an issue when all the work belongs in a different repository or Jira project on the same tracker. Set `move_to.target` to `owner/repo` on GitHub, the full project path on GitLab, or a Jira project key such as `FOO_BAR`. On Jira, triage uses related issues and comments to establish ownership. It must skip sub-tasks and issues with a security level because the CLI cannot move them.
+
+The post-script rejects empty, malformed and same-project targets. It runs `fullsend issues move`, which creates a copy in the destination and closes the source with a cross-link. The post-script ignores `label_actions` and `component_actions` for moves. It never applies `fs:code:ready` to either issue or starts triage on the destination.
+
+On success, the CLI must return one JSON object with a numeric `dest_number` and a single-line HTTP or HTTPS URL in `dest_url`. The URL must contain no whitespace, control characters, `<` or `>`. If the response fails validation, the post-script reports a failure even though the CLI may already have moved the issue. Check the source issue for a cross-link and the destination for an existing copy before retrying.
+
+After a successful move, the post-script logs the destination URL and posts the link on the source. It also clears both spellings of each stale workflow label (`fs:triage:blocked`, `fs:triage:needs-info`, `fs:code:ready`, `fs:code:pr-open`). Some Jira workflows restrict edits or comments on closed issues. If cleanup fails, the script still tries to post the link. Either failure produces a warning and leaves the completed Jira move successful.
+
+A refused move leaves the issue open (see [Issue filing allowlist](#issue-filing-allowlist)). Other failures post an error comment and fail the step. On Jira, check the post-triage logs for the cause before taking further action. On GitHub and GitLab, run `/fs-triage` again to retry. The CLI can resume a partially completed move from its recorded destination.
 
 The `issue-labels` skill may also apply contextual labels (e.g., `area/api`,
 `kind/bug`) but these are informational — they do not control agent behavior.
@@ -370,7 +378,9 @@ writes; the post-script does not read the policy itself. The policy comes from
 - GitHub: `orgs` and `repos`.
 - GitLab: `groups` and `repos`. A group also covers its subgroups' projects.
 - Jira: `projects` (project keys). The configured primary project is
-  allowed too.
+  allowed too. For moves, the CLI checks both the source and destination
+  against this policy. If an old key resolves to another project, the
+  issue's current project must also be allowed.
 
 The post-script passes the config checkout as `--fullsend-dir`:
 `FULLSEND_DIR` when set, otherwise the workspace (an org config repository)
@@ -380,13 +390,14 @@ lives) is always allowed on GitHub and GitLab: the agent job runs in the
 config repository, so the post-script passes the triaged repo to the CLI as
 its source repository (`GITHUB_REPOSITORY` or `CI_PROJECT_PATH`).
 
-A destination the CLI refuses (exit code 12) is reported and the run
-continues:
+The post-script reports CLI refusals (exit code 12) and continues:
 
 - A refused issue is not created. It is listed in the comment under
   "Not created: destination not allowed" so a human can file it.
-- A refused move is reported in the comment under "Not moved: destination
-  not allowed", and the issue stays open.
+- A refused move leaves the source open. On Jira, "Not moved" can mean
+  either project was refused or Jira denied the source read or destination
+  creation (HTTP 403). Check the logs for the specific reason. On GitHub
+  and GitLab, the comment identifies the refused destination.
 - A refused label change is listed in the comment under "Label changes not
   made". A refused `fs:code:ready` is not announced as applied.
 
@@ -411,8 +422,12 @@ This needs a fullsend release with the authorized `issues add-label` and
 [fullsend#10132](https://github.com/fullsend-ai/fullsend/issues/10132)),
 and with the `add-label` `--only-if-exists`, `--color` and `--description`
 options ([fullsend#10157](https://github.com/fullsend-ai/fullsend/issues/10157)).
-The `move` action needs a fullsend release with `issues move`
-([fullsend#10137](https://github.com/fullsend-ai/fullsend/pull/10137)).
+The runner must have a fullsend CLI that supports `issues move` for the
+selected tracker. GitHub and GitLab require
+[fullsend#10137](https://github.com/fullsend-ai/fullsend/pull/10137).
+For Jira, deploy these agents together with a fullsend release containing
+[fullsend#10481](https://github.com/fullsend-ai/fullsend/pull/10481).
+An older CLI cannot perform a Jira move.
 
 ### GitLab host validation
 
@@ -447,7 +462,7 @@ GitHub/GitLab auth vars:
 | `FULLSEND_JIRA_TOKEN` | Jira API token, set as a repository secret (static-token mode). The harness maps it to `JIRA_TOKEN` in `env.runner` for post-script mutations, and the builtin `jira` provider reads it for sandbox reads; the sandbox receives the provider's opaque placeholder instead of the real token. The legacy `JIRA_TOKEN` secret is no longer read. Leave it unset when using client credentials. |
 | `FULLSEND_JIRA_CLIENT_ID`, `FULLSEND_JIRA_CLIENT_SECRET` | OAuth 2.0 client credentials of an Atlassian service account, set as repository secrets instead of `FULLSEND_JIRA_TOKEN`. The harness maps both to `env.runner` only: the pre- and post-scripts mint a short-lived token for their REST calls (sent to `JIRA_API_URL`, which is then required) and pass the client variables to `fullsend issues`, and `fullsend run` mints and refreshes the sandbox token for the `jira` provider. The secret never reaches the sandbox. Setting them together with `FULLSEND_JIRA_TOKEN`, or setting only one of them, fails the run. |
 | `FULLSEND_JIRA_EMAIL` | Optional repository secret. Email of a bot-user account. When set, requests use Basic auth with email and token; when unset or empty (a service account), Bearer auth with the token. The harness maps it to `JIRA_USER_EMAIL` in `env.runner`, and `fullsend run` sets `JIRA_USER_EMAIL` from it so the sandbox gets it through `env/jira/triage.env`. The legacy `JIRA_USER_EMAIL` secret is no longer read. |
-| `FULLSEND_DIR` | The `.fullsend` directory. The post-script passes it as `--fullsend-dir` to `fullsend issues post-comment`, `create`, `add-label` and `remove-label`, which read the Jira site, API gateway and target policy from `tracker.jira` (or `connections.jira`) in its `config.yaml`. The harness passes `${FULLSEND_DIR}` through to `env.runner` from the host environment, so the operator must set it. |
+| `FULLSEND_DIR` | The `.fullsend` directory. The post-script passes it as `--fullsend-dir` to `fullsend issues post-comment`, `create`, `move`, `add-label` and `remove-label`, which read the Jira site, API gateway and target policy from `tracker.jira` (or `connections.jira`) in its `config.yaml`. The harness passes `${FULLSEND_DIR}` through to `env.runner` from the host environment, so the operator must set it. |
 | `JIRA_BASE_URL` | Base URL of the Jira Cloud site (e.g. `https://<site>.atlassian.net`). Used for browse links. |
 | `JIRA_API_URL` | Where the post-script curl helpers and the sandboxed skills send REST calls. `fullsend run` sets it to the Atlassian API gateway for the site (`https://api.atlassian.com/ex/jira/<cloudId>`), which accepts both bot-account and service-account tokens. When it is unset, token mode falls back to `JIRA_BASE_URL` and OAuth mode fails, because the site URL rejects minted tokens. |
 

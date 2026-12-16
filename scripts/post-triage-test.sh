@@ -73,7 +73,8 @@ chmod +x "${MOCK_BIN}/gh"
 #     MOCK_CLI_KNOWN_LABELS (the tracker's label catalog), and fails like the
 #     CLI when combined with --color or --description;
 #   - MOCK_CLI_LABEL_FAIL makes every label change fail with exit 1, and
-#     MOCK_JIRA_FAIL_LABEL_REMOVE (env) every removal;
+#     MOCK_JIRA_FAIL_LABEL_REMOVE (env) every removal. MOCK_JIRA_READ_ONLY
+#     rejects label edits after the move has closed the source.
 #   - MOCK_CLI_CREATE_FAIL makes creates fail with exit 1;
 #     MOCK_CLI_CREATE_NO_URL (env) returns a result without a URL;
 #   - mock-dispatch-fail-remaining fails the first N ready-for-triage adds;
@@ -82,7 +83,8 @@ chmod +x "${MOCK_BIN}/gh"
 #   - `issues move` logs "fullsend-move <source> -> <target>", refuses a
 #     "disallowed*" target with exit 12, fails with exit 1 under
 #     MOCK_CLI_MOVE_FAIL (env), and returns no dest_url under
-#     MOCK_CLI_MOVE_NO_URL (env);
+#     MOCK_CLI_MOVE_NO_URL (env). MOCK_CLI_MOVE_URL overrides the returned
+#     link. A Jira source read can also be refused (MOCK_CLI_MOVE_DENY_SOURCE).
 #   - MOCK_CLI_TRANSITION_FAIL (env) fails `issues transition`.
 # `issues list-components`, `get`, `add-component` and `remove-component`
 # model Jira components: the issue's components are listed in
@@ -150,6 +152,10 @@ if [[ "\$1" == "issues" ]] && [[ "\$2" == "add-label" || "\$2" == "remove-label"
       exit 13
     fi
   fi
+  if [[ -n "\${MOCK_JIRA_READ_ONLY:-}" ]] && grep -q '^fullsend-move ' "${GH_LOG}"; then
+    echo "Error: closed issue is read-only" >&2
+    exit 1
+  fi
   if [[ -f "${MOCK_CLI_LABEL_FAIL}" ]] || [[ "\$2" == "remove-label" && -n "\${MOCK_JIRA_FAIL_LABEL_REMOVE:-}" ]]; then
     echo "Error: \$2 \${LABEL}: API returned 500" >&2
     exit 1
@@ -195,6 +201,10 @@ if [[ "\$1" == "issues" ]] && [[ "\$2" == "move" ]]; then
   echo "fullsend \$*" >> "${GH_LOG}"
   echo "fullsend-move \${SOURCE} -> \${TARGET}" >> "${GH_LOG}"
   PROJECT="\${TARGET}"
+  if [[ "\${TRACKER}" == jira && -n "\${MOCK_CLI_MOVE_DENY_SOURCE:-}" ]]; then
+    echo "Error: Jira refused to read \${SOURCE}: HTTP 403" >&2
+    exit 12
+  fi
   if deny_project; then
     echo "Error: \${TARGET} is not allowed: add it to tracker.\${TRACKER}.allowed_targets" >&2
     exit 12
@@ -209,9 +219,10 @@ if [[ "\$1" == "issues" ]] && [[ "\$2" == "move" ]]; then
   fi
   case "\${TRACKER}" in
     gitlab) DEST_URL="https://gitlab.com/\${TARGET}/-/issues/7" ;;
+    jira) DEST_URL="https://test.atlassian.net/browse/\${TARGET}-7" ;;
     *) DEST_URL="https://github.com/\${TARGET}/issues/7" ;;
   esac
-  jq -cn --arg s "\${SOURCE%#*}" --arg d "\${TARGET}" --arg u "\${DEST_URL}" \
+  jq -cn --arg s "\${SOURCE%#*}" --arg d "\${TARGET}" --arg u "\${MOCK_CLI_MOVE_URL:-\${DEST_URL}}" \
     '{source_project:\$s,source_number:42,dest_project:\$d,dest_number:7,dest_url:\$u,method:"close-and-recreate"}'
   exit 0
 fi
@@ -2171,6 +2182,8 @@ elif ! grep -qF "fullsend-move test-org/test-repo#42 -> allowed-org/allowed-repo
   failure="fullsend issues move not called"
 elif ! grep -qF "**Move failed:** the move to \`allowed-org/allowed-repo\` did not complete" "${GH_LOG}"; then
   failure="no error comment posted"
+elif ! grep -qF "Run \`/fs-triage\` to retry" "${GH_LOG}"; then
+  failure="GitHub retry instruction missing from the comment"
 elif ! grep -qF "fullsend issues move exited 1" "${TMPDIR}/stdout.log"; then
   failure="move failure not logged"
 fi
@@ -2187,6 +2200,27 @@ elif ! grep -qF "**Move failed:**" "${GH_LOG}"; then
   failure="no error comment posted"
 fi
 cli_case_result "move-without-url-fails" "${failure}"
+
+# Keep the link intact in the comment and escape workflow commands in the log.
+MOCK_CLI_MOVE_URL="https://example.org/issues/7?q=a%20b::c" \
+  run_cli_case "move-encoded-url" "$(move_fixture "allowed-org/allowed-repo")"
+failure=""
+if [[ ${CLI_CASE_RC} -ne 0 ]] || ! grep -qF "**Moved to:** https://example.org/issues/7?q=a%20b::c" "${GH_LOG}"; then
+  failure="destination URL was changed in the comment"
+elif ! grep -qF "Moved: https://example.org/issues/7?q=a%2520b%3A%3Ac" "${TMPDIR}/stdout.log"; then
+  failure="destination URL was not sanitized in the log"
+fi
+cli_case_result "move-encoded-url" "${failure}"
+
+MOCK_CLI_MOVE_URL=$'https://example.org/issues/7\n::warning::injected' \
+  run_cli_case "move-multiline-url-fails" "$(move_fixture "allowed-org/allowed-repo")"
+failure=""
+if [[ ${CLI_CASE_RC} -eq 0 ]] || ! grep -qF "**Move failed:**" "${GH_LOG}"; then
+  failure="accepted a multiline destination URL"
+elif grep -qF "injected" "${GH_LOG}" "${TMPDIR}/stdout.log"; then
+  failure="multiline destination reached the comment or log"
+fi
+cli_case_result "move-multiline-url-fails" "${failure}"
 
 # Untrusted targets that cannot be a move on this tracker are rejected
 # before the CLI is called, and nothing is posted.
@@ -2906,21 +2940,138 @@ else
   echo "PASS: jira-split-multiline-body"
 fi
 
-# Jira move (#2462): `fullsend issues move` is GitHub/GitLab only, so a move
-# fails clearly without calling the CLI or Jira REST.
-for jira_move_target in "OTHERPROJ" "other-org/other-repo"; do
-  jira_move_name="jira-move-fails-${jira_move_target//\//-}"
+# Jira uses the issue key as source and the project key as target.
+# The CLI closes the source; the post-script does not.
+: > "${JIRA_CURL_LOG}"
+run_cli_case "jira-move-success" "$(move_fixture "OTHERPROJ")"
+failure=""
+if [[ ${CLI_CASE_RC} -ne 0 ]]; then
+  failure="exit code ${CLI_CASE_RC}"
+elif grep -qF "gh issue close" "${GH_LOG}"; then
+  failure="post-script closed the source issue"
+elif [[ "$(grep -c "^fullsend-move " "${GH_LOG}")" -gt 1 ]]; then
+  failure="fullsend issues move called more than once"
+elif grep -qF "fullsend-create " "${GH_LOG}"; then
+  failure="another move strategy was used"
+elif grep -qE -- "--request (POST|PUT)" "${JIRA_CURL_LOG}"; then
+  failure="Jira REST write sent"
+elif ! grep -qF "fullsend issues move --tracker jira --source TESTPROJ-42 --target OTHERPROJ --fullsend-dir ${FULLSEND_DIR}" "${GH_LOG}"; then
+  failure="fullsend issues move not called with the Jira source, target and config dir"
+elif ! grep -qF "**Moved to:** https://test.atlassian.net/browse/OTHERPROJ-7" "${GH_LOG}"; then
+  failure="comment does not link the destination issue"
+elif ! grep -qF "This belongs in another repository." "${GH_LOG}"; then
+  failure="agent comment not posted"
+elif ! grep -qF "fullsend-label-remove TESTPROJ#42 [ready-to-code]" "${GH_LOG}"; then
+  failure="stale ready-to-code not cleared on the moved issue"
+elif ! grep -qF "fullsend-label-remove TESTPROJ#42 [fs:code:ready]" "${GH_LOG}"; then
+  failure="stale fs:code:ready not cleared on the moved issue"
+fi
+cli_case_result "jira-move-success" "${failure}"
+
+# Closed Jira issues may reject edits. A completed move still gets its link,
+# and classification actions cannot leak onto either issue.
+jira_move_with_edits=$(move_fixture "OTHERPROJ" | jq -c '. + {
+  label_actions:{reason:"API",actions:[{action:"add",label:"area/api"}]},
+  component_actions:{reason:"Backend",actions:[{action:"add",component:"backend"}]}
+}')
+MOCK_JIRA_READ_ONLY=1 run_cli_case "jira-move-read-only" "${jira_move_with_edits}"
+failure=""
+if [[ ${CLI_CASE_RC} -ne 0 ]] || ! grep -qF "**Moved to:** https://test.atlassian.net/browse/OTHERPROJ-7" "${GH_LOG}"; then
+  failure="cleanup prevented the success comment"
+elif ! grep -qF "::warning::Moved issue but could not clear needs-info" "${TMPDIR}/stdout.log"; then
+  failure="failed cleanup was not reported"
+elif grep -qE 'fullsend-label-add|fullsend-component-|issues (get|list-components)|Move failed' "${GH_LOG}"; then
+  failure="applied classification edits or reported a failed move"
+fi
+cli_case_result "jira-move-read-only" "${failure}"
+
+MOCK_FULLSEND_FAIL=1 run_cli_case "jira-move-comment-refused" "$(move_fixture "OTHERPROJ")"
+failure=""
+if [[ ${CLI_CASE_RC} -ne 0 ]] || ! grep -qF "::warning::Moved issue but could not post" "${TMPDIR}/stdout.log"; then
+  failure="a refused comment should only warn after a successful move"
+elif ! grep -qF "Moved: https://test.atlassian.net/browse/OTHERPROJ-7" "${TMPDIR}/stdout.log"; then
+  failure="destination missing from logs when comment failed"
+fi
+cli_case_result "jira-move-comment-refused" "${failure}"
+
+# Both project keys may contain underscores.
+ISSUE_URL="https://test.atlassian.net/browse/SRC_TEAM-42" \
+  run_cli_case "jira-move-underscore-keys" "$(move_fixture "FOO_BAR")"
+failure=""
+if [[ ${CLI_CASE_RC} -ne 0 ]] || ! grep -qF "fullsend-move SRC_TEAM-42 -> FOO_BAR" "${GH_LOG}"; then
+  failure="underscore keys did not reach the CLI"
+elif ! grep -qF "**Moved to:** https://test.atlassian.net/browse/FOO_BAR-7" "${GH_LOG}"; then
+  failure="missing destination link"
+fi
+cli_case_result "jira-move-underscore-keys" "${failure}"
+
+# Exit 12 cannot tell us which project was refused.
+for side in source destination; do
   : > "${JIRA_CURL_LOG}"
-  run_cli_case "${jira_move_name}" "$(move_fixture "${jira_move_target}")"
+  if [[ "${side}" == source ]]; then
+    target=OTHERPROJ
+    MOCK_CLI_MOVE_DENY_SOURCE=1 run_cli_case "jira-move-denied-source" "$(move_fixture "${target}")"
+  else
+    target=DISALLOWEDPROJ
+    run_cli_case "jira-move-denied-destination" "$(move_fixture "${target}")"
+  fi
+  failure=""
+  if [[ ${CLI_CASE_RC} -ne 0 ]]; then
+    failure="exit code ${CLI_CASE_RC}"
+  elif grep -qE -- "--request (POST|PUT)" "${JIRA_CURL_LOG}"; then
+    failure="Jira REST write sent"
+  elif ! grep -qF "fullsend-move TESTPROJ-42 -> ${target}" "${GH_LOG}"; then
+    failure="fullsend issues move not called"
+  elif ! grep -qF "**Not moved: source or destination refused." "${GH_LOG}" \
+      || ! grep -qF "source or destination refused" "${TMPDIR}/stdout.log"; then
+    failure="refused move not reported in the comment and log"
+  elif grep -qE 'add the destination|destination not allowed|Moved to:' "${GH_LOG}" "${TMPDIR}/stdout.log"; then
+    failure="comment or log misreported a refused move"
+  elif grep -qF -e "fullsend-label-remove TESTPROJ#42 [ready-to-code]" \
+      -e "fullsend-label-remove TESTPROJ#42 [fs:code:ready]" "${GH_LOG}"; then
+    failure="Code queue label was cleared although nothing was moved"
+  fi
+  cli_case_result "jira-move-denied-${side}" "${failure}"
+done
+
+# Exit 1 covers both permanent refusals and transient errors on Jira.
+: > "${JIRA_CURL_LOG}"
+MOCK_CLI_MOVE_FAIL=1 run_cli_case "jira-move-failure-fails-step" "$(move_fixture "OTHERPROJ")"
+failure=""
+if [[ ${CLI_CASE_RC} -eq 0 ]]; then
+  failure="expected failure but got success"
+elif grep -qE -- "--request (POST|PUT)" "${JIRA_CURL_LOG}"; then
+  failure="Jira REST write sent"
+elif ! grep -qF "fullsend-move TESTPROJ-42 -> OTHERPROJ" "${GH_LOG}"; then
+  failure="fullsend issues move not called"
+elif ! grep -qF "**Move failed:** the move to \`OTHERPROJ\` did not complete" "${GH_LOG}"; then
+  failure="no error comment posted"
+elif ! grep -qF "See the post-triage logs for the reason" "${GH_LOG}"; then
+  failure="Jira move failure did not point to the logs"
+elif grep -qiE 'ready-for-triage|fs:triage:ready|/fs-triage|retry|resumes' "${GH_LOG}"; then
+  failure="promised a retry for a possibly permanent Jira failure"
+elif ! grep -qF "fullsend issues move exited 1" "${TMPDIR}/stdout.log"; then
+  failure="move failure not logged"
+fi
+cli_case_result "jira-move-failure-fails-step" "${failure}"
+
+# Untrusted targets that cannot be a Jira project key are rejected before
+# the CLI is called, and nothing is posted.
+for jira_move_case in "github-path|other-org/other-repo" "same-project|TESTPROJ" "lowercase|otherproj" "leading-underscore|_FOO"; do
+  jira_move_name="jira-move-rejects-target-${jira_move_case%%|*}"
+  : > "${JIRA_CURL_LOG}"
+  run_cli_case "${jira_move_name}" "$(move_fixture "${jira_move_case#*|}")"
   failure=""
   if [[ ${CLI_CASE_RC} -eq 0 ]]; then
     failure="expected failure but got success"
-  elif grep -qF "fullsend-move " "${GH_LOG}" || grep -qF "issues post-comment" "${GH_LOG}"; then
-    failure="move attempted or comment posted"
+  elif grep -qF "fullsend-move " "${GH_LOG}"; then
+    failure="fullsend issues move was called"
+  elif grep -qF "issues post-comment" "${GH_LOG}"; then
+    failure="a comment was posted"
   elif grep -qE -- "--request (POST|PUT)" "${JIRA_CURL_LOG}"; then
     failure="Jira REST write sent"
-  elif ! grep -qF "moving issues is not supported on the jira tracker" "${TMPDIR}/stdout.log"; then
-    failure="no clear unsupported-tracker error"
+  elif ! grep -qE "ERROR: (move_to.target|move_to.target is the issue's own)" "${TMPDIR}/stdout.log"; then
+    failure="target not rejected by the move handler"
   fi
   cli_case_result "${jira_move_name}" "${failure}"
 done

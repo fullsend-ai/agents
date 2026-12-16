@@ -5118,6 +5118,15 @@ for _jira_forge in github gitlab; do
   fi
 done
 
+run_jira_int "jira-underscore-project-key" github \
+  FULLSEND_WORK_ITEM_KEY=FOO_BAR-7 FULLSEND_WORK_ITEM_URL=https://test.atlassian.net/browse/FOO_BAR-7 \
+  ISSUE_URL=https://test.atlassian.net/browse/FOO_BAR-7
+if [[ ${JIRA_INT_RC} -ne 0 ]] || ! grep -qF -- "--project FOO_BAR --number 7" "${JIRA_INT_FULLSEND_LOG}"; then
+  jira_int_fail "jira-underscore-project-key" "Jira project or issue number lost"
+else
+  echo "PASS: jira-underscore-project-key"
+fi
+
 # An inconsistent Jira identity must stop before any push or PR/MR creation.
 for _jira_forge in github gitlab; do
   for _jira_bad_dest in \
