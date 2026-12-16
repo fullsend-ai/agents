@@ -405,8 +405,9 @@ incident.
    signal to detect security-relevant changes (auth logic, token
    handling, permission checks) that only appear in the diff body.
 
-4. Spawn it with the composed prompt as the tool call's `prompt` and
-   the dispatch file's fields in the same call. The composer's
+4. Spawn it as step 4 item 1 directs: the pointer to its prompt file
+   as the `prompt` (Codex: the file's text), the dispatch file's
+   fields in the same call. The composer's
    dispatch table owns this sub-agent's dispatch overrides (the
    read-only `Explore` / `haiku` variants). It runs
    **synchronously** (not backgrounded — wait for it and close it
@@ -733,9 +734,15 @@ here):
    {"subagent_type":"correctness"}
    ```
 
-   Spawn each sub-agent with the prompt file's text as the tool
-   call's `prompt` and the dispatch file's fields in the same
-   call. If the composer is missing or unreadable, or exits
+   Spawn each sub-agent with the dispatch file's fields and, as the
+   tool call's `prompt`, only this pointer: "Read `<the prompt file's
+   absolute path>` in full, paging with `offset`/`limit` until EOF;
+   it is your complete prompt." Never put the prompt file's text in
+   the call: pasted prompts make one message of tens of KB that
+   takes about two minutes to write, and a dropped connection cuts
+   it (fullsend-ai/agents#2316). Codex is the exception: there the
+   prompt is the prompt file's text.
+   If the composer is missing or unreadable, or exits
    non-zero, apply the affected sub-agent's existing
    dispatch-failure fallback — the step 5 `failure_severity`
    finding for dimensions, the 3c-1 item 6 all-files-critical
@@ -941,8 +948,9 @@ wait: under 240, close it; with no `completed` message, apply item 4.
    If the composer is missing, unreadable, or exits non-zero,
    apply the item 4 fallback — never hand-assemble a prompt.
 
-2. Spawn it with the composed prompt as the tool call's `prompt`
-   and the dispatch file's fields in the same call (persona
+2. Spawn it as step 4 item 1 directs: the pointer to its prompt file
+   as the `prompt` (Codex: the file's text) and the dispatch file's
+   fields in the same call (persona
    `challenger`), after step 4 completes — Claude Code and pi:
    `run_in_background: false` (step 4); Codex: once its children
    close.
