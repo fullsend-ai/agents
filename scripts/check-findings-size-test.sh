@@ -163,6 +163,25 @@ for bad in '{"severity":"low"}' '[1]' 'not json' '[] []'; do
     "$([[ -e "${TMP}/challenge.json" || -e "${TMP}/withheld.json" ]] && echo present || echo absent)"
 done
 
+# Stale outputs from a prior run are removed on the exit-3 path.
+printf '%s\n' 'not json' > "${TMP}/in.json"
+printf '%s\n' '[{"stale":true}]' > "${TMP}/challenge.json"
+printf '%s\n' '[{"stale":true}]' > "${TMP}/withheld.json"
+RC=0
+bash "${GUARD}" --findings "${TMP}/in.json" --challenge "${TMP}/challenge.json" \
+  --withheld "${TMP}/withheld.json" >/dev/null 2>&1 || RC=$?
+check "stale outputs, invalid input: exit 3" "3" "${RC}"
+check "stale outputs, invalid input: outputs removed" "absent" \
+  "$([[ -e "${TMP}/challenge.json" || -e "${TMP}/withheld.json" ]] && echo present || echo absent)"
+printf '%s\n' '[{"stale":true}]' > "${TMP}/challenge.json"
+printf '%s\n' '[{"stale":true}]' > "${TMP}/withheld.json"
+RC=0
+bash "${GUARD}" --findings "${TMP}/missing.json" --challenge "${TMP}/challenge.json" \
+  --withheld "${TMP}/withheld.json" >/dev/null 2>&1 || RC=$?
+check "stale outputs, unreadable findings: exit 3" "3" "${RC}"
+check "stale outputs, unreadable findings: outputs removed" "absent" \
+  "$([[ -e "${TMP}/challenge.json" || -e "${TMP}/withheld.json" ]] && echo present || echo absent)"
+
 printf '%s\n' '[]' > "${TMP}/in.json"
 run_guard --max-bytes abc
 check "bad --max-bytes: exit 2" "2" "${RC}"
