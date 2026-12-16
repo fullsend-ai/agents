@@ -37,7 +37,7 @@ resolve_review_protected_paths() {
   # Trim leading/trailing whitespace and drop empty entries.
   trimmed=()
   for entry in "${entries[@]}"; do
-    entry="$(echo "${entry}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    entry="$(printf '%s' "${entry}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
     [[ -n "${entry}" ]] && trimmed+=("${entry}")
   done
   if [[ ${#trimmed[@]} -eq 0 ]]; then
@@ -55,5 +55,5 @@ review_protected_paths_json() {
   local -a paths=()
   [[ ${#REVIEW_ACTIVE_PROTECTED_PATHS[@]} -gt 0 ]] && paths=("${REVIEW_ACTIVE_PROTECTED_PATHS[@]}")
   jq -cn --arg status "${REVIEW_PROTECTED_PATHS_STATUS}" \
-    '{status: $status, paths: $ARGS.positional}' --args ${paths[@]+"${paths[@]}"}
+    '{status: $status, paths: $ARGS.positional}' --args -- ${paths[@]+"${paths[@]}"}
 }

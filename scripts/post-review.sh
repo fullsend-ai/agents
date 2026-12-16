@@ -1813,7 +1813,7 @@ resolve_review_protected_paths() {
   # Trim leading/trailing whitespace and drop empty entries.
   trimmed=()
   for entry in "${entries[@]}"; do
-    entry="$(echo "${entry}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    entry="$(printf '%s' "${entry}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
     [[ -n "${entry}" ]] && trimmed+=("${entry}")
   done
   if [[ ${#trimmed[@]} -eq 0 ]]; then
@@ -1831,7 +1831,7 @@ review_protected_paths_json() {
   local -a paths=()
   [[ ${#REVIEW_ACTIVE_PROTECTED_PATHS[@]} -gt 0 ]] && paths=("${REVIEW_ACTIVE_PROTECTED_PATHS[@]}")
   jq -cn --arg status "${REVIEW_PROTECTED_PATHS_STATUS}" \
-    '{status: $status, paths: $ARGS.positional}' --args ${paths[@]+"${paths[@]}"}
+    '{status: $status, paths: $ARGS.positional}' --args -- ${paths[@]+"${paths[@]}"}
 }
 # END bundled: lib/review-protected-paths.lib.sh
 
@@ -2599,11 +2599,15 @@ if [ "${ACTION}" = "approve" ]; then
     echo "::notice::REVIEW_PROTECTED_PATHS is explicitly empty — protected-path enforcement disabled"
   elif [[ "${REREVIEW_SAFETY_CHECK_READY}" = "true" ]]; then
     if [[ "${REVIEW_PROTECTED_PATHS_STATUS}" = "invalid" ]]; then
-      # Sanitize before interpolating into a workflow command.
-      sanitized_paths="${REVIEW_PROTECTED_PATHS//$'\n'/}"
-      sanitized_paths="${sanitized_paths//$'\r'/}"
-      sanitized_paths="${sanitized_paths//%/}"
-      sanitized_paths="${sanitized_paths//:/}"
+      # Sanitize before interpolating into a workflow command, in the SH-010
+      # order: strip control characters, neutralize '::', then percent-encode
+      # '%'. Stripping first matters: a control character left between two
+      # colons would reassemble '::' once removed later. LC_ALL=C keeps the
+      # [:print:] class byte-stable (ASCII 0x20-0x7E).
+      sanitized_paths="$(printf '%s' "${REVIEW_PROTECTED_PATHS}" \
+        | LC_ALL=C tr -dc '[:print:]' \
+        | sed 's/::/ _ /g' \
+        | sed 's/%/%25/g')"
       invalid_paths_message="REVIEW_PROTECTED_PATHS=\"${sanitized_paths}\" contains no valid path entries after trimming"
       unset sanitized_paths
       if [[ "${REREVIEW_SAFETY_CANDIDATE}" = "true" ]]; then

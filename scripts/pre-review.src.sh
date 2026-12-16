@@ -59,12 +59,19 @@ if [[ -n "${RUNNER_TEMP:-}" ]]; then
   PROTECTED_PATHS_FILE="${RUNNER_TEMP}/fullsend-review-protected-paths.json"
   rm -f "${PROTECTED_PATHS_FILE}"
   resolve_review_protected_paths
-  if review_protected_paths_json > "${PROTECTED_PATHS_FILE}"; then
+  # Write to a temp file in the same directory and rename it into place, so a
+  # concurrent host_files copy sees either no file or complete JSON.
+  PROTECTED_PATHS_TMP="$(mktemp "${PROTECTED_PATHS_FILE}.XXXXXX" 2>/dev/null || true)"
+  if [[ -n "${PROTECTED_PATHS_TMP}" ]] \
+    && review_protected_paths_json > "${PROTECTED_PATHS_TMP}" \
+    && chmod 644 "${PROTECTED_PATHS_TMP}" \
+    && mv -f "${PROTECTED_PATHS_TMP}" "${PROTECTED_PATHS_FILE}"; then
     echo "Protected paths staged: status=${REVIEW_PROTECTED_PATHS_STATUS}, ${#REVIEW_ACTIVE_PROTECTED_PATHS[@]} path(s)"
   else
-    rm -f "${PROTECTED_PATHS_FILE}"
+    rm -f "${PROTECTED_PATHS_TMP:-}" "${PROTECTED_PATHS_FILE}"
     echo "::warning::Could not stage the protected-paths list for the agent"
   fi
+  unset PROTECTED_PATHS_TMP
 else
   echo "::warning::RUNNER_TEMP is not set — protected-paths list not staged for the agent"
 fi

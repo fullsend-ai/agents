@@ -4195,6 +4195,49 @@ run_empty_paths_test() {
 }
 run_empty_paths_test
 
+# Control characters in a degenerate REVIEW_PROTECTED_PATHS (tab, vertical
+# tab, form feed, carriage return, newline are all trimmed as whitespace) must
+# not break the ::error:: workflow command: it stays one line with the control
+# characters stripped.
+run_empty_paths_control_chars_test() {
+  local test_name="degenerate-paths-control-chars-sanitized"
+  local run_dir="${TMPDIR}/run-${test_name}"
+  mkdir -p "${run_dir}/iteration-1/output"
+  echo "${APPROVE_JSON}" > "${run_dir}/iteration-1/output/agent-result.json"
+  : > "${GH_LOG}"
+
+  local exit_code=0
+  # shellcheck disable=SC2030,SC2031
+  (
+    cd "${run_dir}"
+    export PATH="${MOCK_BIN}:${PATH}"
+    export REVIEW_TOKEN="fake-token"
+    export PR_NUMBER="99"
+    export REPO_FULL_NAME="test-org/test-repo"
+    export PR_URL="https://github.com/test-org/test-repo/pull/99"
+    export FULLSEND_FORGE="github"
+    export REVIEW_FINDING_SEVERITY_THRESHOLD="low"
+    export REVIEW_PROTECTED_PATHS=$',\t,\v \f,\r,\n,'
+    bash "${POST_SCRIPT}"
+  ) > "${TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
+
+  if [[ ${exit_code} -eq 0 ]]; then
+    echo "FAIL: ${test_name} — expected non-zero exit"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  if ! grep -qxF '::error::REVIEW_PROTECTED_PATHS=",, ,,," contains no valid path entries after trimming — likely misconfigured (stray/consecutive commas?). Refusing to continue (fail-closed).' "${TMPDIR}/stdout-${test_name}.log"; then
+    echo "FAIL: ${test_name} — expected a single well-formed ::error:: line with control characters stripped"
+    cat -v "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  echo "PASS: ${test_name}"
+}
+run_empty_paths_control_chars_test
+
 # Non-approve action must succeed even with degenerate REVIEW_PROTECTED_PATHS.
 run_nonapprove_degenerate_test() {
   local test_name="nonapprove-degenerate-paths-succeeds"

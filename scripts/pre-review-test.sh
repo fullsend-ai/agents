@@ -1630,6 +1630,9 @@ run_protected_paths_test "protected-paths-explicitly-empty" \
   "set" "" '{"status":"disabled","paths":[]}'
 run_protected_paths_test "protected-paths-trimmed" \
   "set" " a/ , b ," '{"status":"active","paths":["a/","b"]}'
+# Entries that look like echo options keep their prefix through the trim.
+run_protected_paths_test "protected-paths-dash-prefixed-entries" \
+  "set" " -n , -e/ ,-E" '{"status":"active","paths":["-n","-e/","-E"]}'
 run_protected_paths_test "protected-paths-comma-noise-invalid" \
   "set" ",,, ," '{"status":"invalid","paths":[]}'
 run_protected_paths_test "protected-paths-staged-without-token" \
