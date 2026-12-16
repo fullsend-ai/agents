@@ -1,6 +1,6 @@
 ## Scope constraint (HARD LIMIT — set by orchestrator)
 
-trivial: ≤5 tool calls. Read ONLY the diff, pr_body_path, and linked issue. Do NOT read project docs, surrounding files, git history, or directory listings. Return findings immediately after scope verification.
+trivial: mechanical change — keep exploration minimal. Read ONLY the diff, pr_body_path, and linked issue. Do NOT read project docs, surrounding files, git history, or directory listings. Return findings immediately after scope verification.
 
 # Security
 
@@ -234,6 +234,10 @@ src/app.go
 src/util.go
 src/auth/mint.go
 
+### Change size
+Files changed: 3
+Changed lines (additions + deletions): 68
+
 ### Dependency scope
 PR #128 depends on fullsend-ai/agents#127 [linked] (base: abc123def456), excludes deadbeef123456 via dependency scope
 
@@ -276,6 +280,6 @@ Issue #42: Widget fails when input is null. See linked design doc at docs/design
 /sandbox/workspace/commit-messages.txt; true; false
 
 ### Scope constraint
-trivial: ≤5 tool calls. Read ONLY the diff, pr_body_path, and linked issue. Do NOT read project docs, surrounding files, git history, or directory listings. Return findings immediately after scope verification.
+trivial: mechanical change — keep exploration minimal. Read ONLY the diff, pr_body_path, and linked issue. Do NOT read project docs, surrounding files, git history, or directory listings. Return findings immediately after scope verification.
 
 REVIEW_SUB_AGENT_TRUE
