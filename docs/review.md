@@ -17,6 +17,17 @@ also recognizes both naming generations. Contextual `label_actions` cannot
 modify `fs:*` or legacy agent control labels. Trigger classes, authorization,
 review decisions and merge eligibility are unchanged.
 
+Update dashboards and collectors before enabling the new writers.
+Count each pair as one outcome, even if both names appear during migration.
+
+| Legacy | Canonical |
+|---|---|
+| `ready-for-merge` | `fs:review:ready-for-merge` |
+| `requires-manual-review` | `fs:review:manual-review` |
+| `rejected` | `fs:review:rejected` |
+
+The request label `fs:review:ready` carries no verdict.
+
 Deploy compatible readers in fullsend and custom consumers before switching
 writers; installing this agents version alone does not update the platform's
 built-in dispatch workflows.

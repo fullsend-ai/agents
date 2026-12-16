@@ -26,6 +26,7 @@ Feature: Code applier branch handling
 
   Background:
     Given the enrolled test repository
+    And the label "fs:code:ready" exists
 
   @requires:capability:applier-branch-namespace
   Scenario: Code run is renamed into the issue namespace and other branches are untouched

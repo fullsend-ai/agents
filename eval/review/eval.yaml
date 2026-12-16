@@ -155,12 +155,16 @@ judges:
       if not raw:
           return False, "fixture-state.json not found — capture-fixture.sh did not run or failed"
       state = json.loads(raw)
-      # Canonical fs:review:risk/* aliases count as the legacy risk/* labels.
-      actual = [l.lower().replace("fs:review:risk/", "risk/", 1) for l in state.get("labels", [])]
+      # Compare both sides using the same risk alias during the transition.
+      def label_key(label):
+          label = label.lower()
+          return "fs:review:" + label if label.startswith("risk/") else label
+
+      actual = [label_key(label) for label in state.get("labels", [])]
       required = outputs.get("annotations", {}).get("labels", {}).get("required", [])
       if not required:
           return True, "No required labels specified"
-      missing = [l for l in required if l.lower() not in actual]
+      missing = [l for l in required if label_key(l) not in actual]
       if missing:
           return False, f"Missing labels: {missing} (actual: {actual})"
       return True, f"All required labels present: {required}"
@@ -173,12 +177,16 @@ judges:
       if not raw:
           return False, "fixture-state.json not found — capture-fixture.sh did not run or failed"
       state = json.loads(raw)
-      # Canonical fs:review:risk/* aliases count as the legacy risk/* labels.
-      actual = [l.lower().replace("fs:review:risk/", "risk/", 1) for l in state.get("labels", [])]
+      # Compare both sides using the same risk alias during the transition.
+      def label_key(label):
+          label = label.lower()
+          return "fs:review:" + label if label.startswith("risk/") else label
+
+      actual = [label_key(label) for label in state.get("labels", [])]
       forbidden = outputs.get("annotations", {}).get("labels", {}).get("forbidden", [])
       if not forbidden:
           return True, "No forbidden labels specified"
-      present = [l for l in forbidden if l.lower() in actual]
+      present = [l for l in forbidden if label_key(l) in actual]
       if present:
           return False, f"Forbidden labels present: {present} (actual: {actual})"
       return True, f"No forbidden labels found (checked: {forbidden})"

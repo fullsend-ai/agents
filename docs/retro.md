@@ -179,6 +179,12 @@ manifests and runtime metrics remain unchanged.
 
 ### Jira integration
 
+Retro now applies `fs:triage:ready` by default. Before upgrading, update Jira
+filters and automation to accept both `ready-for-triage` and `fs:triage:ready`.
+If a consumer still requires the old name, set
+`RETRO_JIRA_LABELS=ready-for-triage` until it is upgraded. An explicit empty
+value still disables labels. Applying either queue label can start work.
+
 Retro can deliver findings and improvement proposals to Jira Cloud instead of GitHub/GitLab; the summary comment still goes to the originating PR/MR:
 
 - **Jira issue creation:** When `FULLSEND_TRACKER=jira`, retro files validated proposals into an operator-configured Jira Cloud project (`RETRO_JIRA_PROJECT`). Model proposals do not select arbitrary Jira projects.
@@ -337,8 +343,8 @@ Cross-project issue creation in Jira is checked by the `fullsend` CLI against th
 ### Issue filing allowlist
 
 The post-script files proposals with `fullsend issues create` and applies
-`ready-for-triage` afterwards with `fullsend issues add-label`, so the label
-event dispatches triage for the new issue. On GitHub and GitLab the label is
+`fs:triage:ready` by default with `fullsend issues add-label`. The label
+event requests triage where supported. On GitHub and GitLab the label is
 passed with its dispatch `--description` and `--color`, which the CLI uses
 only when it creates a missing label. The CLI checks every destination
 against the effective `allowed_targets` policy of the tracker connection

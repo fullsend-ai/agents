@@ -71,7 +71,10 @@ create the canonical label definition in the target repository before rollout;
 the existing issue-creation fallback can otherwise create an issue without labels.
 A Jira allowlist that names either `meeting-notes` or `fs:scribe:meeting-notes`
 permits both spellings, so a legacy-only allowlist still applies the canonical
-provenance label.
+provenance label. The result schema also defaults to
+`fs:scribe:meeting-notes`. Update JQL and deduplication filters to match
+both names before upgrading. Pinning the old allowlist does not change
+the spelling Scribe writes.
 
 ## Configuration
 

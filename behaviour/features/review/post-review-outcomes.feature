@@ -14,6 +14,7 @@ Feature: Review post-script outcomes
 
   Background:
     Given the enrolled test repository
+    And the label "fs:fix:no-fix" exists
     And the repository agents are configured with:
       """
       review:
