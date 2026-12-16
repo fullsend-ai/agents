@@ -461,7 +461,7 @@ report_post_failure_to_issue() {
   # An external work item's comment can only reach Jira (see below), where
   # a label is how to ask for the code agent (fullsend ADR 0096).
   if [ "${EXTERNAL_WORK_ITEM:-false}" = "true" ]; then
-    retry_label="ready-to-code"
+    retry_label="fs:code:ready"
   fi
   # REPO_FULL_NAME is required by post-code.src.sh setup.
   # Reporting must not replace the original failure, even if rendering fails.

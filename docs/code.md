@@ -37,7 +37,7 @@ On Jira issues `--force` bypasses nothing, and `/fs-code` does not work (see
 [Triggers](#triggers)).
 When the code agent skips a Jira issue because open pull requests already
 address it, close every pull request its comment lists, then add the
-`ready-to-code` label again, removing it first if it is still on the issue.
+`fs:code:ready` label again, removing it first if it is still on the issue.
 When it skips because the issue has child issues, add the label to the child
 issues instead, removing it first from any child that still has it.
 

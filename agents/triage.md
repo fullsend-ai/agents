@@ -438,7 +438,7 @@ Do NOT move when:
 - The reporter filed the issue here on purpose, for example to track this repository's side of the work.
 - The tracker is Jira, or the destination is on a different tracker. Do not invent a cross-tracker destination.
 
-`move` is terminal. Do not combine it with `triage_summary`, `duplicate_of`, `sub_issues`, or a `ready-to-code` recommendation. The destination must be allowed by the tracker connection's `allowed_targets` in config.yaml; a move to a destination it refuses is reported in the comment, and the issue stays open.
+`move` is terminal. Do not combine it with `triage_summary`, `duplicate_of`, `sub_issues`, or a `fs:code:ready` recommendation. The destination must be allowed by the tracker connection's `allowed_targets` in config.yaml; a move to a destination it refuses is reported in the comment, and the issue stays open.
 
 ```json
 {

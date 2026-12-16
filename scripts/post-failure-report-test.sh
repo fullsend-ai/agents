@@ -203,7 +203,7 @@ check_retry_line() {
   fi
 }
 
-JIRA_RETRY_HINT='If appropriate, retry by adding the `ready-to-code` label again, removing it first if it is still on the issue.'
+JIRA_RETRY_HINT='If appropriate, retry by adding the `fs:code:ready` label again, removing it first if it is still on the issue.'
 
 check_retry_line "failure-comment-forge-retry-line" \
   'Please check the workflow logs for full details and retry with `/fs-code` if appropriate.' \
@@ -219,11 +219,11 @@ check_retry_line "fix-failure-comment-forge-retry-line" \
 
 check_retry_line "failure-comment-label-retry-line" \
   "Please check the workflow logs for full details. ${JIRA_RETRY_HINT}" \
-  code 1 push-rejected "push failed" my-org/my-repo /fs-code ready-to-code
+  code 1 push-rejected "push failed" my-org/my-repo /fs-code fs:code:ready
 
 check_retry_line "failure-comment-uncommitted-work-label-retry-line" \
   "${JIRA_RETRY_HINT}" \
-  code 1 uncommitted-work "M  src/foo.go" my-org/my-repo /fs-code ready-to-code
+  code 1 uncommitted-work "M  src/foo.go" my-org/my-repo /fs-code fs:code:ready
 
 run_sanitize_test() {
   local test_name="$1"
@@ -1306,7 +1306,7 @@ run_last_resort_warning_escapes_number_test \
   "last-resort-warning-escapes-crafted-number"
 
 # External reporting works without a hook and keeps the fixed secret-scan
-# body, which asks for the ready-to-code label instead of /fs-code. A second
+# body, which asks for the fs:code:ready label instead of /fs-code. A second
 # report in the same process must not invoke the hook again.
 for hook_mode in absent success failure; do
   # The sourced reporter reads these globals and invokes the hook indirectly.
