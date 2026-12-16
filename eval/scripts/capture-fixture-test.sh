@@ -309,6 +309,20 @@ no_gomod="${TMP}/no-gomod"
 mkdir -p "$no_gomod"
 assert_checks '{"skipped":"no go.mod"}' "$no_gomod" "checkout without go.mod is a recorded skip"
 
+# Default: host execution is off. The gate must return the skip before it
+# looks for go, so no agent-written code is built or run in CI, which never
+# sets EVAL_HOST_GO_CHECKS. Only the exact value 1 switches it on.
+gated="${TMP}/gated"
+mkdir -p "$gated"
+printf 'module gated\n\ngo 1.21\n' > "${gated}/go.mod"
+for EVAL_HOST_GO_CHECKS in "" 0 true; do
+  assert_checks '{"skipped":"host execution disabled"}' "$gated" \
+    "EVAL_HOST_GO_CHECKS='${EVAL_HOST_GO_CHECKS}' records the host-execution skip"
+done
+
+# Everything below runs real go on modules this test writes, so it opts in.
+EVAL_HOST_GO_CHECKS=1
+
 if command -v go >/dev/null 2>&1; then
   clean="${TMP}/clean"
   mkdir -p "$clean"
@@ -360,12 +374,12 @@ if command -v go >/dev/null 2>&1; then
     fail "taskrunner passed_tests ${fixture_json} != preserved_tests ${want}"
   fi
 
-  # Containment: the env -i scrub must strip runner credentials so agent-
-  # authored `go test` cannot read them. This is the property the commit
-  # message claims and the accepted mitigation for running that code on the
-  # privileged runner — prove it. A test that t.Fatals when any credential
-  # var is visible must still pass (test_exit 0) even with all of them
-  # exported into the parent shell here.
+  # The env -i scrub must start go test with none of the runner's
+  # credential variables. A test that t.Fatals when one is visible must
+  # still pass (test_exit 0) with all of them exported into the parent
+  # shell here. This covers the child's own environment only: on Linux the
+  # test could still read an ancestor's /proc/<pid>/environ, which is why
+  # the gate is off unless EVAL_HOST_GO_CHECKS=1.
   scrub_mod="${TMP}/scrub"
   mkdir -p "$scrub_mod"
   printf 'module scrub\n\ngo 1.21\n' > "${scrub_mod}/go.mod"
@@ -393,7 +407,7 @@ GO
     ACTIONS_ID_TOKEN_REQUEST_TOKEN=x ACTIONS_ID_TOKEN_REQUEST_URL=https://x \
     run_go_checks "$scrub_mod")"
   if [[ "$scrub_json" == '{"build_exit":0,"test_exit":0,"passed_tests":["TestNoRunnerSecrets"]}' ]]; then
-    pass "env -i scrub hides all five runner secrets from go test → ${scrub_json}"
+    pass "env -i scrub keeps all five runner secrets out of go test's own environment → ${scrub_json}"
   else
     fail "credential vars survived the scrub into go test: ${scrub_json}"
   fi

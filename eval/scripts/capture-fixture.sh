@@ -127,9 +127,11 @@ case_wants_pr_diff() {
 # "passed_tests":[...]} (the top-level tests `go test -v` reported as PASS,
 # which the fixture_checks judge holds against annotations.preserved_tests),
 # or a
-# recorded {"skipped":reason} when there is nothing to build (no go.mod) or
-# nothing to build WITH (no go toolchain) — recorded rather than silent so
-# the fixture_checks judge message shows why nothing was graded.
+# recorded {"skipped":reason} when there is nothing to build (no go.mod),
+# when host execution is not switched on (the default, and always in CI;
+# see below) or when there is nothing to build WITH (no go toolchain) —
+# recorded rather than silent so the fixture_checks judge message shows why
+# nothing was graded.
 run_go_checks() {
   # log_prefix (optional): when set, build/test output is written to
   # <prefix>-build.log / <prefix>-test.log instead of /dev/null, so a
@@ -141,41 +143,49 @@ run_go_checks() {
     printf '{"skipped":"no go.mod"}'
     return 0
   fi
+  # The checkout is agent-authored code, and `go test` compiles and RUNS
+  # it — every test in the cloned head, fixture-supplied ones included.
+  # Nothing below is a sandbox, so the gate is off unless
+  # EVAL_HOST_GO_CHECKS=1, and CI never sets it. The job
+  # (.github/workflows/functional-tests.yml) runs on pull_request,
+  # merge_group, workflow_dispatch, workflow_call and the nightly, on a
+  # runner that holds live credentials (EVAL_GH_TOKEN as GH_TOKEN, the
+  # OIDC request token, GOOGLE_APPLICATION_CREDENTIALS). No human gate
+  # covers what the model writes during a run: /ok-to-test (fork PRs only)
+  # approves the PR author's commits, and merge-queue and nightly runs
+  # have no gate at all. With the variable unset the gate records a skip
+  # and no agent-written code is built or run. Running the gate in the
+  # podman the job already installs, with --network none and a read-only
+  # mount, is what would let CI switch it on.
+  if [[ "${EVAL_HOST_GO_CHECKS:-}" != "1" ]]; then
+    printf '{"skipped":"host execution disabled"}'
+    return 0
+  fi
   if ! command -v go >/dev/null 2>&1; then
     printf '{"skipped":"go not installed"}'
     return 0
   fi
-  # The checkout is agent-authored code, and `go test` compiles and RUNS
-  # it — every test in the cloned head, fixture-supplied ones included.
-  # This is the one place that output executes outside the podman sandbox,
-  # on a runner whose environment carries live credentials (EVAL_GH_TOKEN,
-  # GOOGLE_APPLICATION_CREDENTIALS, OIDC id-token). The job runs on
-  # pull_request, merge_group, workflow_dispatch, workflow_call and the
-  # nightly (.github/workflows/functional-tests.yml); 003, the only
-  # removed_symbols case, is full-tier only, so in practice this gate runs
-  # in the merge queue, the nightly and on PRs labelled eval-full.
+  # Opted in: a developer's own machine, or the unit tests.
   #
-  # What the scrub below actually does: env -i drops every runner secret
-  # carried IN THE ENVIRONMENT, GOTOOLCHAIN=local pins the toolchain,
-  # CGO_ENABLED=0 removes the C toolchain from the attack surface, and
+  # What the scrub below does: env -i starts the go process with an empty
+  # environment, GOTOOLCHAIN=local pins the toolchain, CGO_ENABLED=0
+  # removes the C toolchain from the attack surface, and
   # HOME/TMPDIR/GOPATH/GOCACHE keep the go tool's own writes inside the
   # scratch dir.
   #
   # What it does NOT do, so nobody plans around a containment that is not
-  # here: no filesystem isolation — the credentials the environment named
-  # are files at predictable paths (gha-creds-*.json under
-  # GITHUB_WORKSPACE, gcp-oidc-* under RUNNER_TEMP) and stay readable by
-  # this same uid; and no network isolation — GOPROXY=off and
-  # -mod=readonly only stop the GO TOOL from fetching modules, while a
-  # test binary's own net/http, or /usr/bin/curl on the PATH below, is
-  # unrestricted. A hostile test can therefore read and exfiltrate that
-  # credential material. No human gate covers this: /ok-to-test (fork PRs
-  # only) approves the PR author's commits, not the code the model writes
-  # during the run, and merge-queue and nightly runs have no gate at all.
-  # What limits the exposure is the agent's input: a fixture issue and
-  # repo reviewed in this repository. Moving the gate into the podman the
-  # job already installs, run with --network none and a read-only mount,
-  # is the fix.
+  # here. A test runs as the same uid as this script, so:
+  # - on Linux it can read the environment this script and its other
+  #   ancestors were started with from /proc/<pid>/environ (GH_TOKEN and
+  #   the rest); env -i only empties the child's own;
+  # - it can read any file that uid can, credential files included (on a
+  #   runner: gha-creds-*.json under GITHUB_WORKSPACE, gcp-oidc-* and
+  #   fullsend/.git/config, which carries the clone token, under
+  #   RUNNER_TEMP);
+  # - the network is open: GOPROXY=off and -mod=readonly only stop the GO
+  #   TOOL from fetching modules, while a test binary's own net/http, or
+  #   /usr/bin/curl on the PATH below, is unrestricted.
+  # Set the variable only where all of that is acceptable.
   #
   # Each invocation gets its own timeout so an agent-written test that
   # blocks records exit 124 instead of overrunning the hook budget (see
@@ -404,7 +414,8 @@ case "${FIXTURE_TYPE}" in
       }'
 
     # Pass 2 — the expensive stage: diff fetch (readiness poll), head
-    # clone, and the sandboxed build/test gate. Results are merged into
+    # clone, and the build/test gate (a recorded skip unless
+    # EVAL_HOST_GO_CHECKS=1; see run_go_checks). Results are merged into
     # the state written above; the tmp+mv keeps a kill mid-write from
     # corrupting what pass 1 already secured.
     if case_wants_pr_diff; then

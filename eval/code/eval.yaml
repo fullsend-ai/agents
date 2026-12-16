@@ -9,7 +9,9 @@ description: >
   counts in the captured PR diff and fails if the symbol survives anywhere
   in it, while the fixture_checks judge builds and tests the checked-out PR
   head so a change that satisfies the diff but does not compile (a usage
-  site commented out while its declaration stays) still fails. Cases with no removed_symbols get
+  site commented out while its declaration stays) still fails. That
+  build/test gate runs agent-written code on the host, so it is off unless
+  EVAL_HOST_GO_CHECKS=1 and CI records a skip. Cases with no removed_symbols get
   file-touch only — no diff inspection, no build/test gate
   (see annotations.yaml: "Primary signal is pr_created").
   Acts as a regression guard for the pipeline when sandbox GitHub access is
@@ -111,8 +113,10 @@ hooks:
   after_each:
     - command: "capture-fixture.sh"
       # 180 rather than the sibling suites' 60: removed_symbols cases also
-      # shallow-clone the PR head (up to 6 attempts, ~15s backoff) and run
-      # go build + go test on it, each under its own `timeout 45` plus a
+      # shallow-clone the PR head (up to 6 attempts, ~15s backoff) and,
+      # where EVAL_HOST_GO_CHECKS=1 switches the gate on (never in CI, which
+      # records a skip), run go build + go test on it, each under its own
+      # `timeout 45` plus a
       # 5s --kill-after grace (see run_go_checks), on top of the diff-fetch
       # readiness poll (~16s) and the retried gh reads (~12s): ~143s worst
       # case, with slack for the clone/build themselves. A test that forks
@@ -272,7 +276,8 @@ judges:
       does see — and a fix that merely stops compiling in some other way
       (a dangling reference outside every hunk) is not visible in the
       diff at all, which is why the fixture_checks judge below builds and
-      tests the actual PR head for these cases. Reads
+      tests the actual PR head for these cases (where its gate is switched
+      on). Reads
       state["pull_requests"], which only capture-fixture.sh's issue-fixture
       branch writes — reusing this judge in a pull_request-type suite needs
       that branch to emit an equivalent diff artifact first.
@@ -474,18 +479,23 @@ judges:
       of every site together still builds and passes tests.)
       capture-fixture.sh clones each PR head and runs `go build ./...` and
       `go test ./...`, recording exit codes under pull_requests[].checks;
-      this judge requires both to be 0. Passes trivially when the case
+      this judge requires both to be 0. That runs agent-written code on the
+      host, so it is off unless EVAL_HOST_GO_CHECKS=1 (see run_go_checks):
+      CI never sets it, and there the gate records the skip "host execution
+      disabled" and nothing is graded. Passes trivially when the case
       declares no removed_symbols, and fails closed when removed_symbols is
       present but not a mapping. A recorded skip passes with the reason in
       the message — recorded, not silent — except "no go.mod" for a case
       whose removed_symbols name .go files: there the missing go.mod is the
       PR's own doing (deleting it is never a fix) and skipping would hand
       the agent a free pass on the whole build/test gate, so it fails. A
-      missing toolchain is an environment fact rather than agent behaviour
-      and still passes as a recorded skip. Missing checks or a clone failure
+      missing toolchain, like a gate that is switched off, is an environment
+      fact rather than agent behaviour and still passes as a recorded skip.
+      Missing checks or a clone failure
       fail the case: evidence must exist, the same stance as
       diff_fetch_failed, since this runs at min_pass_rate 1.0. When the
-      case lists preserved_tests, each must appear in the PR head's
+      gate ran and the case lists preserved_tests, each must appear in the
+      PR head's
       passed_tests (top-level tests `go test -v` reported as PASS): deleting
       whole test functions would otherwise satisfy every deletion count and
       leave a green `go test` with less coverage.
