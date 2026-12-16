@@ -214,6 +214,9 @@ _jira_code_download_attachment() {
 # cannot tell which edit is the latest.
 _jira_code_description_updated() {
   local key="$1" page="$2" start=0 line count last total page_latest latest=""
+  # The [[ > ]] comparison below collates by locale; the normalized times
+  # are ASCII and must compare byte-wise.
+  local LC_ALL=C
   while :; do
     _jira_code_api GET "/issue/${key}/changelog?startAt=${start}&maxResults=100" > "${page}" || return 1
     line="$(jq -er "${_JIRA_CODE_JQ_TIME}"'

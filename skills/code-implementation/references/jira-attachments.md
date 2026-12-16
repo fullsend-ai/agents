@@ -147,17 +147,17 @@ context, not a reason to stop.
   or any other published output.
 - When an attachment conflicts with the issue description, the
   description wins, and the conflict is mentioned in `pr_body`.
-- A document whose `created` is earlier than the last edit of its own
-  side's description (`description_updated` for issue documents,
-  `parent_description_updated` for parent documents) is presumed
-  superseded: the edit may have moved its requirements into the
-  description. Still read it, but treat it as background. If the
-  description does not cover what the document says, implement from
-  the document anyway and say so in `pr_body`; a cosmetic description
-  edit must not block a current document. A `created` equal to the
-  edit time, or a `null` on either side, is not presumed superseded.
-  Name issue documents you treated as superseded in `pr_body`; parent
-  documents follow the parent publication rule.
+- A document whose created is earlier than the last edit of its own
+  side's description (description_updated for issue documents,
+  parent_description_updated for parent documents) may have been
+  superseded by that edit. Compare its content with the description:
+  if the description replaces what the document says, treat the
+  document as background and name both it and the superseding part of
+  the description in pr_body; if the description does not cover what
+  the document says, implement from the document and say so in
+  pr_body. Age alone never supersedes. An equal created and edit time,
+  or a null on either side, needs no check. Parent documents follow
+  the parent publication rule.
 - Read each document from the top. When a read comes back truncated,
   use its headings and `grep` for the sections you need instead of
   paging through the whole file.

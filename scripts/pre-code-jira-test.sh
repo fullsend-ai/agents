@@ -1283,6 +1283,9 @@ attachment_check too-large-manifest attachment_manifest_matches '
   ]
 '
 attachment_check too-large-no-download attachment_requests attachment
+# Kept for the documented-manifest check below: description-edits has no
+# unavailable entry, so this run supplies that entry's key set.
+cp "${ATTACHMENT_MANIFEST}" "${TMPDIR}/unavailable-manifest.json"
 
 # Exercise byte accounting with real response bytes, without large fixtures.
 reset_attachment_stage
@@ -1411,6 +1414,32 @@ attachment_check description-edits-changelog-pages attachment_requests changelog
   '/issue/FEAT-8/changelog?startAt=0&maxResults=100'
 attachment_check description-edits-no-warning test \
   "$(grep -acF 'description changelog' "${TMPDIR}/stdout.log")" = 0
+
+# The example manifest in the skill reference must carry exactly the keys
+# the run produced: top level, a documents[] entry and an unavailable[]
+# entry (taken from the too-large run, the manifest above has none).
+documented_manifest_keys_match() {
+  local doc="${SCRIPT_DIR}/../skills/code-implementation/references/jira-attachments.md" example
+  example="${TMPDIR}/documented-manifest.json"
+  awk '/^## Manifest$/ {in_section = 1; next}
+       in_section && /^```json$/ {in_block = 1; next}
+       in_block && /^```$/ {exit}
+       in_block {print}' "${doc}" > "${example}" || return 1
+  jq -e . "${example}" > /dev/null || return 1
+  jq -en --slurpfile doc "${example}" --slurpfile run "${ATTACHMENT_MANIFEST}" \
+    --slurpfile unavailable "${TMPDIR}/unavailable-manifest.json" '
+    def keyset: keys | sort;
+    ($doc[0]) as $d | ($run[0]) as $r | ($unavailable[0]) as $u
+    | ($d | keyset) == ($r | keyset) and
+      ($d.documents | length) > 0 and ($r.documents | length) > 0 and
+      ($d.unavailable | length) > 0 and ($u.unavailable | length) > 0 and
+      all($d.documents[]; keyset == ($r.documents[0] | keyset)) and
+      all($r.documents[]; keyset == ($d.documents[0] | keyset)) and
+      all($d.unavailable[]; keyset == ($u.unavailable[0] | keyset)) and
+      all($u.unavailable[]; keyset == ($d.unavailable[0] | keyset))
+  ' > /dev/null
+}
+attachment_check description-edits-documented-manifest-keys documented_manifest_keys_match
 
 # A failed changelog lookup fails open: a warning and a null time for that
 # side only, no lookup error, and the documents still stage.
