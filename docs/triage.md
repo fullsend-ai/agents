@@ -557,7 +557,9 @@ A re-run starts from the newest state in a comment the triage account wrote
 and nobody else last edited (`agents/triage.md` step 2e). Without one, for
 comments written before this change or when no comment is trusted, the agent
 rebuilds the lists once from the earlier comments, every cause as an
-unverified claim. The agent tells its own comments apart per tracker:
+unverified claim. The agent tells its own comments apart per tracker (this
+list restates `agents/triage.md` step 2e, which is the source of truth: a
+change to the checks lands there first and this list follows it):
 
 - **GitHub:** a `Bot` author (never a `User`, whatever its login) whose App is `<owner>-triage`,
   `fullsend-ai-triage` or, when `FULLSEND_APP_SET` is not empty,
