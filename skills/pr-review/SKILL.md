@@ -1327,19 +1327,13 @@ After the label step, even with no labels, write the result to
 the output schema in the agent definition (`agents/review.md`). Do NOT
 post the review directly — the post-script handles all forge mutations.
 Write the review body, findings, and other prose fields with your
-runtime's file-writing tool and assemble the result with the agent
-definition's `jq --rawfile` / `--slurpfile` commands; never put them in
-a shell command.
-
-After writing the file, validate it before exiting:
-
-```bash
-fullsend-check-output "$FULLSEND_OUTPUT_DIR/agent-result.json"
-```
-
-If validation fails, read the error output, fix the JSON file, and
-re-run the check. If it still fails after 3 attempts, write the best
-JSON you have and exit.
+runtime's file-writing tool; never put them in a shell command. Then run
+the agent definition's `scripts/write-review-result.sh` invocation
+(substitute the config directory as in step 4 item 2). The script
+assembles, validates, and retries the result, then exits with the
+action's exit code; end the run. Exit 64 alone (usage error, nothing
+written) calls for correcting the inputs and running it again. Never
+assemble the JSON or re-run validation by hand.
 
 #### Interactive mode (`$FULLSEND_OUTPUT_DIR` is not set)
 
