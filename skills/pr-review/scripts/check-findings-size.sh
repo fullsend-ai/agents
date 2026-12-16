@@ -34,7 +34,8 @@
 #                    bytes=<n> max_bytes=<n> size_guard=<triggered|not-triggered> challenge=<n> withheld=<n>
 #
 # Exit codes: 0 success; 2 usage or environment error; 3 invalid findings
-# input. On failure neither output file is written.
+# input. On exit 3 both output files are removed, so a prior run's files are
+# never left consumable; on exit 2 no output file is written or touched.
 
 set -euo pipefail
 
@@ -69,7 +70,15 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n "${findings}" && -n "${challenge}" && -n "${withheld}" ]] || usage
 [[ "${max_bytes}" =~ ^[0-9]+$ ]] || die "--max-bytes must be a non-negative integer"
-[[ -r "${findings}" ]] || die "findings not readable: ${findings}" 3
+
+# Exit-3 failure: remove any outputs left by a prior run so a failed run cannot
+# leave stale challenge/withheld files consumable.
+die_invalid() {
+  rm -f -- "${challenge}" "${withheld}"
+  die "$1" 3
+}
+
+[[ -r "${findings}" ]] || die_invalid "findings not readable: ${findings}"
 
 if ! split="$(jq -c -s --argjson max "${max_bytes}" '
     if length != 1 then error("expected exactly one JSON document") else .[0] end
@@ -83,8 +92,8 @@ if ! split="$(jq -c -s --argjson max "${max_bytes}" '
       {bytes: $bytes, triggered: $triggered,
        challenge: map(select(challenged)),
        withheld: map(select(challenged | not))}
-  ' "${findings}" 2>/dev/null)"; then
-  die "invalid findings input: ${findings}" 3
+  ' "${findings}" 2>/dev/null)"; then  # SH-009: jq's stderr is noise; the exit code drives the die_invalid path
+  die_invalid "invalid findings input: ${findings}"
 fi
 
 challenge_tmp="$(mktemp)"
