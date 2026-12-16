@@ -2,7 +2,11 @@
 # after_each hook: capture fixture state for judges.
 #
 # Snapshots the GitHub issue/PR state into output/fixture-state.json
-# so judges can evaluate the agent's work.
+# so judges can evaluate the agent's work. For a case that declares
+# removed_symbols (see CASE_SOURCE_DIR below) it also saves each PR's diff
+# and runs the build/test gate
+# on the PR head (run_go_checks), which builds and runs agent-written code
+# and is therefore a recorded skip unless EVAL_HOST_GO_CHECKS=1.
 #
 # Required env (forward-propagated from setup-fixture.sh):
 #   EPHEMERAL_REPO  — org/name of the ephemeral repo
@@ -17,6 +21,10 @@
 # Optional env (set by harness):
 #   CASE_SOURCE_DIR — original case directory; read to decide whether the case
 #                     needs a PR diff captured. Missing means "capture it".
+#
+# Optional env (set by a developer, never by CI):
+#   EVAL_HOST_GO_CHECKS — 1 switches the build/test gate on. It runs on the
+#                     host with no sandbox; see run_go_checks.
 set -euo pipefail
 
 CASE_WORKSPACE="${CASE_WORKSPACE:?CASE_WORKSPACE is required}"
