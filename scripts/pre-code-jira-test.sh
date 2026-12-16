@@ -502,6 +502,11 @@ run_test "valid-jira-github-succeeds" \
   0 \
   "Jira source:"
 
+run_test "jira-underscore-project-key" \
+  0 \
+  "project=FOO_BAR, key=FOO_BAR-7" \
+  "ISSUE_URL=https://acme.atlassian.net/browse/FOO_BAR-7"
+
 # Valid Jira→GitLab composition also works.
 run_test "valid-jira-gitlab-succeeds" \
   0 \
