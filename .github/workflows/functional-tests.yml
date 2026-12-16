@@ -382,6 +382,15 @@ jobs:
           health_check_interval_secs = 10
           EOF
 
+      - name: Log runner DNS before OpenShell starts
+        run: |
+          echo "Runner DNS servers:"
+          sed -n '/^[[:space:]]*nameserver[[:space:]]/p' /etc/resolv.conf
+          echo "Runner IPv4 addresses for api.github.com:"
+          getent ahostsv4 api.github.com || true
+          echo "Runner IPv6 addresses for api.github.com:"
+          getent ahostsv6 api.github.com || true
+
       - name: Install OpenShell CLI
         run: |
           "${FULLSEND_CHECKOUT}/.github/scripts/install-openshell.sh"
