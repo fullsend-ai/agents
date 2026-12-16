@@ -142,7 +142,7 @@ triage_remove_control_label() {
     bug|documentation|feature) canonical="fs:triage:category/${label}" ;;
     *) canonical="fs:triage:${label}" ;;
   esac
-  tracker_remove_label "${label}"
+  tracker_remove_label "${label}" || return 1
   tracker_remove_label "${canonical}"
 }
 
@@ -729,11 +729,15 @@ ${FAILED_DISPATCHES}"
       COMMENT="${COMMENT}
 
 **Moved to:** ${MOVED_URL}"
-      # The CLI closed the source issue; clear its workflow labels.
-      triage_remove_control_label "blocked"
-      triage_remove_control_label "needs-info"
-      triage_remove_control_label "ready-to-code"
-      triage_remove_control_label "pr-open"
+      # The CLI has already linked and closed the source. Jira workflows
+      # can make it read-only, so cleanup must not turn success into failure.
+      for control in blocked needs-info ready-to-code pr-open; do
+        if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+          triage_remove_control_label "${control}" || echo "::warning::Moved issue but could not clear ${control} on the closed Jira source"
+        else
+          triage_remove_control_label "${control}"
+        fi
+      done
     fi
     ;;
 
@@ -776,10 +780,11 @@ ${FAILED_DISPATCHES}"
     ;;
 esac
 
-# --- Process label_actions (applies to all actions) ---
+# A move is terminal. Never apply classification edits to the source or
+# reinterpret them in a different project, even if the agent supplied them.
 
 HAS_LABEL_ACTIONS=$(jq 'has("label_actions")' "${RESULT_FILE}")
-if [[ "${HAS_LABEL_ACTIONS}" == "true" ]]; then
+if [[ "${ACTION}" != "move" && "${HAS_LABEL_ACTIONS}" == "true" ]]; then
   LABEL_REASON=$(jq -r '.label_actions.reason' "${RESULT_FILE}")
   LABEL_COUNT=$(jq '.label_actions.actions | length' "${RESULT_FILE}")
 
@@ -840,7 +845,7 @@ fi
 # skipped there. Each change adds or removes one component, keeping the
 # issue's other components, including ones changed concurrently.
 HAS_COMPONENT_ACTIONS=$(jq 'has("component_actions")' "${RESULT_FILE}")
-if [[ "${HAS_COMPONENT_ACTIONS}" == "true" ]]; then
+if [[ "${ACTION}" != "move" && "${HAS_COMPONENT_ACTIONS}" == "true" ]]; then
   COMPONENT_REASON=$(jq -r '.component_actions.reason' "${RESULT_FILE}")
   COMPONENT_COUNT=$(jq '.component_actions.actions | length' "${RESULT_FILE}")
 
@@ -1003,6 +1008,9 @@ if [[ "${ACTION}" == "sufficient" ]]; then
   tracker_post_marked_comment "${COMMENT}" "<!-- fullsend:triage-agent -->"
 elif [[ "${ACTION}" == "in-progress" ]]; then
   tracker_post_marked_comment "${COMMENT}" "<!-- fullsend:triage-in-progress -->"
+elif [[ "${ACTION}" == "move" && "${FULLSEND_TRACKER}" == "jira" && ${MOVE_RC} -eq 0 ]]; then
+  # Some workflows also disallow comments once the source is closed.
+  tracker_post_comment "${COMMENT}" || echo "::warning::Moved issue but could not post the destination link on the closed Jira source"
 else
   tracker_post_comment "${COMMENT}"
 fi

@@ -95,7 +95,7 @@ _gha_sanitize() {
 # ---------------------------------------------------------------------------
 # Validate Jira issue URL
 # ---------------------------------------------------------------------------
-if [[ ! "${ISSUE_URL}" =~ ^https://[a-zA-Z0-9.-]+/browse/[A-Z][A-Z0-9]*-[0-9]+$ ]]; then
+if [[ ! "${ISSUE_URL}" =~ ^https://[a-zA-Z0-9.-]+/browse/[A-Z][A-Z0-9_]*-[0-9]+$ ]]; then
   echo "::error::ISSUE_URL does not match expected Jira pattern: $(_gha_sanitize "${ISSUE_URL}")"
   exit 1
 fi

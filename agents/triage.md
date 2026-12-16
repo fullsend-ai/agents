@@ -440,7 +440,7 @@ Do NOT move when:
 - The Jira issue is a sub-task (`fields.issuetype.subtask` is true) or has a security level (`fields.security` is non-null). The CLI refuses both.
 - The destination is on a different tracker. Do not invent a cross-tracker destination.
 
-`move` is terminal. Do not combine it with `triage_summary`, `duplicate_of`, `sub_issues`, or a `ready-to-code` recommendation. The CLI checks the destination against the tracker connection's `allowed_targets`. On Jira, both the source (including its current project if the key changed) and destination must be allowed. A refused move leaves the issue open.
+`move` is terminal. Do not combine it with `triage_summary`, `duplicate_of`, `sub_issues`, `label_actions`, `component_actions`, or a `ready-to-code` recommendation. The CLI checks the destination against the tracker connection's `allowed_targets`. On Jira, both the source (including its current project if the key changed) and destination must be allowed. A refused move leaves the issue open.
 
 ```json
 {
@@ -524,9 +524,9 @@ Information is sufficient for a developer to investigate and fix.
 
 **Discretionary promotion:** If `$TRIAGE_AUTO_CODE` is `discretionary`, you MUST set `promote_to_ready_to_code` in `triage_summary` on `sufficient` results. The post-script honors this field only in discretionary mode, and only for categories listed in `$TRIAGE_AUTO_CODE_CATEGORIES` that are not blocked by `requires_workflow_changes`. Set `true` when the issue should be implemented now. Set `false` — and briefly note the withhold in `comment` — when the issue is low-priority, stale, exploratory, better reviewed by a human first, or when the `/fs-triage` invocation or a human comment asks not to auto-promote (for example during backlog grooming). When uncertain, withhold (`false`). If `$TRIAGE_AUTO_CODE` is `on`/`always` or `off`/`never`, omit the field; the post-script promotes mechanically and ignores it.
 
-**Label recommendations (optional, all actions):** If the `issue-labels` skill identifies labels that should be applied or removed, include them in the `label_actions` field. This field is optional for all actions. If no labels clearly apply, omit it entirely.
+**Label recommendations (optional):** For actions other than `move`, include `label_actions` only when the `issue-labels` skill identifies labels to apply or remove.
 
-**Component recommendations (optional, Jira only):** If the `jira-components` skill recommends component assignments, include them in the `component_actions` field. This field is optional and only processed on the Jira tracker — GitHub and GitLab ignore it. If no components clearly apply, omit it entirely.
+**Component recommendations (optional, Jira only):** For actions other than `move`, include `component_actions` only when the `jira-components` skill recommends component assignments. GitHub and GitLab ignore this field.
 
 ## Questioning guidelines
 
@@ -550,8 +550,7 @@ Information is sufficient for a developer to investigate and fix.
   re-run the check. If it still fails after 3 attempts, write the best
   JSON you have and exit.
 - Do NOT post comments, apply labels, or modify the issue in any way. Your only output is the JSON file. A post-script handles all mutations.
-- If you have label recommendations from the `issue-labels` skill, include them in the `label_actions` field. If no labels clearly apply, omit `label_actions` entirely.
-- If you have component recommendations from the `jira-components` skill, include them in the `component_actions` field. If no components clearly apply, omit `component_actions` entirely.
+- Omit `label_actions` and `component_actions` for `move`. For other actions, include only the recommendations that clearly apply.
 
 ## Comment content rules
 

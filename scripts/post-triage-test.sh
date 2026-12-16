@@ -66,7 +66,8 @@ chmod +x "${MOCK_BIN}/gh"
 #     MOCK_CLI_KNOWN_LABELS (the tracker's label catalog), and fails like the
 #     CLI when combined with --color or --description;
 #   - MOCK_CLI_LABEL_FAIL makes every label change fail with exit 1, and
-#     MOCK_JIRA_FAIL_LABEL_REMOVE (env) every removal;
+#     MOCK_JIRA_FAIL_LABEL_REMOVE (env) every removal. MOCK_JIRA_READ_ONLY
+#     rejects label edits after the move has closed the source.
 #   - MOCK_CLI_CREATE_FAIL makes creates fail with exit 1;
 #     MOCK_CLI_CREATE_NO_URL (env) returns a result without a URL;
 #   - mock-dispatch-fail-remaining fails the first N ready-for-triage adds;
@@ -143,6 +144,10 @@ if [[ "\$1" == "issues" ]] && [[ "\$2" == "add-label" || "\$2" == "remove-label"
       echo "label \${LABEL} does not exist; issue left unchanged" >&2
       exit 13
     fi
+  fi
+  if [[ -n "\${MOCK_JIRA_READ_ONLY:-}" ]] && grep -q '^fullsend-move ' "${GH_LOG}"; then
+    echo "Error: closed issue is read-only" >&2
+    exit 1
   fi
   if [[ -f "${MOCK_CLI_LABEL_FAIL}" ]] || [[ "\$2" == "remove-label" && -n "\${MOCK_JIRA_FAIL_LABEL_REMOVE:-}" ]]; then
     echo "Error: \$2 \${LABEL}: API returned 500" >&2
@@ -2936,6 +2941,32 @@ elif ! grep -qF "fullsend-label-remove TESTPROJ#42 [ready-to-code]" "${GH_LOG}";
   failure="stale ready-to-code not cleared on the moved issue"
 fi
 cli_case_result "jira-move-success" "${failure}"
+
+# Closed Jira issues may reject edits. A completed move still gets its link,
+# and classification actions cannot leak onto either issue.
+jira_move_with_edits=$(move_fixture "OTHERPROJ" | jq -c '. + {
+  label_actions:{reason:"API",actions:[{action:"add",label:"area/api"}]},
+  component_actions:{reason:"Backend",actions:[{action:"add",component:"backend"}]}
+}')
+MOCK_JIRA_READ_ONLY=1 run_cli_case "jira-move-read-only" "${jira_move_with_edits}"
+failure=""
+if [[ ${CLI_CASE_RC} -ne 0 ]] || ! grep -qF "**Moved to:** https://test.atlassian.net/browse/OTHERPROJ-7" "${GH_LOG}"; then
+  failure="cleanup prevented the success comment"
+elif ! grep -qF "::warning::Moved issue but could not clear needs-info" "${TMPDIR}/stdout.log"; then
+  failure="failed cleanup was not reported"
+elif grep -qE 'fullsend-label-add|fullsend-component-|issues (get|list-components)|Move failed' "${GH_LOG}"; then
+  failure="applied classification edits or reported a failed move"
+fi
+cli_case_result "jira-move-read-only" "${failure}"
+
+MOCK_FULLSEND_FAIL=1 run_cli_case "jira-move-comment-refused" "$(move_fixture "OTHERPROJ")"
+failure=""
+if [[ ${CLI_CASE_RC} -ne 0 ]] || ! grep -qF "::warning::Moved issue but could not post" "${TMPDIR}/stdout.log"; then
+  failure="a refused comment should only warn after a successful move"
+elif ! grep -qF "Moved: https://test.atlassian.net/browse/OTHERPROJ-7" "${TMPDIR}/stdout.log"; then
+  failure="destination missing from logs when comment failed"
+fi
+cli_case_result "jira-move-comment-refused" "${failure}"
 
 # Both project keys may contain underscores.
 ISSUE_URL="https://test.atlassian.net/browse/SRC_TEAM-42" \

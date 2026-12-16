@@ -76,7 +76,9 @@ The `split` action decomposes an issue that bundles multiple independent concern
 
 The `move` action relocates an issue when all the work belongs in a different repository or Jira project on the same tracker. Set `move_to.target` to `owner/repo` on GitHub, the full project path on GitLab, or a Jira project key such as `FOO_BAR`. On Jira, triage uses related issues and comments to establish ownership. It must skip sub-tasks and issues with a security level because the CLI cannot move them.
 
-The post-script rejects empty, malformed and same-project targets. It runs `fullsend issues move`, which creates a copy in the destination and closes the source with a cross-link. On success, the post-script links the new issue in a comment and removes stale labels (`blocked`, `needs-info`, `ready-to-code`, `pr-open`) from the source. It never applies `ready-to-code` to either issue or starts triage on the destination.
+The post-script rejects empty, malformed and same-project targets. It runs `fullsend issues move`, which creates a copy in the destination and closes the source with a cross-link. The post-script ignores `label_actions` and `component_actions` for moves. It never applies `ready-to-code` to either issue or starts triage on the destination.
+
+After a successful move, the post-script logs the destination URL, clears stale workflow labels (`blocked`, `needs-info`, `ready-to-code`, `pr-open`) and posts the link on the source. Some Jira workflows restrict edits or comments on closed issues. If cleanup fails, the script still tries to post the link. Either failure produces a warning and leaves the completed Jira move successful.
 
 A refused move leaves the issue open (see [Issue filing allowlist](#issue-filing-allowlist)). Other failures post an error comment and fail the step. On Jira, check the post-triage logs for the cause before taking further action. On GitHub and GitLab, run `/fs-triage` again to retry. The CLI can resume a partially completed move from its recorded destination.
 
