@@ -147,6 +147,8 @@ json_input() {
   fi
   [[ -f "${file}" && -r "${file}" ]] || usage "${flag} file is not readable: ${file}"
   local count
+  # jq stderr is suppressed because a parse failure is reported by the usage
+  # message on the same line, which names the flag and file.
   count="$(jq -s 'length' "${file}" 2>/dev/null)" || usage "${flag} file is not valid JSON: ${file}"
   [[ "${count}" -ge 1 ]] || usage "${flag} file holds no JSON value: ${file}"
   JQ_ARGS+=(--slurpfile "${var}" "${file}")
