@@ -5,7 +5,11 @@
 # originating URL (PR or issue) and logs the trigger context.
 #
 # Required env vars:
-#   ORIGINATING_URL — HTML URL of the PR or issue that triggered retro
+#   ORIGINATING_URL — HTML URL of the PR or issue that triggered retro. With
+#                     FULLSEND_TRACKER=jira, a URL that is not a GitHub or
+#                     GitLab one is the Jira issue's browse URL; the fullsend
+#                     CLI resolves it and refuses a URL that is not on the
+#                     Jira instance configured under FULLSEND_DIR.
 #   FULLSEND_FORGE  — "github" or "gitlab"
 #
 # Optional env vars:
@@ -15,12 +19,13 @@
 #   FULLSEND_DIR    — .fullsend directory (required when FULLSEND_TRACKER=jira)
 #
 # When FULLSEND_TRACKER=jira, scripts/lib/jira-retro-ops.lib.sh (sourced
-# through retro-ops.lib.sh) also enforces JIRA_BASE_URL, RETRO_JIRA_PROJECT
-# and a Jira credential, and reads tracker.jira from FULLSEND_DIR's config.
-# RETRO_MODE=summary_only relaxes those requirements: no issue is filed.
-# A Jira-originated run additionally requires RETRO_JIRA_CONTEXT_FILE: the
-# path this script writes the issue context to is the host_files src the
-# harness mounts into the sandbox.
+# through retro-ops.lib.sh) also enforces RETRO_JIRA_PROJECT and a Jira
+# credential; the Jira site comes from FULLSEND_DIR's config, not from the
+# environment. RETRO_MODE=summary_only relaxes those requirements: no issue is
+# filed. A Jira-originated run additionally requires RETRO_JIRA_CONTEXT_FILE:
+# the path this script writes the issue context to (read with
+# `fullsend issues get --from-url "$ORIGINATING_URL"`) is the host_files src
+# the harness mounts into the sandbox.
 
 set -euo pipefail
 
@@ -73,16 +78,8 @@ if [[ "${JIRA_ORIGINATING:-false}" == "true" ]]; then
     echo "ERROR: a Jira-originated retro needs JIRA_TOKEN, or FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET" >&2
     exit 1
   fi
-  _retro_jira_xtrace_off
-  _retro_jira_init_rc=0
-  _retro_jira_init || _retro_jira_init_rc=$?
-  _retro_jira_xtrace_restore
-  if [[ "${_retro_jira_init_rc}" -ne 0 ]]; then
-    echo "ERROR: failed to initialize Jira REST access for the originating-issue fetch" >&2
-    exit 1
-  fi
-  if ! JIRA_CONTEXT_PATH=$(_retro_jira_write_context "${ORIGINATING_NUMBER}"); then
-    echo "ERROR: failed to fetch Jira issue ${ORIGINATING_NUMBER} for the retrospective" >&2
+  if ! JIRA_CONTEXT_PATH=$(_retro_jira_write_context); then
+    echo "ERROR: failed to fetch the Jira issue at ORIGINATING_URL for the retrospective" >&2
     exit 1
   fi
   # The harness marks the mount optional, so an empty file would mount nothing
@@ -91,7 +88,10 @@ if [[ "${JIRA_ORIGINATING:-false}" == "true" ]]; then
     echo "ERROR: Jira issue context file ${JIRA_CONTEXT_PATH} is missing or empty after the fetch" >&2
     exit 1
   fi
-  echo "::notice::Jira issue context for ${ORIGINATING_NUMBER} written to ${JIRA_CONTEXT_PATH}"
+  # The key is the one the CLI returned for the issue, as written to the
+  # context file.
+  JIRA_ISSUE_KEY=$(jq -r '.issue.key // empty' "${JIRA_CONTEXT_PATH}")
+  echo "::notice::Jira issue context for $(_gha_sanitize "${JIRA_ISSUE_KEY}") written to ${JIRA_CONTEXT_PATH}"
 fi
 
 if [[ -n "${RETRO_COMMENT:-}" ]]; then

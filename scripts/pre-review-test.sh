@@ -780,6 +780,17 @@ run_test_stdout "open-pr-ready-for-merge-removal-notice" \
   "MOCK_PR_LABELS=ready-for-merge"
 
 # 14. Open PR without ready-for-merge → no label DELETE call
+for labels in "fs:review:ready-for-merge" "ready-for-merge,fs:review:ready-for-merge"; do
+  run_test_gh_call "open-pr-clears-canonical-merge-label" \
+    "OPEN" "some-human" \
+    "labels/fs%3Areview%3Aready-for-merge -X DELETE" \
+    0 "MOCK_PR_LABELS=${labels}"
+done
+run_test_gh_call "label-read-failure-removes-canonical-merge-label" \
+  "OPEN" "some-human" \
+  "labels/fs%3Areview%3Aready-for-merge -X DELETE" \
+  0 "MOCK_PR_LABELS_FAIL=1"
+
 run_test_no_gh_call "open-pr-without-label-no-delete" \
   "OPEN" "some-human" \
   "-X DELETE" \

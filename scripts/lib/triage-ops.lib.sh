@@ -196,6 +196,27 @@ tracker_create_issue() {
   printf '%s\n' "${response}"
 }
 
+# tracker_move_issue TARGET — move the triaged GitHub/GitLab issue to the
+# repository TARGET (owner/repo, or the full GitLab project path) with
+# `fullsend issues move`, and print the CLI's JSON result, which carries the
+# destination's dest_number and dest_url. The CLI creates the destination,
+# closes the source with a cross-link, and resumes a partly finished move
+# from its marker. Returns ISSUES_CLI_DENIED_RC when the destination is
+# refused, non-zero otherwise on failure.
+tracker_move_issue() {
+  local target="$1" response rc=0
+  response=$(issues_cli move --source "${REPO}#${ISSUE_NUMBER}" --target "${target}") || rc=$?
+  if [[ ${rc} -ne 0 ]]; then
+    return "${rc}"
+  fi
+  if ! jq -e '(.dest_number | type == "number") and (.dest_url | type == "string" and length > 0)' \
+      <<<"${response}" > /dev/null 2>&1; then
+    echo "ERROR: fullsend issues move returned no destination number and URL for ${target}" >&2
+    return 1
+  fi
+  printf '%s\n' "${response}"
+}
+
 # tracker_dispatch_triage TARGET NUMBER CREATED_URL — apply ready-for-triage
 # to an issue this run created, so the dispatch shim picks it up:
 # issues.opened from a workflow-driven create may not start a new run, while
@@ -261,7 +282,7 @@ tracker_post_comment() {
 # triage_find_skip_labels — print each skip label on the issue (#2076), one
 # per line in issue order.
 # A skip label keeps an issue with a planning process: the built-in
-# skip-triage, plus each label in the comma-separated TRIAGE_SKIP_LABELS.
+# skip-triage or fs:triage:skip, plus each label in TRIAGE_SKIP_LABELS.
 # Returns 0 when the issue carries one, 1 when it carries none, and 2 when
 # its labels cannot be read. Call after tracker_parse_issue_url.
 triage_find_skip_labels() {
@@ -269,7 +290,7 @@ triage_find_skip_labels() {
   local issue_labels
   issue_labels=$(tracker_list_issue_labels) || return 2
 
-  local skip_labels=("skip-triage") extra_labels label
+  local skip_labels=("skip-triage" "fs:triage:skip") extra_labels label
   IFS=',' read -ra extra_labels <<< "${TRIAGE_SKIP_LABELS:-}"
   for label in "${extra_labels[@]}"; do
     label="${label#"${label%%[![:space:]]*}"}"

@@ -8,6 +8,21 @@ Review-feedback specialist that reads review comments on open PRs, implements ta
 
 No additional setup is required beyond the standard fullsend configuration.
 
+### Label naming compatibility
+
+This release continues to write legacy labels. The harness accepts
+`fs:fix:no-fix` alongside `fullsend-no-fix`, and `fs:fix:opt-in` alongside
+`fullsend-fix`, with the existing trigger and authorization rules. The stop
+label still affects only automatic fix runs; the opt-in label only enables
+the existing review-driven path for a human-authored PR.
+
+The pre- and post-scripts read both `fullsend-fix-budget/N` and
+`fs:fix:budget/N`. The smallest valid value below the configured bot cap wins
+across both spellings. These labels never increase the cap or change the
+human command budget. Updating agents alone does not update fullsend's
+built-in dispatch workflows; deploy compatible platform readers before
+switching writers.
+
 ## How it helps
 
 - Review feedback is addressed quickly — often before the reviewer checks back.

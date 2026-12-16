@@ -108,7 +108,7 @@ On a tracker that hosts no code (Jira), there is no PR/MR search to run. Check t
 
 ### 2c. Check existing prerequisites
 
-If the issue already has a `blocked` label, check whether the previously identified prerequisites (linked in prior triage comments) are still open. Use your forge skill to fetch the full context of each prerequisite issue or PR/MR to understand its current state.
+If the issue already has a `blocked` or `fs:triage:blocked` label, check whether the previously identified prerequisites (linked in prior triage comments) are still open. Use your forge skill to fetch the full context of each prerequisite issue or PR/MR to understand its current state.
 
 Review the prerequisite's state, recent comments, and labels to determine whether the dependency has been resolved, is making progress, or remains stalled. If the prerequisite has been closed or merged, the dependency may be resolved — proceed with a fresh assessment.
 
@@ -198,7 +198,9 @@ Then classify the question:
 - Could a developer start investigating without contacting the reporter?
 - **Is progress blocked on other work?** Consider whether the fix depends on an unresolved issue or unmerged PR — in this repo or another. If a developer cannot meaningfully start work until some other issue is resolved, this issue has prerequisites regardless of how clear the problem description is. If the blocking work has no tracking issue yet, you can recommend creating one via the `prerequisites` action's `create` array.
 - **Does the recommended fix target exist in this repository?** Before you recommend changing a specific file, path, or file pattern, use your forge skill to confirm it exists in this repository. Do not take its location from the issue text or your own hypothesis. This applies to files the fix modifies, not to new files the fix is meant to create. On a tracker that hosts no code (Jira), skip this check. If the target is missing, look for where it lives: files in this repository that pull it in from another repository, such as a URL with a pinned SHA or tag in source code, a pipeline or task resolver, a kustomization ref, or a submodule.
-  - **External owner found:** name the external repository and say plainly in `comment` that the fix cannot land in this repository and must be made there. If this repository also needs a follow-up change, such as bumping the pinned reference, say so. This is a cross-repo dependency, so the anti-premature-prerequisites rule below applies: use `prerequisites`, linking an existing upstream issue in `existing` or proposing one for that repository in `create`.
+  - **External owner found:** name the external repository and say plainly in `comment` that the fix cannot land in this repository and must be made there. Then choose the action by what remains here:
+    - **Nothing remains in this repository** — every part of the requested work belongs in that other repository on the same tracker. Use `move` when its safety conditions hold (exact canonical `move_to.target`, evidence, not Jira or a cross-tracker destination). See Action: `move`.
+    - **This repository still needs a follow-up** — for example bumping a pinned reference after the upstream fix, or other work that stays filed here. That is a cross-repo dependency, so the anti-premature-prerequisites rule below applies: use `prerequisites`, linking an existing upstream issue in `existing` or proposing one for that repository in `create`.
   - **No owner found:** say explicitly in `comment` that the fix target was not found in this repository and its owner could not be identified. Do not phrase `recommended_fix` as an edit to a file in this repository.
 - **Would resolving this issue require modifying CI/workflow files?** Scan the issue title, body, referenced files, and labels for signals that the fix involves changes under CI/pipeline configuration (e.g., `.github/workflows/`, `.gitlab-ci.yml`, `.fullsend/.github/workflows/`, or enrolled-repo shim workflows). Prefer deterministic signals — explicit path references, CI/workflow-scoped labels, mentions of CI pipeline configuration — over vague mentions of "workflow" in non-CI contexts (e.g., "user onboarding workflow"). If the fix likely requires workflow file changes, set `requires_workflow_changes: true` in `triage_summary` and include a warning in the triage comment that the code agent cannot modify workflow files under current permissions and that manual intervention (human PR/MR or maintainer action) is required.
 - **Does this issue bundle multiple independent concerns?** An issue bundles independent concerns when it lists several distinct problems, tasks, or gaps that share no blocking relationship — each could be filed, triaged, and resolved independently. Use `action: "split"` to decompose the issue into separate sub-issues. Signs of a bundled issue:
@@ -230,7 +232,7 @@ Calculate overall clarity: `symptom*0.35 + cause*0.30 + reproduction*0.20 + impa
 
 **Anti-premature-resolution rule (HARD CONSTRAINT):** If your assessment identifies ANY open *user-facing* questions or information gaps — regardless of whether they seem minor — you MUST use `action: "insufficient"` and ask a clarifying question. Do NOT emit `action: "sufficient"` with user-facing information gaps. The `sufficient` action means there are zero open user-facing questions that could affect implementation. When in doubt, ask. Implementation-facing questions that cannot be self-resolved from repository context should be noted in `reasoning` but do not require `action: "insufficient"` unless they materially prevent triage — see the question classification rules above.
 
-**Anti-premature-prerequisites rule (HARD CONSTRAINT):** If your assessment identifies unresolved prerequisites — dependencies on work in other repos or unmerged changes that must land first — you MUST use `action: "prerequisites"`. Do NOT emit `action: "sufficient"` when prerequisites exist. The `sufficient` action means there are zero blockers and zero open questions. Exception: if a fixing PR is also open for this issue, use `in-progress` instead and mention the additional blocker in `comment`, per the Existing PR gate's fixing-PR-plus-separate-blocker guidance in Step 2b.
+**Anti-premature-prerequisites rule (HARD CONSTRAINT):** If your assessment identifies unresolved prerequisites — dependencies on work in other repos or unmerged changes that must land first — you MUST use `action: "prerequisites"`. Do NOT emit `action: "sufficient"` when prerequisites exist. The `sufficient` action means there are zero blockers and zero open questions. Exceptions: (1) if a fixing PR is also open for this issue, use `in-progress` instead and mention the additional blocker in `comment`, per the Existing PR gate's fixing-PR-plus-separate-blocker guidance in Step 2b; (2) if every part of the work belongs in another repository on the same tracker and nothing remains to do here, use `move` instead of `prerequisites` when Action: `move`'s safety conditions hold — do not leave this issue open and blocked on a prerequisite that is the whole of the work.
 
 **Anti-premature-in-progress rule (HARD CONSTRAINT):** If an open PR already addresses this issue, you MUST use `action: "in-progress"` (or `action: "prerequisites"` only if you have positively determined the PR is a true prerequisite rather than a fix; if you are unsure, use `in-progress` — see the Existing PR gate in Step 2b) — this takes priority over the anti-premature-resolution and anti-premature-prerequisites rules above even if user-facing gaps or a separate blocker also remain, since a fixing PR already in flight means there is no new implementation to gather information for or block; note any remaining gaps or the other blocker in `comment` instead of switching to `insufficient` or `prerequisites`. Do NOT emit `action: "sufficient"` when a fixing PR is already open — dispatching a second implementation would create duplicates.
 
@@ -416,6 +418,39 @@ Each sub-issue must have a clear, self-contained title and body. Write sub-issue
     }
   ],
   "comment": "A professional comment explaining that this issue has been decomposed into separate sub-issues because the items are independent and do not block each other. Summarize what each sub-issue covers — do not include the sub-issue URLs yourself, the post-script appends a 'Split into:' list automatically."
+}
+```
+
+### Action: `move`
+
+The issue was filed in the wrong repository: all of the requested work belongs in a different repository on the same tracker, for example because the code it concerns lives there. The post-script moves the issue there by creating a copy in the destination and closing this issue with a cross-link. GitHub and GitLab only.
+
+Use `move` only when the destination is certain:
+
+- Every part of the issue belongs in one other repository, and nothing remains to do in this one.
+- You confirmed the destination with your forge skill, and `evidence` cites the files, packages, or docs that show the work lives there.
+- `move_to.target` is the destination's exact canonical path: `owner/repo` on GitHub, the full project path including subgroups (`group/subgroup/project`) on GitLab. Do not guess or abbreviate it.
+
+Do NOT move when:
+
+- Ownership is ambiguous, or you cannot identify the destination.
+- The work spans several repositories (use `split`), or this repository also needs a change, such as bumping a pinned reference (use `prerequisites`).
+- The reporter filed the issue here on purpose, for example to track this repository's side of the work.
+- The tracker is Jira, or the destination is on a different tracker. Do not invent a cross-tracker destination.
+
+`move` is terminal. Do not combine it with `triage_summary`, `duplicate_of`, `sub_issues`, or a `ready-to-code` recommendation. The destination must be allowed by the tracker connection's `allowed_targets` in config.yaml; a move to a destination it refuses is reported in the comment, and the issue stays open.
+
+```json
+{
+  "action": "move",
+  "reasoning": "Brief explanation of why the issue belongs in the destination repository",
+  "move_to": {
+    "target": "org/other-repo",
+    "evidence": [
+      "The function named in the issue is defined in org/other-repo (path/to/file.go); this repository only calls it."
+    ]
+  },
+  "comment": "A professional comment explaining why the issue belongs in the destination repository. Do not include the destination issue URL yourself, the post-script appends a 'Moved to:' link automatically."
 }
 ```
 

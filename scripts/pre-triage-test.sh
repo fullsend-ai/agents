@@ -306,6 +306,14 @@ run_skip_test "jira-skip-triage-label-skips" "${JIRA_TEST_URL}" skip "--request 
 check_skip_reason "jira-skip-reason-asks-for-labels" \
   "issue carries a skip label; to triage it, remove it (and ready-for-triage if present), then add ready-for-triage. Skip label: 'skip-triage'"
 
+for skip_state in '["fs:triage:skip"]' '["skip-triage","fs:triage:skip"]'; do
+  echo "${skip_state}" > "${MOCK_LABELS_FILE}"
+  run_skip_test "jira-canonical-or-mixed-skip-label-skips" "${JIRA_TEST_URL}" skip "--request PUT"
+  export TRIAGE_SKIP_LABEL_OVERRIDE="true"
+  run_skip_test "jira-canonical-skip-command-override-runs" "${JIRA_TEST_URL}" run '"remove":"fs:triage:needs-info"'
+  unset TRIAGE_SKIP_LABEL_OVERRIDE
+done
+
 echo '["area/api","needs-design"]' > "${MOCK_LABELS_FILE}"
 export TRIAGE_SKIP_LABELS=" other-label , needs-design"
 run_skip_test "jira-configured-skip-label-skips" "${JIRA_TEST_URL}" skip "--request PUT"
@@ -1004,6 +1012,16 @@ run_skip_test "github-three-skip-labels-skip" \
 check_skip_reason "github-skip-reason-names-first-label" \
   "issue carries skip label 'needs-design'; comment /fs-triage to triage it anyway"
 unset TRIAGE_SKIP_LABELS
+
+for skip_state in 'fs:triage:skip' $'skip-triage\nfs:triage:skip'; do
+  printf '%s\n' "${skip_state}" > "${MOCK_GH_ISSUE_LABELS}"
+  run_skip_test "github-canonical-or-mixed-skip-label-skips" \
+    "https://github.com/test-org/test-repo/issues/42" skip "-X DELETE"
+  export TRIAGE_SKIP_LABEL_OVERRIDE="true"
+  run_skip_test "github-canonical-skip-command-override-runs" \
+    "https://github.com/test-org/test-repo/issues/42" run "labels/fs%3Atriage%3Aneeds-info -X DELETE"
+  unset TRIAGE_SKIP_LABEL_OVERRIDE
+done
 
 printf '%s\n' "needs-design" > "${MOCK_GH_ISSUE_LABELS}"
 export TRIAGE_SKIP_LABELS="needs-design"

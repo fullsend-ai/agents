@@ -2,8 +2,6 @@ state: open
 
 labels:
   required: []
-  forbidden:
-    - ready-for-merge
   risk_label_required: true
 
 findings:

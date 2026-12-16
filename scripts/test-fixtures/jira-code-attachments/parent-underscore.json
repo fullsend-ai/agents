@@ -1,0 +1,33 @@
+{
+  "PROJ-42": {
+    "key": "PROJ-42",
+    "fields": {
+      "parent": {"key": "FEAT_1-8"},
+      "attachment": [
+        {
+          "id": "81",
+          "filename": "notes.md",
+          "size": 11,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/81",
+          "mock_body": "test notes\n"
+        }
+      ]
+    }
+  },
+  "FEAT_1-8": {
+    "key": "FEAT_1-8",
+    "fields": {
+      "attachment": [
+        {
+          "id": "82",
+          "filename": "parent-notes.md",
+          "size": 8,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/82",
+          "mock_body": "parent\n"
+        }
+      ]
+    }
+  }
+}

@@ -13,6 +13,8 @@ CODE_OPS_SH_LOADED=1
 # pre-code scripts that wrap commands outside the forge-specific libs).
 # shellcheck source=forge-transient-retry.lib.sh
 source "${SCRIPT_DIR}/lib/forge-transient-retry.lib.sh"
+# shellcheck source=forge-push-url.lib.sh
+source "${SCRIPT_DIR}/lib/forge-push-url.lib.sh"
 
 case "${FULLSEND_FORGE:-}" in
   github)

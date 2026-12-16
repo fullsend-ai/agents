@@ -194,7 +194,8 @@ run_case() {
   sed "s#/sandbox/workspace#${CASE_DIR}/workspace#g" \
     "${SCOPE_SCRIPT}" \
     > "${CASE_DIR}/config/skills/pr-review-github/scripts/dependency-scope.sh"
-  snippet=$(extract_snippet | sed "s#<candidate PR numbers>#${DEP_PRS:-5}#; s#<step 1 head SHA>#${run_pin}#")
+  printf '%s\n' "${DEP_PRS:-5}" > "${CASE_DIR}/workspace/dep-candidates.txt"
+  snippet=$(extract_snippet | sed "s#/sandbox/workspace#${CASE_DIR}/workspace#g; s#<step 1 head SHA>#${run_pin}#")
   CASE_RC=0
   (cd "${CASE_DIR}/run" && env PATH="${CASE_DIR}/bin:${PATH}" FIXTURES="${FIX}" \
     REPO_FULL_NAME=example/repo PR_NUMBER=10 PI_CODING_AGENT_DIR="${CASE_DIR}/config" \
