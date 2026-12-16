@@ -105,7 +105,8 @@ Risk score gates the review outcome when risk assessment is enabled:
 
 The post-script holds the score at `moderate` or above whenever the PR
 touches a security-sensitive path (or the changed-file list cannot be
-fetched, so nothing was measured). When the risk sub-agent is unavailable,
+fetched, so nothing was measured). Renaming a file into or out of such a
+path counts, as does deleting one. When the risk sub-agent is unavailable,
 the score comes from Tier 1 alone and the sticky risk comment carries a
 `degraded: tier1-only` marker. When the checkout is still shallow after
 the pre-script's deepen (`REVIEW_GIT_FETCH_DEPTH` unset or `0`), the

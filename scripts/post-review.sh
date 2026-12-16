@@ -162,12 +162,18 @@ forge_get_pr_files() {
   # asynchronous diff computation, but GitHub does not document that as
   # an API contract. The files endpoint reflects the computed diff more
   # directly.
+  #
+  # Prints each changed path once, a rename's old path included (as
+  # forge_get_changed_paths_at does): the callers match these paths against
+  # protected and security-sensitive prefixes, and a file moved out of such
+  # a path changed it.
   local files
   if ! files=$(GH_TOKEN="${REVIEW_TOKEN}" gh api \
-    "repos/${REPO}/pulls/${PR_NUMBER}/files" --paginate --jq '.[].filename' 2>/dev/null); then
+    "repos/${REPO}/pulls/${PR_NUMBER}/files" --paginate \
+    --jq '.[] | .filename, (.previous_filename // empty)' 2>/dev/null); then
     return 1
   fi
-  [[ -n "${files}" ]] && printf '%s\n' "${files}"
+  [[ -n "${files}" ]] && printf '%s\n' "${files}" | awk '!seen[$0]++'
 }
 
 # Succeed only when this run was dispatched by a push to the PR head: a
@@ -966,6 +972,8 @@ forge_get_pr_info() {
     '{state: $state, isDraft: $isDraft}'
 }
 
+# Prints each changed path once, a rename's old path included, as the GitHub
+# implementation does. old_path differs from new_path only for a rename.
 forge_get_pr_files() {
   local response
   response=$(_gitlab_api GET "/projects/${REPO_ENCODED}/merge_requests/${PR_NUMBER}/changes" 2>/dev/null) || return
@@ -973,7 +981,7 @@ forge_get_pr_files() {
     echo "::warning::MR has too many changes — file list may be truncated (overflow)" >&2
     return 1
   fi
-  echo "${response}" | jq -r '.changes[]?.new_path // empty' | sort -u
+  echo "${response}" | jq -r '.changes[]? | (.new_path, .old_path) // empty' | sort -u
 }
 
 # GitLab dispatch reviews an MR when it opens and on /fs-review notes, not
@@ -2539,13 +2547,15 @@ fi
 
 # ---------------------------------------------------------------------------
 # Security floor: a PR that touches a security-sensitive path never scores
-# below 2 (moderate). The floor is computed here from the changed files, so
-# it does not depend on the sub-agent, and is written into the result before
-# the risk verdict gate, so the gate, the risk label and the sticky comment
-# all use the same score. Same list and match as risk-tier1.sh
-# (post-review-test.sh pins the two lists equal). PR_FILES is already
-# fetched on the approve path; other actions fetch it here, with the same
-# single retry for the transient empty list (#2093).
+# below 2 (moderate). A file added, changed or deleted under such a path
+# touches it, and so does one renamed into or out of it: PR_FILES lists a
+# rename's old path beside the new one. The floor is computed here from the
+# changed files, so it does not depend on the sub-agent, and is written into
+# the result before the risk verdict gate, so the gate, the risk label and
+# the sticky comment all use the same score. Same list and match as
+# risk-tier1.sh (post-review-test.sh pins the two lists equal). PR_FILES is
+# already fetched on the approve path; other actions fetch it here, with the
+# same single retry for the transient empty list (#2093).
 # ---------------------------------------------------------------------------
 if jq -e '.risk_assessment | type == "object"' "${RESULT_FILE}" >/dev/null 2>&1; then
   RISK_FLOOR=1

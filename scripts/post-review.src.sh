@@ -919,13 +919,15 @@ fi
 
 # ---------------------------------------------------------------------------
 # Security floor: a PR that touches a security-sensitive path never scores
-# below 2 (moderate). The floor is computed here from the changed files, so
-# it does not depend on the sub-agent, and is written into the result before
-# the risk verdict gate, so the gate, the risk label and the sticky comment
-# all use the same score. Same list and match as risk-tier1.sh
-# (post-review-test.sh pins the two lists equal). PR_FILES is already
-# fetched on the approve path; other actions fetch it here, with the same
-# single retry for the transient empty list (#2093).
+# below 2 (moderate). A file added, changed or deleted under such a path
+# touches it, and so does one renamed into or out of it: PR_FILES lists a
+# rename's old path beside the new one. The floor is computed here from the
+# changed files, so it does not depend on the sub-agent, and is written into
+# the result before the risk verdict gate, so the gate, the risk label and
+# the sticky comment all use the same score. Same list and match as
+# risk-tier1.sh (post-review-test.sh pins the two lists equal). PR_FILES is
+# already fetched on the approve path; other actions fetch it here, with the
+# same single retry for the transient empty list (#2093).
 # ---------------------------------------------------------------------------
 if jq -e '.risk_assessment | type == "object"' "${RESULT_FILE}" >/dev/null 2>&1; then
   RISK_FLOOR=1

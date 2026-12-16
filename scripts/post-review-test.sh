@@ -601,9 +601,9 @@ if [[ "\$1" == "pr" ]] && [[ "\$2" == "view" ]] && [[ "\$*" == *"--json state"* 
   exit 0
 fi
 
-# gh api repos/.../pulls/{n}/files --paginate --jq '.[].filename'
+# gh api repos/.../pulls/{n}/files --paginate --jq <filter>
 # → configurable via MOCK_PR_FILES (the mock emits the already-jq'd
-# filename list, matching what forge_get_pr_files consumes). Uses
+# path list, matching what forge_get_pr_files consumes). Uses
 # \${VAR-default} (not \${VAR:-default}) so an explicitly-empty
 # MOCK_PR_FILES="" can simulate "no changed files" instead of falling
 # back to the default.
@@ -613,6 +613,10 @@ fi
 # forge data race in fullsend-ai/fullsend#2093 that the call-site retry
 # recovers from. MOCK_FILES_CALL_MARKER tracks whether the first call
 # has happened; the retry test resets it before running.
+#
+# MOCK_PR_FILES_JSON, when set, is the raw API array, for entries that
+# carry more than a filename (a rename's previous_filename). The caller's
+# --jq filter is applied to it, as gh does.
 if [[ "\$1" == "api" ]] && [[ "\$*" == *"/pulls/"* ]] && [[ "\$*" == *"/files"* ]]; then
   if [[ -n "\${MOCK_PR_FILES_FAIL:-}" ]]; then
     echo "src/partial-before-fetch-failure.go"
@@ -626,6 +630,15 @@ if [[ "\$1" == "api" ]] && [[ "\$*" == *"/pulls/"* ]] && [[ "\$*" == *"/files"* 
       : > "\${MOCK_FILES_CALL_MARKER:-${TMPDIR}/pr-files-call-marker}"
     fi
     exit 0
+  fi
+  if [[ -n "\${MOCK_PR_FILES_JSON:-}" ]]; then
+    JQ_FILTER="." PREV=""
+    for arg in "\$@"; do
+      [[ "\${PREV}" == "--jq" ]] && JQ_FILTER="\${arg}"
+      PREV="\${arg}"
+    done
+    jq -r "\${JQ_FILTER}" <<< "\${MOCK_PR_FILES_JSON}"
+    exit
   fi
   echo "\${MOCK_PR_FILES-src/main.go}"
   exit 0
@@ -875,6 +888,12 @@ if [[ "\${URL}" == *"/changes"* ]]; then
   if [[ -n "\${MOCK_MR_FILES_FAIL:-}" ]]; then
     echo "mock curl failure" >&2
     exit 1
+  fi
+  # MOCK_MR_CHANGES_JSON, when set, is the whole response, for changes that
+  # carry an old_path (a rename).
+  if [[ -n "\${MOCK_MR_CHANGES_JSON:-}" ]]; then
+    printf '%s\n' "\${MOCK_MR_CHANGES_JSON}"
+    exit 0
   fi
   echo '{"changes":[{"new_path":"'"\${MOCK_MR_FILES:-src/main.go}"'"}]}'
   exit 0
@@ -4808,6 +4827,41 @@ run_label_test "risk-floor-fetch-retry-recovers-plain-path-stays-low" \
   "${RISK_LOW_COMMENT}" \
   "gh label create risk/low"
 unset MOCK_PR_FILES_ON_RETRY MOCK_FILES_CALL_MARKER
+
+# A renamed file touches its old path as well as its new one. Both forges
+# name a changed file by its path after the change and carry a rename's old
+# path apart (GitHub previous_filename, GitLab old_path); both list a deleted
+# file under its own path. Runs post-review.sh once per forge on a one-file
+# PR: <old path> renamed to <new path>, or deleted when <new path> is empty.
+run_path_change_test() {
+  local test_name="$1" old_path="$2" new_path="$3" result="$4" expected_stdout="$5"
+  MOCK_PR_FILES_JSON=$(jq -nc --arg old "${old_path}" --arg new "${new_path}" '
+    if $new == "" then [{filename: $old, status: "removed"}]
+    else [{filename: $new, previous_filename: $old, status: "renamed"}] end') \
+    run_label_test_stdout "${test_name}-github" "${result}" "${expected_stdout}"
+  MOCK_MR_CHANGES_JSON=$(jq -nc --arg old "${old_path}" --arg new "${new_path}" '
+    {changes: [{old_path: $old, new_path: (if $new == "" then $old else $new end),
+                renamed_file: ($new != ""), deleted_file: ($new == "")}]}') \
+    run_gitlab_label_test_stdout "${test_name}-gitlab" "${result}" "${expected_stdout}"
+}
+for dir in mint auth oidc rbac permissions secrets crypto token tokens trust policies; do
+  run_path_change_test "risk-floor-rename-out-of-${dir}" "${dir}/policy.go" "legacy/policy.go" \
+    "${RISK_LOW_COMMENT}" "Applying risk/moderate label"
+done
+run_path_change_test "risk-floor-rename-into-auth" "legacy/policy.go" "auth/policy.go" \
+  "${RISK_LOW_COMMENT}" "Applying risk/moderate label"
+run_path_change_test "risk-floor-deletion-in-auth" "auth/policy.go" "" \
+  "${RISK_LOW_COMMENT}" "Applying risk/moderate label"
+# The floor above comes from the path, not from a failed fetch: a move
+# between two plain directories stays low.
+run_path_change_test "risk-floor-plain-rename-stays-low" "lib/policy.go" "legacy/policy.go" \
+  "${RISK_LOW_COMMENT}" "Applying risk/low label"
+# The protected-path check on the approve path reads the same list.
+run_path_change_test "protected-path-rename-out-downgrades" "scripts/deploy.sh" "legacy/deploy.sh" \
+  "${APPROVE_JSON}" "PR touches protected paths"
+run_path_change_test "protected-path-plain-rename-approves" "lib/deploy.sh" "legacy/deploy.sh" \
+  "${APPROVE_JSON}" "Approve disposition — applying ready-for-merge label"
+
 # post-review.src.sh and risk-tier1.sh must carry the same pattern list.
 if diff \
   <(sed -n '/^ *SECURITY_PATTERNS=(/,/^ *)/p' "${SCRIPT_DIR}/post-review.src.sh" | sed 's/^ *//') \

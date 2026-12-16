@@ -68,12 +68,18 @@ forge_get_pr_files() {
   # asynchronous diff computation, but GitHub does not document that as
   # an API contract. The files endpoint reflects the computed diff more
   # directly.
+  #
+  # Prints each changed path once, a rename's old path included (as
+  # forge_get_changed_paths_at does): the callers match these paths against
+  # protected and security-sensitive prefixes, and a file moved out of such
+  # a path changed it.
   local files
   if ! files=$(GH_TOKEN="${REVIEW_TOKEN}" gh api \
-    "repos/${REPO}/pulls/${PR_NUMBER}/files" --paginate --jq '.[].filename' 2>/dev/null); then
+    "repos/${REPO}/pulls/${PR_NUMBER}/files" --paginate \
+    --jq '.[] | .filename, (.previous_filename // empty)' 2>/dev/null); then
     return 1
   fi
-  [[ -n "${files}" ]] && printf '%s\n' "${files}"
+  [[ -n "${files}" ]] && printf '%s\n' "${files}" | awk '!seen[$0]++'
 }
 
 # Succeed only when this run was dispatched by a push to the PR head: a
