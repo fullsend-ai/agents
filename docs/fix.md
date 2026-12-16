@@ -66,15 +66,18 @@ command. The text gives you direct control over what to fix:
   contiguous fix-agent commits at HEAD and redo that work
   ([details](#squashing-or-redoing-fix-agent-commits))
 
-`/fs-fix-stop` adds the `fs:fix:no-fix` label to the PR, preventing any
-further automatic fix runs. Manual `/fs-fix` commands still work.
-Remove the label or use `/fs-fix` to re-engage.
+`/fs-fix-stop` prevents further automatic fix runs on the PR. The installed
+Fullsend workflow chooses the label. Workflows predating
+[the writer migration](https://github.com/fullsend-ai/fullsend/pull/10565)
+apply `fullsend-no-fix`. Updated workflows apply `fs:fix:no-fix`.
+Either label stops automatic fixes. Remove both labels if present to
+resume automatic runs. Manual `/fs-fix` commands still work.
 
 ## Control labels
 
 | Label | Meaning |
 |-------|---------|
-| `fs:fix:no-fix` | Prevents automatic fix runs on this PR. Applied by `/fs-fix-stop`. Manual `/fs-fix` commands are unaffected. |
+| `fs:fix:no-fix` (legacy `fullsend-no-fix`) | Applied by `/fs-fix-stop`. Either spelling prevents automatic fix runs on this PR. Manual `/fs-fix` commands are unaffected. |
 | `fs:fix:budget/N` | Lowers the automatic fix cap for this PR to `N` (a positive integer below `ITERATION_CAP`). Set by a maintainer; the review agent cannot add or remove it. A label that is not a positive integer, is oversized, or is not lower than `ITERATION_CAP` is ignored; with several valid labels the smallest `N` wins. `fs:fix:needs-human` and the stop message use the lowered cap. Manual `/fs-fix` commands are unchanged and keep `ITERATION_CAP_HUMAN`. |
 | `fs:fix:needs-human` | The fix agent is approaching its iteration cap and needs human direction. Applied automatically when an automatic fix iteration reaches the warning threshold. |
 | `fs:fix:failed` | Last-resort fallback applied to the PR when the post-fix script fails and cannot post a failure comment even after retrying transient forge errors. Does not trigger or block the agent — it exists purely so the failure stays discoverable when the forge outage also swallows the comment. |
