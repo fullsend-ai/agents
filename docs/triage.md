@@ -407,6 +407,13 @@ reported separately: a failed create is listed under "Could not create
 automatically", and a failed label change fails the step. A split whose
 sub-issues were all refused or failed keeps the original issue open.
 
+The pre-script resets the control labels through the same CLI on every
+tracker: it reads the issue's labels with `fullsend issues get` and removes
+each control label, in order, with `fullsend issues remove-label`. A refused
+or failed removal is logged and the reset goes on. The pre-script then reads
+the labels again and fails the run if any control label is still on the
+issue, naming those labels, or if the labels cannot be read.
+
 Labels from `label_actions` are added with `add-label --only-if-exists`, so
 the CLI applies them only when the tracker already knows the label. When it
 does not (exit code 13), the label is skipped with a warning, and on Jira it

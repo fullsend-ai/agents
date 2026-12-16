@@ -26,11 +26,14 @@
 #   RUNNER_TEMP                 — directory the issue images (GitHub) and the
 #                                 component data are staged in
 #   FULLSEND_DIR                — .fullsend directory for the `fullsend issues`
-#                                 component reads (see lib/issues-cli.lib.sh)
+#                                 label and component reads and label removals
+#                                 (see lib/issues-cli.lib.sh)
 #
-# IMPORTANT: Uses the labels API directly (DELETE /issues/{number}/labels/{name})
-# instead of gh issue edit. gh issue edit uses PATCH /issues/{number}
-# which fires issues.edited, re-triggering the triage dispatch in the shim workflow.
+# Labels are read with `fullsend issues get` and removed with `fullsend issues
+# remove-label` on every tracker. On GitHub the CLI removes a label with the
+# labels API (DELETE /issues/{number}/labels/{name}), not PATCH
+# /issues/{number}, which fires issues.edited and would re-trigger the triage
+# dispatch in the shim workflow.
 
 set -euo pipefail
 
@@ -91,9 +94,8 @@ case "${FULLSEND_TRACKER:-}" in
 # github-triage-ops.lib.sh — GitHub forge operations for triage scripts.
 #
 # Bundled into pre-triage.sh and post-triage.sh via triage-ops.lib.sh.
-# All functions use the gh CLI and the GitHub REST API. Issue creation,
-# comments and label changes on issues go through the fullsend CLI
-# (triage-ops.lib.sh).
+# Closing uses the gh CLI. Issue creation, comments, label reads and label
+# changes on issues go through the fullsend CLI (triage-ops.lib.sh).
 #
 # Expected globals (set by tracker_parse_issue_url):
 #   REPO         — owner/repo (e.g., "org/repo")
@@ -140,43 +142,6 @@ tracker_parse_issue_url() {
   ISSUE_NUMBER=$(basename "${ISSUE_URL}")
 }
 
-# --- Labels ---
-
-tracker_strip_labels() {
-  local labels=("$@")
-  for label in "${labels[@]}"; do
-    local encoded
-    encoded=$(printf '%s' "${label}" | jq -sRr @uri)
-    gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/labels/${encoded}" -X DELETE --silent 2>/dev/null || true
-  done
-}
-
-tracker_verify_labels_stripped() {
-  local labels=("$@")
-  local labels_json
-  labels_json=$(printf '%s\n' "${labels[@]}" | jq -R . | jq -s .)
-
-  local remaining
-  remaining=$(gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/labels" 2>/dev/null \
-    | jq -r --argjson check "${labels_json}" \
-        '[.[] | select(.name as $n | $check | index($n)) | .name] | join(", ")' \
-    || echo "VERIFY_FAILED")
-
-  if [[ "${remaining}" == "VERIFY_FAILED" ]]; then
-    echo "ERROR: cannot verify label state — API call failed" >&2
-    return 1
-  fi
-  if [[ -n "${remaining}" ]]; then
-    echo "ERROR: triage labels still present after reset: ${remaining}" >&2
-    return 1
-  fi
-}
-
-# Print the issue's labels, one per line. Fails when they cannot be read.
-tracker_list_issue_labels() {
-  gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/labels" --paginate --jq '.[].name'
-}
-
 # --- Issues ---
 
 # `fullsend issues transition` closes GitHub issues without a close reason
@@ -194,15 +159,12 @@ tracker_close_issue() {
 # gitlab-triage-ops.lib.sh — GitLab forge operations for triage scripts.
 #
 # Bundled into pre-triage.sh and post-triage.sh via triage-ops.lib.sh.
-# Label reads and resets use curl against the GitLab REST API. Issue
-# creation, comments, closing and label changes on issues go through the
-# fullsend CLI (triage-ops.lib.sh).
+# Issue creation, comments, closing, label reads and label changes on
+# issues go through the fullsend CLI (triage-ops.lib.sh).
 #
 # Expected globals (set by tracker_parse_issue_url):
 #   REPO           — plain project path (e.g., "group/project")
-#   REPO_ENCODED   — URL-encoded project path (e.g., "group%2Fproject")
 #   ISSUE_NUMBER   — issue IID
-#   GITLAB_HOST    — API host (e.g., "gitlab.com")
 #
 # Expected env vars:
 #   ISSUE_URL      — HTML URL of the issue
@@ -219,9 +181,9 @@ tracker_close_issue() {
 #
 # Token identity: GITLAB_TOKEN must resolve to an identity the fullsend
 # GitLab dispatcher's bot detection recognizes (project access token or
-# configured bot user). Label writes use PUT /issues/:iid which bumps
-# updated_at; the dispatcher's isBotEvent filter prevents re-triggering
-# triage only if the token owner is recognized as a bot.
+# configured bot user). Label writes bump the issue's updated_at; the
+# dispatcher's isBotEvent filter prevents re-triggering triage only if the
+# token owner is recognized as a bot.
 
 [[ -n "${GITLAB_TRIAGE_OPS_SH_LOADED:-}" ]] && return 0
 GITLAB_TRIAGE_OPS_SH_LOADED=1
@@ -296,26 +258,6 @@ _validate_gitlab_origin() {
 }
 # END bundled: lib/gitlab-host-validation.lib.sh
 
-_gitlab_api() {
-  local method="$1"
-  shift
-  local endpoint="$1"
-  shift
-  if [[ -z "${GITLAB_HOST:-}" ]]; then
-    echo "ERROR: GITLAB_HOST is not set — call tracker_parse_issue_url first" >&2
-    return 1
-  fi
-  _validate_gitlab_host "${GITLAB_HOST}" || return 1
-  local origin
-  origin=$(_gitlab_trusted_origin) || return 1
-  curl --fail --silent --show-error \
-    --connect-timeout 10 --max-time 30 \
-    --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
-    --request "${method}" \
-    "${origin}/api/v4${endpoint}" \
-    "$@"
-}
-
 # --- URL handling ---
 
 tracker_validate_issue_url() {
@@ -328,61 +270,11 @@ tracker_validate_issue_url() {
 }
 
 tracker_parse_issue_url() {
-  # Extract host, project path, and issue IID from URL.
+  # Extract project path and issue IID from URL.
   # e.g., https://gitlab.com/group/subgroup/project/-/issues/42
-  # The port, if any, is checked by tracker_validate_issue_url; GITLAB_HOST
-  # holds the hostname only and API requests use the trusted CI origin.
-  GITLAB_HOST=$(echo "${ISSUE_URL}" | sed -E 's|^https://([^/:]+)(:[0-9]+)?/.*|\1|')
+  # The origin, including any port, is checked by tracker_validate_issue_url.
   REPO=$(echo "${ISSUE_URL}" | sed -E 's|^https://[^/]+/(.+)/-/issues/[0-9]+$|\1|')
-  REPO_ENCODED=$(printf '%s' "${REPO}" | jq -sRr @uri)
   ISSUE_NUMBER=$(basename "${ISSUE_URL}")
-}
-
-# --- Labels ---
-
-tracker_strip_labels() {
-  local labels=("$@")
-  for label in "${labels[@]}"; do
-    _gitlab_api PUT "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}" \
-      --data-urlencode "remove_labels=${label}" > /dev/null 2>/dev/null || true
-  done
-}
-
-tracker_verify_labels_stripped() {
-  local labels=("$@")
-  local current_labels
-  current_labels=$(_gitlab_api GET "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}" 2>/dev/null | jq -r '[.labels[]] | join(",")' 2>/dev/null || echo "VERIFY_FAILED")
-
-  if [[ "${current_labels}" == "VERIFY_FAILED" ]]; then
-    echo "ERROR: cannot verify label state — API call failed" >&2
-    return 1
-  fi
-
-  local remaining=""
-  IFS=',' read -ra current_array <<< "${current_labels}"
-  for current in "${current_array[@]}"; do
-    for check in "${labels[@]}"; do
-      if [[ "${current}" == "${check}" ]]; then
-        if [[ -n "${remaining}" ]]; then
-          remaining="${remaining}, ${current}"
-        else
-          remaining="${current}"
-        fi
-      fi
-    done
-  done
-
-  if [[ -n "${remaining}" ]]; then
-    echo "ERROR: triage labels still present after reset: ${remaining}" >&2
-    return 1
-  fi
-}
-
-# Print the issue's labels, one per line. Fails when they cannot be read.
-tracker_list_issue_labels() {
-  local issue
-  issue=$(_gitlab_api GET "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}") || return 1
-  printf '%s' "${issue}" | jq -r '.labels[]'
 }
 
 # --- Issues ---
@@ -403,8 +295,8 @@ tracker_close_issue() {
 # jira-triage-ops.lib.sh — Jira Cloud tracker operations for triage scripts.
 #
 # Bundled into pre-triage.sh and post-triage.sh via triage-ops.lib.sh.
-# Label reads and transitions use curl against the Jira Cloud REST API v3.
-# Issue creation, comments, label and component changes go through the
+# Transitions use curl against the Jira Cloud REST API v3. Issue creation,
+# comments, label reads and changes, and component changes go through the
 # fullsend CLI (triage-ops.lib.sh).
 #
 # Jira Cloud only (v1): the issue host must match *.atlassian.net. Jira
@@ -897,62 +789,6 @@ tracker_parse_issue_url() {
   JIRA_ISSUE_NUM="${ISSUE_NUMBER##*-}"
 }
 
-# --- Labels ---
-
-tracker_strip_labels() {
-  local labels=("$@")
-  for label in "${labels[@]}"; do
-    _jira_api PUT "/issue/${ISSUE_NUMBER}" \
-      --data "$(jq -cn --arg l "${label}" '{update:{labels:[{remove:$l}]}}')" > /dev/null 2>/dev/null || true
-  done
-}
-
-tracker_verify_labels_stripped() {
-  local labels=("$@")
-  local raw_labels
-  raw_labels=$(_jira_api GET "/issue/${ISSUE_NUMBER}?fields=labels" 2>/dev/null) || {
-    echo "ERROR: cannot verify label state — API call failed" >&2
-    return 1
-  }
-
-  # An unparseable body must not read as "no labels remaining" — parse it up
-  # front so a bad shape fails loudly, matching the GitHub/GitLab sentinel.
-  local current_labels
-  current_labels=$(echo "${raw_labels}" | jq -r '[.fields.labels[]] | join("\n")' 2>/dev/null) \
-    || current_labels="VERIFY_FAILED"
-  if [[ "${current_labels}" == "VERIFY_FAILED" ]]; then
-    echo "ERROR: cannot verify label state — unexpected response shape" >&2
-    return 1
-  fi
-
-  local remaining=""
-  local current
-  while IFS= read -r current; do
-    [[ -z "${current}" ]] && continue
-    for check in "${labels[@]}"; do
-      if [[ "${current}" == "${check}" ]]; then
-        if [[ -n "${remaining}" ]]; then
-          remaining="${remaining}, ${current}"
-        else
-          remaining="${current}"
-        fi
-      fi
-    done
-  done <<< "${current_labels}"
-
-  if [[ -n "${remaining}" ]]; then
-    echo "ERROR: triage labels still present after reset: ${remaining}" >&2
-    return 1
-  fi
-}
-
-# Print the issue's labels, one per line. Fails when they cannot be read.
-tracker_list_issue_labels() {
-  local issue
-  issue=$(_jira_api GET "/issue/${ISSUE_NUMBER}?fields=labels") || return 1
-  printf '%s' "${issue}" | jq -r '.fields.labels[]'
-}
-
 # --- Issues ---
 
 tracker_close_issue() {
@@ -1180,6 +1016,57 @@ tracker_add_existing_label() {
 
 tracker_remove_label() {
   _triage_label_change remove "$1"
+}
+
+# --- Label reads and reset (fullsend CLI) ---
+
+# tracker_list_issue_labels — print the triaged issue's labels, one per line,
+# in the order `fullsend issues get` lists them. Fails when they cannot be
+# read or the CLI returns no labels array.
+tracker_list_issue_labels() {
+  local issue
+  issue=$(issues_cli get --project "${REPO}" --number "$(_triage_cli_number)") || return 1
+  if ! jq -e '.labels | type == "array" and all(.[]; type == "string")' \
+      <<<"${issue}" > /dev/null 2>&1; then
+    echo "ERROR: fullsend issues get returned no labels for issue ${ISSUE_NUMBER}" >&2
+    return 1
+  fi
+  jq -r '.labels[]' <<<"${issue}"
+}
+
+# tracker_strip_labels LABEL... — remove each LABEL from the triaged issue, in
+# order. A refused or failed removal is reported and the remaining labels are
+# still removed; tracker_verify_labels_stripped decides whether the reset
+# succeeded.
+tracker_strip_labels() {
+  local label
+  for label in "$@"; do
+    tracker_remove_label "${label}" || true
+  done
+}
+
+# tracker_verify_labels_stripped LABEL... — fail when the triaged issue still
+# carries any LABEL (exact match), naming those labels in issue order, or when
+# its labels cannot be read.
+tracker_verify_labels_stripped() {
+  local current_labels current label remaining=""
+  current_labels=$(tracker_list_issue_labels) || {
+    echo "ERROR: cannot verify label state — fullsend issues get failed" >&2
+    return 1
+  }
+  while IFS= read -r current; do
+    [[ -z "${current}" ]] && continue
+    for label in "$@"; do
+      if [[ "${current}" == "${label}" ]]; then
+        remaining="${remaining:+${remaining}, }${current}"
+        break
+      fi
+    done
+  done <<< "${current_labels}"
+  if [[ -n "${remaining}" ]]; then
+    echo "ERROR: triage labels still present after reset: ${remaining}" >&2
+    return 1
+  fi
 }
 
 # --- Components (fullsend CLI) ---
@@ -1858,6 +1745,10 @@ triage_stage_components() {
 tracker_validate_issue_url
 echo "::notice::🔗 Triage target: $(_gha_sanitize "${ISSUE_URL}")"
 tracker_parse_issue_url
+# The triaged issue's repository is the source repository the CLI always
+# allows (lib/issues-cli.lib.sh).
+# shellcheck disable=SC2034 # read by issues_cli
+ISSUES_CLI_SOURCE_REPO="${REPO}"
 
 # Skip labels (#2076): skip-triage, or a label listed in TRIAGE_SKIP_LABELS,
 # keeps the issue with a planning process. Skip before the label reset so a
@@ -1926,8 +1817,4 @@ fi
 # components with the fullsend CLI on the runner, for harness/triage.yaml to
 # copy into the sandbox. The jira-components skill reads that file; the
 # sandbox has no tracker access for it. Never fails the run.
-# The triaged issue's repository is the source repository the CLI always
-# allows (lib/issues-cli.lib.sh).
-# shellcheck disable=SC2034 # read by issues_cli
-ISSUES_CLI_SOURCE_REPO="${REPO}"
 triage_stage_components

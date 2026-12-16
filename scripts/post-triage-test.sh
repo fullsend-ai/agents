@@ -35,19 +35,6 @@ MOCK_BIN="${TMPDIR}/bin"
 mkdir -p "${MOCK_BIN}"
 cat > "${MOCK_BIN}/gh" <<MOCKEOF
 #!/usr/bin/env bash
-# The issue labels list (skip-label check, #2076) returns the labels in
-# MOCK_ISSUE_LABELS_FILE, one per line, or fails when MOCK_ISSUE_LABELS_FAIL exists.
-if [[ "\$1" == "api" ]] && [[ "\$2" == *"/issues/"*"/labels" ]] && [[ "\$*" == *"--paginate"* ]] && [[ "\$*" != *"-f "* ]] && [[ "\$*" != *"-X "* ]]; then
-  [[ -f "${MOCK_ISSUE_LABELS_FAIL}" ]] && exit 1
-  # MOCK_LATE_LABEL_READ_FAIL=true lets the first read succeed and fails the rest.
-  if [[ "\${MOCK_LATE_LABEL_READ_FAIL:-}" == "true" ]]; then
-    reads=\$(cat "${MOCK_ISSUE_LABELS_READS}" 2>/dev/null || echo 0)
-    echo \$((reads + 1)) > "${MOCK_ISSUE_LABELS_READS}"
-    [[ \${reads} -ge 1 ]] && exit 1
-  fi
-  cat "${MOCK_ISSUE_LABELS_FILE}"
-  exit 0
-fi
 # Capture stdin when --body-file - is used.
 if echo "\$*" | grep -q -- "--body-file -"; then
   BODY=\$(cat)
@@ -86,6 +73,9 @@ chmod +x "${MOCK_BIN}/gh"
 #     MOCK_CLI_MOVE_NO_URL (env). MOCK_CLI_MOVE_URL overrides the returned
 #     link. A Jira source read can also be refused (MOCK_CLI_MOVE_DENY_SOURCE).
 #   - MOCK_CLI_TRANSITION_FAIL (env) fails `issues transition`.
+# `issues get` returns the issue's labels (skip-label check, #2076) from
+# MOCK_ISSUE_LABELS_FILE, one per line, and fails when MOCK_ISSUE_LABELS_FAIL
+# exists.
 # `issues list-components`, `get`, `add-component` and `remove-component`
 # model Jira components: the issue's components are listed in
 # MOCK_CLI_ISSUE_COMPONENTS (one per line). Changes log a canonical line:
@@ -257,12 +247,21 @@ if [[ "\$1" == "issues" ]] && [[ "\$2" == "list-components" || "\$2" == "add-com
 fi
 if [[ "\$1" == "issues" ]] && [[ "\$2" == "get" ]]; then
   echo "fullsend \$*" >> "${GH_LOG}"
-  if [[ -n "\${MOCK_JIRA_FAIL_COMPONENTS:-}" ]]; then
-    echo "Error: reading issue: Jira API returned 500" >&2
+  if [[ -n "\${MOCK_JIRA_FAIL_COMPONENTS:-}" ]] || [[ -f "${MOCK_ISSUE_LABELS_FAIL}" ]]; then
+    echo "Error: reading issue: API returned 500" >&2
     exit 1
   fi
-  jq -cn --rawfile c "${MOCK_CLI_ISSUE_COMPONENTS}" --argjson n "\${NUMBER}" \
-    '{number:\$n,title:"t",body:"",labels:[],comments:[],issue_type:"Bug",components:(\$c | split("\n") | map(select(length > 0)))}'
+  # MOCK_LATE_LABEL_READ_FAIL=true lets the first read succeed and fails the rest.
+  if [[ "\${MOCK_LATE_LABEL_READ_FAIL:-}" == "true" ]]; then
+    reads=\$(cat "${MOCK_ISSUE_LABELS_READS}" 2>/dev/null || echo 0)
+    echo \$((reads + 1)) > "${MOCK_ISSUE_LABELS_READS}"
+    if [[ \${reads} -ge 1 ]]; then
+      echo "Error: reading issue: API returned 500" >&2
+      exit 1
+    fi
+  fi
+  jq -cn --rawfile c "${MOCK_CLI_ISSUE_COMPONENTS}" --rawfile l "${MOCK_ISSUE_LABELS_FILE}" --argjson n "\${NUMBER}" \
+    '{number:\$n,title:"t",body:"",labels:(\$l | split("\n") | map(select(length > 0))),comments:[],issue_type:"Bug",components:(\$c | split("\n") | map(select(length > 0)))}'
   exit 0
 fi
 if [[ -n "\${BODY}" ]]; then
@@ -1535,8 +1534,8 @@ run_test_with_env "auto-code-discretionary-uppercase-promote-true" \
 
 # --- Skip labels never promote to ready-to-code (#2076) ---
 # A human /fs-triage can triage an issue that carries skip-triage or a label
-# in TRIAGE_SKIP_LABELS, but post-triage must not promote it. The mock gh
-# reports the issue labels from MOCK_ISSUE_LABELS_FILE.
+# in TRIAGE_SKIP_LABELS, but post-triage must not promote it. The mock
+# `fullsend issues get` reports the issue labels from MOCK_ISSUE_LABELS_FILE.
 
 printf '%s\n' "kind/bug" "skip-triage" > "${MOCK_ISSUE_LABELS_FILE}"
 run_test "skip-label-bug-gets-triaged" \
@@ -2325,12 +2324,6 @@ for arg in "$@"; do
   esac
 done
 
-# Return labels for the issue when queried.
-if [[ "${URL}" =~ /issues/42$ ]] && [[ "${METHOD}" == "GET" ]]; then
-  echo '{"iid":42,"title":"Test issue","labels":["area/api","old-label"],"state":"opened"}'
-  exit 0
-fi
-
 # Accept PUT/POST calls silently.
 if [[ "${METHOD}" == "PUT" ]] || [[ "${METHOD}" == "POST" ]]; then
   if [[ -n "${WRITE_OUT}" ]]; then
@@ -2547,11 +2540,17 @@ else
   echo "PASS: gitlab-in-progress-no-note-lookup"
 fi
 
-# Test: curl timeout flags are present in API calls (the skip-label read).
-: > "${CURL_LOG}"
-run_gitlab_test "gitlab-curl-has-timeout-flags" \
+# Test: the skip-label read goes through the fullsend CLI, not curl.
+run_gitlab_test "gitlab-skip-label-read-via-cli" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
-  "--connect-timeout 10 --max-time 30"
+  "fullsend issues get --tracker gitlab --project test-group/test-project --number 42"
+if [[ -s "${CURL_LOG}" ]]; then
+  echo "FAIL: gitlab-skip-label-read-no-curl — curl was called"
+  cat "${CURL_LOG}"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: gitlab-skip-label-read-no-curl"
+fi
 
 run_gitlab_test "gitlab-prerequisites-creates-issue" \
   '{"action":"prerequisites","reasoning":"needs upstream fix","prerequisites":{"existing":[],"create":[{"repo":"test-org/test-project","title":"Need X","body":"We need X for downstream."}]},"comment":"Blocked on upstream work."}' \
@@ -2640,9 +2639,9 @@ cli_case_result "gitlab-move-success" "${failure}"
 export CI_SERVER_URL="https://ce.example.test:34881"
 export CI_SERVER_HOST="ce.example.test"
 export ISSUE_URL="https://ce.example.test:34881/test-group/test-project/-/issues/42"
-run_gitlab_test "gitlab-custom-port-api-url-keeps-port" \
+run_gitlab_test "gitlab-custom-port-matching-origin-ok" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
-  "https://ce.example.test:34881/api/v4/projects/test-group%2Ftest-project/issues/42"
+  "fullsend issues get --tracker gitlab --project test-group/test-project --number 42"
 
 gitlab_origin_rejected() {
   local test_name="$1" issue_url="$2" expected_error="$3"
@@ -2682,10 +2681,10 @@ export ISSUE_URL="https://gitlab.com/test-group/test-project/-/issues/42"
 # ---------------------------------------------------------------------------
 # Jira tracker tests
 # Verify that post-triage.sh works correctly with FULLSEND_TRACKER=jira.
-# Comments, issue creation, label and component changes shell out to
-# `fullsend issues` (captured by the generic fullsend mock into GH_LOG,
-# above); label reads and transitions go through curl against the Jira Cloud
-# REST API (captured into JIRA_CURL_LOG by the mock below).
+# Comments, issue creation, label reads, label and component changes shell
+# out to `fullsend issues` (captured by the generic fullsend mock into
+# GH_LOG, above); transitions go through curl against the Jira Cloud REST API
+# (captured into JIRA_CURL_LOG by the mock below).
 # ---------------------------------------------------------------------------
 
 export FULLSEND_TRACKER="jira"
@@ -3104,12 +3103,13 @@ run_jira_test_stdout "jira-prerequisites-skips-disallowed-target" \
 # REST calls to the API gateway — trailing slash stripped. Comments, issue
 # creation and label changes go through the config-backed fullsend CLI,
 # which takes the site and gateway from tracker.jira in --fullsend-dir
-# (#1900).
+# (#1900). The duplicate action's transition is the REST call.
+JIRA_DUPLICATE_FIXTURE='{"action":"duplicate","reasoning":"same as TESTPROJ-10","duplicate_of":"TESTPROJ-10","comment":"This appears to be a duplicate of TESTPROJ-10."}'
 JIRA_GATEWAY="https://api.atlassian.com/ex/jira/11111111-2222-3333-4444-555555555555"
 export JIRA_API_URL="${JIRA_GATEWAY}/"
-run_jira_test "jira-api-url-routes-rest-reads" \
-  '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
-  "${JIRA_GATEWAY}/rest/api/3/issue/TESTPROJ-42"
+run_jira_test "jira-api-url-routes-rest-calls" \
+  "${JIRA_DUPLICATE_FIXTURE}" \
+  "${JIRA_GATEWAY}/rest/api/3/issue/TESTPROJ-42/transitions"
 if grep -qF "atlassian.net/rest/api/3" "${JIRA_CURL_LOG}"; then
   echo "FAIL: jira-api-url-no-site-rest-calls — REST call sent to the site URL"
   cat "${JIRA_CURL_LOG}"
@@ -3383,10 +3383,10 @@ run_jira_test "jira-empty-token-fails" \
 export JIRA_TOKEN="fake-jira-token"
 
 # Bot user: Basic auth for REST calls, and the CLI gets FULLSEND_JIRA_EMAIL.
-# The sufficient action reads the issue labels over REST.
+# The duplicate action transitions the issue over REST.
 : > "${FULLSEND_ENV_LOG}"
 run_jira_test "jira-email-uses-basic-auth" \
-  "${AUTO_CODE_BUG_FIXTURE}" \
+  "${JIRA_DUPLICATE_FIXTURE}" \
   "--user triage@example.com:fake-jira-token"
 if grep -qF "token=fake-jira-token email=triage@example.com" "${FULLSEND_ENV_LOG}" \
   && ! grep -qF -- "--oauth2-bearer" "${JIRA_CURL_LOG}"; then
@@ -3408,7 +3408,7 @@ for email_case in unset empty blank; do
   esac
   : > "${FULLSEND_ENV_LOG}"
   FULLSEND_JIRA_EMAIL="inherited@example.com" run_jira_test "jira-email-${email_case}-uses-bearer-auth" \
-    "${AUTO_CODE_BUG_FIXTURE}" \
+    "${JIRA_DUPLICATE_FIXTURE}" \
     "--oauth2-bearer fake-jira-token"
   if grep -qF -- "--user" "${JIRA_CURL_LOG}" \
     || ! grep -qF "token=fake-jira-token email=unset" "${FULLSEND_ENV_LOG}" \
@@ -3448,7 +3448,7 @@ export FULLSEND_JIRA_CLIENT_SECRET="${JIRA_CLIENT_SECRET_VALUE}"
 export JIRA_API_URL="https://api.atlassian.com/ex/jira/cloud-1"
 : > "${FULLSEND_ENV_LOG}"
 run_jira_test "jira-client-credentials-uses-minted-token" \
-  "${AUTO_CODE_BUG_FIXTURE}" \
+  "${JIRA_DUPLICATE_FIXTURE}" \
   "--oauth2-bearer minted-access-token"
 if grep -qF "token=unset email=unset client-id=client-id-1 client-secret=set" "${FULLSEND_ENV_LOG}" \
   && grep -F -- "--oauth2-bearer minted-access-token" "${JIRA_CURL_LOG}" | grep -qF "${JIRA_API_URL}/rest/api/3/" \
