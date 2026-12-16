@@ -1612,7 +1612,7 @@ run_label_test_with_env_stdout "severity-filter-non-actionable-downgrades" \
 # An approve is held only when excluded-content disclosures name every
 # changed file: then nothing was reviewed. MOCK_PR_FILES is the changed-file
 # list post-review fetches.
-ALL_EXCLUDED_APPROVE='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Nothing reviewed","findings":[{"severity":"info","category":"excluded-content","file":"package-lock.json","description":"Excluded from line-by-line review (lockfile, +10/-2 lines); no model read its contents."}]}'
+ALL_EXCLUDED_APPROVE='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Nothing reviewed","findings":[{"severity":"info","category":"excluded-content","file":"package-lock.json","description":"Excluded from line-by-line review (lockfile, +10/-2 lines)."}]}'
 
 run_label_test_with_env_stdout "all-excluded-approve-downgrades" \
   "${ALL_EXCLUDED_APPROVE}" \
@@ -2829,7 +2829,7 @@ run_rereview_gate_case "rereview-promotion-rejects-protected-path-finding" \
 # The all-excluded hold survives re-review promotion: a blocking verdict the
 # threshold empties must not come back as approve when every changed file was
 # excluded. With a reviewed file in the PR the promotion goes ahead.
-EXCLUDED_REREVIEW="$(jq -c '.action="request-changes" | .findings=[{severity:"info",category:"excluded-content",file:"package-lock.json",description:"not read"},{severity:"low",category:"scope-creep",file:"N/A",description:"minor"}]' <<< "${BASE_REVIEW}")"
+EXCLUDED_REREVIEW="$(jq -c '.action="request-changes" | .findings=[{severity:"info",category:"excluded-content",file:"package-lock.json",description:"not reviewed"},{severity:"low",category:"scope-creep",file:"N/A",description:"minor"}]' <<< "${BASE_REVIEW}")"
 
 run_rereview_gate_case "rereview-promotion-held-when-every-file-excluded" \
   "${EXCLUDED_REREVIEW}" \

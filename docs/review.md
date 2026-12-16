@@ -478,16 +478,19 @@ finding could not name it the way the forge does. The rules are in
 review runs on the unfiltered diff.
 
 Each excluded file gets its own info-level `excluded-content` finding, kept at
-every severity threshold, so the file is named in the review even though no
-model read it. Protected-path checks still cover excluded files.
+every severity threshold, so the file is named in the review even though its
+diff was not reviewed. Only the diffs leave an excluded file out: the lists of
+changed files and PR-head files that sub-agents get still name it, so a
+sub-agent can open it, and on a large PR the security triage sees the first
+lines of its patch. Protected-path checks still cover excluded files.
 
 This is a deliberate reduction in coverage. On a PR that mixes reviewed and
-excluded files, no dimension inspects the excluded ones, security included,
-and the PR can still be approved. A lockfile entry that resolves outside the
-registry, a change under `vendor/`, hand-written code in a file named
-`*.min.js`, or hand-written code in a directory that is itself named
-`vendor/` (such as `app/models/vendor/`) is disclosed but not read. Treat an
-`excluded-content` finding as a file a human should look at.
+excluded files, no dimension is given the diff of the excluded ones, security
+included, and the PR can still be approved. A lockfile entry that resolves
+outside the registry, a change under `vendor/`, hand-written code in a file
+named `*.min.js`, or hand-written code in a directory that is itself named
+`vendor/` (such as `app/models/vendor/`) is disclosed but not reviewed line by
+line. Treat an `excluded-content` finding as a file a human should look at.
 
 When every changed file is excluded, nothing was reviewed. The post-script
 never approves such a PR, on a first review or on a re-review: an approve

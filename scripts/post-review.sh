@@ -2667,12 +2667,12 @@ if [ "${ACTION}" = "approve" ]; then
   fi
 
   # All-excluded hold: when excluded-content disclosures name every changed
-  # file, pr-review step 2c stripped the whole diff and no model read any
-  # of it, so the agent must not approve. Running here covers a direct
+  # file, pr-review step 2c stripped the whole diff and nothing was
+  # reviewed, so the agent must not approve. Running here covers a direct
   # approve and a re-review promotion candidate alike, and DOWNGRADED
   # keeps the promotion below from undoing it. A PR with at least one
   # reviewed file keeps its approve: its disclosures name what was not
-  # read. The test is the changed-file list, not "only disclosure
+  # reviewed. The test is the changed-file list, not "only disclosure
   # findings": that also matched every clean PR that touches a lockfile,
   # and missed an all-excluded PR that carries any other finding.
   #

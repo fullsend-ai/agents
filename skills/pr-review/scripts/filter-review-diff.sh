@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # filter-review-diff.sh — Strip unreviewable bytes from a unified diff before
-# any review model reads them.
+# any review model reads it.
 #
 # No model can meaningfully assess a lockfile hunk, minified/sourcemap
 # output, or vendored code — on a mixed PR they are pure input cost for
@@ -53,14 +53,16 @@
 #      file only leaves it in the review.
 #
 #      Accepted trade-off: these rules go by path alone, on every PR
-#      size, and no model reads what they strip. A lockfile `resolved`
-#      entry pointing outside the registry, a go.sum change with no
-#      go.mod change, a patched file under vendor/, hand-written code
-#      named *.min.js, or hand-written code in a directory that is
-#      itself named vendor/ in lower case (app/models/vendor/) is
-#      disclosed like any stripped section (see the
-#      residual risk under rule 3) but not reviewed, and a PR that also
-#      has reviewed files can still be approved. Only a PR whose every
+#      size, and the diffs the reviewers read do not carry what they
+#      strip. The file lists the composer gives a sub-agent still name
+#      such a file, so a sub-agent can open it, but its diff is not
+#      reviewed. A lockfile `resolved` entry pointing outside the
+#      registry, a go.sum change with no go.mod change, a patched file
+#      under vendor/, hand-written code named *.min.js, or hand-written
+#      code in a directory that is itself named vendor/ in lower case
+#      (app/models/vendor/) is disclosed like any stripped section (see
+#      the residual risk under rule 3) but not reviewed, and a PR that
+#      also has reviewed files can still be approved. Only a PR whose every
 #      changed file is excluded is held for a human (post-review.sh).
 #      docs/review.md "Excluded content" says the same to operators.
 #   3. STRIP: the path looks generated (protobuf/codegen suffixes, or a

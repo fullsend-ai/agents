@@ -261,9 +261,10 @@ security reviewers keep it. What it strips (lockfiles,
 minified/sourcemap, vendored, generated; migrations exempt) and its
 residual risk are in `filter-review-diff.sh`'s header.
 
-`$S` (never on stdout) is the orchestrator's context only: its paths
-stay out of every MANIFEST and file list a sub-agent gets (3d, 6d), so
-stripped content never re-enters as a whole file; step 7 discloses them.
+`$S` (never on stdout) is the orchestrator's context only; step 7
+discloses its paths. Only the diffs omit those files: the composer
+builds the PR-head manifest and the changed-file list from the
+workspace files and still names them.
 
 ### 3. Triage
 
@@ -594,8 +595,7 @@ For each selected sub-agent, assemble a context package containing:
   every changed file's status line
 - `head_sha`: step 1 SHA for findings/anchoring
 - `repo_full_name`: `owner/repo`
-- `changed_files`: list of relative file paths modified. This list,
-  `pr_head` and the SCOPED full list all omit step 2c's excluded paths
+- `changed_files`: list of relative file paths modified
 - `prior_findings`: structured projection (`severity`, `category`, `file`,
   optional `line`, `id`, and `status`) for this dimension only (from 3a);
   v2 may use null `file` for PR-level context, never path-matched or
@@ -957,10 +957,9 @@ wait: under 240, close it; with no `completed` message, apply item 4.
    finding keeping its `dimension`, EXCLUDING `sub-agent-failure`
    findings (always withheld) and, when the size guard below
    triggers, the `low` and `info` findings. The composer adds the
-   full-PR context sections (`diff_path`, the full `pr_head_manifest`
-   and `changed_files` list, both minus step 2c exclusions,
-   `pr_metadata`) from the workspace; after `SCOPED`, pass
-   `--dep-scope full` and
+   full-PR context sections (`diff_path`, the full `pr_head_manifest`,
+   the full `changed_files` list, `pr_metadata`) from the workspace;
+   after `SCOPED`, pass `--dep-scope full` and
    `--dependency-scope /sandbox/workspace/dependency-scope.md` as in step 4. The
    composer renders the challenged findings exactly as supplied,
    adds no scope-constraint block, linked skill, or untrusted
@@ -1309,8 +1308,7 @@ For each line of a non-empty `/sandbox/workspace/pr-excluded.txt`
 footer, with `line` omitted:
 
 - **[excluded-content]** — `file`: the excluded path; `description`:
-  "Excluded from line-by-line review (`<reason>`, +A/-D lines); no
-  model read its contents."
+  "Excluded from line-by-line review (`<reason>`, +A/-D lines)."
 
 Map the outcome to an action value. `action`, `pr_number`, and `repo`
 are always required (see the agent definition for the full schema).
@@ -1371,7 +1369,7 @@ wins.
   `request-changes`.
 - **Never approve when any protected-path finding exists**, regardless of
   severity.
-- **Never approve an all-excluded PR** (step 2c): nothing was read, and
+- **Never approve an all-excluded PR** (step 2c): nothing was reviewed, and
   post-review downgrades it too. Use `comment`, unless a 6e rule
   requires `request-changes`.
 - **PR-specific checks (step 6e) belong in the orchestrator only.** Do
