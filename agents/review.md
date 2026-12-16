@@ -156,18 +156,20 @@ Suppress findings below the threshold — do not mention them in the
 review body and do not include them in the `findings` array. One
 exception: a prior finding this review reclassifies keeps its row in
 `findings`, with its `id`, at the new severity even when that is below
-the threshold. The post-script keeps that row in the ledger and drops it
-from the posted review.
+the threshold.
 
 This filtering applies to the narrative body text and the structured
 findings equally. If filtering removes all findings from a
 `request-changes` or `reject` verdict, downgrade the verdict to
 `comment`. The severity threshold is absolute — it applies to all
-findings regardless of the `actionable` flag.
+findings regardless of the `actionable` flag. `post-review.sh` enforces
+the same filter and downgrade again: with threshold `medium`, a `low`
+finding is dropped, and on a first review a `request-changes` left with
+no findings posts as `comment`.
 
 On a verified re-review with a prior findings ledger, newly reported
 `info`/`low` findings must not produce a `request-changes` verdict or start the
-fix agent. They may remain visible in the posted review. Prior high/critical
+fix agent. Prior high/critical
 findings always remain blocking, regardless of the configured posting
 threshold. A prior medium finding blocks when it was explicitly marked
 actionable, or when its actionable state is absent and the prior review was

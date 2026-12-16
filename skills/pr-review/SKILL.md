@@ -385,20 +385,14 @@ incident.
 **Procedure:**
 
 1. Read [`sub-agents/security-triage.md`](sub-agents/security-triage.md) for the sub-agent definition.
-2. Resolve the active governance paths list, matching
-   `post-review.sh`'s resolution: if `REVIEW_PROTECTED_PATHS` is
-   non-empty, split on commas and trim whitespace; if it's explicitly
-   empty, the operator has opted out and the list is empty.
-   `harness/review.yaml` always sets this var (a default, overridable
-   per-repo via harness composition), so it is never unset in practice.
+2. Do not resolve the governance paths list by hand: the composer
+   (item 3) fills `governance_paths` itself from `REVIEW_PROTECTED_PATHS`.
 3. Compose the spawn prompt with the composer script (`scripts/compose-subagent-prompt.sh`,
    invoked exactly as step 4 items 1–2 document — same output files,
    invocation, and substitution preamble) with `--agent security-triage`.
-   The composer resolves the `governance_paths` list as item 2
-   describes (this procedure's own governance-paths resolution step,
-   not the orchestrator's per-file-mode step 2 referenced elsewhere in
-   this subsection) and builds one `files_to_classify` row per changed
-   file from the changed-files list —
+   Besides `governance_paths`, the composer builds one
+   `files_to_classify` row per changed file from the changed-files
+   list —
    `{file, additions, deletions, excerpt}` with the per-file diff
    stats. The excerpt is the first 50 lines of the file's patch (at
    most 2,000 characters), to give the classifier enough content
@@ -549,9 +543,8 @@ be absent from the result JSON.
    `agent-result.json` (step 7).
 
 **Failure fallback:** If risk assessment fails, log an info note and
-proceed without a score. When enabled with a threshold other than `6`,
-missing or degraded risk assessment forces `comment`; threshold `6`
-disables this gate. Do not record a finding.
+proceed without a score; step 6f's risk verdict gate decides the
+verdict. Do not record a finding.
 
 #### 3d. Prepare context packages
 
@@ -1071,19 +1064,21 @@ governance and infrastructure files that require human approval — the
 review agent MUST NEVER approve changes to them without raising
 findings.
 
-The protected paths list is determined at runtime, matching
-`post-review.sh`'s resolution:
+Read the active list from `/sandbox/workspace/protected-paths.json`.
+The pre-script resolved `REVIEW_PROTECTED_PATHS` with the code
+`post-review.sh` enforces with; do not resolve the variable yourself.
+Its `status` decides:
 
-- **Non-empty** — use the `REVIEW_PROTECTED_PATHS` value
-  (comma-separated path prefixes). `harness/review.yaml` sets a
-  default list here; repos needing a different list override it via
-  harness composition.
-- **Explicitly empty** (`REVIEW_PROTECTED_PATHS=""`) — the
-  operator has deliberately opted out of protected-path enforcement.
-  The active list is empty, so no file can match it.
+- `active` — `paths` holds the path prefixes, e.g.
+  `{"status":"active","paths":[".github/","agents/","harness/"]}`.
+- `disabled` — `{"status":"disabled","paths":[]}`: the operator opted
+  out, so no file can match.
+- `unset`, `invalid`, any other value, or a missing or unparseable
+  file — the list is unknown and you cannot show that no protected
+  file changed: treat every changed file as protected.
 
 For each file in the PR diff, check whether its path starts with (or
-exactly matches) any entry in the active protected paths list.
+exactly matches) any entry in `paths`.
 
 If any protected file is modified, read the body artifact first. If it
 is missing or zero bytes, stop and produce a failure result (reason
@@ -1122,10 +1117,8 @@ will reject the result if `action` is `approve` and any finding has
 - For medium severity (with sufficient context), the outcome MUST be
   `comment-only`
 
-The `post-review.sh` script independently downgrades approvals on
-protected-path PRs, but the review agent should surface the finding
-proactively so human reviewers understand what requires their
-attention.
+`post-review.sh` enforces this again; emit the finding anyway so human
+reviewers see what needs their attention.
 
 If no protected files are modified, do not add a `protected-path`
 finding.
@@ -1176,9 +1169,8 @@ premise:
   approval is always required for protected paths — the finding
   remains as an info-level notice even when authorization evidence
   exists.
-- It does not override the `post-review.sh` downgrade behavior.
-  The post-script independently prevents approval on protected-path
-  PRs regardless of finding severity.
+- It does not override `post-review.sh`, which blocks approval on
+  protected-path PRs regardless of finding severity.
 - It does not apply to findings with the same provenance. Two
   sub-agent findings from the same dimension cannot contradict each
   other in the reconciliation sense — intra-dimension consistency
@@ -1207,16 +1199,15 @@ adjudicated set (step 6d) and evaluate:
   and analysis notes at any severity level)
 - No findings → `approve`
 - On a verified re-review, new low/info findings must not start a fix run.
-  The host may keep them visible in the posted review. Carried actionable
-  findings at or above the configured threshold, plus all prior high/critical
-  findings regardless of threshold, remain blocking. A legacy prior ledger
-  with an unknown verdict is held for human review rather than starting an
-  automatic fix loop. A prior `reject` verdict is likewise held for human
-  review and is never automatically promoted.
+  Carried actionable findings at or above the configured threshold, plus all
+  prior high/critical findings regardless of threshold, remain blocking. A
+  legacy prior ledger with an unknown verdict is held for human review rather
+  than starting an automatic fix loop. A prior `reject` verdict is likewise
+  held for human review and is never automatically promoted.
 - **Risk verdict gate**: With `REVIEW_RISK_ASSESSMENT_ENABLED=true` and
   threshold other than `6`, a score at/above threshold or missing/degraded
   assessment forces `comment`, overriding approval paths. Threshold `6`
-  disables this gate.
+  disables this gate. `post-review.sh` enforces the same gate.
 - The approach is fundamentally wrong — wrong design, unauthorized
   change, or the PR should be closed/completely rethought → `reject`.
   Use `reject` only when no amount of code-level iteration will make

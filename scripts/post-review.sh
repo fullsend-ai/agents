@@ -1773,6 +1773,67 @@ review_dimension_categories_json() {
      | split("\t") | select(.[0] != "-") | .[1]]'
 }
 # END bundled: lib/review-categories.lib.sh
+# shellcheck source=lib/review-protected-paths.lib.sh
+# BEGIN bundled: lib/review-protected-paths.lib.sh
+# shellcheck shell=bash
+# review-protected-paths.lib.sh — The one REVIEW_PROTECTED_PATHS resolver.
+#
+# Shared by the pre-review and post-review bundles so the list the agent sees
+# (pre-review stages it for the sandbox) and the list post-review enforces
+# come from the same code.
+# Bundled inline by bundle-sh.sh at build time.
+
+[[ -n "${REVIEW_PROTECTED_PATHS_SH_LOADED:-}" ]] && return 0
+REVIEW_PROTECTED_PATHS_SH_LOADED=1
+
+# resolve_review_protected_paths — read REVIEW_PROTECTED_PATHS and set:
+#   REVIEW_PROTECTED_PATHS_STATUS
+#     unset    — the variable is not set (a misconfiguration: harness/review.yaml
+#                always sets it)
+#     disabled — explicitly empty: the operator opted out of enforcement
+#     invalid  — non-empty, but no entry is left after comma-splitting and
+#                trimming (stray/consecutive commas; a misconfiguration, not an
+#                opt-out)
+#     active   — at least one path prefix
+#   REVIEW_ACTIVE_PROTECTED_PATHS — the trimmed, non-empty entries (empty
+#     unless the status is active)
+resolve_review_protected_paths() {
+  local entry
+  local -a entries trimmed
+  REVIEW_ACTIVE_PROTECTED_PATHS=()
+  if [[ "${REVIEW_PROTECTED_PATHS+set}" != "set" ]]; then
+    REVIEW_PROTECTED_PATHS_STATUS="unset"
+    return 0
+  fi
+  if [[ -z "${REVIEW_PROTECTED_PATHS}" ]]; then
+    REVIEW_PROTECTED_PATHS_STATUS="disabled"
+    return 0
+  fi
+  IFS=',' read -ra entries <<< "${REVIEW_PROTECTED_PATHS}"
+  # Trim leading/trailing whitespace and drop empty entries.
+  trimmed=()
+  for entry in "${entries[@]}"; do
+    entry="$(echo "${entry}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    [[ -n "${entry}" ]] && trimmed+=("${entry}")
+  done
+  if [[ ${#trimmed[@]} -eq 0 ]]; then
+    REVIEW_PROTECTED_PATHS_STATUS="invalid"
+    return 0
+  fi
+  REVIEW_ACTIVE_PROTECTED_PATHS=("${trimmed[@]}")
+  REVIEW_PROTECTED_PATHS_STATUS="active"
+}
+
+# review_protected_paths_json — print the resolved state as one JSON object,
+# {"status": <status>, "paths": [<prefix>...]}. Call after
+# resolve_review_protected_paths.
+review_protected_paths_json() {
+  local -a paths=()
+  [[ ${#REVIEW_ACTIVE_PROTECTED_PATHS[@]} -gt 0 ]] && paths=("${REVIEW_ACTIVE_PROTECTED_PATHS[@]}")
+  jq -cn --arg status "${REVIEW_PROTECTED_PATHS_STATUS}" \
+    '{status: $status, paths: $ARGS.positional}' --args ${paths[@]+"${paths[@]}"}
+}
+# END bundled: lib/review-protected-paths.lib.sh
 
 forge_validate_pr_url
 forge_parse_pr_url
@@ -2515,11 +2576,12 @@ fi
 
 if [ "${ACTION}" = "approve" ]; then
   REREVIEW_SAFETY_CHECK_READY=true
-  REVIEW_ACTIVE_PROTECTED_PATHS=()
+  # Same resolver pre-review uses for the list it stages for the agent.
+  resolve_review_protected_paths
   # harness/review.yaml always sets REVIEW_PROTECTED_PATHS (with a default,
   # overridable per-repo via harness composition), so an unset value here
   # indicates a genuine misconfiguration rather than an intentional opt-out.
-  if [[ "${REVIEW_PROTECTED_PATHS+set}" != "set" ]]; then
+  if [[ "${REVIEW_PROTECTED_PATHS_STATUS}" = "unset" ]]; then
     if [[ "${REREVIEW_SAFETY_CANDIDATE}" = "true" ]]; then
       fail_rereview_safety_check "REVIEW_PROTECTED_PATHS is not set" true
       REREVIEW_SAFETY_CHECK_READY=false
@@ -2529,25 +2591,14 @@ if [ "${ACTION}" = "approve" ]; then
     fi
   fi
 
-  if [[ "${REREVIEW_SAFETY_CHECK_READY}" = "true" && -z "${REVIEW_PROTECTED_PATHS:-}" ]]; then
+  if [[ "${REREVIEW_SAFETY_CHECK_READY}" = "true" && "${REVIEW_PROTECTED_PATHS_STATUS}" = "disabled" ]]; then
     # Explicitly empty — operator has opted out of protected-path
     # enforcement for this repo. Distinct from comma-noise below, which
     # is treated as a likely misconfiguration rather than an intentional
     # opt-out.
     echo "::notice::REVIEW_PROTECTED_PATHS is explicitly empty — protected-path enforcement disabled"
-    REVIEW_ACTIVE_PROTECTED_PATHS=()
   elif [[ "${REREVIEW_SAFETY_CHECK_READY}" = "true" ]]; then
-    IFS=',' read -ra REVIEW_ACTIVE_PROTECTED_PATHS <<< "${REVIEW_PROTECTED_PATHS}"
-    # Trim leading/trailing whitespace and drop empty entries.
-    trimmed=()
-    for entry in "${REVIEW_ACTIVE_PROTECTED_PATHS[@]}"; do
-      entry="$(echo "${entry}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-      [[ -n "${entry}" ]] && trimmed+=("${entry}")
-    done
-    REVIEW_ACTIVE_PROTECTED_PATHS=()
-    [[ ${#trimmed[@]} -gt 0 ]] && REVIEW_ACTIVE_PROTECTED_PATHS=("${trimmed[@]}")
-    unset trimmed entry
-    if [[ ${#REVIEW_ACTIVE_PROTECTED_PATHS[@]} -eq 0 ]]; then
+    if [[ "${REVIEW_PROTECTED_PATHS_STATUS}" = "invalid" ]]; then
       # Sanitize before interpolating into a workflow command.
       sanitized_paths="${REVIEW_PROTECTED_PATHS//$'\n'/}"
       sanitized_paths="${sanitized_paths//$'\r'/}"
