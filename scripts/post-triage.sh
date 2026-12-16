@@ -850,7 +850,7 @@ _jira_api_with_status() {
 # --- URL handling ---
 
 tracker_validate_issue_url() {
-  if [[ ! "${ISSUE_URL}" =~ ^https://[a-zA-Z0-9.-]+/browse/[A-Z][A-Z0-9]*-[0-9]+$ ]]; then
+  if [[ ! "${ISSUE_URL}" =~ ^https://[a-zA-Z0-9.-]+/browse/[A-Z][A-Z0-9_]*-[0-9]+$ ]]; then
     echo "ERROR: ISSUE_URL does not match expected Jira pattern: ${ISSUE_URL}" >&2
     return 1
   fi
@@ -1256,8 +1256,8 @@ tracker_create_issue() {
 # destination's dest_number and dest_url. TARGET is owner/repo, the full
 # GitLab project path, or a Jira project key. The CLI creates the
 # destination, closes the source with a cross-link, and resumes a partly
-# finished move from its marker. Returns ISSUES_CLI_DENIED_RC when the
-# destination is refused, non-zero otherwise on failure.
+# finished move from its marker. Returns ISSUES_CLI_DENIED_RC for a
+# refused move (either project on Jira), non-zero otherwise on failure.
 tracker_move_issue() {
   local target="$1" response rc=0 source
   if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
@@ -1269,9 +1269,13 @@ tracker_move_issue() {
   if [[ ${rc} -ne 0 ]]; then
     return "${rc}"
   fi
-  if ! jq -e '(.dest_number | type == "number") and (.dest_url | type == "string" and length > 0)' \
+  # Require one result with a single-line link. Preserve URL encoding in
+  # the comment; only the Actions log needs _gha_sanitize.
+  if ! jq -se 'length == 1 and (.[0] |
+      (.dest_number | type == "number") and
+      (.dest_url | type == "string" and test("^https?://[^[:space:][:cntrl:]<>]+\\z")))' \
       <<<"${response}" > /dev/null 2>&1; then
-    echo "ERROR: fullsend issues move returned no destination number and URL for ${target}" >&2
+    echo "ERROR: fullsend issues move returned an invalid destination number or URL for $(_gha_sanitize "${target}")" >&2
     return 1
   fi
   printf '%s\n' "${response}"
@@ -2087,8 +2091,8 @@ ${FAILED_DISPATCHES}"
       exit 1
     fi
 
-    # move_to.target is untrusted agent output. Destination policy is the
-    # CLI's allowed_targets; this only rejects values that cannot be a move
+    # move_to.target is untrusted agent output. The CLI checks allowed_targets
+    # for the move. Here we only reject values that cannot be a move
     # on this tracker (a GitHub/GitLab path, or a Jira project key).
     MOVE_TARGET=$(jq -r '.move_to.target // empty' "${RESULT_FILE}")
     if [[ -z "${MOVE_TARGET}" ]]; then
@@ -2096,7 +2100,7 @@ ${FAILED_DISPATCHES}"
       exit 1
     fi
     if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
-      if [[ ! "${MOVE_TARGET}" =~ ^[A-Z][A-Z0-9]*$ ]]; then
+      if [[ ! "${MOVE_TARGET}" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
         echo "ERROR: move_to.target '$(_gha_sanitize "${MOVE_TARGET}")' is not a Jira project key" >&2
         exit 1
       fi
@@ -2107,7 +2111,7 @@ ${FAILED_DISPATCHES}"
     fi
     if [[ "$(printf '%s' "${MOVE_TARGET}" | tr '[:upper:]' '[:lower:]')" \
         == "$(printf '%s' "${REPO}" | tr '[:upper:]' '[:lower:]')" ]]; then
-      echo "ERROR: move_to.target is the issue's own repository (${REPO})" >&2
+      echo "ERROR: move_to.target is the issue's own repository or project (${REPO})" >&2
       exit 1
     fi
 
@@ -2115,29 +2119,34 @@ ${FAILED_DISPATCHES}"
     MOVE_RC=0
     MOVED_JSON=$(tracker_move_issue "${MOVE_TARGET}") || MOVE_RC=$?
     if [[ ${MOVE_RC} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
-      echo "::warning::Did not move issue to '$(_gha_sanitize "${MOVE_TARGET}")' — destination not allowed (see stderr for details)"
-      COMMENT="${COMMENT}
+      if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+        echo "::warning::Did not move issue to '$(_gha_sanitize "${MOVE_TARGET}")' — source or destination refused (see stderr for details)"
+        COMMENT="${COMMENT}
+
+**Not moved: source or destination refused.** See the post-triage logs for the reason. Check Jira permissions and whether \`allowed_targets.projects\` allows both the source and \`${MOVE_TARGET}\`. The issue stays open."
+      else
+        echo "::warning::Did not move issue to '$(_gha_sanitize "${MOVE_TARGET}")' — destination not allowed (see stderr for details)"
+        COMMENT="${COMMENT}
 
 **Not moved: destination \`${MOVE_TARGET}\` not allowed** (move the issue manually, or add the destination to the \`allowed_targets\` of the tracker connection in config.yaml). The issue stays open."
+      fi
     elif [[ ${MOVE_RC} -ne 0 ]]; then
-      # Do not fall back to another move strategy: a retry must call
-      # `fullsend issues move` again, which resumes a partly finished move.
-      # Jira comments do not start triage (ADR 0096); a person adds the
-      # label, removing it first if a failed run already applied it.
-      MOVE_RETRY_HINT="Run \`/fs-triage\` to retry"
-      if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
-        MOVE_RETRY_HINT="Add the \`ready-for-triage\` label to retry; if the issue already has it, remove it first"
+      # Jira also returns 1 for permanent failures (sub-tasks and issues
+      # with security levels). Don't promise that a retry can finish them.
+      MOVE_FAILURE_HINT="See the post-triage logs for the reason."
+      if [[ "${FULLSEND_TRACKER}" != "jira" ]]; then
+        MOVE_FAILURE_HINT+=" Run \`/fs-triage\` to retry; the move resumes where it stopped instead of opening a second issue."
       fi
       echo "ERROR: failed to move issue to '$(_gha_sanitize "${MOVE_TARGET}")' (fullsend issues move exited ${MOVE_RC})" >&2
       if ! tracker_post_comment "${COMMENT}
 
-**Move failed:** the move to \`${MOVE_TARGET}\` did not complete (see the post-triage logs for the error). ${MOVE_RETRY_HINT}; the move resumes where it stopped instead of opening a second issue."; then
+**Move failed:** the move to \`${MOVE_TARGET}\` did not complete. ${MOVE_FAILURE_HINT}"; then
         echo "::warning::Failed to post the move failure comment"
       fi
       exit 1
     else
       MOVED_URL=$(jq -r '.dest_url' <<<"${MOVED_JSON}")
-      echo "Moved: ${MOVED_URL}"
+      echo "Moved: $(_gha_sanitize "${MOVED_URL}")"
       COMMENT="${COMMENT}
 
 **Moved to:** ${MOVED_URL}"

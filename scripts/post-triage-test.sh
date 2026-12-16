@@ -75,7 +75,8 @@ chmod +x "${MOCK_BIN}/gh"
 #   - `issues move` logs "fullsend-move <source> -> <target>", refuses a
 #     "disallowed*" target with exit 12, fails with exit 1 under
 #     MOCK_CLI_MOVE_FAIL (env), and returns no dest_url under
-#     MOCK_CLI_MOVE_NO_URL (env);
+#     MOCK_CLI_MOVE_NO_URL (env). MOCK_CLI_MOVE_URL overrides the returned
+#     link. A Jira source read can also be refused (MOCK_CLI_MOVE_DENY_SOURCE).
 #   - MOCK_CLI_TRANSITION_FAIL (env) fails `issues transition`.
 # `issues list-components`, `get`, `add-component` and `remove-component`
 # model Jira components: the issue's components are listed in
@@ -188,6 +189,10 @@ if [[ "\$1" == "issues" ]] && [[ "\$2" == "move" ]]; then
   echo "fullsend \$*" >> "${GH_LOG}"
   echo "fullsend-move \${SOURCE} -> \${TARGET}" >> "${GH_LOG}"
   PROJECT="\${TARGET}"
+  if [[ "\${TRACKER}" == jira && -n "\${MOCK_CLI_MOVE_DENY_SOURCE:-}" ]]; then
+    echo "Error: Jira refused to read \${SOURCE}: HTTP 403" >&2
+    exit 12
+  fi
   if deny_project; then
     echo "Error: \${TARGET} is not allowed: add it to tracker.\${TRACKER}.allowed_targets" >&2
     exit 12
@@ -205,7 +210,7 @@ if [[ "\$1" == "issues" ]] && [[ "\$2" == "move" ]]; then
     jira) DEST_URL="https://test.atlassian.net/browse/\${TARGET}-7" ;;
     *) DEST_URL="https://github.com/\${TARGET}/issues/7" ;;
   esac
-  jq -cn --arg s "\${SOURCE%#*}" --arg d "\${TARGET}" --arg u "\${DEST_URL}" \
+  jq -cn --arg s "\${SOURCE%#*}" --arg d "\${TARGET}" --arg u "\${MOCK_CLI_MOVE_URL:-\${DEST_URL}}" \
     '{source_project:\$s,source_number:42,dest_project:\$d,dest_number:7,dest_url:\$u,method:"close-and-recreate"}'
   exit 0
 fi
@@ -2167,6 +2172,27 @@ elif ! grep -qF "**Move failed:**" "${GH_LOG}"; then
 fi
 cli_case_result "move-without-url-fails" "${failure}"
 
+# Keep the link intact in the comment and escape workflow commands in the log.
+MOCK_CLI_MOVE_URL="https://example.org/issues/7?q=a%20b::c" \
+  run_cli_case "move-encoded-url" "$(move_fixture "allowed-org/allowed-repo")"
+failure=""
+if [[ ${CLI_CASE_RC} -ne 0 ]] || ! grep -qF "**Moved to:** https://example.org/issues/7?q=a%20b::c" "${GH_LOG}"; then
+  failure="destination URL was changed in the comment"
+elif ! grep -qF "Moved: https://example.org/issues/7?q=a%2520b%3A%3Ac" "${TMPDIR}/stdout.log"; then
+  failure="destination URL was not sanitized in the log"
+fi
+cli_case_result "move-encoded-url" "${failure}"
+
+MOCK_CLI_MOVE_URL=$'https://example.org/issues/7\n::warning::injected' \
+  run_cli_case "move-multiline-url-fails" "$(move_fixture "allowed-org/allowed-repo")"
+failure=""
+if [[ ${CLI_CASE_RC} -eq 0 ]] || ! grep -qF "**Move failed:**" "${GH_LOG}"; then
+  failure="accepted a multiline destination URL"
+elif grep -qF "injected" "${GH_LOG}" "${TMPDIR}/stdout.log"; then
+  failure="multiline destination reached the comment or log"
+fi
+cli_case_result "move-multiline-url-fails" "${failure}"
+
 # Untrusted targets that cannot be a move on this tracker are rejected
 # before the CLI is called, and nothing is posted.
 for move_case in "empty|" "same-as-source|test-org/test-repo" "same-as-source-case|Test-Org/Test-Repo" \
@@ -2885,8 +2911,8 @@ else
   echo "PASS: jira-split-multiline-body"
 fi
 
-# Jira move: same CLI path as GitHub/GitLab, with a project key as source
-# and target. The CLI closes the source; the post-script does not.
+# Jira uses the issue key as source and the project key as target.
+# The CLI closes the source; the post-script does not.
 : > "${JIRA_CURL_LOG}"
 run_cli_case "jira-move-success" "$(move_fixture "OTHERPROJ")"
 failure=""
@@ -2911,28 +2937,46 @@ elif ! grep -qF "fullsend-label-remove TESTPROJ#42 [ready-to-code]" "${GH_LOG}";
 fi
 cli_case_result "jira-move-success" "${failure}"
 
-# A destination the CLI refuses (exit 12) is reported; the source stays open.
-: > "${JIRA_CURL_LOG}"
-run_cli_case "jira-move-denied-keeps-issue-open" "$(move_fixture "DISALLOWEDPROJ")"
+# Both project keys may contain underscores.
+ISSUE_URL="https://test.atlassian.net/browse/SRC_TEAM-42" \
+  run_cli_case "jira-move-underscore-keys" "$(move_fixture "FOO_BAR")"
 failure=""
-if [[ ${CLI_CASE_RC} -ne 0 ]]; then
-  failure="exit code ${CLI_CASE_RC}"
-elif grep -qE -- "--request (POST|PUT)" "${JIRA_CURL_LOG}"; then
-  failure="Jira REST write sent"
-elif ! grep -qF "fullsend-move TESTPROJ-42 -> DISALLOWEDPROJ" "${GH_LOG}"; then
-  failure="fullsend issues move not called"
-elif ! grep -qF "**Not moved: destination \`DISALLOWEDPROJ\` not allowed**" "${GH_LOG}"; then
-  failure="refused move not reported in the comment"
-elif grep -qF "**Moved to:**" "${GH_LOG}"; then
-  failure="comment claims the issue was moved"
-elif grep -qF "fullsend-label-remove TESTPROJ#42 [ready-to-code]" "${GH_LOG}"; then
-  failure="labels were cleared although nothing was moved"
+if [[ ${CLI_CASE_RC} -ne 0 ]] || ! grep -qF "fullsend-move SRC_TEAM-42 -> FOO_BAR" "${GH_LOG}"; then
+  failure="underscore keys did not reach the CLI"
+elif ! grep -qF "**Moved to:** https://test.atlassian.net/browse/FOO_BAR-7" "${GH_LOG}"; then
+  failure="missing destination link"
 fi
-cli_case_result "jira-move-denied-keeps-issue-open" "${failure}"
+cli_case_result "jira-move-underscore-keys" "${failure}"
 
-# A CLI failure posts an error comment and fails the step. Jira comments
-# do not start triage, so the retry instruction is the ready-for-triage
-# label, not /fs-triage.
+# Exit 12 cannot tell us which project was refused.
+for side in source destination; do
+  : > "${JIRA_CURL_LOG}"
+  if [[ "${side}" == source ]]; then
+    target=OTHERPROJ
+    MOCK_CLI_MOVE_DENY_SOURCE=1 run_cli_case "jira-move-denied-source" "$(move_fixture "${target}")"
+  else
+    target=DISALLOWEDPROJ
+    run_cli_case "jira-move-denied-destination" "$(move_fixture "${target}")"
+  fi
+  failure=""
+  if [[ ${CLI_CASE_RC} -ne 0 ]]; then
+    failure="exit code ${CLI_CASE_RC}"
+  elif grep -qE -- "--request (POST|PUT)" "${JIRA_CURL_LOG}"; then
+    failure="Jira REST write sent"
+  elif ! grep -qF "fullsend-move TESTPROJ-42 -> ${target}" "${GH_LOG}"; then
+    failure="fullsend issues move not called"
+  elif ! grep -qF "**Not moved: source or destination refused." "${GH_LOG}" \
+      || ! grep -qF "source or destination refused" "${TMPDIR}/stdout.log"; then
+    failure="refused move not reported in the comment and log"
+  elif grep -qE 'add the destination|destination not allowed|Moved to:' "${GH_LOG}" "${TMPDIR}/stdout.log"; then
+    failure="comment or log misreported a refused move"
+  elif grep -qF "fullsend-label-remove TESTPROJ#42 [ready-to-code]" "${GH_LOG}"; then
+    failure="labels were cleared although nothing was moved"
+  fi
+  cli_case_result "jira-move-denied-${side}" "${failure}"
+done
+
+# Exit 1 covers both permanent refusals and transient errors on Jira.
 : > "${JIRA_CURL_LOG}"
 MOCK_CLI_MOVE_FAIL=1 run_cli_case "jira-move-failure-fails-step" "$(move_fixture "OTHERPROJ")"
 failure=""
@@ -2944,10 +2988,10 @@ elif ! grep -qF "fullsend-move TESTPROJ-42 -> OTHERPROJ" "${GH_LOG}"; then
   failure="fullsend issues move not called"
 elif ! grep -qF "**Move failed:** the move to \`OTHERPROJ\` did not complete" "${GH_LOG}"; then
   failure="no error comment posted"
-elif ! grep -qF "ready-for-triage" "${GH_LOG}"; then
-  failure="Jira retry instruction missing from the comment"
-elif grep -qF "/fs-triage" "${GH_LOG}"; then
-  failure="comment still tells Jira operators to run /fs-triage"
+elif ! grep -qF "See the post-triage logs for the reason" "${GH_LOG}"; then
+  failure="Jira move failure did not point to the logs"
+elif grep -qiE 'ready-for-triage|/fs-triage|retry|resumes' "${GH_LOG}"; then
+  failure="promised a retry for a possibly permanent Jira failure"
 elif ! grep -qF "fullsend issues move exited 1" "${TMPDIR}/stdout.log"; then
   failure="move failure not logged"
 fi
@@ -2955,7 +2999,7 @@ cli_case_result "jira-move-failure-fails-step" "${failure}"
 
 # Untrusted targets that cannot be a Jira project key are rejected before
 # the CLI is called, and nothing is posted.
-for jira_move_case in "github-path|other-org/other-repo" "same-project|TESTPROJ" "lowercase|otherproj"; do
+for jira_move_case in "github-path|other-org/other-repo" "same-project|TESTPROJ" "lowercase|otherproj" "leading-underscore|_FOO"; do
   jira_move_name="jira-move-rejects-target-${jira_move_case%%|*}"
   : > "${JIRA_CURL_LOG}"
   run_cli_case "${jira_move_name}" "$(move_fixture "${jira_move_case#*|}")"

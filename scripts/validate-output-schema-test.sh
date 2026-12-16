@@ -118,6 +118,14 @@ run_test "valid-move-jira-project-key" \
   '{"action":"move","reasoning":"the issue belongs to another Jira project","move_to":{"target":"OTHERPROJ"},"comment":"Moving this issue to the owning Jira project."}' \
   "true"
 
+run_test "valid-move-jira-underscore" \
+  '{"action":"move","reasoning":"the issue belongs to another Jira project","move_to":{"target":"FOO_BAR"},"comment":"Moving this issue to the owning Jira project."}' \
+  "true"
+
+run_test "invalid-move-jira-leading-underscore" \
+  '{"action":"move","reasoning":"the issue belongs to another Jira project","move_to":{"target":"_FOO"},"comment":"Moving this issue to the owning Jira project."}' \
+  "false"
+
 # --- Jira tracker shapes ---
 # duplicate_of is an integer on GitHub/GitLab but a full issue key on Jira.
 run_test "valid-jira-duplicate-key" \

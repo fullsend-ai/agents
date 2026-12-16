@@ -74,7 +74,11 @@ These labels are managed by the triage agent based on its assessment of the issu
 
 The `split` action decomposes an issue that bundles multiple independent concerns into separate sub-issues. The agent creates one sub-issue per independent item (in the source repo by default, or in a cross-repo target the tracker connection's `allowed_targets` allows; see [Issue filing allowlist](#issue-filing-allowlist)), posts a comment listing the new sub-issues, cleans up stale labels (`blocked`, `needs-info`, `ready-to-code`, `pr-open`), and closes the original issue with reason "completed". Each sub-issue is then triaged independently. On Jira, neither the new sub-issue nor the `ready-for-triage` label the post-script adds to it starts triage: fullsend's poller drops the events of bot accounts, its own included, before matching. The split comment asks a person to add the label to each sub-issue, removing it first if the sub-issue already has it.
 
-The `move` action moves an issue filed in the wrong repository to the repository on the same tracker where the work belongs (`move_to.target`: `owner/repo` on GitHub, the full project path on GitLab, or a Jira project key). The post-script runs `fullsend issues move`, which creates a copy in the destination and closes the source with a cross-link (close-and-recreate). It then posts a comment on the source linking the new issue and cleans up stale labels (`blocked`, `needs-info`, `ready-to-code`, `pr-open`). It never applies `ready-to-code` to either issue, and it does not start triage on the destination. The destination policy is the CLI's: the tracker connection's `allowed_targets` (see [Issue filing allowlist](#issue-filing-allowlist)); the post-script only rejects a target that is empty, the source itself, or not a project path (GitHub/GitLab) or Jira project key. A destination the CLI refuses is reported in the comment and the issue stays open. Any other failure posts an error comment and fails the step; running `/fs-triage` again retries the move (on Jira, add `ready-for-triage`, removing it first if present), and the CLI resumes a partly finished move instead of opening a second issue.
+The `move` action relocates an issue when all the work belongs in a different repository or Jira project on the same tracker. Set `move_to.target` to `owner/repo` on GitHub, the full project path on GitLab, or a Jira project key such as `FOO_BAR`. On Jira, triage uses related issues and comments to establish ownership. It must skip sub-tasks and issues with a security level because the CLI cannot move them.
+
+The post-script rejects empty, malformed and same-project targets. It runs `fullsend issues move`, which creates a copy in the destination and closes the source with a cross-link. On success, the post-script links the new issue in a comment and removes stale labels (`blocked`, `needs-info`, `ready-to-code`, `pr-open`) from the source. It never applies `ready-to-code` to either issue or starts triage on the destination.
+
+A refused move leaves the issue open (see [Issue filing allowlist](#issue-filing-allowlist)). Other failures post an error comment and fail the step. On Jira, check the post-triage logs for the cause before taking further action. On GitHub and GitLab, run `/fs-triage` again to retry. The CLI can resume a partially completed move from its recorded destination.
 
 The `issue-labels` skill may also apply contextual labels (e.g., `area/api`,
 `kind/bug`) but these are informational — they do not control agent behavior.
@@ -345,7 +349,9 @@ writes; the post-script does not read the policy itself. The policy comes from
 - GitHub: `orgs` and `repos`.
 - GitLab: `groups` and `repos`. A group also covers its subgroups' projects.
 - Jira: `projects` (project keys). The configured primary project is
-  allowed too.
+  allowed too. For moves, the CLI checks both the source and destination
+  against this policy. If an old key resolves to another project, the
+  issue's current project must also be allowed.
 
 The post-script passes the config checkout as `--fullsend-dir`:
 `FULLSEND_DIR` when set, otherwise the workspace (an org config repository)
@@ -355,13 +361,14 @@ lives) is always allowed on GitHub and GitLab: the agent job runs in the
 config repository, so the post-script passes the triaged repo to the CLI as
 its source repository (`GITHUB_REPOSITORY` or `CI_PROJECT_PATH`).
 
-A destination the CLI refuses (exit code 12) is reported and the run
-continues:
+The post-script reports CLI refusals (exit code 12) and continues:
 
 - A refused issue is not created. It is listed in the comment under
   "Not created: destination not allowed" so a human can file it.
-- A refused move is reported in the comment under "Not moved: destination
-  not allowed", and the issue stays open.
+- A refused move leaves the source open. On Jira, "Not moved" can mean
+  either project was refused or Jira denied the source read or destination
+  creation (HTTP 403). Check the logs for the specific reason. On GitHub
+  and GitLab, the comment identifies the refused destination.
 - A refused label change is listed in the comment under "Label changes not
   made". A refused `ready-to-code` is not announced as applied.
 
@@ -386,10 +393,12 @@ This needs a fullsend release with the authorized `issues add-label` and
 [fullsend#10132](https://github.com/fullsend-ai/fullsend/issues/10132)),
 and with the `add-label` `--only-if-exists`, `--color` and `--description`
 options ([fullsend#10157](https://github.com/fullsend-ai/fullsend/issues/10157)).
-The `move` action needs a fullsend release with `issues move` for GitHub and
-GitLab ([fullsend#10137](https://github.com/fullsend-ai/fullsend/pull/10137))
-and for Jira
-([fullsend#10481](https://github.com/fullsend-ai/fullsend/pull/10481)).
+The runner must have a fullsend CLI that supports `issues move` for the
+selected tracker. GitHub and GitLab require
+[fullsend#10137](https://github.com/fullsend-ai/fullsend/pull/10137).
+For Jira, deploy these agents together with a fullsend release containing
+[fullsend#10481](https://github.com/fullsend-ai/fullsend/pull/10481).
+An older CLI cannot perform a Jira move.
 
 ### GitLab host validation
 

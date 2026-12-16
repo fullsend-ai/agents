@@ -197,6 +197,7 @@ Then classify the question:
 - Can you form a plausible root cause hypothesis from the available information?
 - Could a developer start investigating without contacting the reporter?
 - **Is progress blocked on other work?** Consider whether the fix depends on an unresolved issue or unmerged PR — in this repo or another. If a developer cannot meaningfully start work until some other issue is resolved, this issue has prerequisites regardless of how clear the problem description is. If the blocking work has no tracking issue yet, you can recommend creating one via the `prerequisites` action's `create` array.
+- **On Jira, does all the work belong in another project?** Check related issues and comments for evidence of ownership. If nothing remains in this project, consider `move` under the conditions in Action: `move`.
 - **Does the recommended fix target exist in this repository?** Before you recommend changing a specific file, path, or file pattern, use your forge skill to confirm it exists in this repository. Do not take its location from the issue text or your own hypothesis. This applies to files the fix modifies, not to new files the fix is meant to create. On a tracker that hosts no code (Jira), skip this check. If the target is missing, look for where it lives: files in this repository that pull it in from another repository, such as a URL with a pinned SHA or tag in source code, a pipeline or task resolver, a kustomization ref, or a submodule.
   - **External owner found:** name the external repository and say plainly in `comment` that the fix cannot land in this repository and must be made there. Then choose the action by what remains here:
     - **Nothing remains in this repository** — every part of the requested work belongs in that other repository on the same tracker. Use `move` when its safety conditions hold (exact canonical `move_to.target`, evidence, not a cross-tracker destination). See Action: `move`.
@@ -232,7 +233,7 @@ Calculate overall clarity: `symptom*0.35 + cause*0.30 + reproduction*0.20 + impa
 
 **Anti-premature-resolution rule (HARD CONSTRAINT):** If your assessment identifies ANY open *user-facing* questions or information gaps — regardless of whether they seem minor — you MUST use `action: "insufficient"` and ask a clarifying question. Do NOT emit `action: "sufficient"` with user-facing information gaps. The `sufficient` action means there are zero open user-facing questions that could affect implementation. When in doubt, ask. Implementation-facing questions that cannot be self-resolved from repository context should be noted in `reasoning` but do not require `action: "insufficient"` unless they materially prevent triage — see the question classification rules above.
 
-**Anti-premature-prerequisites rule (HARD CONSTRAINT):** If your assessment identifies unresolved prerequisites — dependencies on work in other repos or unmerged changes that must land first — you MUST use `action: "prerequisites"`. Do NOT emit `action: "sufficient"` when prerequisites exist. The `sufficient` action means there are zero blockers and zero open questions. Exceptions: (1) if a fixing PR is also open for this issue, use `in-progress` instead and mention the additional blocker in `comment`, per the Existing PR gate's fixing-PR-plus-separate-blocker guidance in Step 2b; (2) if every part of the work belongs in another repository on the same tracker and nothing remains to do here, use `move` instead of `prerequisites` when Action: `move`'s safety conditions hold — do not leave this issue open and blocked on a prerequisite that is the whole of the work.
+**Anti-premature-prerequisites rule (HARD CONSTRAINT):** If your assessment identifies unresolved prerequisites — dependencies on work in other repos or unmerged changes that must land first — you MUST use `action: "prerequisites"`. Do NOT emit `action: "sufficient"` when prerequisites exist. The `sufficient` action means there are zero blockers and zero open questions. Exceptions: (1) if a fixing PR is also open for this issue, use `in-progress` instead and mention the additional blocker in `comment`, per the Existing PR gate's fixing-PR-plus-separate-blocker guidance in Step 2b; (2) if every part of the work belongs in another repository or Jira project on the same tracker and nothing remains to do here, use `move` instead of `prerequisites` when Action: `move`'s safety conditions hold — do not leave this issue open and blocked on a prerequisite that is the whole of the work.
 
 **Anti-premature-in-progress rule (HARD CONSTRAINT):** If an open PR already addresses this issue, you MUST use `action: "in-progress"` (or `action: "prerequisites"` only if you have positively determined the PR is a true prerequisite rather than a fix; if you are unsure, use `in-progress` — see the Existing PR gate in Step 2b) — this takes priority over the anti-premature-resolution and anti-premature-prerequisites rules above even if user-facing gaps or a separate blocker also remain, since a fixing PR already in flight means there is no new implementation to gather information for or block; note any remaining gaps or the other blocker in `comment` instead of switching to `insufficient` or `prerequisites`. Do NOT emit `action: "sufficient"` when a fixing PR is already open — dispatching a second implementation would create duplicates.
 
@@ -423,22 +424,23 @@ Each sub-issue must have a clear, self-contained title and body. Write sub-issue
 
 ### Action: `move`
 
-The issue was filed in the wrong repository: all of the requested work belongs in a different repository on the same tracker, for example because the code it concerns lives there. The post-script moves the issue there by creating a copy in the destination and closing this issue with a cross-link.
+Use `move` for an issue filed in the wrong repository or Jira project. The post-script creates a copy at the destination and closes this issue with a cross-link.
 
 Use `move` only when the destination is certain:
 
-- Every part of the issue belongs in one other repository, and nothing remains to do in this one.
-- You confirmed the destination with your forge skill, and `evidence` cites the files, packages, or docs that show the work lives there.
-- `move_to.target` is the destination's exact canonical path: `owner/repo` on GitHub, the full project path including subgroups (`group/subgroup/project`) on GitLab, or the Jira project key (`OTHERPROJ`). Do not guess or abbreviate it.
+- All the work belongs in one other repository or Jira project on the same tracker. Nothing remains to do here.
+- **GitHub and GitLab:** Use your forge skill to confirm ownership. Cite the files, packages, or docs that establish it in `move_to.evidence`. Set `move_to.target` to the exact `owner/repo` on GitHub or full project path including subgroups (`group/subgroup/project`) on GitLab.
+- **Jira:** Use the Jira skill to check the issue, comments and related issues in the destination project. Cite issue keys or comments that establish ownership in `move_to.evidence`. Set `move_to.target` to the exact project key (for example, `FOO_BAR`). Permission to file in a project alone does not establish ownership.
 
 Do NOT move when:
 
 - Ownership is ambiguous, or you cannot identify the destination.
-- The work spans several repositories (use `split`), or this repository also needs a change, such as bumping a pinned reference (use `prerequisites`).
-- The reporter filed the issue here on purpose, for example to track this repository's side of the work.
+- The work spans several repositories or projects (use `split`), or this one also needs a change, such as bumping a pinned reference (use `prerequisites`).
+- The reporter filed the issue here on purpose, for example to track this project's side of the work.
+- The Jira issue is a sub-task (`fields.issuetype.subtask` is true) or has a security level (`fields.security` is non-null). The CLI refuses both.
 - The destination is on a different tracker. Do not invent a cross-tracker destination.
 
-`move` is terminal. Do not combine it with `triage_summary`, `duplicate_of`, `sub_issues`, or a `ready-to-code` recommendation. The destination must be allowed by the tracker connection's `allowed_targets` in config.yaml; a move to a destination it refuses is reported in the comment, and the issue stays open.
+`move` is terminal. Do not combine it with `triage_summary`, `duplicate_of`, `sub_issues`, or a `ready-to-code` recommendation. The CLI checks the destination against the tracker connection's `allowed_targets`. On Jira, both the source (including its current project if the key changed) and destination must be allowed. A refused move leaves the issue open.
 
 ```json
 {

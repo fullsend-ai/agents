@@ -178,7 +178,7 @@
       "description": "GitHub/GitLab destination repository path (org/repo) or Jira destination project key (e.g. PROJ). The consumer must still verify that the target is allowed and movable.",
       "anyOf": [
         { "pattern": "^[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)+$" },
-        { "pattern": "^[A-Z][A-Z0-9]*$" }
+        { "pattern": "^[A-Z][A-Z0-9_]*$" }
       ],
       "not": { "pattern": "[\\r\\n]|(^|/)\\.{1,2}(/|$)" }
     },
