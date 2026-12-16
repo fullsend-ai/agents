@@ -17,8 +17,12 @@ also recognizes both naming generations. Contextual `label_actions` cannot
 modify `fs:*` or legacy agent control labels. Trigger classes, authorization,
 review decisions and merge eligibility are unchanged.
 
-Update dashboards and collectors before enabling the new writers.
-Count each pair as one outcome, even if both names appear during migration.
+Before enabling these writers, update verdict dashboards and collectors,
+including the `autonomy-analysis` collector in
+`skills/gather-review-observations/scripts/fetch-pr-activity.sh`.
+A legacy-only filter misses new verdicts when Review replaces old labels.
+For each pair below, verify that the old name alone, the new name alone,
+and both together produce the same nonempty `outcome_label` exactly once.
 
 | Legacy | Canonical |
 |---|---|
@@ -26,7 +30,9 @@ Count each pair as one outcome, even if both names appear during migration.
 | `requires-manual-review` | `fs:review:manual-review` |
 | `rejected` | `fs:review:rejected` |
 
-The request label `fs:review:ready` carries no verdict.
+The request label `fs:review:ready` carries no verdict. For risk charts,
+group `risk/<level>` and `fs:review:risk/<level>` under the same tier.
+Keep matching the legacy names for historical reviews.
 
 Deploy compatible readers in fullsend and custom consumers before switching
 writers; installing this agents version alone does not update the platform's

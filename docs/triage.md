@@ -28,8 +28,25 @@ the platform's built-in dispatch workflows.
 Before deploying canonical writers, provision the canonical label definitions
 in each GitHub target repository. Triage adds names through the issue-labels
 API; it does not create every state or category definition first. Use the
-[migration inventory](https://github.com/fullsend-ai/fullsend/blob/main/docs/guides/user/migrating-agent-labels.md)
-and review existing bare taxonomy before cleanup.
+[migration inventory](https://github.com/fullsend-ai/fullsend/blob/1aa57d753b9b17ec5e6a2768d50dc33a071ad35d/docs/guides/user/migrating-agent-labels.md)
+from [fullsend#10565](https://github.com/fullsend-ai/fullsend/pull/10565)
+to check the labels you need.
+
+Export the issue IDs carrying the bare labels below before upgrading.
+After the first triage pass, compare those IDs with the new labels.
+Retain any bare labels your repository uses independently. Remove a bare
+label only after confirming it was stale agent state.
+
+| Existing label | Triage now writes |
+|---|---|
+| `bug` | `fs:triage:category/bug` |
+| `documentation` | `fs:triage:category/documentation` |
+| `feature` | `fs:triage:category/feature` |
+| `question` | `fs:triage:question` |
+| `duplicate` | `fs:triage:duplicate` |
+
+Check actionable issues with a leftover `duplicate` first. The `nextwork`
+tool skips issues with either spelling.
 
 ## How it helps
 

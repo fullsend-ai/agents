@@ -82,6 +82,10 @@ resume automatic runs. Manual `/fs-fix` commands still work.
 | `fs:fix:needs-human` | The fix agent is approaching its iteration cap and needs human direction. Applied automatically when an automatic fix iteration reaches the warning threshold. |
 | `fs:fix:failed` | Last-resort fallback applied to the PR when the post-fix script fails and cannot post a failure comment even after retrying transient forge errors. Does not trigger or block the agent — it exists purely so the failure stays discoverable when the forge outage also swallows the comment. |
 
+Before upgrading, update failure alerts to match either `fix-agent-failed`
+or `fs:fix:failed`. Test each spelling separately and count each PR
+only once if both labels are present. New failures use only `fs:fix:failed`.
+
 ## Configuration
 
 See [Customizing with AGENTS.md](https://fullsend.sh/docs/guides/user/customizing-with-agents-md) and

@@ -49,6 +49,10 @@ issues instead, removing it first from any child that still has it.
 | `fs:review:ready` | Applied by the code agent after pushing a PR. In per-repo installs, triggers the [review agent](review.md) when applied to a PR. Also marks workflow state for humans and the [retro agent](retro.md). |
 | `fs:code:failed` | Last-resort fallback applied to the issue when the post-code script fails and cannot post a failure comment even after retrying transient forge errors. Does not trigger or block the agent — it exists purely so the failure stays discoverable when the forge outage also swallows the comment. |
 
+Before upgrading, update failure alerts to match either `code-agent-failed`
+or `fs:code:failed`. Test each spelling separately and count each issue
+only once if both labels are present. New failures use only `fs:code:failed`.
+
 ## Configuration
 
 See [Customizing with AGENTS.md](https://fullsend.sh/docs/guides/user/customizing-with-agents-md) and
