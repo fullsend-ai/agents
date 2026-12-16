@@ -32,8 +32,9 @@
 #                   files only, and a link would take the read outside it.
 #
 # Classification (per `diff --git a/X b/X` section), in priority order.
-# Every path rule, the exemption included, matches the lowercased path:
-# Migrations/ is as exempt as migrations/, Vendor/ as vendored as vendor/.
+# The exemption and the file-name rules match the lowercased path:
+# Migrations/ is as exempt as migrations/, CARGO.LOCK as much a lockfile
+# as Cargo.lock. The vendored-directory rule matches the path as written.
 #   1. EXEMPT (always kept, beats every rule below): path has a
 #      "migrations" or "migrate" directory component, or cannot be
 #      written verbatim as one summary field: it holds a control
@@ -45,13 +46,19 @@
 #   2. STRIP: path is a well-known dependency lockfile (self-contained
 #      list in classify_path below), or is `*.min.js` / `*.min.css` /
 #      `*.js.map` / `*.css.map`, or sits under a `vendor/`,
-#      `node_modules/`, or `third_party/` path segment.
+#      `node_modules/`, or `third_party/` path segment at any depth,
+#      spelled in lower case as the tools that fill those directories
+#      write them. Vendor/ or Third_Party/ is an ordinary name for
+#      hand-written code and is reviewed: a strip rule that misses a
+#      file only leaves it in the review.
 #
 #      Accepted trade-off: these rules go by path alone, on every PR
 #      size, and no model reads what they strip. A lockfile `resolved`
 #      entry pointing outside the registry, a go.sum change with no
-#      go.mod change, a patched file under vendor/, or hand-written code
-#      named *.min.js is disclosed like any stripped section (see the
+#      go.mod change, a patched file under vendor/, hand-written code
+#      named *.min.js, or hand-written code in a directory that is
+#      itself named vendor/ in lower case (app/models/vendor/) is
+#      disclosed like any stripped section (see the
 #      residual risk under rule 3) but not reviewed, and a PR that also
 #      has reviewed files can still be approved. Only a PR whose every
 #      changed file is excluded is held for a human (post-review.sh).
@@ -339,9 +346,9 @@ function classify_path(   lp) {
     phase = "keep"
     return
   }
-  # Every rule below matches lp, never the raw path: one rule left
-  # case-sensitive either loses the exemption (Migrations/ stripped and
-  # hidden) or dodges a strip (Vendor/ kept).
+  # The exemption and the file-name rules match lp, never the raw path:
+  # a case-sensitive exemption is lost (Migrations/ stripped and hidden),
+  # and Cargo.lock and Gemfile.lock are not written in lower case.
   lp = tolower(path)
   if (lp ~ /(^|\/)(migrations|migrate)\//) {
     phase = "keep"
@@ -360,7 +367,11 @@ function classify_path(   lp) {
   if (lp ~ /\.(js|css)\.map$/) {
     phase = "strip"; reason = "sourcemap"; return
   }
-  if (lp ~ /(^|\/)(vendor|node_modules|third_party)\//) {
+  # The vendored directories match the raw path, at any depth: lower
+  # case is how the tools that fill them write them. Folding case here
+  # would strip Vendor/ and Third_Party/, ordinary names for hand-written
+  # code, and a strip that misses a file only leaves it in the review.
+  if (path ~ /(^|\/)(vendor|node_modules|third_party)\//) {
     phase = "strip"; reason = "vendored"; return
   }
   # Content-marker stripping is gated on generated-looking paths: an

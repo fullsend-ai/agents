@@ -832,14 +832,14 @@ GITLAB_QUOTED_OUT=$("${FILTER}" "${TMPDIR}/gitlab-quoted.summary" < "${TMPDIR}/g
 run_test "gitlab-quoted-path-stdout-empty" "" "${GITLAB_QUOTED_OUT}"
 run_test "gitlab-quoted-path-summary" "vendor/café.min.js  +1/-1  minified" "$(cat "${TMPDIR}/gitlab-quoted.summary")"
 
-# --- 29. Path rules are case-insensitive across the board: the migrations
-#         exemption and the lockfile, minified, sourcemap, vendored and
-#         generated-looking rules all match on the lowercased path.
-#         "kept" is the exemption: EF Core's Migrations/ must keep even a
-#         lockfile name, pass through unchanged, and leave no record. ---
+# --- 29. The migrations exemption and the file-name rules (lockfile,
+#         minified, sourcemap, generated-looking) match on the lowercased
+#         path. "kept" is the exemption: EF Core's Migrations/ must keep
+#         even a lockfile name, pass through unchanged, and leave no
+#         record. ---
 
 for case in "Cargo.lock:lockfile" "assets/Bundle.MIN.JS:minified" "assets/styles.CSS.MAP:sourcemap" \
-    "Vendor/lib.go:vendored" "Api/Service.PB.GO:generated-marker" \
+    "Api/Service.PB.GO:generated-marker" \
     "Src/Migrations/package-lock.json:kept"; do
   upper_path="${case%%:*}"
   reason="${case#*:}"
@@ -853,6 +853,29 @@ for case in "Cargo.lock:lockfile" "assets/Bundle.MIN.JS:minified" "assets/styles
   else
     run_test "${label}-stdout-empty" "" "${OUT}"
     run_test "${label}-summary" "${upper_path}  +1/-1  ${reason}" "$(cat "${TMPDIR}/${label}.summary")"
+  fi
+done
+
+# The vendored-directory rule does not fold case. vendor/, node_modules/
+# and third_party/ are stripped as the tools that fill them write them, at
+# any depth; Vendor/ and Third_Party/ are ordinary names for hand-written
+# code and stay in the review. A hand-written directory that is itself
+# named vendor/ in lower case is still stripped: the rule goes by name.
+for case in "vendor/github.com/x/y.go:vendored" "node_modules/x/index.js:vendored" \
+    "app/models/vendor/x.rb:vendored" \
+    "Vendor/lib.go:kept" "src/components/Vendor/x.tsx:kept" "pkg/Third_Party/x.go:kept"; do
+  dir_path="${case%%:*}"
+  reason="${case#*:}"
+  label="vendored-dir-$(printf '%s' "${dir_path}" | tr -c 'A-Za-z0-9' '-')"
+  printf 'diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n@@ -1,1 +1,1 @@\n-x\n+y\n' \
+    "${dir_path}" "${dir_path}" "${dir_path}" "${dir_path}" > "${TMPDIR}/${label}.in"
+  OUT=$("${FILTER}" "${TMPDIR}/${label}.summary" < "${TMPDIR}/${label}.in")
+  if [[ "${reason}" == kept ]]; then
+    run_test "${label}-passes-through" "$(cat "${TMPDIR}/${label}.in")" "${OUT}"
+    run_test "${label}-empty-summary" "" "$(cat "${TMPDIR}/${label}.summary")"
+  else
+    run_test "${label}-stdout-empty" "" "${OUT}"
+    run_test "${label}-summary" "${dir_path}  +1/-1  ${reason}" "$(cat "${TMPDIR}/${label}.summary")"
   fi
 done
 

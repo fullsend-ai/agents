@@ -466,9 +466,11 @@ until the finding is actually resolved; declaring the dependency does not clear 
 
 Before any sub-agent reads the diff, the orchestrator strips content no
 model can usefully review: dependency lockfiles, `*.min.js` and `*.min.css`,
-`*.js.map` and `*.css.map`, anything under `vendor/`, `node_modules/` or
-`third_party/`, and generated files (a generated-looking path that also
-carries a generated-content marker). Paths under `migrations/` or `migrate/`
+`*.js.map` and `*.css.map`, anything under a directory named `vendor/`,
+`node_modules/` or `third_party/` at any depth, and generated files (a
+generated-looking path that also carries a generated-content marker). The
+three directory names match in lower case only, so `Vendor/` or
+`Third_Party/` is reviewed. Paths under `migrations/` or `migrate/`
 are never stripped. Neither is a file whose name holds a control character, a
 backslash or two consecutive spaces, or starts or ends with a space: its
 finding could not name it the way the forge does. The rules are in
@@ -482,9 +484,10 @@ model read it. Protected-path checks still cover excluded files.
 This is a deliberate reduction in coverage. On a PR that mixes reviewed and
 excluded files, no dimension inspects the excluded ones, security included,
 and the PR can still be approved. A lockfile entry that resolves outside the
-registry, a change under `vendor/`, or hand-written code in a file named
-`*.min.js` is disclosed but not read. Treat an `excluded-content` finding as
-a file a human should look at.
+registry, a change under `vendor/`, hand-written code in a file named
+`*.min.js`, or hand-written code in a directory that is itself named
+`vendor/` (such as `app/models/vendor/`) is disclosed but not read. Treat an
+`excluded-content` finding as a file a human should look at.
 
 When every changed file is excluded, nothing was reviewed. The post-script
 never approves such a PR, on a first review or on a re-review: an approve
