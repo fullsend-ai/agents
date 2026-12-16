@@ -304,7 +304,7 @@ JIRA_TEST_URL="https://test.atlassian.net/browse/TESTPROJ-42"
 echo '["skip-triage"]' > "${MOCK_LABELS_FILE}"
 run_skip_test "jira-skip-triage-label-skips" "${JIRA_TEST_URL}" skip "--request PUT"
 check_skip_reason "jira-skip-reason-asks-for-labels" \
-  "issue carries a skip label; to triage it, remove it (and ready-for-triage if present), then add ready-for-triage. Skip label: 'skip-triage'"
+  "issue carries a skip label; to triage it, remove it (and fs:triage:ready if present), then add fs:triage:ready. Skip label: 'skip-triage'"
 
 for skip_state in '["fs:triage:skip"]' '["skip-triage","fs:triage:skip"]'; do
   echo "${skip_state}" > "${MOCK_LABELS_FILE}"
@@ -318,7 +318,7 @@ echo '["area/api","needs-design"]' > "${MOCK_LABELS_FILE}"
 export TRIAGE_SKIP_LABELS=" other-label , needs-design"
 run_skip_test "jira-configured-skip-label-skips" "${JIRA_TEST_URL}" skip "--request PUT"
 check_skip_reason "jira-configured-skip-reason-asks-for-labels" \
-  "issue carries a skip label; to triage it, remove it (and ready-for-triage if present), then add ready-for-triage. Skip label: 'needs-design'"
+  "issue carries a skip label; to triage it, remove it (and fs:triage:ready if present), then add fs:triage:ready. Skip label: 'needs-design'"
 unset TRIAGE_SKIP_LABELS
 run_skip_test "jira-unconfigured-label-runs" "${JIRA_TEST_URL}" run '"remove":"needs-info"'
 

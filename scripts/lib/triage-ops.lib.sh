@@ -217,7 +217,7 @@ tracker_move_issue() {
   printf '%s\n' "${response}"
 }
 
-# tracker_dispatch_triage TARGET NUMBER CREATED_URL — apply ready-for-triage
+# tracker_dispatch_triage TARGET NUMBER CREATED_URL — apply fs:triage:ready
 # to an issue this run created, so the dispatch shim picks it up:
 # issues.opened from a workflow-driven create may not start a new run, while
 # issues.labeled does. TARGET and NUMBER are the create's destination and the
@@ -228,13 +228,13 @@ tracker_dispatch_triage() {
   # A label missing from the target (e.g. after a cross-repo split) is
   # created with its dispatch description and color.
   issues_cli add-label --project "${target}" --number "${number}" \
-    --label "ready-for-triage" \
+    --label "fs:triage:ready" \
     --description "Triggers triage agent dispatch" --color "0E8A16" > /dev/null || rc=$?
   if [[ ${rc} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
-    echo "::warning::ready-for-triage was not added to $(_gha_sanitize "${created_url}"): refused by allowed_targets or the tracker" >&2
+    echo "::warning::fs:triage:ready was not added to $(_gha_sanitize "${created_url}"): refused by allowed_targets or the tracker" >&2
     return 1
   elif [[ ${rc} -ne 0 ]]; then
-    echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
+    echo "::warning::Failed to add fs:triage:ready label to $(_gha_sanitize "${created_url}")" >&2
     return 1
   fi
 }

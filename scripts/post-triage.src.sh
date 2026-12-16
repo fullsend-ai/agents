@@ -622,12 +622,12 @@ ${FAILED_CREATES}"
 
 **Split into:**${CREATED_URLS}"
       # On Jira the poller ignores fullsend's own events, so neither the
-      # create nor the ready-for-triage added above starts triage on a
+      # create nor the fs:triage:ready added above starts triage on a
       # sub-issue: a person adds the label (fullsend ADR 0096).
       if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
         COMMENT="${COMMENT}
 
-These issues are not triaged on their own: add the \`ready-for-triage\` label to each; if an issue already has it, remove it first."
+These issues are not triaged on their own: add the \`fs:triage:ready\` label to each; if an issue already has it, remove it first."
       fi
     fi
 
@@ -651,7 +651,7 @@ ${FAILED_CREATES}"
       # dispatch may still have added the label, and the poller ignores
       # fullsend's own label changes, so a person removes it first.
       if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
-        DISPATCH_RETRY_HINT="add the \`ready-for-triage\` label to these issues; if an issue already has it, remove it first"
+        DISPATCH_RETRY_HINT="add the \`fs:triage:ready\` label to these issues; if an issue already has it, remove it first"
       fi
       COMMENT="${COMMENT}
 
@@ -975,10 +975,10 @@ if [[ "${ACTION}" == "sufficient" ]]; then
   if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
     # On Jira a label is how to ask for the code agent (fullsend ADR 0096),
     # and the poller ignores fullsend's own label changes, so a
-    # ready-to-code that triage added starts nothing.
-    NEXT_STEPS='- Add the `ready-to-code` label to have the code agent open a pull request for this issue. If the issue already has the label, remove it and add it again.'
-  elif [[ "${DEFERRED_LABEL}" == "ready-to-code" ]]; then
-    NEXT_STEPS='- The `ready-to-code` label was applied and a code agent was dispatched. No command is needed.
+    # fs:code:ready that triage added starts nothing.
+    NEXT_STEPS='- Add the `fs:code:ready` label to have the code agent open a pull request for this issue. If the issue already has the label, remove it and add it again.'
+  elif [[ "${DEFERRED_LABEL}" == "fs:code:ready" ]]; then
+    NEXT_STEPS='- The `fs:code:ready` label was applied and a code agent was dispatched. No command is needed.
 - Use `/fs-code <your instruction>` only if you want to start over with different instructions. This can cancel the current code run.'
   else
     NEXT_STEPS='- `/fs-code` — agent creates a PR to implement this issue

@@ -78,9 +78,9 @@ else
   echo "PASS: post-failure-has-transient-retry"
 fi
 
-if ! grep -q 'fix-agent-failed' "${FAILURE_LIB_TARGET}"; then
+if ! grep -q 'fs:fix:failed' "${FAILURE_LIB_TARGET}"; then
   echo "FAIL: post-failure-has-last-resort-label"
-  echo "  ${FAILURE_LIB_TARGET} missing fix-agent-failed last-resort label"
+  echo "  ${FAILURE_LIB_TARGET} missing fs:fix:failed last-resort label"
   FAILURES=$((FAILURES + 1))
 else
   echo "PASS: post-failure-has-last-resort-label"

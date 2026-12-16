@@ -346,6 +346,7 @@ run_downgrade_test "reject-actionable-filtered-downgraded" \
 REVIEW_CONTROL_LABELS=(
   "fs:review:ready-for-merge" "fs:review:manual-review" "fs:review:rejected"
   "ready-for-review" "fullsend-no-fix" "fullsend-fix"
+  "ready-for-merge" "requires-manual-review" "rejected"
 )
 
 is_control_label() {
@@ -357,7 +358,7 @@ is_control_label() {
     fi
   done
   # Pipeline-managed label prefixes
-  if [[ "${label}" == risk/* ]]; then
+  if [[ "${label}" == risk/* || "${label}" == fs:review:risk/* ]]; then
     return 0
   fi
   # Maintainer-set per-PR fix budget (issue #1680)
@@ -4612,7 +4613,7 @@ run_label_test "risk-absent-stale-removal" \
 
 run_label_test_no_pattern "risk-absent-no-create" \
   "${APPROVE_NO_RISK}" \
-  "gh label create risk/"
+  "gh label create fs:review:risk/"
 
 # Result with risk_assessment level=low → fs:review:risk/low label
 RISK_LOW_RESULT='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2","body":"LGTM","risk_assessment":{"score":1,"level":"low","rationale":"Typo fix."}}'
@@ -5413,7 +5414,7 @@ run_risk_sanitization_test "risk-sanitize-threshold-ansi-escape" \
 run_risk_sanitization_test "risk-sanitize-enabled-percent-encoding" \
   "enabled" "%0Ainjection" "is unrecognized"
 
-# --- Enabled value contract: 1/yes/0/no fs:review:rejected ---
+# --- Enabled value contract: 1/yes/0/no rejected ---
 run_risk_sanitization_test "risk-enabled-rejects-numeric-1" \
   "enabled" "1" "is unrecognized"
 
@@ -5477,7 +5478,7 @@ run_risk_verdict_test "risk-verdict-unset-enabled-skips-gate" \
   "${RISK_SCORE_4_RESULT}" "" "4" "false" \
   "" "downgrading approve to comment"
 
-# --- Risk assessment enabled=FALSE is fs:review:rejected (exact match required) ---
+# --- Risk assessment enabled=FALSE is rejected (exact match required) ---
 run_risk_sanitization_test "risk-verdict-false-enabled-rejected" \
   "enabled" "FALSE" "is unrecognized"
 

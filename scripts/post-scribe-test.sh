@@ -1311,17 +1311,21 @@ else
 fi
 unset SCRIBE_JIRA_LABELS
 
-# Label with comma is rejected by format regex and not split into multiple labels
+# A legacy-only allowlist is aliased to the canonical spelling, so the
+# canonical provenance label is still applied
 export SCRIBE_JIRA_LABELS="meeting-notes"
-run_test_stdout "jira/legacy-only-allowlist-does-not-enable-canonical-provenance" "${JIRA_NEW_ISSUE}" \
+run_test_stdout "jira/legacy-only-allowlist-applies-canonical-provenance" "${JIRA_NEW_ISSUE}" \
   "Created: https://mock.atlassian.net/browse/PROJ-100"
-if grep -q '^LABEL_PUT_DATA=' "${CURL_LOG}"; then
-  echo "FAIL: jira/legacy-only-allowlist-was-expanded"
-  FAILURES=$((FAILURES + 1))
+LABEL_DATA=$(sed -n 's/^LABEL_PUT_DATA=//p' "${CURL_LOG}" | head -1)
+if echo "${LABEL_DATA}" | jq -e '.update.labels == [{"add":"fs:scribe:meeting-notes"}]' >/dev/null 2>&1; then
+  echo "PASS: jira/legacy-only-allowlist-aliases-canonical-provenance"
 else
-  echo "PASS: jira/legacy-only-allowlist-remains-literal"
+  echo "FAIL: jira/legacy-only-allowlist-aliases-canonical-provenance — unexpected payload: ${LABEL_DATA}"
+  FAILURES=$((FAILURES + 1))
 fi
 unset SCRIBE_JIRA_LABELS
+
+# Label with comma is rejected by format regex and not split into multiple labels
 
 JIRA_COMMA_LABEL_ISSUE=$(echo "${JIRA_NEW_ISSUE}" | jq -c '.new_issues[0].labels = ["label,with,comma", "meeting-notes"]')
 run_test_stdout "jira/live-label-with-comma-rejected-not-split" "${JIRA_COMMA_LABEL_ISSUE}" \

@@ -69,8 +69,9 @@ none. The host handles provenance separately from model-proposed contextual
 labels, which cannot modify reserved `fs:*` or legacy agent labels. For GitHub,
 create the canonical label definition in the target repository before rollout;
 the existing issue-creation fallback can otherwise create an issue without labels.
-Custom Jira allowlists must explicitly include the canonical spelling when
-provenance is wanted.
+A Jira allowlist that names either `meeting-notes` or `fs:scribe:meeting-notes`
+permits both spellings, so a legacy-only allowlist still applies the canonical
+provenance label.
 
 ## Configuration
 

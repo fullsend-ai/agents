@@ -287,7 +287,7 @@ and `env.sandbox` values, referenced from `.fullsend/config.yaml`.
 Use `discretionary` for workflows such as backlog grooming, where
 triage should still classify issues but must not flood the coding queue.
 
-On Jira, the `ready-to-code` that triage adds starts nothing: fullsend's
+On Jira, the `fs:code:ready` that triage adds starts nothing: fullsend's
 poller drops the events of bot accounts, its own included, before matching.
 To start the code agent there, a person removes the label and adds it back
 (see [Triggers](code.md#triggers)).
@@ -371,7 +371,7 @@ continues:
 - A refused move is reported in the comment under "Not moved: destination
   not allowed", and the issue stays open.
 - A refused label change is listed in the comment under "Label changes not
-  made". A refused `ready-to-code` is not announced as applied.
+  made". A refused `fs:code:ready` is not announced as applied.
 
 Other failures (validation, credentials, API or transport errors) are
 reported separately: a failed create is listed under "Could not create
@@ -382,7 +382,7 @@ Labels from `label_actions` are added with `add-label --only-if-exists`, so
 the CLI applies them only when the tracker already knows the label. When it
 does not (exit code 13), the label is skipped with a warning, and on Jira it
 is listed under "Not applied in Jira". Labels the pipeline owns (such as
-`pr-open`, `ready-to-code` and `ready-for-triage`) are added with
+`fs:code:pr-open`, `fs:code:ready` and `fs:triage:ready`) are added with
 `--description` and `--color`, which the CLI uses only when it creates a
 missing label. An existing label's metadata is not changed. The post-script
 does not look up or create labels itself.

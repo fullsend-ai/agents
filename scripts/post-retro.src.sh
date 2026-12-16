@@ -453,14 +453,6 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
       fi
     fi
 
-    # Ensure the label exists in the target repo before applying it.
-    # Follows the same pattern as post-review.sh for fs:review:ready-for-merge.
-    # --force / idempotent creation makes this safe to repeat.
-    if [[ "${FULLSEND_TRACKER}" != "jira" || ",${RETRO_JIRA_LABELS-fs:triage:ready}," == *,fs:triage:ready,* ]]; then
-      forge_create_label "${TARGET_REPO}" "fs:triage:ready" \
-        "Triggers triage agent dispatch" "0E8A16"
-    fi
-
     SAFE_TITLE=$(_gha_sanitize "${TITLE}")
     if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
       ISSUE_TARGET="${RETRO_JIRA_PROJECT}"
