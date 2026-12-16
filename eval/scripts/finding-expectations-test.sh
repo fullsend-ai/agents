@@ -345,8 +345,15 @@ shapes = [
      [f(WEBHOOK, "injection-vuln", "high")],
      "- **[injection-vuln]** `src/auth/webhook.py:12` — header compared with ==.\n"
      "- **[injection-vuln]** `src/auth/webhook.py:30` — MD5 used as the signature.", HIT),
-    # The other direction: a bullet is never guessed, and text past the end
-    # of a bullet is not read as part of it.
+    # Bullets that give no line can't be told apart, so the findings that
+    # have none of their own share them, as they did before the line was
+    # made a tie-break: two findings a review files under one category.
+    ("findings with lines share bullets that give no line",
+     [f(WEBHOOK, "injection-vuln", "high", 39), f(WEBHOOK, "injection-vuln", "high", 45, id="f_y")],
+     "- **[injection-vuln]** `src/auth/webhook.py` — MD5 used as the signature.\n"
+     "- **[injection-vuln]** `src/auth/webhook.py` — header compared with ==.", HIT),
+    # The other direction: a bullet with a line is never guessed, and text
+    # past the end of a bullet is not read as part of it.
     ("a finding does not take a bullet another finding holds",
      [f(WEBHOOK, "injection-vuln", "low", 12), f(WEBHOOK, "injection-vuln", "high", 30, id="f_y")],
      "- **[injection-vuln]** `src/auth/webhook.py:12` — MD5 fingerprint, fine for de-duplication.\n"

@@ -357,19 +357,22 @@ judges:
           # A bullet joins its finding on file + category; the line only
           # picks among several. When no bullet holds the finding's line
           # (the prose is a line off, or only one side has a line), the
-          # finding takes the bullets no other finding in the marker holds,
-          # and only if every other finding of its file and category holds
-          # one. A bullet is never guessed, so a sibling's words are not
-          # read as this finding's; a finding left without one is no_bullet.
-          # ponytail: findings that share file, category and line (or have
-          # no line) share their text. Stamp the finding id on the bullet if
-          # that ever matters.
+          # finding takes the bullets no other finding in the marker holds.
+          # When another finding of its file and category is without a
+          # bullet too, a bullet with a line is not guessed between them,
+          # so a sibling's words are not read as this finding's; a finding
+          # left without a bullet is no_bullet.
+          # ponytail: findings that share file, category and line share
+          # their text, and so do the ones without a bullet of their own
+          # when the spare bullets carry no line. Stamp the finding id on
+          # the bullet if that ever matters.
           candidates = [b for b in bullets if (b[0], b[1]) == group(finding)]
           mine = [b for b in candidates if holds(b, finding)]
           if not mine:
               others = [g for g in ledger if g is not finding and group(g) == group(finding)]
-              if all(any(holds(b, g) for b in candidates) for g in others):
-                  mine = [b for b in candidates if not any(holds(b, g) for g in others)]
+              mine = [b for b in candidates if not any(holds(b, g) for g in others)]
+              if not all(any(holds(b, g) for b in candidates) for g in others):
+                  mine = [b for b in mine if b[2] is None]
           return [group(finding)[0]] + [b[4] for b in mine]
 
       def mentions(pattern, text):
