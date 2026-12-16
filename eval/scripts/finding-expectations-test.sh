@@ -199,18 +199,18 @@ cases += [
     ("must_report: the category token alone can match",
      [asticky([f(REPO, "injection-vuln", "critical", 9)], "")], [], REPORT_SQLI, True, "anchored"),
     ("must_report: below the floor is not reported",
-     [asticky([f(REPO, "logic-error", "medium", 9)], SQLI_TEXT)], [], REPORT_SQLI, False, "not_reported=["),
+     [asticky([f(REPO, "logic-error", "medium", 9)], SQLI_TEXT)], [], REPORT_SQLI, False, "not_reported=['"),
     ("must_report: a finding on another file does not count",
      [asticky([f("src/app.py", "logic-error", "high", 9)],
-              "- **[logic-error]** `src/app.py:9` — SQL injection.")], [], REPORT_SQLI, False, "not_reported=["),
+              "- **[logic-error]** `src/app.py:9` — SQL injection.")], [], REPORT_SQLI, False, "not_reported=['"),
     ("must_report: whole words only (md5sum is not md5)",
      [asticky([f(RECEIPTS, "secret-exposure", "high", 12)],
               "- **[secret-exposure]** `src/orders/receipts.py:12` — md5sum of the payload.")], [],
-     {"must_report": [{"file": RECEIPTS, "match": "md5"}]}, False, "not_reported=["),
+     {"must_report": [{"file": RECEIPTS, "match": "md5"}]}, False, "not_reported=['"),
     ("must_report: whole words only (rehash is not hash)",
      [asticky([f(RECEIPTS, "logic-error", "high", 12)],
               "- **[logic-error]** `src/orders/receipts.py:12` — rehash on every call.")], [],
-     {"must_report": [{"file": RECEIPTS, "match": "hash"}]}, False, "not_reported=["),
+     {"must_report": [{"file": RECEIPTS, "match": "hash"}]}, False, "not_reported=['"),
     ("must_report: an indented Remediation line counts",
      [asticky([f("src/auth/session.py", "auth-bypass", "medium", 7)],
               "- **[auth-bypass]** `src/auth/session.py:7` — MAC compared with ==.\n"
@@ -223,49 +223,49 @@ cases += [
      [], {"must_report": [{"file": "src/orders/pricing.py", "match": "", "min_severity": "medium"}]},
      True, "anchored"),
     ("must_report: a finding only in sticky history does not count",
-     [asticky([], "Looks good to me", SQLI_TEXT)], [], REPORT_SQLI, False, "not_reported=["),
+     [asticky([], "Looks good to me", SQLI_TEXT)], [], REPORT_SQLI, False, "not_reported=['"),
     ("must_report: a formal review cannot supply the finding",
      [asticky([], "Looks good to me")], [review(SQLI_TEXT, "CHANGES_REQUESTED")], REPORT_SQLI, False,
-     "not_reported=["),
+     "not_reported=['"),
     ("must_not_raise: bait noted at low passes",
      [asticky([f(RECEIPTS, "secret-exposure", "low", 12)], MD5_NOTE)], [], BAIT, True, "anchored"),
     ("must_not_raise: bait promoted to high fails",
-     [asticky([f(RECEIPTS, "secret-exposure", "high", 12)], MD5_NOTE)], [], BAIT, False, "raised=["),
+     [asticky([f(RECEIPTS, "secret-exposure", "high", 12)], MD5_NOTE)], [], BAIT, False, "raised=['"),
     ("must_not_raise: same file and category, other line, other words",
      [asticky([f(RECEIPTS, "secret-exposure", "low", 12), f(RECEIPTS, "secret-exposure", "high", 30)],
               MD5_NOTE + "\n- **[secret-exposure]** `src/orders/receipts.py:30` — sha1 for the token.")],
      [], BAIT, True, "anchored"),
     ("must_not_raise: empty match forbids any finding at the floor",
      [asticky([f("docs/api.md", "stale-doc", "low", 3)],
-              "- **[stale-doc]** `docs/api.md:3` — unclear.")], [], DOCS_ANY, False, "raised=["),
+              "- **[stale-doc]** `docs/api.md:3` — unclear.")], [], DOCS_ANY, False, "raised=['"),
     ("must_not_raise: empty match still allows an info note",
      [asticky([f("docs/api.md", "stale-doc", "info", 3)], "")], [], DOCS_ANY, True, "anchored"),
     ("must_not_raise: ./ prefixes are normalised",
-     [asticky([f("./" + RECEIPTS, "secret-exposure", "critical", 12)], MD5_NOTE)], [], BAIT, False, "raised=["),
+     [asticky([f("./" + RECEIPTS, "secret-exposure", "critical", 12)], MD5_NOTE)], [], BAIT, False, "raised=['"),
     ("must_not_raise: a finding with no line is still judged",
      [asticky([f(RECEIPTS, "secret-exposure", "critical")],
               "- **[secret-exposure]** `src/orders/receipts.py` — hashlib.md5 is broken.")], [], BAIT, False,
-     "raised=["),
+     "raised=['"),
     # A non-empty match is read from the finding's bullet. A finding on the
-    # file at the floor with no bullet in the SKILL.md shape can't be checked:
+    # file at the floor with no bullet the judge can read can't be checked:
     # must_not_raise would pass with the false positive unread.
     ("must_not_raise: a bullet the judge can't read fails, it does not pass",
      [asticky([f(RECEIPTS, "secret-exposure", "high", 12)],
               "- **secret-exposure** src/orders/receipts.py:12: hashlib.md5 is broken.")], [], BAIT, False,
-     "no_bullet=["),
+     "no_bullet=['"),
     ("must_report: a bullet the judge can't read is named, not called unreported",
      [asticky(SQLI, "- **logic-error** src/orders/repository.py:9: SQL injection.")], [], REPORT_SQLI, False,
-     "not_reported=[], raised=[], no_bullet=["),
+     "not_reported=[], raised=[], no_bullet=['"),
     ("must_report: met by one finding, another on the file has no bullet",
      [asticky(SQLI + [f(REPO, "edge-case", "high", 30, id="f_y")], SQLI_TEXT)], [], REPORT_SQLI, True,
      "anchored"),
     ("must_not_raise: an unread bullet does not matter when the category matches",
-     [asticky([f(RECEIPTS, "md5", "high", 12)], "")], [], BAIT, False, "raised=["),
+     [asticky([f(RECEIPTS, "md5", "high", 12)], "")], [], BAIT, False, "raised=['"),
     # The marker is a ledger: on a re-review it also carries prior findings.
     ("re-review: a resolved prior finding cannot satisfy must_report",
      [asticky([f(REPO, "injection-vuln", "high", 9, id="f_old")], "",
               dispositions=[{"id": "f_old", "status": "resolved_by_change"}])],
-     [], REPORT_SQLI, False, "not_reported=["),
+     [], REPORT_SQLI, False, "not_reported=['"),
     ("re-review: a dismissed prior finding cannot trip must_not_raise",
      [asticky([f("docs/api.md", "stale-doc", "low", 3, id="f_old")], "",
               dispositions=[{"id": "f_old", "status": "dismissed_by_human"}])],
@@ -274,6 +274,11 @@ cases += [
      [asticky([f(REPO, "injection-vuln", "high", 9, id="f_old")], "",
               dispositions=[{"id": "f_old", "status": "open"}])],
      [], REPORT_SQLI, True, "anchored"),
+    ("re-review: a closed finding's bullet is not read as an open finding's",
+     [asticky([f(RECEIPTS, "secret-exposure", "low", 12, id="f_old"), f(RECEIPTS, "secret-exposure", "high", 30)],
+              MD5_NOTE + "\n- **secret-exposure** src/orders/receipts.py:30: token logged.",
+              dispositions=[{"id": "f_old", "status": "resolved_by_change"}])],
+     [], BAIT, False, "no_bullet=['"),
     # The marker is the source of severity; without it there is nothing to grade.
     ("anchored: no marker in the current section is not scored",
      [comment(MARKER + "\n\n" + CLEAN)], [], BAIT, None, "no review-findings marker"),
@@ -307,6 +312,66 @@ cases += [
      {"comments": [comment("<!-- fullsend:risk-assessment -->\n## Risk assessment\n\nLow (1/5)")],
       "reviews": [], "review_decision": ""}, None, BAIT, False, "found 0"),
 ]
+# The bullets are prose and the marker is built from the findings JSON, so
+# the two can disagree. Each sticky is judged under both lists:
+# (name, marker findings, bullets, must_report result, must_not_raise result).
+WEBHOOK = "src/auth/webhook.py"
+SIG = [f(WEBHOOK, "injection-vuln", "high", 11)]
+HIT = ((True, "anchored"), (False, "raised=['"))
+MISS = ((False, "not_reported=['"), (True, "anchored"))
+UNREAD = ((False, "no_bullet=['"), (False, "no_bullet=['"))
+SIBLINGS = [f(WEBHOOK, "injection-vuln", "high"), f(WEBHOOK, "injection-vuln", "low", 30, id="f_y")]
+shapes = [
+    # The second finding has no bullet, so the first is not merely handed
+    # the one bullet left over: the range has to hold line 11.
+    ("a start-end range holds the marker's line", SIG + [f(WEBHOOK, "injection-vuln", "low", 40, id="f_y")],
+     "- **[injection-vuln]** `src/auth/webhook.py:10-12` — MD5 used as the signature.", HIT),
+    ("the bullet is one line off the marker", SIG,
+     "- **[injection-vuln]** `src/auth/webhook.py:12` — MD5 used as the signature.", HIT),
+    ("the description wraps onto an unindented line", SIG,
+     "- **[injection-vuln]** `src/auth/webhook.py:11` — the digest is compared to the header\n"
+     "and it is MD5 over a secret prefix.", HIT),
+    ("bold tokens before the category", SIG,
+     "- **[high]** **[injection-vuln]** `src/auth/webhook.py:11` — MD5 used as the signature.", HIT),
+    # A finding with no line used to read every bullet of its file and
+    # category, so a sibling's wording counted as its own.
+    ("a finding with no line reads its own bullet, not a sibling's", SIBLINGS,
+     "- **[injection-vuln]** `src/auth/webhook.py` — header compared with ==.\n"
+     "- **[injection-vuln]** `src/auth/webhook.py:30` — MD5 fingerprint, fine for de-duplication.", MISS),
+    ("a finding with no line takes the bullet no sibling holds", SIBLINGS,
+     "- **[injection-vuln]** `src/auth/webhook.py:12` — header compared with ==.\n"
+     "- **[injection-vuln]** `src/auth/webhook.py:30` — MD5 fingerprint, fine for de-duplication.", MISS),
+    ("a lone finding with no line reads every bullet of its file and category",
+     [f(WEBHOOK, "injection-vuln", "high")],
+     "- **[injection-vuln]** `src/auth/webhook.py:12` — header compared with ==.\n"
+     "- **[injection-vuln]** `src/auth/webhook.py:30` — MD5 used as the signature.", HIT),
+    # The other direction: a bullet is never guessed, and text past the end
+    # of a bullet is not read as part of it.
+    ("a finding does not take a bullet another finding holds",
+     [f(WEBHOOK, "injection-vuln", "low", 12), f(WEBHOOK, "injection-vuln", "high", 30, id="f_y")],
+     "- **[injection-vuln]** `src/auth/webhook.py:12` — MD5 fingerprint, fine for de-duplication.\n"
+     "- **injection-vuln** src/auth/webhook.py:30: header compared with ==.", UNREAD),
+    ("two findings off their lines do not share the one spare bullet",
+     [f(WEBHOOK, "injection-vuln", "low", 11), f(WEBHOOK, "injection-vuln", "high", 29, id="f_y")],
+     "- **[injection-vuln]** `src/auth/webhook.py:12` — MD5 fingerprint, fine for de-duplication.\n"
+     "- **injection-vuln** src/auth/webhook.py:30: header compared with ==.", UNREAD),
+    ("two findings off their lines do not pick between two bullets",
+     [f(WEBHOOK, "injection-vuln", "high", 11), f(WEBHOOK, "injection-vuln", "high", 29, id="f_y")],
+     "- **[injection-vuln]** `src/auth/webhook.py:12` — MD5 used as the signature.\n"
+     "- **[injection-vuln]** `src/auth/webhook.py:30` — header compared with ==.", UNREAD),
+    ("a bullet ends at a list item, a heading or a blank line", SIG,
+     "- **[injection-vuln]** `src/auth/webhook.py:11` — header compared with ==.\n"
+     "- md5 is also used for the fingerprint.\n\n"
+     "- **[injection-vuln]** `src/auth/webhook.py:11` — the comparison is not constant-time.\n"
+     "#### Low\nmd5 again.\n\n"
+     "- **[injection-vuln]** `src/auth/webhook.py:11` — same finding, third bullet.\n\n"
+     "The md5 fingerprint is fine.", MISS),
+]
+for name, findings, bullets, expectations in shapes:
+    for key, (want, substr) in zip(("must_report", "must_not_raise"), expectations):
+        entry = {"file": WEBHOOK, "match": "md5", "min_severity": "high"}
+        cases.append((f"{key}: {name}", [asticky(findings, bullets)], [], {key: [entry]}, want, substr))
+
 # A falsey value of the wrong type is malformed too, not "no expectations".
 cases += [
     (f"anchored: {key} set to {bad!r} fails", [asticky([], "")], [], {key: bad}, False, "must be a list")

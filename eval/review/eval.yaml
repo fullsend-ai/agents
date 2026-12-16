@@ -102,9 +102,10 @@ dataset:
       must_report entry and violates a must_not_raise entry. Severity,
       category and file come from the sticky's review-findings-v2 marker;
       prior findings it records as resolved or dismissed do not count.
-      When `match` is set and such a finding has no sticky bullet to read
-      it from, the entry fails as no_bullet unless another finding
-      settles it.
+      A sticky bullet is tied to a finding by file and category, and by
+      line when several findings share those. When `match` is set and no
+      bullet can be tied to such a finding, the entry fails as no_bullet
+      unless another finding settles it.
       review_expectations specifies which edits
       those findings must concern for the review_quality judge.
     - repo/: Directory (or symlink into ../../repos/) with the base repo
@@ -300,7 +301,8 @@ judges:
           if isinstance(d, dict) and isinstance(d.get("id"), str)
           and d.get("status") in ("resolved_by_change", "dismissed_by_human")
       }
-      posted = [f for f in posted if isinstance(f, dict) and f.get("id") not in closed]
+      ledger = [f for f in posted if isinstance(f, dict)]
+      posted = [f for f in ledger if f.get("id") not in closed]
 
       def norm(path):
           path = str(path or "").strip()
@@ -308,34 +310,57 @@ judges:
 
       # The marker carries no description, so the words come from the
       # sticky's "- **[category]** `file:line` — description" bullets and
-      # their indented Remediation lines (skills/pr-review/SKILL.md).
+      # their Remediation lines (skills/pr-review/SKILL.md). The bullets are
+      # prose, so the shapes a review may also write are read too: bold
+      # tokens before the category, a `file:start-end` range, and text that
+      # wraps onto unindented lines. A bullet ends at a blank line, a
+      # heading or the next list item.
       bullets, open_bullet = [], None
       for line in current.split("\n"):
           line = line.rstrip("\r")
-          head = re.match(r"\s*[-*]\s+\*\*\[([^\]\n]+)\]\*\*\s*`([^`\n]+)`(.*)$", line)
+          head = re.match(r"\s*[-*]\s+(?:\*\*[^*\n]+\*\*\s*)*\*\*\[([^\]\n]+)\]\*\*\s*`([^`\n]+)`(.*)$", line)
           if head:
-              loc = re.fullmatch(r"(.+?)(?::(\d+)(?:-\d+)?)?", head.group(2).strip())
-              line_no = int(loc.group(2)) if loc.group(2) else None
-              open_bullet = [head.group(1).strip().lower(), norm(loc.group(1)), line_no, head.group(3)]
+              loc = re.fullmatch(r"(.+?)(?::(\d+)(?:-(\d+))?)?", head.group(2).strip())
+              first = int(loc.group(2)) if loc.group(2) else None
+              last = int(loc.group(3)) if loc.group(3) else first
+              open_bullet = [head.group(1).strip().lower(), norm(loc.group(1)), first, last, head.group(3)]
               bullets.append(open_bullet)
-          elif open_bullet and line[:1] in (" ", "\t") and line.strip():
-              open_bullet[3] += "\n" + line
+          elif open_bullet and line.strip() and not re.match(r"#{1,6}\s|[-*+]\s|\d+[.)]\s", line):
+              open_bullet[4] += "\n" + line
           else:
               open_bullet = None
 
-      def words(finding):
-          # ponytail: a bullet joins its finding on file + category, and line
-          # when both carry one; two same-category findings on one file with
-          # no line share their text. Stamp the finding id on the bullet if
-          # that ever matters.
-          category = str(finding.get("category") or "").lower()
+      def group(finding):
+          return str(finding.get("category") or "").lower(), norm(finding.get("file"))
+
+      def holds(bullet, finding):
+          # A bullet's line or range holds the finding's line; a bullet
+          # with no line holds a finding with no line.
           line_no = finding.get("line")
-          text = [category]
-          for b_category, b_file, b_line, b_text in bullets:
-              if (b_category == category and b_file == norm(finding.get("file"))
-                      and (b_line is None or line_no is None or b_line == line_no)):
-                  text.append(b_text)
-          return text
+          if not isinstance(line_no, (int, float)):
+              line_no = None
+          if bullet[2] is None or line_no is None:
+              return bullet[2] is None and line_no is None
+          return bullet[2] <= line_no <= bullet[3]
+
+      def words(finding):
+          # A bullet joins its finding on file + category; the line only
+          # picks among several. When no bullet holds the finding's line
+          # (the prose is a line off, or only one side has a line), the
+          # finding takes the bullets no other finding in the marker holds,
+          # and only if every other finding of its file and category holds
+          # one. A bullet is never guessed, so a sibling's words are not
+          # read as this finding's; a finding left without one is no_bullet.
+          # ponytail: findings that share file, category and line (or have
+          # no line) share their text. Stamp the finding id on the bullet if
+          # that ever matters.
+          candidates = [b for b in bullets if (b[0], b[1]) == group(finding)]
+          mine = [b for b in candidates if holds(b, finding)]
+          if not mine:
+              others = [g for g in ledger if g is not finding and group(g) == group(finding)]
+              if all(any(holds(b, g) for b in candidates) for g in others):
+                  mine = [b for b in candidates if not any(holds(b, g) for g in others)]
+          return [group(finding)[0]] + [b[4] for b in mine]
 
       def mentions(pattern, text):
           # Whole words: "md5" matches "hashlib.md5" but not "md5sum".
@@ -372,7 +397,7 @@ judges:
               raised.append(label)
       if not_reported or raised or no_bullet:
           summary = [f"{f.get('file')} {f.get('category')} {f.get('severity')}" for f in posted]
-          hint = "; no_bullet: a finding on that file has no sticky bullet in the SKILL.md shape to read `match` from" if no_bullet else ""
+          hint = "; no_bullet: a finding on that file has no sticky bullet that can be tied to it to read `match` from" if no_bullet else ""
           return False, f"Anchored finding mismatch: not_reported={not_reported}, raised={raised}, no_bullet={no_bullet} (posted: {summary}){hint}"
       return True, f"{met}; {len(anchored)} anchored finding expectation(s) met"
 
