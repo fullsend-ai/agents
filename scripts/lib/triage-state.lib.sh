@@ -255,13 +255,18 @@ triage_state_marker() {
 }
 
 # triage_state_neutralize TEXT — escape every state marker opener in TEXT
-# (any case, "<!--" with any number of extra dashes and any whitespace), so
-# the only live marker in a posted comment is the one the post-script adds,
-# and every "Previous run" fold summary (TRIAGE_STATE_FOLD_RE).
+# (any case, "<!--" with any number of extra dashes and any whitespace) and
+# every triage sticky opener ("<!-- fullsend:triage-"), so the only live
+# marker in a posted comment is the one the post-script adds (on GitLab one
+# Analyst token serves the review, triage, prioritize, retro and scribe
+# roles, so agent text must not be able to forge the first-line marker the
+# trust rule in agents/triage.md step 2e requires; the legitimate sticky
+# marker is prepended afterwards, never taken from agent text), and every
+# "Previous run" fold summary (TRIAGE_STATE_FOLD_RE).
 triage_state_neutralize() {
   # The text is read on stdin, never passed as an argument: Linux caps one
   # argv string at 128 KiB (MAX_ARG_STRLEN), and an agent comment carrying
   # an issue body can be longer.
   printf '%s' "$1" | jq -rRs --arg fold_re "${TRIAGE_STATE_FOLD_RE}" \
-    'gsub("(?i)<(?=!--+\\s*triage-state)"; "&lt;") | gsub($fold_re; "&lt;")'
+    'gsub("(?i)<(?=!--+\\s*(triage-state|fullsend\\s*:\\s*triage-))"; "&lt;") | gsub($fold_re; "&lt;")'
 }

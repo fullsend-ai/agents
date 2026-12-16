@@ -37,6 +37,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/prioritize-ops.lib.sh
 source "${SCRIPT_DIR}/lib/prioritize-ops.lib.sh"
+# shellcheck source=lib/triage-state.lib.sh
+source "${SCRIPT_DIR}/lib/triage-state.lib.sh"
 
 forge_validate_issue_url
 forge_parse_issue_url
@@ -179,6 +181,13 @@ if [[ "${FULLSEND_FORGE}" == "jira" ]]; then
 **Formula:** (Reach \($reach) x Impact \($impact) x Confidence \($confidence)) / Effort \($effort) = **\($score)**"' \
     "${RESULT_FILE}")
 fi
+
+# Only the triage post-script may post a live triage-state marker: on GitLab
+# one Analyst token serves the review, triage, prioritize, retro and scribe
+# roles, so a prioritize note from the same account would pass
+# agents/triage.md step 2e's author check. Escape every state marker the
+# agent reasoning carries; the sticky marker below stays live.
+COMMENT=$(triage_state_neutralize "${COMMENT}") || exit 1
 
 echo "Posting RICE comment..."
 forge_post_sticky_comment "${COMMENT}" "<!-- fullsend:prioritize-agent -->"

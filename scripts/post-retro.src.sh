@@ -39,6 +39,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/lib/retro-ops.lib.sh"
 # shellcheck source=lib/retro-inflight.lib.sh
 source "${SCRIPT_DIR}/lib/retro-inflight.lib.sh"
+# shellcheck source=lib/triage-state.lib.sh
+source "${SCRIPT_DIR}/lib/triage-state.lib.sh"
 
 # The context file carries originating Jira issue text. Remove it on every
 # exit so a reused runner does not keep Jira content between runs. pre-retro
@@ -558,6 +560,12 @@ if [[ -n "${INFLIGHT_SUMMARY}" ]]; then
   # a long narrative cannot erase them from a size-limited Jira comment.
   COMMENT=$(printf '%s\n\n%s' "${INFLIGHT_SUMMARY}" "${COMMENT}")
 fi
+# Only the triage post-script may post a live triage-state marker: on GitLab
+# one Analyst token serves the review, triage, prioritize, retro and scribe
+# roles, so a retro note from the same account would pass agents/triage.md
+# step 2e's author check. Escape every state marker and "Previous run" fold
+# summary the agent text carries, before the truncation measures the limit.
+COMMENT=$(triage_state_neutralize "${COMMENT}") || exit 1
 printf '%s\n' "${COMMENT}" > retro-summary.md
 
 if [[ "${RETRO_MODE}" != "issues_only" ]]; then
