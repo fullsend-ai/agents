@@ -174,8 +174,10 @@ function quote_end(s,   i, c) {
 # in a filename never becomes a real newline here; classify_path()
 # keeps every such path, so none of them reaches the summary.
 # A JSON-quoted `### File:` path (written by the forge skills) decodes
-# the same way: JSON shares \" and \\, writes non-ASCII raw, and its
-# control escapes (\n, \u001b) stay literal here too.
+# the same way: JSON shares \" and \\, the forge skills write non-ASCII
+# raw except the C1 controls and the line and paragraph separators, and
+# every escape of those or of a control (\n, \u001b, \u0085) stays
+# literal here too.
 function dequote(s,   out, i, c, n, j) {
   s = substr(s, 2, length(s) - 2)
   out = ""

@@ -100,6 +100,7 @@ script-test:
 	$(call run-timed,bash scripts/pr-review-shell-recipe-lint-test.sh)
 	$(call run-timed,bash scripts/pr-review-provisional-result-test.sh)
 	$(call run-timed,bash scripts/pr-review-remediation-test.sh)
+	$(call run-timed,bash scripts/pr-review-diff-heading-test.sh)
 	$(call run-timed,bash scripts/pr-review-dependency-scope-test.sh)
 	$(call run-timed,bash scripts/filter-review-diff-test.sh)
 	$(call run-timed,bash scripts/compose-subagent-prompt-test.sh)
