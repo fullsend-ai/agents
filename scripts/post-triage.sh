@@ -1739,9 +1739,10 @@ triage_state_marker() {
 # marker is prepended afterwards, never taken from agent text), and every
 # "Previous run" fold summary (TRIAGE_STATE_FOLD_RE).
 triage_state_neutralize() {
-  # The text is read on stdin, never passed as an argument: Linux caps one
-  # argv string at 128 KiB (MAX_ARG_STRLEN), and an agent comment carrying
-  # an issue body can be longer.
+  # The text reaches jq on stdin; the function argument is shell memory,
+  # not exec argv, so the 128 KiB MAX_ARG_STRLEN cap never applies (printf
+  # is a builtin, and the pipe carries an agent comment that may hold an
+  # issue body longer than the cap).
   printf '%s' "$1" | jq -rRs --arg fold_re "${TRIAGE_STATE_FOLD_RE}" \
     'gsub("(?i)<(?=!--+\\s*(triage-state|fullsend\\s*:\\s*triage-))"; "&lt;") | gsub($fold_re; "&lt;")'
 }
