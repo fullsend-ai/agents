@@ -561,16 +561,22 @@ _jira_code_stage_attachments() (
 
   # Description edit times come after the downloads, so a long changelog
   # never costs a document its share of the deadline. Each side compares
-  # against its own description. A failed or timed-out lookup only warns and
-  # leaves the value null: it is not a lookup error, which would report good
-  # staged documents as unavailable context.
+  # against its own description, and a side's changelog is read only when it
+  # has a staged document with a created time: with none, there is nothing to
+  # compare. A failed or timed-out lookup only warns and leaves the value
+  # null: it is not a lookup error, which would report good staged documents
+  # as unavailable context.
   phase=changelog
-  local description_updated="" parent_description_updated=""
-  if ! description_updated="$(_jira_code_description_updated "${issue_key}" "${work}/changelog.json")"; then
+  local description_updated="" parent_description_updated="" has_created
+  if has_created="$(jq -s --arg source issue 'any(.[]; .source == $source and .created != null)' "${documents}")" &&
+     [[ "${has_created}" == true ]] &&
+     ! description_updated="$(_jira_code_description_updated "${issue_key}" "${work}/changelog.json")"; then
     description_updated=""
     _jira_code_attachment_warning "issue description changelog"
   fi
   if [[ -n "${parent_key}" ]] &&
+     has_created="$(jq -s --arg source parent 'any(.[]; .source == $source and .created != null)' "${documents}")" &&
+     [[ "${has_created}" == true ]] &&
      ! parent_description_updated="$(_jira_code_description_updated "${parent_key}" "${work}/changelog.json")"; then
     parent_description_updated=""
     _jira_code_attachment_warning "parent description changelog"

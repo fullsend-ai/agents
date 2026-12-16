@@ -147,17 +147,21 @@ context, not a reason to stop.
   or any other published output.
 - When an attachment conflicts with the issue description, the
   description wins, and the conflict is mentioned in `pr_body`.
-- A document whose created is earlier than the last edit of its own
-  side's description (description_updated for issue documents,
-  parent_description_updated for parent documents) may have been
-  superseded by that edit. Compare its content with the description:
-  if the description replaces what the document says, treat the
-  document as background and name both it and the superseding part of
-  the description in pr_body; if the description does not cover what
-  the document says, implement from the document and say so in
-  pr_body. Age alone never supersedes. An equal created and edit time,
-  or a null on either side, needs no check. Parent documents follow
-  the parent publication rule.
+- An issue document whose `created` is earlier than
+  `description_updated` may have been superseded by that edit. Compare
+  its content with the issue's description: if the description replaces
+  what the document says, treat the document as background and name
+  both it and the superseding part of the description in `pr_body`; if
+  the description does not cover what the document says, implement from
+  the document and say so in `pr_body`. Age alone never supersedes. An
+  equal `created` and `description_updated`, or a `null` on either side,
+  needs no check. These implementation and reporting rules apply only to
+  the triggering issue's documents.
+- A parent document whose `created` is earlier than
+  `parent_description_updated` is compared with the parent's own
+  description for context only. Never implement parent-only
+  requirements, and never publish parent-only details in `pr_body` or
+  any other output: parent documents follow the parent publication rule.
 - Read each document from the top. When a read comes back truncated,
   use its headings and `grep` for the sections you need instead of
   paging through the whole file.

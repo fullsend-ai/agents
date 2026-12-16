@@ -1499,6 +1499,15 @@ for shape in missing-attachment false-attachment non-array-attachment invalid-at
     expected_queries+=('/issue/FEAT-8?fields=attachment')
     attachment_check "${shape}-keeps-parent-file" attachment_content parent/FEAT-8/review.md $'review\n'
   fi
+  # Only a side with a staged document that has a created time has its
+  # changelog read: the parent-only run reads the parent's, no run reads
+  # the issue's.
+  expected_changelogs=()
+  if [[ "${shape}" == invalid-attachment-with-parent ]]; then
+    expected_changelogs+=('/issue/FEAT-8/changelog?startAt=0&maxResults=100')
+  fi
+  attachment_check "${shape}-changelog-requests" attachment_requests changelog \
+    ${expected_changelogs[@]+"${expected_changelogs[@]}"}
   attachment_check "${shape}-exit" test "${RUN_EXIT}" -eq 0
   attachment_check "${shape}-manifest" attachment_manifest_matches '
     (.documents | map([.source, .key, .filename])) == $files and .unavailable == [] and
@@ -1594,7 +1603,7 @@ attachment_check empty-manifest attachment_manifest_matches '
 attachment_check empty-valid-zero-member-archive attachment_members
 attachment_check empty-no-parent-query attachment_requests issue "${ATTACHMENT_ISSUE_QUERY}"
 attachment_check empty-no-download attachment_requests attachment
-attachment_check empty-changelog-requested attachment_requests changelog '/issue/PROJ-42/changelog?startAt=0&maxResults=100'
+attachment_check empty-no-changelog-request attachment_requests changelog
 attachment_check stale-file-removed test ! -e "${ATTACHMENT_DIR}/stale"
 attachment_check runner-temp-sibling-kept test -f "${ATTACHMENT_TEMP}/keep"
 

@@ -644,7 +644,8 @@ A refinement can move requirements back into the description and leave
 the old attachment in place, so the manifest records when each side's
 description was last edited. After the downloads, the pre-script walks
 the issue's changelog (`/issue/{key}/changelog`, every page) and the
-parent's, and writes the latest `description` edit as
+parent's, each only when that side has a staged document with a
+non-null `created`, and writes the latest `description` edit as
 `description_updated` and `parent_description_updated`. Each staged
 document carries its Jira `created`. All three are normalized to UTC
 (`2026-11-20T10:00:00.000Z`), so they compare as strings. A value is
@@ -653,18 +654,21 @@ cannot be read or the staging deadline expires mid-walk. Such a failure
 logs a warning and fails open: it is not a lookup error, and the
 documents still stage.
 
-The runner does not flag documents; the judgment is the agent's. A
-document created strictly earlier than its own side's description edit
-(`description_updated` / `parent_description_updated`) is the trigger
-to check, not the verdict. The agent compares the document's content
-with the description. When the description replaces the document's
-content, the agent treats the document as background and names both the
-document and the superseding part of the description in the PR
-description; when the description does not cover what the document
-says, the agent implements from the document and says so. Age alone
-never supersedes, and an equal time or a `null` on either side (never
-edited, or the changelog could not be read) needs no check. Documents
-are never dropped. A runner-side reference flag is deferred: new-editor
+The runner does not flag documents; the judgment is the agent's. An
+issue document created strictly earlier than `description_updated` is
+the trigger to check, not the verdict. The agent compares the
+document's content with the description. When the description replaces
+the document's content, the agent treats the document as background and
+names both the document and the superseding part of the description in
+the PR description; when the description does not cover what the
+document says, the agent implements from the document and says so. Age
+alone never supersedes, and an equal time or a `null` on either side
+(never edited, or the changelog could not be read) needs no check. The
+implementation and reporting rules apply only to the triggering issue's
+documents: a parent document is compared with the parent's own
+description (`parent_description_updated`) for context only, and the
+agent never implements parent-only requirements or publishes
+parent-only details. Documents are never dropped. A runner-side reference flag is deferred: new-editor
 descriptions reference attachments through media ids rather than
 attachment ids, and filename matching alone is too fuzzy, so it needs a
 check against real payloads first
