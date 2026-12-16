@@ -776,7 +776,7 @@ run_test_no_pattern() {
 # The refused ready-for-triage add makes no label call (#2082).
 run_test_no_pattern "label-actions-ready-for-triage-not-applied" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady.","label_actions":{"reason":"Re-run triage.","actions":[{"action":"add","label":"ready-for-triage"}]}}' \
-  "fullsend-label-add test-org/test-repo#42 [fs:triage:ready"
+  "fullsend-label-add test-org/test-repo#42 [ready-for-triage]"
 
 run_test_no_pattern "label-actions-all-refused-no-reason" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady.","label_actions":{"reason":"Should not appear.","actions":[{"action":"add","label":"ready-to-code"}]}}' \
@@ -799,7 +799,7 @@ for pair in "bug:${CATEGORY_BUG_FIXTURE}" "documentation:${CATEGORY_DOCS_FIXTURE
     if [[ "${label}" == "${category}" ]]; then
       run_test_no_pattern "sufficient-${category}-keeps-${label}-label" \
         "${fixture}" \
-        "${CATEGORY_LABEL_DELETE} [${label}]"
+        "${CATEGORY_LABEL_DELETE} [fs:triage:category/${label}]"
     else
       run_test "sufficient-${category}-clears-stale-${label}-label" \
         "${fixture}" \
@@ -808,7 +808,7 @@ for pair in "bug:${CATEGORY_BUG_FIXTURE}" "documentation:${CATEGORY_DOCS_FIXTURE
   done
   for label in bug documentation feature question duplicate; do
     run_test_no_pattern "sufficient-${category}-preserves-bare-${label}" \
-      "${fixture}" "${CATEGORY_LABEL_DELETE}/${label} -X DELETE"
+      "${fixture}" "${CATEGORY_LABEL_DELETE} [${label}]"
   done
 done
 

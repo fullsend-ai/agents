@@ -2975,6 +2975,14 @@ if [[ "${HAS_RISK}" == "true" ]]; then
     forge_create_label "fs:review:risk/${RISK_LEVEL}" "PR risk: ${RISK_LEVEL}" "${RISK_COLOR}"
     forge_add_label_edit "fs:review:risk/${RISK_LEVEL}"
 
+    # Label writes are best effort. Retire the same-tier legacy label only
+    # after the forge confirms that its replacement is on the PR.
+    if risk_labels=$(forge_get_pr_labels) &&
+      grep -Fxq "fs:review:risk/${RISK_LEVEL}" <<< "${risk_labels}" &&
+      grep -Fxq "risk/${RISK_LEVEL}" <<< "${risk_labels}"; then
+      forge_remove_label_edit "risk/${RISK_LEVEL}"
+    fi
+
     # Post sticky risk comment
     RISK_RATIONALE=$(jq -r '(.risk_assessment.rationale // "No rationale provided.")[0:2000]' "${RESULT_FILE}" \
       | sed 's/<[^>]*>//g; s/!\[[^]]*\]([^)]*)//g; s/\[\([^]]*\)\]([^)]*)/\1/g; s/|/\\|/g')

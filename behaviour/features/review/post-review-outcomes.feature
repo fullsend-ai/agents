@@ -76,7 +76,7 @@ Feature: Review post-script outcomes
     And the agent will succeed to Emit review JSON
     And the review agent submitted "changes_requested"
     And the pull request has been closed
-    And the pull request has label "rejected"
+    And the pull request has label "fs:review:rejected"
     When the write actor posts "/fs-review" on the pull request
     Then the harness "review" workflow completes successfully
     And the harness "review" run was skipped by its pre-script

@@ -645,6 +645,11 @@ if [[ "\$1" == "api" ]] && [[ "\$2" == *"/labels" ]] && [[ "\$*" == *"--paginate
   exit 0
 fi
 
+if [[ "\$1" == "pr" && "\$2" == "view" && "\$*" == *"--json labels"* ]]; then
+  printf '%s\n' "\${MOCK_PR_LABELS:-}"
+  exit 0
+fi
+
 # gh pr edit ... --remove-label risk/* → log and succeed
 if [[ "\$1" == "pr" ]] && [[ "\$2" == "edit" ]] && [[ "\$*" == *"--remove-label"* ]] && [[ "\$*" == *"risk/"* ]]; then
   echo "gh \$*" >> "${GH_LOG}"
@@ -4638,7 +4643,7 @@ run_label_test_stdout "risk-invalid-level-warning" \
 
 run_label_test_no_pattern "risk-invalid-level-no-label" \
   "${RISK_INVALID_LEVEL}" \
-  "gh label create risk/"
+  "gh label create fs:review:risk/"
 
 # Invalid risk score → warning but label still applied (level is valid)
 RISK_INVALID_SCORE='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2","body":"LGTM","risk_assessment":{"score":99,"level":"high","rationale":"Bad score."}}'
@@ -4661,11 +4666,15 @@ for stale in low moderate elevated critical; do
     "${RISK_HIGH_RESULT}" "--remove-label fs:review:risk/${stale}"
 done
 
-# Keeping a tier must not clear either spelling of that tier's label.
+# Keep the current tier visible even when the canonical write fails.
+MOCK_PR_LABELS=$'risk/elevated\nfs:review:risk/elevated' \
+  run_label_test "risk-retire-legacy-after-canonical-write" \
+    "${RISK_RC_RESULT}" "--remove-label risk/elevated"
 run_label_test_no_pattern "risk-keep-canonical-elevated-not-removed" \
   "${RISK_RC_RESULT}" "--remove-label fs:review:risk/elevated"
-run_label_test_no_pattern "risk-keep-legacy-elevated-not-removed" \
-  "${RISK_RC_RESULT}" "--remove-label risk/elevated"
+MOCK_PR_LABELS="risk/elevated" \
+  run_label_test_no_pattern "risk-keep-legacy-when-canonical-missing" \
+    "${RISK_RC_RESULT}" "--remove-label risk/elevated"
 
 # ---------------------------------------------------------------------------
 # Outdated review-thread resolution (#1413)
