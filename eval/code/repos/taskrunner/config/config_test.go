@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -76,17 +77,28 @@ func TestLoadPartial(t *testing.T) {
 	if cfg.VerboseLogging != false {
 		t.Errorf("VerboseLogging = %v, want false (default)", cfg.VerboseLogging)
 	}
+	if cfg.Workers != 4 {
+		t.Errorf("Workers = %d, want 4 (default)", cfg.Workers)
+	}
 }
 
+// Each line must be a flat `key: value` (see README.md): a key with a
+// hyphen fails, and so does the parent line of a nested block.
 func TestLoadMalformedLine(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(path, []byte("not a valid line\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	_, err := Load(path)
-	if err == nil {
-		t.Error("Load() = nil error for malformed YAML, want error")
+	for _, content := range []string{
+		"not a valid line\n",
+		"max-retries: 5\n",
+		"runner:\n  workers: 2\n",
+	} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "config.yaml")
+		if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Load(path)
+		if err == nil || !strings.Contains(err.Error(), "malformed YAML") {
+			t.Errorf("Load(%q) error = %v, want a malformed YAML error", content, err)
+		}
 	}
 }
 
@@ -97,7 +109,7 @@ func TestLoadUnknownKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := Load(path)
-	if err == nil {
-		t.Error("Load() = nil error for unknown key, want error")
+	if err == nil || !strings.Contains(err.Error(), "unknown config key: bogus_key") {
+		t.Errorf("Load() error = %v, want unknown config key: bogus_key", err)
 	}
 }

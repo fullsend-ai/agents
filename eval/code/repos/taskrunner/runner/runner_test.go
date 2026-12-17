@@ -33,15 +33,15 @@ func TestRunHappyPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	called := false
+	var called int32
 	r.Register(Task{Name: "test", Fn: func(ctx context.Context) error {
-		called = true
+		atomic.StoreInt32(&called, 1)
 		return nil
 	}})
 	if err := r.Run(); err != nil {
 		t.Fatal(err)
 	}
-	if !called {
+	if atomic.LoadInt32(&called) != 1 {
 		t.Error("task was not executed")
 	}
 }
@@ -66,7 +66,13 @@ func TestRunRetriesUntilSuccess(t *testing.T) {
 	}
 }
 
+// Waits out a real one-second timeout: New rejects a Timeout below 1 and
+// the unit is whole seconds, so no faster configuration exists. -short
+// skips it.
 func TestRunTimeoutCancelsAttempt(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits out a real 1s task timeout")
+	}
 	r, err := New(config.Config{Workers: 1, Timeout: 1, MaxRetries: 0})
 	if err != nil {
 		t.Fatal(err)

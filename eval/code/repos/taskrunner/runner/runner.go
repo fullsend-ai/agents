@@ -40,7 +40,8 @@ func (r *Runner) Register(t Task) {
 }
 
 // Run executes all registered tasks with retry and timeout logic.
-// It processes tasks concurrently based on the runner's configuration.
+// It processes tasks concurrently based on the runner's configuration,
+// waits for all of them, and returns the first error.
 func (r *Runner) Run() error {
 	sem := make(chan struct{}, r.cfg.Workers)
 	errs := make(chan error, len(r.tasks))
@@ -53,12 +54,14 @@ func (r *Runner) Run() error {
 		}(task)
 	}
 
+	// Collect every result before returning, so no task outlives Run.
+	var firstErr error
 	for range r.tasks {
-		if err := <-errs; err != nil {
-			return err
+		if err := <-errs; err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
-	return nil
+	return firstErr
 }
 
 func (r *Runner) runWithRetry(t Task) error {
