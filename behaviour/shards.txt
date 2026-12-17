@@ -8,6 +8,6 @@
 # behaviour-tests.yml.
 a 2 4 features/code/branch-namespace.feature
 b 2 4 features/fix.feature features/retro.feature
-c 2 4 features/review/post-review-outcomes.feature:30 features/review/post-review-outcomes.feature:43
-d 2 4 features/review/post-review-outcomes.feature:63 features/review/post-review-outcomes.feature:87
+c 2 4 features/review/post-review-outcomes.feature:31 features/review/post-review-outcomes.feature:44
+d 2 4 features/review/post-review-outcomes.feature:64 features/review/post-review-outcomes.feature:88
 e 3 6 features/prioritize.feature features/triage.feature

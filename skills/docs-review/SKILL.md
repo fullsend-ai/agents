@@ -113,22 +113,24 @@ will be missed by syntax-specific patterns alone. See the
 `docs-currency` sub-agent's "Rename/deprecation pattern strategy"
 section for the full approach.
 
-Run the script in a single Bash call:
+The identifiers come from the PR's code, so never type them into the
+command. Write them, one per line, with your file-writing tool to
+`/tmp/docs-identifiers.txt`, then run the script in a single Bash call:
 
 ```bash
-for id in "identifier1" "identifier2" "identifier3"; do
-  matches=$(grep -rl "$id" --include="*.md" --include="*.rst" --include="*.adoc" . 2>/dev/null)
+while IFS= read -r id; do
+  matches=$(grep -rl -e "$id" --include="*.md" --include="*.rst" --include="*.adoc" . 2>/dev/null)
   if test -n "$matches"; then
     echo "MATCH: $id -> $matches"
   else
     echo "NO_MATCH: $id"
   fi
-done
+done < /tmp/docs-identifiers.txt
 ```
 
-Include every identifier from every checklist entry in the `for`
-loop. The script handles the searching mechanically — no identifiers
-are skipped.
+Include every identifier from every checklist entry in the file. The
+script handles the searching mechanically — no identifiers are
+skipped.
 
 From the script output, collect all matched doc files into a
 candidate list. Exclude documentation files that are already modified

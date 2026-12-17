@@ -42,12 +42,42 @@ jobs:
 
       - name: Install pinact
         run: |
+          set -euo pipefail
           curl -sSfL "https://github.com/suzuki-shunsuke/pinact/releases/download/v4.1.0/pinact_linux_amd64.tar.gz" -o /tmp/pinact.tar.gz
           echo "8fcbf1b3e95551c82fd995535e3c1defa70e23299ce36eb3afd6c98778de6ca0  /tmp/pinact.tar.gz" | sha256sum -c
           tar xzf /tmp/pinact.tar.gz -C /usr/local/bin pinact
 
       - name: Run pre-commit on all files
         run: pre-commit run --all-files
+
+      # ADR 0128 Decision 2: harness publication CI blocks on Harness.Lint()
+      # SeverityError findings. `fullsend lint` exits non-zero on error-level
+      # diagnostics only (no --strict), so deprecation warnings stay advisory.
+      # The steps run inside the org-required `test` job so a SeverityError
+      # blocks the PR and merge-queue admission (#1752).
+      # scripts/lint-harnesses.sh lints the repo-root config and also every
+      # published harness/*.yaml, including ones config.yaml does not
+      # register (such as scribe).
+      # The fullsend version comes from go.mod, so the lint tracks the same
+      # pin Renovate bumps for the Go tests.
+      - name: Install pinned fullsend
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(awk '$1 == "require" && $2 == "github.com/fullsend-ai/fullsend" {print $3}' go.mod)"
+          test -n "${version}"
+          asset="fullsend_${version#v}_linux_amd64.tar.gz"
+          dir="${RUNNER_TEMP}/fullsend"
+          mkdir -p "${dir}"
+          gh release download "${version}" -R fullsend-ai/fullsend -D "${dir}" -p "${asset}" -p checksums.txt
+          (cd "${dir}" && sha256sum -c --ignore-missing checksums.txt)
+          tar xzf "${dir}/${asset}" -C "${dir}" fullsend
+          echo "${dir}" >> "${GITHUB_PATH}"
+          "${dir}/fullsend" --version
+
+      - name: Lint harnesses
+        run: bash scripts/lint-harnesses.sh --offline
 
   commit-lint:
     runs-on: ubuntu-24.04

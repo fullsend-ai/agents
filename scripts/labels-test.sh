@@ -86,6 +86,14 @@ run_test "defaults-applied-color" \
   "$(get_forge_call 0)"
 
 # Test 4: Explicit description/color overrides defaults.
+for agent in triage code review; do
+  setup_test
+  forge_ensure_label "fs:${agent}:ready"
+  run_test "canonical-${agent}-dispatch-defaults" \
+    "fs:${agent}:ready Triggers ${agent} agent dispatch 0E8A16" \
+    "$(get_forge_call 0)"
+done
+
 setup_test
 forge_ensure_label "ready-for-review" "Custom desc" "FF0000"
 run_test "explicit-overrides-default" \
