@@ -27,11 +27,12 @@ TESTS=0
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-# The judge assertions need yq (the script-test workflow installs it). Fail
-# hard rather than skip, so a missing dependency can never yield a green run
-# in which no judge was exercised.
-if ! command -v yq >/dev/null 2>&1; then
-  echo "ERROR: yq is required to extract judge blocks from ${EVAL_YAML}" >&2
+# The judge assertions need mikefarah yq v4, the same range check
+# scripts/post-code.sh makes (the script-test workflow pins v4.47.1). Fail
+# hard rather than skip, so a missing or different yq can never yield a
+# green run in which no judge was exercised.
+if [[ "$(yq --version 2>/dev/null)" != *mikefarah/yq*" version v4."* ]]; then
+  echo "ERROR: mikefarah yq v4 is required to extract judge blocks from ${EVAL_YAML}" >&2
   exit 1
 fi
 EXPECT_CALC='{"expected_files": ["calc.py"]}'
