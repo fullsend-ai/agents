@@ -517,10 +517,12 @@ uses the un-overridden harness default (`JIRA_SPLIT_TRANSITION="Obsolete"`,
 including when `JIRA_COMPLETED_TRANSITION` is unset and falls back to it) and
 `"Obsolete"` is not offered in the workflow, the post-script emits a warning and
 falls back to `fullsend issues transition --state closed`, which skips issues
-already in a `done`-category status, applies the single available
-`done`-category transition (failing loudly if multiple `done`-category
-transitions are ambiguous), and fills a required resolution by ID only when Jira
-offers a single allowed value with no default. Note that when only a single
+already in a `done`-category status, selects the available `done`-category
+transition (in Fullsend v0.59.0+, breaking ties by `Done`, `Closed`, then
+`Resolved`; failing loudly if multiple `done`-category transitions remain
+ambiguous), and fills a required resolution by ID when Jira offers a single
+allowed value with no default (or, in Fullsend v0.59.0+ under `--state closed`,
+uses the site default resolution when allowed). Note that when only a single
 `done`-category transition is offered, `--state closed` will apply it even if
 its workflow meaning is a rejection/won't-do state (such as `"Won't Do"`,
 `"Duplicate"`, or `"Cannot Reproduce"`). The `--state closed` fallback applies
@@ -534,8 +536,9 @@ Operators whose workflows lack `"Obsolete"`, have multiple `done`-category
 transitions, or expose rejection-style `done` transitions should set
 `JIRA_COMPLETED_TRANSITION` and `JIRA_SPLIT_TRANSITION` explicitly. Because
 `post-triage.sh` does not pass `--resolution`, any close transition that
-requires a resolution must either define a default value or offer a single
-allowed value.
+requires a resolution must define a default value or offer a single allowed
+value (or, for `--state closed` in Fullsend v0.59.0+, include the site default
+resolution among its allowed values).
 
 Cross-project issue creation for Jira prerequisites is checked by the
 fullsend CLI against the Jira connection's `allowed_targets.projects` in
