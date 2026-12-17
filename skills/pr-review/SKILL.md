@@ -262,9 +262,8 @@ minified/sourcemap, vendored, generated; migrations exempt) and its
 residual risk are in `filter-review-diff.sh`'s header.
 
 `$S` (never on stdout) is the orchestrator's context only; step 7
-discloses its paths. Only the diffs omit those files: the composer
-builds the PR-head manifest and the changed-file list from the
-workspace files and still names them.
+discloses its paths. Only the diffs omit those files: the composer's
+PR-head manifest and changed-file list still name them.
 
 ### 3. Triage
 
