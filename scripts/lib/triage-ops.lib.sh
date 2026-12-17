@@ -114,6 +114,57 @@ tracker_remove_label() {
   _triage_label_change remove "$1"
 }
 
+# --- Label reads and reset (fullsend CLI) ---
+
+# tracker_list_issue_labels — print the triaged issue's labels, one per line,
+# in the order `fullsend issues get` lists them. Fails when they cannot be
+# read or the CLI returns no labels array.
+tracker_list_issue_labels() {
+  local issue
+  issue=$(issues_cli get --project "${REPO}" --number "$(_triage_cli_number)") || return 1
+  if ! jq -e '.labels | type == "array" and all(.[]; type == "string")' \
+      <<<"${issue}" > /dev/null 2>&1; then
+    echo "ERROR: fullsend issues get returned no labels for issue ${ISSUE_NUMBER}" >&2
+    return 1
+  fi
+  jq -r '.labels[]' <<<"${issue}"
+}
+
+# tracker_strip_labels LABEL... — remove each LABEL from the triaged issue, in
+# order. A refused or failed removal is reported and the remaining labels are
+# still removed; tracker_verify_labels_stripped decides whether the reset
+# succeeded.
+tracker_strip_labels() {
+  local label
+  for label in "$@"; do
+    tracker_remove_label "${label}" || true
+  done
+}
+
+# tracker_verify_labels_stripped LABEL... — fail when the triaged issue still
+# carries any LABEL (exact match), naming those labels in issue order, or when
+# its labels cannot be read.
+tracker_verify_labels_stripped() {
+  local current_labels current label remaining=""
+  current_labels=$(tracker_list_issue_labels) || {
+    echo "ERROR: cannot verify label state — fullsend issues get failed" >&2
+    return 1
+  }
+  while IFS= read -r current; do
+    [[ -z "${current}" ]] && continue
+    for label in "$@"; do
+      if [[ "${current}" == "${label}" ]]; then
+        remaining="${remaining:+${remaining}, }${current}"
+        break
+      fi
+    done
+  done <<< "${current_labels}"
+  if [[ -n "${remaining}" ]]; then
+    echo "ERROR: triage labels still present after reset: ${remaining}" >&2
+    return 1
+  fi
+}
+
 # --- Components (fullsend CLI) ---
 #
 # Only Jira has project components. The CLI's component commands exit with

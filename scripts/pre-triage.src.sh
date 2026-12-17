@@ -25,11 +25,14 @@
 #   RUNNER_TEMP                 — directory the issue images (GitHub) and the
 #                                 component data are staged in
 #   FULLSEND_DIR                — .fullsend directory for the `fullsend issues`
-#                                 component reads (see lib/issues-cli.lib.sh)
+#                                 label and component reads and label removals
+#                                 (see lib/issues-cli.lib.sh)
 #
-# IMPORTANT: Uses the labels API directly (DELETE /issues/{number}/labels/{name})
-# instead of gh issue edit. gh issue edit uses PATCH /issues/{number}
-# which fires issues.edited, re-triggering the triage dispatch in the shim workflow.
+# Labels are read with `fullsend issues get` and removed with `fullsend issues
+# remove-label` on every tracker. On GitHub the CLI removes a label with the
+# labels API (DELETE /issues/{number}/labels/{name}), not PATCH
+# /issues/{number}, which fires issues.edited and would re-trigger the triage
+# dispatch in the shim workflow.
 
 set -euo pipefail
 
@@ -51,6 +54,10 @@ source "${SCRIPT_DIR}/lib/triage-components.lib.sh"
 tracker_validate_issue_url
 echo "::notice::🔗 Triage target: $(_gha_sanitize "${ISSUE_URL}")"
 tracker_parse_issue_url
+# The triaged issue's repository is the source repository the CLI always
+# allows (lib/issues-cli.lib.sh).
+# shellcheck disable=SC2034 # read by issues_cli
+ISSUES_CLI_SOURCE_REPO="${REPO}"
 
 # Skip labels (#2076): skip-triage, or a label listed in TRIAGE_SKIP_LABELS,
 # keeps the issue with a planning process. Skip before the label reset so a
@@ -119,8 +126,4 @@ fi
 # components with the fullsend CLI on the runner, for harness/triage.yaml to
 # copy into the sandbox. The jira-components skill reads that file; the
 # sandbox has no tracker access for it. Never fails the run.
-# The triaged issue's repository is the source repository the CLI always
-# allows (lib/issues-cli.lib.sh).
-# shellcheck disable=SC2034 # read by issues_cli
-ISSUES_CLI_SOURCE_REPO="${REPO}"
 triage_stage_components
