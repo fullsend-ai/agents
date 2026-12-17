@@ -1,0 +1,18 @@
+{
+  "PROJ-42": {
+    "key": "PROJ-42",
+    "fields": {
+      "attachment": [
+        {
+          "id": "81",
+          "filename": "notes.md",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 11,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/81",
+          "mock_body": "test notes\n"
+        }
+      ]
+    }
+  }
+}

@@ -252,6 +252,26 @@ if ! command -v openshell >/dev/null 2>&1; then
   exit 1
 fi
 
+# Fail fast if the OTel SDK kill switch is set. fullsend's telemetry.Setup
+# checks this (case-insensitively, matched here) before it even opens
+# run-telemetry.jsonl, so it never writes the file at all — not just
+# skipping remote export. The migrated judges (max_turns, max_cost,
+# sandbox_started) read num_turns/cost_usd from that file's root "run"
+# span, so with the kill switch set they'd fail as if the sandbox or run
+# itself had failed, not because of this env var. A caller who only wants
+# to disable remote export should unset OTEL_EXPORTER_OTLP*_ENDPOINT
+# instead; this does not need to be set at all for a local run.
+otel_sdk_disabled="${OTEL_SDK_DISABLED:-}"
+# Trim leading/trailing whitespace only (not internal), matching Go's
+# strings.TrimSpace, then lowercase, matching strings.EqualFold.
+otel_sdk_disabled="${otel_sdk_disabled#"${otel_sdk_disabled%%[![:space:]]*}"}"
+otel_sdk_disabled="${otel_sdk_disabled%"${otel_sdk_disabled##*[![:space:]]}"}"
+if [[ "$(printf '%s' "$otel_sdk_disabled" | tr '[:upper:]' '[:lower:]')" == "true" ]]; then
+  echo "ERROR: OTEL_SDK_DISABLED=true is set. This also disables fullsend's local run-telemetry.jsonl file, which the eval's behavioral judges (max_turns, max_cost, sandbox_started) now read instead of metrics.json (agents#266) — with it set, those judges fail as if the sandbox or run had failed, not because of this setting." >&2
+  echo "       Unset OTEL_SDK_DISABLED to run evals. To disable only remote export, leave OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_EXPORTER_OTLP_TRACES_ENDPOINT unset instead — fullsend still writes the local file either way." >&2
+  exit 1
+fi
+
 WORKSPACE_PY="${HARNESS_DIR}/skills/eval-run/scripts/workspace.py"
 EXECUTE_PY="${HARNESS_DIR}/skills/eval-run/scripts/execute.py"
 SCORE_PY="${HARNESS_DIR}/skills/eval-run/scripts/score.py"

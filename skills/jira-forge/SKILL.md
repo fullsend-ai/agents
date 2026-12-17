@@ -100,7 +100,8 @@ that could be mistaken for an empty result set.
 Jira records an issue's parent in its `parent` field: a sub-task's parent
 issue, or the epic a story or task belongs to. The parent can be in another
 project. Read the parent's key first; empty output means the issue has no
-parent. Then fetch the parent's summary, description, and status. The same
+parent. Then fetch the parent's summary, description, status, and attachment
+count. The same
 response carries the parent's own `parent` field, which names the next
 ancestor. Replace `<parent-key>` with the key printed by the first command.
 Run each command as its own call; shell options do not carry over between
@@ -131,11 +132,16 @@ JIRA_AUTH="${JIRA_EMAIL:+${JIRA_EMAIL}:}${JIRA_TOKEN_NOW}"
 
 # The parent's content, plus its own parent's key for the next hop
 curl --fail-with-body --silent "${JIRA_AUTH_FLAG}" "${JIRA_AUTH}" \
-  "${JIRA_API_URL:-${JIRA_BASE_URL}}/rest/api/3/issue/<parent-key>?fields=summary,description,status,issuetype,parent" \
+  "${JIRA_API_URL:-${JIRA_BASE_URL}}/rest/api/3/issue/<parent-key>?fields=summary,description,status,issuetype,parent,attachment" \
   | jq '{key, summary: .fields.summary, status: .fields.status.name,
       type: .fields.issuetype.name, next_parent: .fields.parent.key,
+      attachments: (.fields.attachment // [] | length),
       description: ([.fields.description | .. | .text? // empty] | join(" "))}'
 ```
+
+The `attachments` value is a count only — it never names a file. It
+lets a reader report that the parent carries attachment context
+without another request or a download.
 
 ## Searching for Duplicates and Related Issues
 
