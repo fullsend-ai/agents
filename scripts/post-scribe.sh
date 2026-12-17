@@ -1441,13 +1441,14 @@ _scribe_jira_add_labels() {
 
 # Resolve an exact label against cached project/type metadata. Never use a
 # disabled or ambiguous option, or the explicit fallback "Uncategorized".
+# Check codepoints for NUL because jq 1.6's contains("\u0000") matches every string.
 tracker_activity_option_id() {
   local result="$1" index="$2"
   jq -er --slurpfile result "${result}" --argjson index "${index}" '
-    ($result[0].new_issues[$index].activity_type // "") as $label |
-    select(($label | test("\\S")) and ($label | ascii_downcase) != "uncategorized" and ($label | contains("\u0000") | not)) |
-    [.[] | select(.value == $label and .disabled != true)] |
-    select(length == 1) | .[0].id | strings | select(test("^[0-9]+$"))
+    ($result[0].new_issues[$index].activity_type // "") as $want |
+    select(($want | test("\\S")) and ($want | ascii_downcase) != "uncategorized" and ($want | explode | index(0) == null)) |
+    [.[] | select(.value == $want and .disabled != true)] |
+    select(length == 1) | .[0].id | strings | select(test("\\A[0-9]+\\z"))
   ' <<< "${SCRIBE_JIRA_ACTIVITY_OPTIONS}"
 }
 
@@ -1556,7 +1557,7 @@ _scribe_jira_createmeta_all() {
 # required create field without a default is one scribe supplies. Fails
 # before any create call when the project needs extra fields.
 tracker_validate_create() {
-  local types type_id meta missing
+  local types type_id meta missing field_meta
   local field
   for field in "${SCRIBE_JIRA_ACCEPTANCE_FIELD}" "${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}"; do
     if [[ -n "${field}" && ! "${field}" =~ ^customfield_[0-9]+$ ]]; then
@@ -1592,9 +1593,34 @@ tracker_validate_create() {
     return 1
   }
   if [[ -n "${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}" ]]; then
-    SCRIBE_JIRA_ACTIVITY_OPTIONS=$(printf '%s' "${meta}" | jq -c --arg field "${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}" '
-      [.[] | select((.fieldId // .key) == $field and .schema.type == "option") |
-       .allowedValues | arrays | .[] | objects]')
+    field_meta=$(jq -c --arg field "${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}" \
+      '[.[] | select((.fieldId // .key) == $field)][0] // empty' <<< "${meta}")
+    if [[ -z "${field_meta}" ]]; then
+      echo "ERROR: Jira Activity Type field ${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD} is not on the create screen; check the field ID and screen configuration" >&2
+      return 1
+    fi
+    if ! jq -e '.schema.type == "option" and ((.schema.custom // "") | endswith(":cascadingselect") | not)' \
+        <<< "${field_meta}" >/dev/null; then
+      echo "ERROR: Jira Activity Type field ${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD} must be single-select" >&2
+      return 1
+    fi
+    SCRIBE_JIRA_ACTIVITY_OPTIONS=$(jq -c '[.allowedValues | arrays | .[] | objects]' <<< "${field_meta}")
+    if ! jq -e 'any(.[]; .disabled != true and (.value | strings | test("\\S")) and (.id | strings | test("\\A[0-9]+\\z")))' \
+        <<< "${SCRIBE_JIRA_ACTIVITY_OPTIONS}" >/dev/null; then
+      echo "ERROR: Jira Activity Type field ${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD} has no enabled options with usable IDs in create metadata" >&2
+      return 1
+    fi
+  fi
+  if [[ -n "${SCRIBE_JIRA_ACCEPTANCE_FIELD}" ]]; then
+    field_meta=$(jq -c --arg field "${SCRIBE_JIRA_ACCEPTANCE_FIELD}" \
+      '[.[] | select((.fieldId // .key) == $field)][0] // empty' <<< "${meta}")
+    if [[ -z "${field_meta}" ]]; then
+      # An edit-only textarea can be valid even if absent from create metadata.
+      echo "WARNING: Jira Acceptance Criteria field ${SCRIBE_JIRA_ACCEPTANCE_FIELD} is not on the create screen; verify the field ID and that it is an editable textarea" >&2
+    elif ! jq -e '(.schema.custom // "") | endswith(":textarea")' <<< "${field_meta}" >/dev/null; then
+      echo "ERROR: Jira Acceptance Criteria field ${SCRIBE_JIRA_ACCEPTANCE_FIELD} must be a textarea" >&2
+      return 1
+    fi
   fi
   missing=$(printf '%s' "${meta}" | jq -r '
     [.[]

@@ -144,6 +144,8 @@ fullsend agent add .fullsend/scribe.yaml --name scribe --fullsend-dir .
 | `SCRIBE_JIRA_PROJECT` | yes (Jira) | Project key for backlog reads and new issues |
 | `SCRIBE_JIRA_ISSUE_TYPE` | no | Issue type for new issues (default: `Task`) |
 | `SCRIBE_JIRA_LABELS` | no | Comma-separated allowlist of labels scribe may apply to Jira issues (default: `meeting-notes`) |
+| `SCRIBE_JIRA_ACCEPTANCE_FIELD` | no | Jira textarea field ID for Acceptance Criteria. When unset, criteria stay in the description. See [Opt-in Jira fields](#opt-in-jira-fields) |
+| `SCRIBE_JIRA_ACTIVITY_TYPE_FIELD` | no | Jira single-select field ID for Activity Type. When unset, no Activity Type is written. See [Opt-in Jira fields](#opt-in-jira-fields) |
 | `JIRA_BASE_URL` | yes (Jira) | `https://<site>.atlassian.net` (Jira Cloud only); used for links |
 | `JIRA_API_URL` | yes (OAuth mode) | Where REST calls go: the Atlassian API gateway for the site. `fullsend run` does not set it for scribe, because scribe runs are not Jira-sourced. In token mode it falls back to `JIRA_BASE_URL` when unset |
 | `FULLSEND_JIRA_TOKEN` | yes (token mode) | Jira API token, set as a repository secret. The harness above maps it to `JIRA_TOKEN` for the scripts |
@@ -261,9 +263,16 @@ env:
   Ambiguous work omits the label; a supplied blank, unknown or `Uncategorized`
   label is skipped with a warning. When unset, no Activity Type is written.
 
-Fields must be editable on the new issue. Each is written independently after
-creation, so Jira rejecting one cannot block the other or fail the run. Scribe
-retries transient edit failures without retrying issue creation. It skips field
+Fields must be editable on the new issue. Activity Type must also be on the
+create screen for the configured project and issue type. Scribe stops before
+creating issues if it can't find that field there, the field isn't single-select,
+or it has no enabled options with usable IDs. If Acceptance Criteria is on the
+create screen, Scribe checks that it's a textarea. If it's absent, Scribe warns
+once and still attempts the edit, since an edit-only textarea can be valid.
+
+Each field is written independently after creation, so Jira rejecting one
+cannot block the other or fail the run. Scribe retries transient edit failures
+without retrying issue creation. It skips field
 writes if the runner's Jira REST endpoint cannot be verified against the site
 in the URL returned by Fullsend. Field warnings appear in logs, the step
 summary and Slack (when configured). Dry

@@ -135,8 +135,15 @@ if [[ "\${URL}" == *"atlassian.net/rest/api/3"* ]]; then
         echo '{"fields":[{"fieldId":"summary","required":true,"hasDefaultValue":false},{"fieldId":"description","required":false,"hasDefaultValue":false}]}'
       elif [[ "\${JIRA_MOCK_NO_DESCRIPTION:-}" == "1" ]]; then
         echo '{"fields":[{"fieldId":"summary","required":true,"hasDefaultValue":false},{"fieldId":"labels","required":false,"hasDefaultValue":false}]}'
+      elif [[ -n "\${JIRA_MOCK_CUSTOM_META:-}" ]]; then
+        # Return custom fields on page two, using the alternate key property.
+        if [[ "\${URL}" == *"startAt=0"* ]]; then
+          echo '{"fields":[{"fieldId":"description"},{"fieldId":"labels"}],"isLast":false}'
+        else
+          jq -cn --argjson fields "\${JIRA_MOCK_CUSTOM_META}" '{fields: \$fields, isLast: true}'
+        fi
       else
-        echo '{"fields":[{"fieldId":"summary","required":true,"hasDefaultValue":false},{"fieldId":"description","required":false,"hasDefaultValue":false},{"fieldId":"labels","required":false,"hasDefaultValue":false},{"fieldId":"reporter","required":true,"hasDefaultValue":true},{"fieldId":"customfield_10464","schema":{"type":"option"},"allowedValues":[{"id":"951","value":"Future Sustainability"},{"id":"952","value":"Uncategorized"},{"id":"953","value":"Incidents & Support","disabled":true}]}]}'
+        echo '{"fields":[{"fieldId":"summary","required":true,"hasDefaultValue":false},{"fieldId":"description","required":false,"hasDefaultValue":false},{"fieldId":"labels","required":false,"hasDefaultValue":false},{"fieldId":"reporter","required":true,"hasDefaultValue":true},{"fieldId":"customfield_10718","schema":{"type":"string","custom":"com.atlassian.jira.plugin.system.customfieldtypes:textarea"}},{"fieldId":"customfield_10464","schema":{"type":"option"},"allowedValues":[{"id":"951","value":"Future Sustainability"},{"id":"952","value":"Uncategorized"},{"id":"953","value":"Incidents & Support","disabled":true},{"id":"954","value":"Future\u0000 Sustainability"}]}]}'
       fi
       ;;
     */search/jql)
@@ -1462,10 +1469,37 @@ JIRA_API_URL=https://mock-gateway.atlassian.net JIRA_MOCK_NO_CREATE_URL=1 \
 assert_fields_test "no-create-url-keeps-labels" grep -qE '^LABEL_PUT_DATA=.*meeting-notes' "${CURL_LOG}"
 
 export SCRIBE_JIRA_ACCEPTANCE_FIELD=customfield_10718 SCRIBE_JIRA_ACTIVITY_TYPE_FIELD=customfield_10464
-SCRIBE_DRY_RUN=true run_test_stdout "jira/custom-fields-dry-run" "${JIRA_FIELDS_ISSUE}" \
+CUSTOM_META='[{"key":"customfield_10464","schema":{"type":"option","custom":"com.atlassian.jira.plugin.system.customfieldtypes:select"},"allowedValues":[{"id":"951","value":"Future Sustainability"}]},{"key":"customfield_10718","schema":{"type":"string","custom":"com.atlassian.jira.plugin.system.customfieldtypes:textarea"}}]'
+SCRIBE_DRY_RUN=true JIRA_MOCK_CUSTOM_META="${CUSTOM_META}" run_test_stdout "jira/custom-fields-dry-run" "${JIRA_FIELDS_ISSUE}" \
   "Would set Activity Type (customfield_10464, option 951)"
 assert_fields_test "dry-run-routes-criteria" grep -qF 'Would set Acceptance Criteria (customfield_10718)' "${TMPDIR}/stdout.log"
+assert_fields_test "valid-page-two-fields-no-config-warning" test "$(grep -cF 'WARNING: Jira Acceptance Criteria field' "${TMPDIR}/stdout.log")" -eq 0
 assert_no_writes "jira/custom-fields-dry-run-no-writes"
+
+while IFS='|' read -r name transform diagnostic; do
+  JIRA_MOCK_CUSTOM_META=$(jq -c "${transform}" <<< "${CUSTOM_META}") \
+    run_test_stdout "jira/custom-meta-${name}" "${JIRA_FIELDS_ISSUE}" "" true
+  assert_fields_test "custom-meta-${name}-diagnostic" grep -qF "ERROR: Jira ${diagnostic}" "${TMPDIR}/stdout.log"
+  assert_fields_test "custom-meta-${name}-no-proposal-warning" test "$(grep -cF 'empty or unmatched Activity Type' "${TMPDIR}/stdout.log")" -eq 0
+  assert_fields_test "custom-meta-${name}-no-put" test "$(grep -cE '^(LABEL|CUSTOM)_PUT_DATA=' "${CURL_LOG}")" -eq 0
+  assert_no_writes "jira/custom-meta-${name}-no-create"
+done <<'META_CASES'
+missing-activity|del(.[0])|Activity Type field customfield_10464 is not on the create screen
+multi-select|.[0].schema.type = "array"|Activity Type field customfield_10464 must be single-select
+cascading-select|.[0].schema.custom = "com.atlassian.jira.plugin.system.customfieldtypes:cascadingselect"|Activity Type field customfield_10464 must be single-select
+missing-options|del(.[0].allowedValues)|Activity Type field customfield_10464 has no enabled options
+empty-options|.[0].allowedValues = []|Activity Type field customfield_10464 has no enabled options
+disabled-options|.[0].allowedValues[0].disabled = true|Activity Type field customfield_10464 has no enabled options
+bad-option-id|.[0].allowedValues[0].id = "invalid"|Activity Type field customfield_10464 has no enabled options
+newline-option-id|.[0].allowedValues[0].id = "951\n"|Activity Type field customfield_10464 has no enabled options
+single-line-criteria|.[1].schema.custom = "com.atlassian.jira.plugin.system.customfieldtypes:textfield"|Acceptance Criteria field customfield_10718 must be a textarea
+META_CASES
+
+TWO_FIELDS_ISSUES=$(jq -c '.new_issues += [(.new_issues[0] + {title:"Enable light mode"})]' <<< "${JIRA_FIELDS_ISSUE}")
+JIRA_MOCK_CUSTOM_META=$(jq -c 'del(.[1])' <<< "${CUSTOM_META}") \
+  run_test_stdout "jira/edit-only-criteria" "${TWO_FIELDS_ISSUES}" 'Created:'
+assert_fields_test "edit-only-criteria-warns-once" test "$(grep -cF 'WARNING: Jira Acceptance Criteria field customfield_10718 is not on the create screen' "${TMPDIR}/stdout.log")" -eq 1
+assert_fields_test "edit-only-criteria-still-writes" test "$(grep -c '^CUSTOM_PUT_DATA=.*"customfield_10718"' "${CURL_LOG}")" -eq 2
 
 SCRIBE_JIRA_LABELS='meeting-notes,team-a,split,left' run_test_stdout "jira/custom-fields-enabled" \
   "$(jq -c '.new_issues[0].labels = ["meeting-notes", "team-a", "split,left"]' <<< "${JIRA_FIELDS_ISSUE}")" "Created:"
@@ -1490,11 +1524,12 @@ assert_fields_test "legacy-related-section-retained" grep -qF '## Related' "${IS
 assert_fields_test "omitted-activity-no-warning" test "$(grep -c 'WARNING: Jira custom field skipped' "${TMPDIR}/stdout.log")" -eq 0
 
 for label in 'Invented label' '' 'Uncategorized' 'Incidents & Support' $'Future Sustainability\n'; do
-  BAD_ACTIVITY=$(jq -c --arg label "${label}" '.new_issues[0].activity_type = $label' <<< "${JIRA_FIELDS_ISSUE}")
+  BAD_ACTIVITY=$(jq -c --arg activity "${label}" '.new_issues[0].activity_type = $activity' <<< "${JIRA_FIELDS_ISSUE}")
   run_test_stdout "jira/invalid-activity-${label:-blank}" "${BAD_ACTIVITY}" 'empty or unmatched Activity Type'
   assert_fields_test "invalid-activity-no-write-${label:-blank}" test "$(grep -c '^CUSTOM_PUT_DATA=' "${CURL_LOG}")" -eq 1
 done
 
+# The mock metadata contains the exact value: a match must still reject NUL.
 NUL_ACTIVITY=$(jq -c '.new_issues[0].activity_type = "Future\u0000 Sustainability"' <<< "${JIRA_FIELDS_ISSUE}")
 run_test_stdout "jira/embedded-nul-activity" "${NUL_ACTIVITY}" 'empty or unmatched Activity Type'
 assert_fields_test "nul-activity-keeps-acceptance-only" test "$(grep -c '^CUSTOM_PUT_DATA=.*"customfield_10718"' "${CURL_LOG}")" -eq 1
