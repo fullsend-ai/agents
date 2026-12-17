@@ -913,8 +913,8 @@ A dimension dispatch failure records a `sub-agent-failure` finding
 at its step 5 severity, which is withheld from the challenger and
 carried straight through to 6e–6f, where it resolves per step 6f.
 
-Steps 6e–6f below refer to the *adjudicated set*: the challenger's
-`adjudicated_findings` plus the re-appended withheld findings (step 3
+Steps 6e–6f below refer to the *adjudicated set*: the validated
+`adjudicated` findings plus the re-appended withheld findings (step 3
 below); the unchanged 6a–6c set when the challenger was skipped; or,
 when it failed, the 6a–6c set plus the recorded `sub-agent-failure`
 finding (step 4 below).
@@ -963,41 +963,37 @@ wait: under 240, close it; with no `completed` message, apply item 4.
    challenger cannot adjudicate against the diff. The diff and files are read
    from disk, not pasted.
 
-3. Consume the challenger's output. The challenger returns a **different
-   format** from dimension sub-agents: an object with
-   `adjudicated_findings` and `removed_findings` arrays (not a flat
-   finding array). Parse accordingly:
+3. Validate the challenger's output with `scripts/validate-challenger.sh`;
+   its header comment is the authoritative rule list. Never validate by
+   hand. Write the JSON object the challenger returned, without a Markdown
+   fence, to `/tmp/challenger-output.json`, then run it on the 6a–6c set.
+   Add `--withhold-low-info` when the size guard triggered, and substitute
+   the config directory as in step 4 item 2:
 
-   - Require a parsed object with both arrays.
-   - Account for every challenged finding exactly once across
-     `adjudicated_findings` and `removed_findings`, whether or not
-     `adjudicated_findings` is empty. Match one-to-one on identity:
-     `original_category` + `original_file` + `original_line` (or
-     `original_description` when line-less) in `removed_findings`; a
-     `kept`/`downgraded` finding's `original_identity` (`category` +
-     `file` + `line`, or `description` when line-less) and each entry of
-     a `merged` finding's `merged_from` list in `adjudicated_findings`.
-     Match line-less inputs on the verbatim original description, never
-     the amended `description`. `removed_findings` never apply to
-     withheld findings.
-     A `removal_reason` must cite evidence. Missing, incomplete,
-     duplicated, ambiguous, unmatched, or evidence-free accounting is a
-     failure.
-   - Validate severity and category against the inputs, looked up in the
-     6a–6c set (invariants in `challenger.md` Constraints); `merged_from`
-     must never combine a `correctness`-dimension input with a
-     `security`-dimension input (resolve the dimension from the input's
-     `dimension`, else from the `challenger.md` Constraints category
-     table). Any violation is invalid
-     adjudication accounting, so the step 4 fallback applies.
-   - Strip `challenger_action`, `challenger_reason`, `original_identity`,
-     and `merged_from` from `adjudicated_findings` after accounting; log but
-     do not emit them. Keep each input's `id` and `dimension` on its
-     finding (`merged`: those of its top-level input).
-   - Replace the challenged subset with `adjudicated_findings`, then
-     re-append withheld findings (the size-withheld `low`/`info` findings and
-     the `sub-agent-failure` findings, never challenged).
-   - Log `removed_findings`, but exclude them from the final review.
+   ```bash
+   bash "${CLAUDE_CONFIG_DIR}/skills/pr-review/scripts/validate-challenger.sh" \
+     "${MERGED_FILE}" /tmp/challenger-output.json > /tmp/challenger-validation.json
+   ```
+
+   On `"valid": true`, replace the challenged subset with `adjudicated`,
+   then re-append withheld findings from `reappend` (the size-withheld
+   `low`/`info` findings and the `sub-agent-failure` findings, never
+   challenged):
+
+   ```json
+   {"valid": true, "violations": [],
+    "adjudicated": [{"severity": "medium", "category": "logic-error", "file": "a.go", "line": 10,
+                     "description": "Nil map write", "id": "f_a1", "dimension": "correctness"}],
+    "reappend": [{"severity": "high", "category": "sub-agent-failure", "file": "N/A",
+                  "description": "The security sub-agent did not return findings: timeout", "actionable": false}]}
+   ```
+
+   Log `removed_findings`, but exclude them from the final review.
+   `"valid": false` is invalid adjudication accounting: log `violations`
+   (for example `"challenged finding [injection-vuln] a.go:12 is not
+   accounted for"`) and apply the item 4 fallback. A missing script, a
+   non-zero exit (unparseable challenger output), or unparseable script
+   output gets the same fallback.
 
 4. If the challenger has a timeout or tool error, returns malformed output,
    no parsed object, or invalid adjudication accounting, or is skipped on the time
