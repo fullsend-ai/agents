@@ -43,6 +43,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/review-ops.lib.sh
 source "${SCRIPT_DIR}/lib/review-ops.lib.sh"
+# shellcheck source=lib/label-guard.lib.sh
+source "${SCRIPT_DIR}/lib/label-guard.lib.sh"
+# shellcheck source=lib/review-categories.lib.sh
+source "${SCRIPT_DIR}/lib/review-categories.lib.sh"
 
 forge_validate_pr_url
 forge_parse_pr_url
@@ -1099,34 +1103,16 @@ fi
 # (e.g. area/api, priority/high). Validate them here so the label reason
 # appears in the review body. Actual label API calls happen after posting.
 # ---------------------------------------------------------------------------
-REVIEW_CONTROL_LABELS=(
-  "ready-for-merge" "requires-manual-review" "rejected"
-  "ready-for-review" "fullsend-no-fix" "fullsend-fix"
-)
-
 is_control_label() {
-  # Forges match label names case-insensitively, so compare lowercased.
-  local label="${1,,}"
-  for cl in "${REVIEW_CONTROL_LABELS[@]}"; do
-    if [[ "${cl}" == "${label}" ]]; then
-      return 0
-    fi
-  done
-  # Pipeline-managed label prefixes
-  if [[ "${label}" == risk/* ]]; then
-    return 0
-  fi
-  # Maintainer-set per-PR fix budget (issue #1680)
-  if [[ "${label}" == fullsend-fix-budget/* ]]; then
-    return 0
-  fi
-  return 1
+  label_is_reserved_or_legacy_control "$1"
 }
 
 remove_stale_risk_labels() {
   local keep="${1:-}"
-  for stale_risk in "risk/low" "risk/moderate" "risk/elevated" "risk/high" "risk/critical"; do
-    [[ -n "${keep}" && "risk/${keep}" == "${stale_risk}" ]] && continue
+  for stale_risk in "risk/low" "risk/moderate" "risk/elevated" "risk/high" "risk/critical" \
+    "fs:review:risk/low" "fs:review:risk/moderate" "fs:review:risk/elevated" \
+    "fs:review:risk/high" "fs:review:risk/critical"; do
+    [[ -n "${keep}" && ( "risk/${keep}" == "${stale_risk}" || "fs:review:risk/${keep}" == "${stale_risk}" ) ]] && continue
     forge_remove_label_edit "${stale_risk}"
   done
 }
@@ -1161,8 +1147,8 @@ if [[ "${HAS_LABEL_ACTIONS}" == "true" ]]; then
     # Leading/trailing whitespace is rejected: forges (notably GitLab) trim
     # it, so " fullsend-fix-budget/2" would evade is_control_label yet still
     # act on the real control label.
-    if [[ "${LA_LABEL}" == *::* || "${LA_LABEL}" == " "* || "${LA_LABEL}" == *" " \
-          || ! "${LA_LABEL}" =~ ^[a-zA-Z0-9._/:\ +\-]+$ ]]; then
+    if label_has_edge_whitespace "${LA_LABEL}" || label_has_double_colon "${LA_LABEL}" \
+        || [[ ! "${LA_LABEL}" =~ ^[a-zA-Z0-9._/:\ +\-]+$ ]]; then
       echo "::warning::Refused label '${LA_LABEL_SHOWN}' -- contains invalid characters, a double colon, or leading/trailing whitespace"
       continue
     fi
@@ -1266,9 +1252,17 @@ if [[ "${HAS_RISK}" == "true" ]]; then
       critical) RISK_COLOR="B60205" ;;
     esac
 
-    echo "Applying risk/${RISK_LEVEL} label"
-    forge_create_label "risk/${RISK_LEVEL}" "PR risk: ${RISK_LEVEL}" "${RISK_COLOR}"
-    forge_add_label_edit "risk/${RISK_LEVEL}"
+    echo "Applying fs:review:risk/${RISK_LEVEL} label"
+    forge_create_label "fs:review:risk/${RISK_LEVEL}" "PR risk: ${RISK_LEVEL}" "${RISK_COLOR}"
+    forge_add_label_edit "fs:review:risk/${RISK_LEVEL}"
+
+    # Label writes are best effort. Retire the same-tier legacy label only
+    # after the forge confirms that its replacement is on the PR.
+    if risk_labels=$(forge_get_pr_labels) &&
+      grep -Fxq "fs:review:risk/${RISK_LEVEL}" <<< "${risk_labels}" &&
+      grep -Fxq "risk/${RISK_LEVEL}" <<< "${risk_labels}"; then
+      forge_remove_label_edit "risk/${RISK_LEVEL}"
+    fi
 
     # Post sticky risk comment
     RISK_RATIONALE=$(jq -r '(.risk_assessment.rationale // "No rationale provided.")[0:2000]' "${RESULT_FILE}" \
@@ -1625,17 +1619,8 @@ case "${ACTION}" in
     fi
     ;;
 esac
-PRIOR_FINDINGS_PROJECTION="$(jq -c --slurpfile unfiltered "${UNFILTERED_RESULT_FILE}" --argjson prior "${PRIOR_LEDGER}" --argjson effective "${LEDGER_EFFECTIVE}" --arg ledger_action "${LEDGER_ACTION}" '
-  def allowed_category:
-    IN(
-      "logic-error", "nil-deref", "off-by-one", "edge-case", "api-contract", "missing-test", "test-inadequate", "pattern-violation", "test-weakened", "test-removed", "mock-loosened", "assertion-weakened", "coverage-reduced", "test-poisoning", "split-payload", "stale-reference",
-      "auth-bypass", "rbac-violation", "data-exposure", "privilege-escalation", "injection-vuln", "sandbox-escape", "xss", "ssrf", "insecure-deserialization", "prompt-injection", "unicode-steganography", "bidi-override", "homoglyph-attack", "instruction-smuggling", "fail-open", "permission-expansion", "permission-reduction", "role-escalation", "workflow-permission", "secret-exposure",
-      "scope-exceeded", "tier-mismatch", "unauthorized-change", "scope-creep", "missing-authorization", "misleading-label", "design-direction", "complexity-ratio", "misplaced-abstraction", "architectural-conflict", "design-smell", "over-engineering", "under-engineering", "scope-bundling",
-      "naming-convention", "error-handling-idiom", "api-shape", "code-organization", "doc-style", "pattern-inconsistency",
-      "stale-doc", "missing-doc", "incorrect-doc", "incomplete-doc",
-      "breaking-api", "breaking-schema", "breaking-config", "breaking-cli", "missing-deprecation", "missing-version-bump", "backward-incompatible",
-      "uxd-evaluate-code-heuristics"
-    );
+PRIOR_FINDINGS_PROJECTION="$(jq -c --slurpfile unfiltered "${UNFILTERED_RESULT_FILE}" --argjson prior "${PRIOR_LEDGER}" --argjson effective "${LEDGER_EFFECTIVE}" --arg ledger_action "${LEDGER_ACTION}" --argjson allowed_categories "$(review_dimension_categories_json)" '
+  def allowed_category: IN($allowed_categories[]);
   def safe_path:
     type == "string" and length > 0 and . != "N/A" and
     test("^[ -~]+$") and
@@ -1988,12 +1973,12 @@ fi
 # labels in the loop that follows.
 OUTCOME_LABEL=""
 if [ "${ACTION}" = "approve" ] && [ "${DOWNGRADED}" = "false" ] && [ "${PR_IS_DRAFT}" != "true" ]; then
-  OUTCOME_LABEL="ready-for-merge"
+  OUTCOME_LABEL="fs:review:ready-for-merge"
 elif { [ "${ACTION}" = "approve" ] && { [ "${DOWNGRADED}" = "true" ] || [ "${PR_IS_DRAFT}" = "true" ]; }; } || \
      [ "${ACTION}" = "comment" ]; then
-  OUTCOME_LABEL="requires-manual-review"
+  OUTCOME_LABEL="fs:review:manual-review"
 elif [ "${ACTION}" = "reject" ]; then
-  OUTCOME_LABEL="rejected"
+  OUTCOME_LABEL="fs:review:rejected"
 fi
 
 # Remove stale outcome labels from prior runs, skipping the label we are
@@ -2005,7 +1990,8 @@ fi
 # stale ready-for-merge/requires-manual-review/rejected label from an
 # earlier run whose review did complete, and a failed run must not leave
 # that stale label in place (#1612).
-for stale_label in "ready-for-merge" "requires-manual-review" "rejected"; do
+for stale_label in "ready-for-merge" "requires-manual-review" "rejected" \
+  "fs:review:ready-for-merge" "fs:review:manual-review" "fs:review:rejected"; do
   [ "${stale_label}" = "${OUTCOME_LABEL}" ] && continue
   forge_remove_label_edit "${stale_label}"
 done
@@ -2024,29 +2010,29 @@ if [ "${ACTION}" = "failure" ]; then
   exit 1
 fi
 
-if [ "${OUTCOME_LABEL}" = "ready-for-merge" ]; then
-  echo "Approve disposition — applying ready-for-merge label"
-  forge_create_label "ready-for-merge" "All reviewers approved — ready to merge" "0E8A16"
-  forge_add_label_edit "ready-for-merge"
-elif [ "${OUTCOME_LABEL}" = "requires-manual-review" ]; then
+if [ "${OUTCOME_LABEL}" = "fs:review:ready-for-merge" ]; then
+  echo "Approve disposition — applying fs:review:ready-for-merge label"
+  forge_create_label "fs:review:ready-for-merge" "All reviewers approved — ready to merge" "0E8A16"
+  forge_add_label_edit "fs:review:ready-for-merge"
+elif [ "${OUTCOME_LABEL}" = "fs:review:manual-review" ]; then
   if [ "${PR_IS_DRAFT}" = "true" ] && [ "${ACTION}" = "approve" ]; then
-    echo "PR is a draft — skipping ready-for-merge, applying requires-manual-review"
+    echo "PR is a draft — skipping fs:review:ready-for-merge, applying fs:review:manual-review"
   else
-    echo "Review requires human judgment — applying requires-manual-review label"
+    echo "Review requires human judgment — applying fs:review:manual-review label"
   fi
-  forge_create_label "requires-manual-review" "Review requires human judgment" "FBCA04"
-  forge_add_label_edit "requires-manual-review"
-elif [ "${OUTCOME_LABEL}" = "rejected" ]; then
+  forge_create_label "fs:review:manual-review" "Review requires human judgment" "FBCA04"
+  forge_add_label_edit "fs:review:manual-review"
+elif [ "${OUTCOME_LABEL}" = "fs:review:rejected" ]; then
   if [ "${CLOSE_ON_REJECT}" = "true" ]; then
     echo "Reject disposition — closing PR and applying label"
   else
     echo "Reject disposition — leaving PR open (REVIEW_CLOSE_ON_REJECT=false)"
   fi
-  forge_create_label "rejected" "Approach rejected by review agent" "B60205"
+  forge_create_label "fs:review:rejected" "Approach rejected by review agent" "B60205"
   if [ "${CLOSE_ON_REJECT}" = "true" ]; then
     forge_close_pr "Closed by review agent: approach rejected."
   fi
-  forge_add_label_edit "rejected"
+  forge_add_label_edit "fs:review:rejected"
 elif [ "${ACTION}" = "request-changes" ]; then
   echo "Request-changes disposition — no outcome label (fix agent triggers on event)"
 fi

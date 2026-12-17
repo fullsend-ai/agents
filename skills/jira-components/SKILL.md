@@ -1,70 +1,63 @@
 ---
 name: jira-components
 description: >-
-  Use when discovering Jira project components and recommending component
-  assignments for the issue being triaged. Jira-only skill using curl against
-  the Jira Cloud REST API. Produces component_actions in the agent result JSON.
+  Use when recommending Jira component assignments for the issue being
+  triaged. Jira-only skill that reads the project's components and the
+  issue's current components from a file the pre-script stages. Produces
+  component_actions in the agent result JSON.
 ---
 
 # Jira Components
 
 Recommend component assignments for the issue being triaged. Jira projects
 can have a set of first-class components that categorize issues by area of
-ownership. This skill discovers the allowed components and recommends which
+ownership. This skill reads the allowed components and recommends which
 ones to assign.
 
-## Step 0: Derive variables from ISSUE_URL
+Do not query Jira for components. The pre-script reads them with the
+fullsend CLI before the sandbox starts and stages them in
+`/tmp/jira-components/components.json`. That file is the only source of
+component data.
+
+## Step 1: Read the staged component data
 
 ```bash
-ISSUE_KEY="${ISSUE_URL##*/browse/}"
-PROJECT_KEY="${ISSUE_KEY%-*}"
-echo "issue ${ISSUE_KEY}, project ${PROJECT_KEY}"
+jq '.' /tmp/jira-components/components.json
 ```
 
-## Step 1: Discover available components
+The file has a `status` field:
 
-Query the project's components from the Jira Cloud REST API. Pick the auth
-mode as the `jira` skill describes: Basic when `JIRA_USER_EMAIL` is set,
-Bearer when it is empty.
+| `status` | Meaning | What to do |
+|----------|---------|------------|
+| `ok` | `available` lists the project's components (`name`, and `description` when set). `current` lists the names already on the issue. | Continue to Step 2. |
+| `unsupported` | The tracker has no components. | Expected. Skip component assignment. |
+| `denied` | Reading the components was refused (`read` says which read). | Skip component assignment. |
+| `failed` | The components could not be read (`read` says which read). | Skip component assignment. |
 
-```bash
-JIRA_EMAIL="${JIRA_USER_EMAIL:-}"; JIRA_EMAIL="${JIRA_EMAIL//[[:space:]]/}"
-JIRA_AUTH_FLAG=--oauth2-bearer; test -n "${JIRA_EMAIL}" && JIRA_AUTH_FLAG=--user
-JIRA_TOKEN_NOW="$(cat /sandbox/fullsend-jira/token 2>/dev/null)"; JIRA_TOKEN_NOW="${JIRA_TOKEN_NOW:-${JIRA_TOKEN}}"
-JIRA_AUTH="${JIRA_EMAIL:+${JIRA_EMAIL}:}${JIRA_TOKEN_NOW}"
-ISSUE_KEY="${ISSUE_URL##*/browse/}"
-PROJECT_KEY="${ISSUE_KEY%-*}"
-curl --silent "${JIRA_AUTH_FLAG}" "${JIRA_AUTH}" \
-  "${JIRA_API_URL:-${JIRA_BASE_URL}}/rest/api/3/project/${PROJECT_KEY}/components" \
-  | jq '[.[] | {name, description}]'
-```
+Skip component assignment, without emitting `component_actions`, when:
 
-If the project has no components, skip component assignment entirely -- do not
-emit `component_actions`.
+- the file is missing or is not valid JSON;
+- `status` is anything other than `ok`;
+- `available` is not an array of objects with a string `name`, or `current`
+  is not an array of strings;
+- `available` is empty: the project defines no components.
 
-## Step 2: Check current components on the issue
+When you skip, do not read the components another way. You may say in
+`reasoning` that component data was unavailable and give the `status`.
 
-```bash
-JIRA_EMAIL="${JIRA_USER_EMAIL:-}"; JIRA_EMAIL="${JIRA_EMAIL//[[:space:]]/}"
-JIRA_AUTH_FLAG=--oauth2-bearer; test -n "${JIRA_EMAIL}" && JIRA_AUTH_FLAG=--user
-JIRA_TOKEN_NOW="$(cat /sandbox/fullsend-jira/token 2>/dev/null)"; JIRA_TOKEN_NOW="${JIRA_TOKEN_NOW:-${JIRA_TOKEN}}"
-JIRA_AUTH="${JIRA_EMAIL:+${JIRA_EMAIL}:}${JIRA_TOKEN_NOW}"
-ISSUE_KEY="${ISSUE_URL##*/browse/}"
-curl --silent "${JIRA_AUTH_FLAG}" "${JIRA_AUTH}" \
-  "${JIRA_API_URL:-${JIRA_BASE_URL}}/rest/api/3/issue/${ISSUE_KEY}?fields=components" \
-  | jq '[.fields.components[].name]'
-```
+## Step 2: Recommend components
 
-## Step 3: Recommend components
+Based on the issue content, the `available` components and the `current`
+components:
 
-Based on the issue content and the available components:
-
-- Recommend components to **add** if they clearly apply.
-- Recommend components to **remove** if a previously assigned component no
-  longer applies.
+- Recommend components to **add** if they clearly apply and are not in
+  `current`.
+- Recommend components to **remove** if they are in `current` and no
+  longer apply.
 - If no components clearly apply, do not emit `component_actions` at all.
   Silence is better than noise.
-- Only recommend components that exist in Step 1. Do not invent components.
+- Only recommend components whose `name` is in `available`. Do not invent
+  components.
 
 ## Output
 

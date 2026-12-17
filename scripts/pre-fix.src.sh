@@ -22,8 +22,9 @@
 #   FIX_CONFLICT_UPDATE_STRATEGY
 #                      — merge (default) or rebase; how to publish a
 #                        forge-reported merge conflict the agent reconciled
-#   RUNNER_TEMP        — GitHub: directory the finding-thread manifest is
-#                        written to (mounted into the sandbox by the harness)
+#   RUNNER_TEMP        — GitHub: directory the finding-thread manifest and
+#                        the human instruction file are written to (mounted
+#                        into the sandbox by the harness)
 #   FULLSEND_APP_SET   — GitHub: app-set prefix whose -review bot is also
 #                        trusted as a finding-thread author
 set -euo pipefail
@@ -127,11 +128,11 @@ if is_bot_user "${TRIGGER_SOURCE}"; then
   if PR_LABELS_LIVE="$(forge_get_pr_labels "${PR_NUMBER}")"; then
     FIX_BUDGET="$(fix_budget_from_labels "${PR_LABELS_LIVE}" "${BOT_CAP}")"
   else
-    gha_echo warning "Could not read PR labels — any fullsend-fix-budget/N label is ignored for this run"
+    gha_echo warning "Could not read PR labels — any per-PR fix budget label is ignored for this run"
   fi
   CAP="${FIX_BUDGET:-${BOT_CAP}}"
   if [ -n "${FIX_BUDGET}" ]; then
-    echo "Label fullsend-fix-budget/${FIX_BUDGET} lowers the automatic fix cap from ${BOT_CAP} to ${FIX_BUDGET}"
+    echo "Label budget ${FIX_BUDGET} lowers the automatic fix cap from ${BOT_CAP} to ${FIX_BUDGET}"
   fi
 else
   CAP="${HUMAN_CAP}"
@@ -140,7 +141,7 @@ fi
 if [[ "${ITERATION}" -gt "${CAP}" ]]; then
   if is_bot_user "${TRIGGER_SOURCE}"; then
     if [ -n "${FIX_BUDGET}" ]; then
-      gha_echo error "Fix iteration ${ITERATION} exceeds the per-PR automatic fix budget of ${CAP} set by label fullsend-fix-budget/${FIX_BUDGET}. Escalating to human."
+      gha_echo error "Fix iteration ${ITERATION} exceeds the per-PR automatic fix budget of ${CAP} set by budget labels: ${FIX_BUDGET}. Escalating to human."
     else
       gha_echo error "Fix iteration ${ITERATION} exceeds bot cap of ${CAP}. Escalating to human."
     fi
@@ -183,6 +184,25 @@ if [ "${FULLSEND_FORGE}" = "github" ]; then
     forge_write_finding_threads_manifest "${FINDING_THREADS_MANIFEST}"
   else
     echo "RUNNER_TEMP is not set — no finding-thread manifest written"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Human instruction file (GitHub, issue #2264)
+#
+# Hand the fix agent the whole /fs-fix instruction as a file. Read from the
+# HUMAN_INSTRUCTION env var with a line-oriented command such as
+# `env | grep`, a multi-line instruction shows only its first line. The
+# harness mounts the file into the sandbox. A stale file from an earlier run
+# is removed first. Without RUNNER_TEMP (outside GitHub Actions) nothing is
+# written.
+# ---------------------------------------------------------------------------
+if [ "${FULLSEND_FORGE}" = "github" ] && [[ -n "${RUNNER_TEMP:-}" ]]; then
+  HUMAN_INSTRUCTION_FILE="${RUNNER_TEMP}/fullsend-fix-human-instruction.txt"
+  rm -f "${HUMAN_INSTRUCTION_FILE}"
+  if ! is_bot_user "${TRIGGER_SOURCE}" && [[ -n "${HUMAN_INSTRUCTION:-}" ]]; then
+    printf '%s' "${HUMAN_INSTRUCTION}" > "${HUMAN_INSTRUCTION_FILE}"
+    echo "Wrote human instruction file: $(wc -c < "${HUMAN_INSTRUCTION_FILE}" | tr -d ' ') bytes"
   fi
 fi
 

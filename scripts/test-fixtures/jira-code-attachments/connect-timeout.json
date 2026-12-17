@@ -1,0 +1,21 @@
+{
+  "PROJ-42": {
+    "key": "PROJ-42",
+    "fields": {
+      "attachment": [
+        {
+          "id": "82",
+          "filename": "broken.md",
+          "size": 11,
+          "mock": "timeout"
+        },
+        {
+          "id": "81",
+          "filename": "notes.md",
+          "size": 11,
+          "mock_body": "test notes\n"
+        }
+      ]
+    }
+  }
+}

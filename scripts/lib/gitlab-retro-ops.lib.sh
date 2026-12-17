@@ -105,18 +105,6 @@ forge_get_comment_max_len() {
   _forge_get_comment_max_len
 }
 
-# --- Labels ---
-
-forge_create_label() {
-  local repo="$1" name="$2" description="$3" color="$4"
-  local repo_encoded
-  repo_encoded=$(printf '%s' "${repo}" | jq -sRr @uri)
-  _gitlab_api POST "/projects/${repo_encoded}/labels" \
-    --data-urlencode "name=${name}" \
-    --data-urlencode "description=${description}" \
-    --data-urlencode "color=#${color}" > /dev/null 2>/dev/null || true
-}
-
 # --- Comments ---
 
 # Requires ORIGINATING_RESOURCE (set by forge_parse_originating_url) to

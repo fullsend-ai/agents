@@ -26,7 +26,7 @@ gh run list --repo "$DISPATCH_REPO" --workflow=triage.yml --limit 10 \
 ```
 
 ```bash
-# If the issue reached ready-to-code, find code dispatches
+# If the issue reached fs:code:ready (or legacy ready-to-code), find code dispatches
 gh run list --repo "$DISPATCH_REPO" --workflow=code.yml --limit 10 \
   --json databaseId,status,conclusion,createdAt
 ```

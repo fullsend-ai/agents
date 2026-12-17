@@ -158,6 +158,8 @@ source "${SCRIPT_DIR_POST}/lib/pr-assignee.lib.sh"
 source "${SCRIPT_DIR_POST}/lib/branch-guard.lib.sh"
 # shellcheck source=lib/jira-auth.lib.sh
 source "${SCRIPT_DIR_POST}/lib/jira-auth.lib.sh"
+# shellcheck source=lib/trusted-target.lib.sh
+source "${SCRIPT_DIR_POST}/lib/trusted-target.lib.sh"
 
 # SCRIPT_DIR is used by code-ops.lib.sh dispatcher to locate forge-specific
 # ops libraries. Not directly referenced in this file.
@@ -321,7 +323,7 @@ post_jira_code_comment() {
 # WORK_ITEM_KEY and JIRA_BASE_URL. Shared by every Jira write and by the PR/MR
 # origin metadata, so an inconsistent identity is never published.
 validate_jira_work_item_identity() {
-  if [[ ! "${WORK_ITEM_URL}" =~ ^https://([a-zA-Z0-9.-]+\.atlassian\.net)/browse/([A-Z][A-Z0-9]*)-([0-9]+)$ ]]; then
+  if [[ ! "${WORK_ITEM_URL}" =~ ^https://([a-zA-Z0-9.-]+\.atlassian\.net)/browse/([A-Z][A-Z0-9_]*)-([0-9]+)$ ]]; then
     gha_echo error "FULLSEND_WORK_ITEM_URL is not a Jira Cloud issue URL"
     return 1
   fi
@@ -514,6 +516,12 @@ if [ "${FULLSEND_FORGE}" = "gitlab" ]; then
   GITLAB_HOST="${_url_host}"
 fi
 
+# A partial clone fetches missing objects on demand through the transport
+# its config names. Refuse one before the first repository Git read, on
+# every path, and turn lazy fetch off for the rest of the run. Placed after
+# the GitLab block so the failure comment has its API host.
+trusted_target_require_full_object_store post_fail_to_issue
+
 # ---------------------------------------------------------------------------
 # Resolve target branch (ADR 0053)
 #
@@ -630,6 +638,7 @@ scan_public_text() (
 post_noop_comment() {
   local reason="$1"
   local issue_ref
+  local retry_hint="Retry with \`/fs-code\` if appropriate."
 
   if [ "${EXTERNAL_WORK_ITEM}" = "true" ]; then
     gha_echo notice "No PR created for ${WORK_ITEM_KEY}: ${reason}"
@@ -637,6 +646,8 @@ post_noop_comment() {
       return 0
     fi
     issue_ref="${WORK_ITEM_KEY}"
+    # On Jira a label is how to ask for the code agent (fullsend ADR 0096).
+    retry_hint="If appropriate, retry by adding the \`fs:code:ready\` label again, removing it first if it is still on the issue."
   else
     issue_ref="issue #$(_sanitize_workflow_value "${ISSUE_NUMBER}")"
     _post_failure_ensure_token
@@ -684,7 +695,7 @@ ${detail_block}
 
 **Workflow run:** ${run_url}
 
-Retry with \`/fs-code\` if appropriate."
+${retry_hint}"
 
   if [ "${EXTERNAL_WORK_ITEM}" = "true" ]; then
     if ! post_jira_code_comment "${JIRA_OUTCOME_MARKER}" "${body}"; then
@@ -953,15 +964,25 @@ echo "Token source: ${PUSH_TOKEN_SOURCE:-unknown}"
 
 # ---------------------------------------------------------------------------
 # 2. Compute changed files
+#
+# origin/${TARGET_BRANCH} came down with the sandbox's repository, so it is
+# whatever the sandbox left there. MERGE_BASE sizes the changed-file list,
+# the secret scan range and the pre-commit file list, so pin the target from
+# a fresh fetch first (lib/trusted-target.lib.sh) and use only the pinned
+# SHA below. Without a merge-base against it there is no trustworthy range
+# to scan, so fail closed rather than guess one; post-fix deliberately
+# widens here instead — the secret scan is the hard gate.
 # ---------------------------------------------------------------------------
-MERGE_BASE="$(git merge-base "origin/${TARGET_BRANCH}" HEAD 2>/dev/null)" || MERGE_BASE=""
-if [ -n "${MERGE_BASE}" ]; then
-  CHANGED_FILES="$(git diff --name-only "${MERGE_BASE}..HEAD")"
-else
-  gha_echo warning "Could not determine merge-base — trying origin/${TARGET_BRANCH}..HEAD"
-  CHANGED_FILES="$(git diff --name-only "origin/${TARGET_BRANCH}..HEAD" 2>/dev/null \
-    || git diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+trusted_target_fetch_pin post_fail_to_issue
+MERGE_BASE="$(git merge-base "${TRUSTED_TARGET_SHA}" HEAD 2>/dev/null)" || MERGE_BASE=""
+if [ -z "${MERGE_BASE}" ]; then
+  _mb_detail="Could not determine the merge-base of the agent branch and $(sanitize_gha_log_output "${TARGET_BRANCH}") (${TRUSTED_TARGET_SHA}) — refusing to pick a narrower secret scan range."
+  if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = "true" ]; then
+    _mb_detail="${_mb_detail} The checkout is shallow; its history may not reach the commit the branch started from."
+  fi
+  post_fail_to_issue setup-error "${_mb_detail}"
 fi
+CHANGED_FILES="$(git diff --name-only "${MERGE_BASE}..HEAD")"
 
 if [ -z "${CHANGED_FILES}" ]; then
   fail_if_uncommitted_work "no changed files in agent's commit(s)"
@@ -1028,11 +1049,7 @@ if ! install_gitleaks; then
   post_fail_to_issue setup-error "Failed to install gitleaks v${GITLEAKS_VERSION}"
 fi
 
-if [ -n "${MERGE_BASE}" ]; then
-  SCAN_RANGE="${MERGE_BASE}..HEAD"
-else
-  SCAN_RANGE="HEAD~1..HEAD"
-fi
+SCAN_RANGE="${MERGE_BASE}..HEAD"
 
 if ! GITLEAKS_OUTPUT="$(gitleaks detect --source . --log-opts="${SCAN_RANGE}" --redact 2>&1)"; then
   print_sanitized_gha_log "${GITLEAKS_OUTPUT}" stderr
@@ -1074,7 +1091,7 @@ fi
 # ---------------------------------------------------------------------------
 # 4. Auto-install pre-commit tool dependencies
 # ---------------------------------------------------------------------------
-precommit_install_deps "${TARGET_BRANCH}"
+precommit_install_deps "${TARGET_BRANCH}" "${TRUSTED_TARGET_SHA}"
 export PATH="${HOME}/.local/bin:${PATH}"
 
 # ---------------------------------------------------------------------------
@@ -1087,7 +1104,7 @@ while IFS= read -r _changed_line; do
   changed_array+=("${_changed_line}")
 done <<< "${CHANGED_FILES}"
 
-precommit_run_gate changed_array "${SCAN_RANGE}" "${TARGET_BRANCH}" "${MERGE_BASE}"
+precommit_run_gate changed_array "${SCAN_RANGE}" "${TARGET_BRANCH}" "${MERGE_BASE}" "${TRUSTED_TARGET_SHA}"
 
 if [ "${PRECOMMIT_GATE_SECRET_FAIL}" = "true" ]; then
   post_fail_to_issue secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
@@ -1273,11 +1290,7 @@ echo "Creating PR..."
 # When the agent made multiple commits, the first commit is typically the
 # primary work and the last may be a minor follow-up (e.g. lint fix). Use
 # the first commit's subject for the PR title in that case.
-if [ -n "${MERGE_BASE}" ]; then
-  COMMIT_COUNT="$(git rev-list --count "${MERGE_BASE}..HEAD")"
-else
-  COMMIT_COUNT=1
-fi
+COMMIT_COUNT="$(git rev-list --count "${MERGE_BASE}..HEAD")"
 if [ "${COMMIT_COUNT}" -gt 1 ]; then
   COMMIT_SUBJECT="$(git log --format='%s' --reverse "${MERGE_BASE}..HEAD" | sed -n '1p')"
 else
@@ -1381,6 +1394,18 @@ elif echo "${COMMIT_SUBJECT}" | grep -qE '^[a-z]+: '; then
 else
   # Non-conventional title — leave as-is
   PR_TITLE="${COMMIT_SUBJECT}"
+fi
+
+# Injecting the scope runs after the agent validated its subject with gitlint,
+# so it can push a compliant subject past T1 (fullsend-ai/fullsend#1626). Keep the subject then.
+if [ "${PR_TITLE}" != "${COMMIT_SUBJECT}" ] && [ -f .gitlint ]; then
+  TITLE_MAX="$(awk -F= '/^\[/ { s = ($0 == "[title-max-length]") }
+    s && $1 ~ /^[[:space:]]*line-length[[:space:]]*$/ { gsub(/[[:space:]]/, "", $2); print $2; exit }' .gitlint)"
+  [[ "${TITLE_MAX}" =~ ^[0-9]+$ ]] || TITLE_MAX=72 # gitlint's T1 default
+  if [ "$(LC_ALL=C.UTF-8 bash -c 'echo "${#1}"' _ "${PR_TITLE}")" -gt "${TITLE_MAX}" ]; then
+    gha_echo warning "PR title would exceed .gitlint title-max-length (${TITLE_MAX}) with the injected scope; using the commit subject"
+    PR_TITLE="${COMMIT_SUBJECT}"
+  fi
 fi
 
 if [ -z "${COMMIT_BODY}" ]; then
@@ -1531,8 +1556,8 @@ forge_write_output "pr_url" "${PR_URL}"
 # .github/scripts/check-e2e-authorization-test.sh for trusted-actor rules.
 # Note: variable name is PR_NUMBER_FROM_URL (not PR_NUMBER) to avoid SC2153.
 PR_NUMBER_FROM_URL="${PR_URL##*/}"
-forge_ensure_label "ready-for-review"
-forge_add_label "ready-for-review" "pr" "${PR_NUMBER_FROM_URL}"
+forge_ensure_label "fs:review:ready"
+forge_add_label "fs:review:ready" "pr" "${PR_NUMBER_FROM_URL}"
 
 # ---------------------------------------------------------------------------
 # 9. Auto-merge

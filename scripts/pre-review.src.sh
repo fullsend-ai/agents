@@ -28,6 +28,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/lib/prescript-output.lib.sh"
 # shellcheck source=lib/review-ops.lib.sh
 source "${SCRIPT_DIR}/lib/review-ops.lib.sh"
+# shellcheck source=lib/review-categories.lib.sh
+source "${SCRIPT_DIR}/lib/review-categories.lib.sh"
 
 forge_validate_pr_url
 echo "::notice::🔗 Review target: $(_gha_sanitize "${PR_URL}")"
@@ -103,17 +105,9 @@ validate_prior_review_projection() {
   encoded="${encoded% -->}"
   decoded="$(printf '%s' "${encoded}" | base64 --decode 2>/dev/null || true)"
 
-  if printf '%s' "${decoded}" | jq -ce --argjson marker_version "${marker_version}" '
-    def allowed_category:
-      IN(
-        "logic-error", "nil-deref", "off-by-one", "edge-case", "api-contract", "missing-test", "test-inadequate", "pattern-violation", "test-weakened", "test-removed", "mock-loosened", "assertion-weakened", "coverage-reduced", "test-poisoning", "split-payload", "stale-reference",
-        "auth-bypass", "rbac-violation", "data-exposure", "privilege-escalation", "injection-vuln", "sandbox-escape", "xss", "ssrf", "insecure-deserialization", "prompt-injection", "unicode-steganography", "bidi-override", "homoglyph-attack", "instruction-smuggling", "fail-open", "permission-expansion", "permission-reduction", "role-escalation", "workflow-permission", "secret-exposure",
-        "scope-exceeded", "tier-mismatch", "unauthorized-change", "scope-creep", "missing-authorization", "misleading-label", "design-direction", "complexity-ratio", "misplaced-abstraction", "architectural-conflict", "design-smell", "over-engineering", "under-engineering", "scope-bundling",
-        "naming-convention", "error-handling-idiom", "api-shape", "code-organization", "doc-style", "pattern-inconsistency",
-        "stale-doc", "missing-doc", "incorrect-doc", "incomplete-doc",
-        "breaking-api", "breaking-schema", "breaking-config", "breaking-cli", "missing-deprecation", "missing-version-bump", "backward-incompatible",
-        "uxd-evaluate-code-heuristics"
-      );
+  if printf '%s' "${decoded}" | jq -ce --argjson marker_version "${marker_version}" \
+    --argjson allowed_categories "$(review_dimension_categories_json)" '
+    def allowed_category: IN($allowed_categories[]);
     def safe_path:
       type == "string" and length > 0 and . != "N/A" and
       test("^[ -~]+$") and
@@ -274,16 +268,18 @@ fi
 READY_FOR_MERGE_CLEARED="true"
 if ! PR_LABELS="$(forge_get_pr_labels)"; then
   echo "::warning::Could not read PR labels — removing ready-for-merge unchecked"
-  PR_LABELS="ready-for-merge"
+  PR_LABELS=$'ready-for-merge\nfs:review:ready-for-merge'
 fi
-if grep -qxF "ready-for-merge" <<< "${PR_LABELS}"; then
-  if forge_remove_label_checked "ready-for-merge"; then
-    echo "::notice::Removed ready-for-merge from PR #${PR_NUMBER} at review start"
-  else
-    echo "::warning::Failed to remove ready-for-merge from PR #${PR_NUMBER}"
-    READY_FOR_MERGE_CLEARED="false"
+for merge_label in "ready-for-merge" "fs:review:ready-for-merge"; do
+  if grep -qxF "${merge_label}" <<< "${PR_LABELS}"; then
+    if forge_remove_label_checked "${merge_label}"; then
+      echo "::notice::Removed ${merge_label} from PR #${PR_NUMBER} at review start"
+    else
+      echo "::warning::Failed to remove ${merge_label} from PR #${PR_NUMBER}"
+      READY_FOR_MERGE_CLEARED="false"
+    fi
   fi
-fi
+done
 
 # ---------------------------------------------------------------------------
 # Check author skip list — exit early if PR author is in REVIEW_SKIP_AUTHORS

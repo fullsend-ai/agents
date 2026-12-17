@@ -28,14 +28,14 @@ determine_outcome_label() {
   local is_draft="${3:-false}"
 
   if [ "${action}" = "approve" ] && [ "${downgraded}" = "false" ] && [ "${is_draft}" != "true" ]; then
-    echo "ready-for-merge"
+    echo "fs:review:ready-for-merge"
   elif { [ "${action}" = "approve" ] && { [ "${downgraded}" = "true" ] || [ "${is_draft}" = "true" ]; }; } || \
        [ "${action}" = "comment" ]; then
-    echo "requires-manual-review"
+    echo "fs:review:manual-review"
   elif [ "${action}" = "request-changes" ]; then
     echo "none"
   elif [ "${action}" = "reject" ]; then
-    echo "rejected"
+    echo "fs:review:rejected"
   else
     echo "none"
   fi
@@ -67,30 +67,30 @@ run_test() {
 
 # --- Test cases ---
 
-# Approve without protected-path downgrade → ready-for-merge
+# Approve without protected-path downgrade → fs:review:ready-for-merge
 run_test "approve-no-downgrade" \
-  "approve" "false" "ready-for-merge"
+  "approve" "false" "fs:review:ready-for-merge"
 
-# Approve with protected-path downgrade → requires-manual-review
+# Approve with protected-path downgrade → fs:review:manual-review
 run_test "approve-with-downgrade" \
-  "approve" "true" "requires-manual-review"
+  "approve" "true" "fs:review:manual-review"
 
-# Comment (split/conflicting review) → requires-manual-review
+# Comment (split/conflicting review) → fs:review:manual-review
 run_test "comment-split-review" \
-  "comment" "false" "requires-manual-review"
+  "comment" "false" "fs:review:manual-review"
 
 # request-changes → no outcome label
 run_test "request-changes-no-label" \
   "request-changes" "false" "none"
 
-# reject → rejected
+# reject → fs:review:rejected
 run_test "reject-label" \
-  "reject" "false" "rejected"
+  "reject" "false" "fs:review:rejected"
 
 # Defensive: comment + downgraded=true can't occur in production (DOWNGRADED is
 # only set inside the approve branch), but verify the label logic handles it.
 run_test "comment-with-downgrade-flag" \
-  "comment" "true" "requires-manual-review"
+  "comment" "true" "fs:review:manual-review"
 
 # Edge cases: ensure unknown/empty actions produce no label
 run_test "empty-action-no-label" \
@@ -102,23 +102,23 @@ run_test "failure-action-no-label" \
 run_test "unknown-action-no-label" \
   "banana" "false" "none"
 
-# Draft PR tests: approve on a draft must not produce ready-for-merge
+# Draft PR tests: approve on a draft must not produce fs:review:ready-for-merge
 run_test "approve-draft-no-ready-for-merge" \
-  "approve" "false" "requires-manual-review" "true"
+  "approve" "false" "fs:review:manual-review" "true"
 
-# Draft + downgraded is redundant but must still yield requires-manual-review
+# Draft + downgraded is redundant but must still yield fs:review:manual-review
 run_test "approve-draft-with-downgrade" \
-  "approve" "true" "requires-manual-review" "true"
+  "approve" "true" "fs:review:manual-review" "true"
 
 # Non-approve actions on drafts are unaffected
 run_test "comment-draft-unchanged" \
-  "comment" "false" "requires-manual-review" "true"
+  "comment" "false" "fs:review:manual-review" "true"
 
 run_test "request-changes-draft-unchanged" \
   "request-changes" "false" "none" "true"
 
 run_test "reject-draft-unchanged" \
-  "reject" "false" "rejected" "true"
+  "reject" "false" "fs:review:rejected" "true"
 
 # ---------------------------------------------------------------------------
 # Severity-threshold filtering logic
@@ -344,8 +344,9 @@ run_downgrade_test "reject-actionable-filtered-downgraded" \
 # ---------------------------------------------------------------------------
 
 REVIEW_CONTROL_LABELS=(
-  "ready-for-merge" "requires-manual-review" "rejected"
+  "fs:review:ready-for-merge" "fs:review:manual-review" "fs:review:rejected"
   "ready-for-review" "fullsend-no-fix" "fullsend-fix"
+  "ready-for-merge" "requires-manual-review" "rejected"
 )
 
 is_control_label() {
@@ -357,7 +358,7 @@ is_control_label() {
     fi
   done
   # Pipeline-managed label prefixes
-  if [[ "${label}" == risk/* ]]; then
+  if [[ "${label}" == risk/* || "${label}" == fs:review:risk/* ]]; then
     return 0
   fi
   # Maintainer-set per-PR fix budget (issue #1680)
@@ -391,19 +392,19 @@ run_control_label_test() {
 }
 
 # Control labels should be recognized
-run_control_label_test "ready-for-merge-is-control" "ready-for-merge" "true"
-run_control_label_test "requires-manual-review-is-control" "requires-manual-review" "true"
-run_control_label_test "rejected-is-control" "rejected" "true"
+run_control_label_test "ready-for-merge-is-control" "fs:review:ready-for-merge" "true"
+run_control_label_test "requires-manual-review-is-control" "fs:review:manual-review" "true"
+run_control_label_test "rejected-is-control" "fs:review:rejected" "true"
 run_control_label_test "ready-for-review-is-control" "ready-for-review" "true"
 run_control_label_test "fullsend-no-fix-is-control" "fullsend-no-fix" "true"
 run_control_label_test "fullsend-fix-is-control" "fullsend-fix" "true"
 
 # Pipeline-managed risk labels should be control labels
-run_control_label_test "risk-low-is-control" "risk/low" "true"
-run_control_label_test "risk-moderate-is-control" "risk/moderate" "true"
-run_control_label_test "risk-elevated-is-control" "risk/elevated" "true"
-run_control_label_test "risk-high-is-control" "risk/high" "true"
-run_control_label_test "risk-critical-is-control" "risk/critical" "true"
+run_control_label_test "risk-low-is-control" "fs:review:risk/low" "true"
+run_control_label_test "risk-moderate-is-control" "fs:review:risk/moderate" "true"
+run_control_label_test "risk-elevated-is-control" "fs:review:risk/elevated" "true"
+run_control_label_test "risk-high-is-control" "fs:review:risk/high" "true"
+run_control_label_test "risk-critical-is-control" "fs:review:risk/critical" "true"
 
 # Maintainer-set fix-budget labels should be control labels (issue #1680)
 run_control_label_test "fix-budget-is-control" "fullsend-fix-budget/2" "true"
@@ -522,6 +523,16 @@ if [[ "\$1" == "api" && "\$2" == "graphql" ]]; then
     for arg in "\$@"; do
       [[ "\${arg}" == threadId=* ]] && tid="\${arg#threadId=}"
     done
+    # With MOCK_REVIEW_THREADS_PAGES_DIR (and no node override) the node is
+    # looked up across every page file.
+    if [[ -n "\${MOCK_REVIEW_THREADS_PAGES_DIR:-}" && -z "\${MOCK_REVIEW_THREAD_NODE_JSON:-}" ]]; then
+      jq -cs --arg tid "\${tid}" '
+        {data: {node: (first(.[].data.repository.pullRequest as \$pr
+                             | \$pr.reviewThreads.nodes[]? | select(.id == \$tid)
+                             | . + {pullRequest: {headRefOid: \$pr.headRefOid}}) // null)}}
+      ' "\${MOCK_REVIEW_THREADS_PAGES_DIR}"/page-*.json
+      exit 0
+    fi
     node_json="\${MOCK_REVIEW_THREAD_NODE_JSON:-\${MOCK_REVIEW_THREADS_JSON:-{\}}}"
     # MOCK_REVIEW_THREAD_NODE_AFTER_RESOLVE_JSON (when set) replaces the node
     # response once any thread has been resolved in this run, so a test can
@@ -540,6 +551,18 @@ if [[ "\$1" == "api" && "\$2" == "graphql" ]]; then
   if [[ -n "\${MOCK_REVIEW_THREADS_FAIL:-}" ]]; then
     echo "graphql failure" >&2
     exit 1
+  fi
+  # MOCK_REVIEW_THREADS_PAGES_DIR serves one reviewThreads page per request
+  # from a file: page-1.json without a cursor, page-<cursor>.json after it.
+  # Files, not environment variables, so a page can exceed the 128 KiB
+  # single-string limit that applies to both argv and the environment.
+  if [[ -n "\${MOCK_REVIEW_THREADS_PAGES_DIR:-}" ]]; then
+    page_cursor=1
+    for arg in "\$@"; do
+      [[ "\${arg}" == cursor=* ]] && page_cursor="\${arg#cursor=}"
+    done
+    cat "\${MOCK_REVIEW_THREADS_PAGES_DIR}/page-\${page_cursor}.json"
+    exit
   fi
   if [[ -n "\${MOCK_REVIEW_THREADS_JSON:-}" ]]; then
     echo "\${MOCK_REVIEW_THREADS_JSON}"
@@ -622,6 +645,11 @@ if [[ "\$1" == "api" ]] && [[ "\$2" == *"/labels" ]] && [[ "\$*" == *"--paginate
   exit 0
 fi
 
+if [[ "\$1" == "pr" && "\$2" == "view" && "\$*" == *"--json labels"* ]]; then
+  printf '%s\n' "\${MOCK_PR_LABELS:-}"
+  exit 0
+fi
+
 # gh pr edit ... --remove-label risk/* → log and succeed
 if [[ "\$1" == "pr" ]] && [[ "\$2" == "edit" ]] && [[ "\$*" == *"--remove-label"* ]] && [[ "\$*" == *"risk/"* ]]; then
   echo "gh \$*" >> "${GH_LOG}"
@@ -669,7 +697,16 @@ if [[ "\$*" == *"fetch-review-threads"* ]]; then
     printf '%s\n' "\${MOCK_REVIEW_THREADS_RESPONSE}"
     exit 0
   fi
-  if [[ -n "\${MOCK_REVIEW_THREADS_JSON:-}" ]]; then
+  if [[ -n "\${MOCK_REVIEW_THREADS_JSON:-}" || -n "\${MOCK_REVIEW_THREADS_PAGES_DIR:-}" ]]; then
+    # Every page file joined into one response, or MOCK_REVIEW_THREADS_JSON.
+    mock_threads_json() {
+      if [[ -n "\${MOCK_REVIEW_THREADS_PAGES_DIR:-}" ]]; then
+        jq -cs '{data: {repository: {pullRequest: {reviewThreads: {nodes: [.[].data.repository.pullRequest.reviewThreads.nodes[]]}}}}}' \
+          "\${MOCK_REVIEW_THREADS_PAGES_DIR}"/page-*.json
+      else
+        printf '%s\n' "\${MOCK_REVIEW_THREADS_JSON}"
+      fi
+    }
     role="\${MOCK_COLLAB_ROLE:-write}"
     role_verified=true
     if [[ -n "\${MOCK_COLLAB_ROLE_FAIL:-}" ]]; then
@@ -702,7 +739,7 @@ if [[ "\$*" == *"fetch-review-threads"* ]]; then
         ],
         truncated: false
       }
-    ' <<< "\${MOCK_REVIEW_THREADS_JSON}"
+    ' < <(mock_threads_json)
   else
     echo '{"threads":[],"truncated":false}'
   fi
@@ -781,6 +818,23 @@ if [[ "\${URL}" == *"/discussions"* ]]; then
     exit 22
   fi
   path="\${URL%%\?*}"
+  # MOCK_GITLAB_DISCUSSIONS_PAGES_DIR serves the list one page per request
+  # from page-<page>.json, and looks a single discussion up across every
+  # page file, so a page can exceed the 128 KiB single-string limit.
+  if [[ -n "\${MOCK_GITLAB_DISCUSSIONS_PAGES_DIR:-}" ]]; then
+    if [[ "\${path}" == *"/discussions" ]]; then
+      list_page="\${URL##*[?&]page=}"
+      list_page="\${list_page%%&*}"
+      cat "\${MOCK_GITLAB_DISCUSSIONS_PAGES_DIR}/page-\${list_page}.json"
+      exit
+    fi
+    did="\${path##*/}"
+    if ! jq -ces --arg did "\${did}" 'first(.[][] | select(.id == \$did))' "\${MOCK_GITLAB_DISCUSSIONS_PAGES_DIR}"/page-*.json; then
+      echo "curl: (22) The requested URL returned error: 404" >&2
+      exit 22
+    fi
+    exit 0
+  fi
   if [[ "\${path}" == *"/discussions" ]]; then
     printf '%s\n' "\${MOCK_GITLAB_DISCUSSIONS_JSON:-[]}"
     exit 0
@@ -944,8 +998,8 @@ run_gitlab_label_test_stdout "gitlab-label-actions-applied" \
 
 # GitLab: control label refused
 run_gitlab_label_test_stdout "gitlab-control-label-refused" \
-  '{"action":"approve","pr_number":99,"repo":"test-group/test-project","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"Tried to set control label.","actions":[{"action":"add","label":"ready-for-merge"}]}}' \
-  "::warning::Refused to add control label 'ready-for-merge'"
+  '{"action":"approve","pr_number":99,"repo":"test-group/test-project","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"Tried to set control label.","actions":[{"action":"add","label":"fs:review:ready-for-merge"}]}}' \
+  "::warning::Refused to add control label 'fs:review:ready-for-merge'"
 
 # GitLab: no label_actions field works without errors
 run_gitlab_label_test "gitlab-no-label-actions-still-posts" \
@@ -1120,6 +1174,33 @@ run_label_test_no_pattern() {
 
 # --- Label actions integration tests ---
 
+# Canonical writers clear legacy outcomes and other canonical outcomes.
+COMPAT_REVIEW='{"action":"comment","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Needs human review."}'
+for stale in ready-for-merge requires-manual-review rejected fs:review:ready-for-merge fs:review:rejected; do
+  run_label_test "canonical-${stale//:/_}-outcome-cleaned" "${COMPAT_REVIEW}" \
+    "--remove-label ${stale}"
+done
+run_label_test "canonical-review-writer" "${COMPAT_REVIEW}" \
+  "--add-label fs:review:manual-review"
+run_label_test_no_pattern "canonical-review-outcome-not-removed" "${COMPAT_REVIEW}" \
+  "--remove-label fs:review:manual-review"
+run_label_test_no_pattern "canonical-review-writer-no-legacy-output" "${COMPAT_REVIEW}" \
+  "--add-label requires-manual-review"
+for guarded_label in 'fs:future:state' 'FS:Fix:Opt-In' 'skip-triage' 'fs:fix:budget/2' 'bug' 'question'; do
+  for guarded_action in add remove; do
+    fixture=$(jq -c --arg label "${guarded_label}" --arg action "${guarded_action}" \
+      '.label_actions = {reason: "Untrusted recommendation", actions: [{action: $action, label: $label}]}' <<< "${COMPAT_REVIEW}")
+    run_label_test_stdout "guard-${guarded_action}-${guarded_label//[:\/]/_}" "${fixture}" \
+      "Refused to ${guarded_action} control label '${guarded_label}'"
+    encoded=$(printf '%s' "${guarded_label}" | jq -sRr @uri)
+    if grep -qF -- "labels/${encoded} -X DELETE" "${GH_LOG}" \
+        || grep -qF -- "labels[]=${guarded_label} --silent" "${GH_LOG}"; then
+      echo "FAIL: untrusted ${guarded_action} reached the labels API: ${guarded_label}"
+      FAILURES=$((FAILURES + 1))
+    fi
+  done
+done
+
 # Approve with label_actions — label should be added via API
 run_label_test "label-actions-applied" \
   '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"PR modifies API surface.","actions":[{"action":"add","label":"area/api"}]}}' \
@@ -1127,8 +1208,8 @@ run_label_test "label-actions-applied" \
 
 # Control label refused — should NOT call the labels API for it
 run_label_test_stdout "label-actions-control-label-refused" \
-  '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"Tried to set control label.","actions":[{"action":"add","label":"ready-for-merge"}]}}' \
-  "::warning::Refused to add control label 'ready-for-merge'"
+  '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"Tried to set control label.","actions":[{"action":"add","label":"fs:review:ready-for-merge"}]}}' \
+  "::warning::Refused to add control label 'fs:review:ready-for-merge'"
 
 # Fix-budget label is maintainer-controlled (issue #1680): the review agent
 # can neither add nor remove it, and no label API call is made for it.
@@ -1180,10 +1261,10 @@ run_label_test_stdout "label-actions-mixed-case-risk-high-refused" \
   '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"Tried to set control label.","actions":[{"action":"add","label":"Risk/high"}]}}' \
   "::warning::Refused to add control label 'Risk/high'"
 
-# Non-existent label skipped — label "bug" is not in mock label list
+# Non-existent label skipped — label "area/missing" is not in mock label list
 run_label_test_stdout "label-actions-nonexistent-label-skipped" \
-  '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"Agent recommended a label that does not exist.","actions":[{"action":"add","label":"bug"}]}}' \
-  "::warning::Skipping label 'bug'"
+  '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"Agent recommended a label that does not exist.","actions":[{"action":"add","label":"area/missing"}]}}' \
+  "::warning::Skipping label 'area/missing'"
 
 # Invalid characters refused
 run_label_test_stdout "label-actions-invalid-characters-refused" \
@@ -1206,8 +1287,8 @@ run_label_test "label-actions-multiple-second-label" \
 
 # When all label actions are refused, reason should NOT appear in the review body
 run_label_test_no_pattern "label-actions-all-refused-no-body-append" \
-  '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"Should not appear.","actions":[{"action":"add","label":"ready-for-merge"}]}}' \
-  "labels[]=ready-for-merge"
+  '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"Should not appear.","actions":[{"action":"add","label":"fs:review:ready-for-merge"}]}}' \
+  "labels[]=fs:review:ready-for-merge"
 
 # No label_actions field — should still post review without errors
 run_label_test "label-actions-absent-still-posts" \
@@ -1240,8 +1321,8 @@ run_label_test_stdout "label-actions-triple-colon-action" \
 
 # '%' is encoded first, so ':%:' cannot become '::'.
 run_label_test_stdout "label-actions-percent-between-colons-action" \
-  '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"Test.","actions":[{"action":":%:add","label":"ready-for-merge"}]}}' \
-  "::warning::Refused to :%25:add control label 'ready-for-merge'"
+  '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM","label_actions":{"reason":"Test.","actions":[{"action":":%:add","label":"fs:review:ready-for-merge"}]}}' \
+  "::warning::Refused to :%25:add control label 'fs:review:ready-for-merge'"
 
 # A label is never rewritten into a different, existing one.
 run_label_test_no_pattern "label-actions-colon-run-not-rewritten" \
@@ -1390,7 +1471,7 @@ run_label_test_with_env() {
 
 run_label_test_with_env "severity-filter-downgrade-integration" \
   '{"action":"request-changes","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Issues found","findings":[{"severity":"low","category":"style","file":"a.go","description":"minor"}]}' \
-  "requires-manual-review" \
+  "fs:review:manual-review" \
   "REVIEW_FINDING_SEVERITY_THRESHOLD" "medium"
 
 # Verify stdout mentions the downgrade
@@ -1532,12 +1613,12 @@ run_severity_sanitize_test "severity-threshold-percent-adjacent-fragment-reassem
 
 # --- Draft PR integration tests ---
 # These invoke the real post-review.sh with MOCK_PR_IS_DRAFT=true to verify
-# that draft PRs never receive the ready-for-merge label.
+# that draft PRs never receive the fs:review:ready-for-merge label.
 
-# Approve on a draft PR → requires-manual-review, NOT ready-for-merge
+# Approve on a draft PR → fs:review:manual-review, NOT fs:review:ready-for-merge
 run_label_test_with_env "draft-approve-gets-manual-review" \
   '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM"}' \
-  "requires-manual-review" \
+  "fs:review:manual-review" \
   "MOCK_PR_IS_DRAFT" "true"
 
 # Approve on a draft PR → stdout should mention draft skip
@@ -1654,11 +1735,11 @@ run_validated_dir_test "validated-dir-neither-filename" \
 
 # --- No-op label cycle tests ---
 # Verify the stale-label loop skips the label we are about to apply.
-# When approve disposition is chosen, ready-for-merge must NOT appear in
+# When approve disposition is chosen, fs:review:ready-for-merge must NOT appear in
 # a --remove-label call.
 run_label_test_no_pattern "no-op-skip-ready-for-merge-removal" \
   '{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM"}' \
-  "--remove-label ready-for-merge"
+  "--remove-label fs:review:ready-for-merge"
 
 # ---------------------------------------------------------------------------
 # Body-content tests: verify the assembled body passed to fullsend post-review
@@ -3946,10 +4027,10 @@ run_failure_action_test() {
   fi
 
   # Regression guard (#1612): a stale ready-for-merge/requires-manual-review/
-  # rejected label from an earlier, completed run must still be cleaned up
+  # fs:review:rejected label from an earlier, completed run must still be cleaned up
   # even though this run ends with a failed task outcome. The failure exit
   # must not bypass the stale-outcome-label removal loop.
-  for stale_label in "ready-for-merge" "requires-manual-review" "rejected"; do
+  for stale_label in "fs:review:ready-for-merge" "fs:review:manual-review" "fs:review:rejected"; do
     if ! grep -qF -- "--remove-label ${stale_label}" "${GH_LOG}"; then
       echo "FAIL: ${test_name} — stale label '${stale_label}' was not removed after failure propagation"
       echo "Actual calls:"
@@ -3970,7 +4051,7 @@ done
 # Regression guard: ordinary substantive verdicts must remain successful
 # executions when publication succeeds — the failure-propagation check only
 # fires for action="failure", not "reject" (which has its own disposition:
-# close the PR and apply the "rejected" label).
+# close the PR and apply the "fs:review:rejected" label).
 run_label_test "reject-still-succeeds-after-failure-propagation-fix" \
   '{"action":"reject","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Fundamentally wrong approach","findings":[{"severity":"critical","category":"design-direction","file":"main.go","description":"wrong approach"}]}' \
   "fullsend post-review"
@@ -4557,7 +4638,7 @@ RISK_HIGH_RESULT='{"action":"approve","pr_number":99,"repo":"test-org/test-repo"
 
 run_label_test "risk-label-high-applied" \
   "${RISK_HIGH_RESULT}" \
-  "gh label create risk/high"
+  "gh label create fs:review:risk/high"
 
 # Result with risk_assessment → sticky comment posted
 run_label_test "risk-comment-posted" \
@@ -4605,32 +4686,32 @@ run_risk_comment_body_test
 # Stdout should mention risk label
 run_label_test_stdout "risk-label-log-message" \
   "${RISK_HIGH_RESULT}" \
-  "Applying risk/high label"
+  "Applying fs:review:risk/high label"
 
 # Result WITHOUT risk_assessment → stale risk labels removed
 APPROVE_NO_RISK='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2","body":"LGTM"}'
 
 run_label_test "risk-absent-stale-removal" \
   "${APPROVE_NO_RISK}" \
-  "--remove-label risk/low"
+  "--remove-label fs:review:risk/low"
 
 run_label_test_no_pattern "risk-absent-no-create" \
   "${APPROVE_NO_RISK}" \
-  "gh label create risk/"
+  "gh label create fs:review:risk/"
 
-# Result with risk_assessment level=low → risk/low label
+# Result with risk_assessment level=low → fs:review:risk/low label
 RISK_LOW_RESULT='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2","body":"LGTM","risk_assessment":{"score":1,"level":"low","rationale":"Typo fix."}}'
 
 run_label_test "risk-label-low-applied" \
   "${RISK_LOW_RESULT}" \
-  "gh label create risk/low"
+  "gh label create fs:review:risk/low"
 
 # Risk labels work with request-changes too
 RISK_RC_RESULT='{"action":"request-changes","pr_number":99,"repo":"test-org/test-repo","head_sha":"a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2","body":"Issues","findings":[{"severity":"high","category":"bug","file":"main.go","description":"nil deref"}],"risk_assessment":{"score":3,"level":"elevated","rationale":"Medium change."}}'
 
 run_label_test "risk-label-with-request-changes" \
   "${RISK_RC_RESULT}" \
-  "gh label create risk/elevated"
+  "gh label create fs:review:risk/elevated"
 
 # Invalid risk level → warning, no risk label applied
 RISK_INVALID_LEVEL='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2","body":"LGTM","risk_assessment":{"score":3,"level":"bogus","rationale":"Bad level."}}'
@@ -4641,7 +4722,7 @@ run_label_test_stdout "risk-invalid-level-warning" \
 
 run_label_test_no_pattern "risk-invalid-level-no-label" \
   "${RISK_INVALID_LEVEL}" \
-  "gh label create risk/"
+  "gh label create fs:review:risk/"
 
 # Invalid risk score → warning but label still applied (level is valid)
 RISK_INVALID_SCORE='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2","body":"LGTM","risk_assessment":{"score":99,"level":"high","rationale":"Bad score."}}'
@@ -4652,12 +4733,27 @@ run_label_test_stdout "risk-invalid-score-warning" \
 
 run_label_test "risk-invalid-score-label-still-applied" \
   "${RISK_INVALID_SCORE}" \
-  "gh label create risk/high"
+  "gh label create fs:review:risk/high"
 
 # Stale risk label removal — high result should remove other risk labels
 run_label_test "risk-stale-label-removal" \
   "${RISK_HIGH_RESULT}" \
-  "--remove-label risk/low"
+  "--remove-label fs:review:risk/low"
+
+for stale in low moderate elevated critical; do
+  run_label_test "canonical-risk-${stale}-cleaned" \
+    "${RISK_HIGH_RESULT}" "--remove-label fs:review:risk/${stale}"
+done
+
+# Keep the current tier visible even when the canonical write fails.
+MOCK_PR_LABELS=$'risk/elevated\nfs:review:risk/elevated' \
+  run_label_test "risk-retire-legacy-after-canonical-write" \
+    "${RISK_RC_RESULT}" "--remove-label risk/elevated"
+run_label_test_no_pattern "risk-keep-canonical-elevated-not-removed" \
+  "${RISK_RC_RESULT}" "--remove-label fs:review:risk/elevated"
+MOCK_PR_LABELS="risk/elevated" \
+  run_label_test_no_pattern "risk-keep-legacy-when-canonical-missing" \
+    "${RISK_RC_RESULT}" "--remove-label risk/elevated"
 
 # ---------------------------------------------------------------------------
 # Outdated review-thread resolution (#1413)
@@ -5247,12 +5343,12 @@ run_close_on_reject_test() {
     return
   fi
 
-  # The rejected label applies in both dispositions — verify it was
+  # The fs:review:rejected label applies in both dispositions — verify it was
   # actually requested, not just logged about. Anchor to end of line:
-  # the label is the final argument, so "--add-label rejected" must not
+  # the label is the final argument, so "--add-label fs:review:rejected" must not
   # match a longer label like "rejected-by-bot".
-  if ! grep -qE -- ' --add-label rejected$' "${GH_LOG}"; then
-    echo "FAIL: ${test_name} — expected rejected label application, none found"
+  if ! grep -qE -- ' --add-label fs:review:rejected$' "${GH_LOG}"; then
+    echo "FAIL: ${test_name} — expected fs:review:rejected label application, none found"
     cat "${GH_LOG}"
     FAILURES=$((FAILURES + 1))
     return
@@ -5280,7 +5376,7 @@ run_close_on_reject_test() {
 # Default (unset) keeps the historic close-on-reject behavior.
 run_close_on_reject_test "reject-closes-by-default" "UNSET" "true"
 run_close_on_reject_test "reject-closes-when-true" "true" "true"
-# "false" applies the rejected label but leaves the PR open.
+# "false" applies the fs:review:rejected label but leaves the PR open.
 run_close_on_reject_test "reject-label-only-when-false" "false" "false"
 
 run_close_on_reject_invalid_test() {
@@ -6384,8 +6480,7 @@ ft_github_case "finding-thread-github-reclassified-older-copy-stays-open" \
   "${FT_PRIOR}" '.dispositions == [{id: "f_fix1", status: "reclassified"}]'
 ft_check "finding-thread-github-reclassified-older-copy-stays-open" "no reply" ft_no_reply
 ft_check "finding-thread-github-reclassified-older-copy-stays-open" "older thread not resolved" ft_not_resolved T1
-ft_check "finding-thread-github-reclassified-older-copy-stays-open" "no duplicate line" \
-  bash -c '! grep -qF "Duplicate finding threads" "$1"' _ "${TMPDIR}/last-thread-notice.txt"
+ft_check "finding-thread-github-reclassified-older-copy-stays-open" "no duplicate notice" ft_no_notice
 
 # The finding re-reported at its place this run (the run posts T2): the same
 # outcome, and the id stays on the row.
@@ -6787,6 +6882,75 @@ ft_check "finding-thread-github-no-projection-no-action" "no reply" ft_no_reply
 ft_check "finding-thread-github-no-projection-no-action" "no resolve" ft_log_lacks "resolveReviewThread(input"
 unset MOCK_REVIEW_THREADS_JSON
 
+# Review thread pages above the 128 KiB single-argument limit (issue #2321).
+# One run reads both pages three times: outdated-thread resolution, the prior
+# blockers' comment links and finding-thread reconciliation. Each must merge
+# the pages without passing them through argv (E2BIG). Pages are served from
+# files and built inside jq, so the test never puts them in argv either.
+# ft_big_thread_page PAGE HAS_NEXT CURSOR NODE... — the given thread nodes plus
+# 100 filler review-bot threads with long bodies.
+ft_big_thread_page() {
+  local page="$1" next="$2" cursor="$3"
+  shift 3
+  printf '%s\n' "$@" | jq -sc --arg head "${FT_HEAD_SHA}" --argjson page "${page}" --argjson next "${next}" --arg cursor "${cursor}" '
+    {data: {repository: {pullRequest: {headRefOid: $head, reviewThreads: {
+      pageInfo: {hasNextPage: $next, endCursor: (if $cursor == "" then null else $cursor end)},
+      nodes: (. + [range(1; 101) | ($page * 1000 + .) as $n | {
+        id: ("TB" + ($n | tostring)), isResolved: false, isOutdated: false, viewerCanResolve: true,
+        path: "src/big.go", line: 1, originalLine: 1, resolvedBy: null,
+        comments: {pageInfo: {hasNextPage: false}, nodes: [{
+          body: ("x" * 2000), outdated: false, viewerDidAuthor: true, createdAt: "2026-11-26T12:00:00Z",
+          url: ("https://github.com/test-org/test-repo/pull/99#discussion_r" + ($n | tostring)),
+          author: {__typename: "Bot", login: "fullsend-ai-review"}}]}}])}}}}}'
+}
+# An outdated thread holding only the review bot's outdated comment.
+ft_outdated_thread() {
+  ft_thread "$1" 'Old nit.' | jq -c '.isOutdated = true | .line = null | .comments.nodes[].outdated = true'
+}
+ft_page_over_128k() { [[ "$(wc -c < "$1")" -gt 131072 ]]; }
+FT_BIG_DIR="${TMPDIR}/big-review-threads"
+mkdir -p "${FT_BIG_DIR}"
+ft_big_thread_page 1 true 2 \
+  "$(ft_thread T1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN1}")" \
+  "$(ft_outdated_thread T81)" > "${FT_BIG_DIR}/page-1.json"
+ft_big_thread_page 2 false "" \
+  "$(ft_thread T2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}")" \
+  "$(ft_thread T77 '<!-- finding:f_link2 --> The product is wrong.' false '[]' fullsend-ai-review Bot "${FT_RUN2}" | jq -c '.line = 5 | .originalLine = 5')" \
+  "$(ft_outdated_thread T82)" > "${FT_BIG_DIR}/page-2.json"
+export MOCK_REVIEW_THREADS_PAGES_DIR="${FT_BIG_DIR}"
+FT_BIG_PRIOR='{"version":2,"action":"request-changes","findings":[{"severity":"medium","category":"logic-error","file":"src/add.go","line":2,"id":"f_fix1"},{"severity":"medium","category":"logic-error","file":"src/add.go","line":5,"id":"f_link2"}]}'
+FT_BIG_REVIEW="$(jq -c '.dispositions = [
+  {id: "f_fix1", status: "open", rationale: "The sum is still wrong.", evidence: "src/add.go:2 still returns a - b"},
+  {id: "f_link2", status: "open", rationale: "The product is still wrong.", evidence: "src/add.go:5 still returns a + b"}]' <<< "${BASE_REVIEW}")"
+FT_BIG_CASE="finding-thread-github-large-thread-pages"
+ft_github_case "${FT_BIG_CASE}" "${FT_BIG_REVIEW}" "${FT_BIG_PRIOR}" \
+  '([.dispositions[] | select(.status == "open") | .id] | sort) == ["f_fix1", "f_link2"]'
+ft_check "${FT_BIG_CASE}" "page 1 is above 128 KiB" ft_page_over_128k "${FT_BIG_DIR}/page-1.json"
+ft_check "${FT_BIG_CASE}" "page 2 is above 128 KiB" ft_page_over_128k "${FT_BIG_DIR}/page-2.json"
+ft_check "${FT_BIG_CASE}" "both pages requested" ft_log_has "-f cursor=2"
+ft_check "${FT_BIG_CASE}" "no argument-list error" \
+  bash -c '! grep -qF "Argument list too long" "$1"' _ "${TMPDIR}/stdout-${FT_BIG_CASE}.log"
+ft_check "${FT_BIG_CASE}" "no page-merge warning" \
+  bash -c '! grep -qF "Failed to merge review thread pages" "$1"' _ "${TMPDIR}/stdout-${FT_BIG_CASE}.log"
+# forge_resolve_outdated_review_threads: the outdated thread on each page.
+ft_check "${FT_BIG_CASE}" "outdated thread on page 1 resolved" ft_resolved T81
+ft_check "${FT_BIG_CASE}" "outdated thread on page 2 resolved" ft_resolved T82
+ft_check "${FT_BIG_CASE}" "outdated threads counted" ft_stdout_has "${FT_BIG_CASE}" "Resolved 2 outdated review-agent thread(s)"
+# forge_get_finding_comment_links: a blocker whose comment is on page 2.
+assert_last_result "${FT_BIG_CASE}" \
+  '(.body | contains("[original inline comment](https://github.com/test-org/test-repo/pull/99#discussion_r11)")) and (.body | contains("[original inline comment](https://github.com/test-org/test-repo/pull/99#discussion_r177)"))'
+# forge_fetch_finding_threads: the open finding's copies on both pages.
+ft_check "${FT_BIG_CASE}" "threads read" \
+  bash -c '! grep -qF "Could not read review threads" "$1"' _ "${TMPDIR}/stdout-${FT_BIG_CASE}.log"
+ft_check "${FT_BIG_CASE}" "no open-fetch-failed entry" \
+  bash -c '! grep -qF "could not be read" "$1"' _ "${TMPDIR}/last-thread-notice.txt"
+ft_check "${FT_BIG_CASE}" "older copy on page 1 explained" ft_stale_reply_on T1
+ft_check "${FT_BIG_CASE}" "older copy on page 1 resolved" ft_resolved T1
+ft_check "${FT_BIG_CASE}" "current thread on page 2 not changed" ft_not_mutated T2
+ft_check "${FT_BIG_CASE}" "notice lists the duplicate" \
+  ft_notice_has "**Duplicate finding threads:** resolved 1 older copy(ies) of a finding that a newer thread carries: [1](https://github.com/test-org/test-repo/pull/99#discussion_r11)."
+unset MOCK_REVIEW_THREADS_PAGES_DIR
+
 # GitLab: merge-request discussions. The review bot is the review-token user.
 export MOCK_GITLAB_REVIEW_ACTOR="review-bot"
 ft_discussion() {
@@ -6904,6 +7068,51 @@ ft_gitlab_case "finding-thread-gitlab-fetch-failure-leaves-open" "${FT_REVIEW}" 
 ft_check "finding-thread-gitlab-fetch-failure-leaves-open" "no reply" ft_no_reply
 ft_check "finding-thread-gitlab-fetch-failure-leaves-open" "notice explains" ft_notice_has "the review threads could not be read"
 unset MOCK_GITLAB_DISCUSSIONS_FAIL MOCK_GITLAB_DISCUSSIONS_JSON
+
+# Discussion pages above the 128 KiB single-argument limit (issue #2321):
+# forge_fetch_finding_threads must merge them without passing them through
+# argv. A full first page (100 discussions) makes it read page 2.
+# ft_big_discussion_page PAGE FILLER_COUNT DISCUSSION... — the given
+# discussions plus FILLER_COUNT review-bot discussions with long bodies,
+# built inside jq so the payload never goes through argv.
+ft_big_discussion_page() {
+  local page="$1" count="$2"
+  shift 2
+  printf '%s\n' "$@" | jq -sc --argjson page "${page}" --argjson count "${count}" '
+    . + [range(1; $count + 1) | ($page * 1000 + .) as $n | {
+      id: ("DB" + ($n | tostring)), individual_note: false,
+      notes: [{id: $n, body: ("x" * 2000), system: false, resolvable: true, resolved: false,
+               created_at: "2026-11-26T12:00:00.000Z", author: {username: "review-bot"}}]}]'
+}
+FT_BIG_GL_DIR="${TMPDIR}/big-gitlab-discussions"
+mkdir -p "${FT_BIG_GL_DIR}"
+ft_big_discussion_page 1 99 \
+  "$(ft_discussion D1 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' review-bot 2026-11-26T12:21:48.120Z 11)" \
+  > "${FT_BIG_GL_DIR}/page-1.json"
+# 99 discussions: a short last page.
+ft_big_discussion_page 2 98 \
+  "$(ft_discussion D2 '<!-- finding:f_fix1 --> The sum is wrong.' false '[]' review-bot 2026-11-26T13:15:09.450Z 21)" \
+  > "${FT_BIG_GL_DIR}/page-2.json"
+export MOCK_GITLAB_DISCUSSIONS_PAGES_DIR="${FT_BIG_GL_DIR}"
+FT_BIG_GL_CASE="finding-thread-gitlab-large-discussion-pages"
+ft_gitlab_case "${FT_BIG_GL_CASE}" "${FT_OPEN_REVIEW}" "${FT_PRIOR}" "${FT_OPEN_LEDGER}"
+ft_check "${FT_BIG_GL_CASE}" "page 1 is above 128 KiB" ft_page_over_128k "${FT_BIG_GL_DIR}/page-1.json"
+ft_check "${FT_BIG_GL_CASE}" "page 2 is above 128 KiB" ft_page_over_128k "${FT_BIG_GL_DIR}/page-2.json"
+ft_check "${FT_BIG_GL_CASE}" "both pages requested" ft_log_has "discussions?per_page=100&page=2"
+ft_check "${FT_BIG_GL_CASE}" "no argument-list error" \
+  bash -c '! grep -qF "Argument list too long" "$1"' _ "${TMPDIR}/stdout-${FT_BIG_GL_CASE}.log"
+ft_check "${FT_BIG_GL_CASE}" "threads read" \
+  bash -c '! grep -qF "Could not read review threads" "$1"' _ "${TMPDIR}/stdout-${FT_BIG_GL_CASE}.log"
+ft_check "${FT_BIG_GL_CASE}" "no open-fetch-failed entry" \
+  bash -c '! grep -qF "could not be read" "$1"' _ "${TMPDIR}/last-thread-notice.txt"
+ft_check "${FT_BIG_GL_CASE}" "older copy on page 1 explained" ft_reply_has "${FT_STALE_MARKER}"
+ft_check "${FT_BIG_GL_CASE}" "older copy on page 1 resolved" \
+  ft_log_has "curl PUT https://gitlab.com/api/v4/projects/test-org%2Ftest-repo/merge_requests/99/discussions/D1"
+ft_check "${FT_BIG_GL_CASE}" "current discussion on page 2 untouched" \
+  ft_log_lacks "curl PUT https://gitlab.com/api/v4/projects/test-org%2Ftest-repo/merge_requests/99/discussions/D2"
+ft_check "${FT_BIG_GL_CASE}" "notice lists the duplicate" \
+  ft_notice_has "resolved 1 older copy(ies) of a finding that a newer thread carries: [1](https://gitlab.com/test-org/test-repo/-/merge_requests/99#note_11)."
+unset MOCK_GITLAB_DISCUSSIONS_PAGES_DIR
 
 # --- Summary ---
 
