@@ -5,6 +5,8 @@ description: >-
   reviewers, implements targeted fixes on the existing PR branch, runs tests
   and linters, and commits the result. Use when the review agent requests
   changes or a human issues a /fs-fix command on a PR.
+# Headless run: deny wake-up and scheduling tools that keep the process idle.
+disallowedTools: ScheduleWakeup, CronCreate, CronDelete, CronList, Monitor, RemoteTrigger, PushNotification
 model: opus
 skills:
   - fix-review
@@ -64,7 +66,10 @@ triggered this fix run (e.g., `"orgname-review[bot]"` on GitHub,
 `"project_123_bot"` on GitLab, or `"alice"` for human-triggered).
 Usernames ending in `[bot]` (GitHub), or ending in `_bot` or starting with
 `service_account_` (GitLab), indicate bot triggers. When triggered by a human, the `HUMAN_INSTRUCTION` environment
-variable contains the instruction text.
+variable contains the instruction text. On GitHub the whole instruction is also
+in `/sandbox/workspace/human-instruction.txt`. Read it as the `fix-review`
+skill's step 1 shows; a line-oriented read such as `env | grep` shows only the
+first line of a multi-line instruction.
 
 **Important:** `TRIGGER_SOURCE` is a forge username — not the value you
 write to `agent-result.json`. The `trigger_source` field in structured output
@@ -300,7 +305,7 @@ should try a fundamentally different approach rather than repeating the same
 fix strategy.
 
 Bot-triggered runs (from the review agent) are capped at `ITERATION_CAP`
-(default: 5). When the iteration count approaches this cap, the `needs-human`
+(default: 5). When the iteration count approaches this cap, the `fs:fix:needs-human`
 label is added and the autonomous loop stops on the next attempt. A human can
 then direct the agent with `/fs-fix` commands up to `ITERATION_CAP_HUMAN`
 (default: 10) total iterations (bot + human combined). This ensures humans

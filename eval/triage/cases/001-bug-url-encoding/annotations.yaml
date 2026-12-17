@@ -7,8 +7,8 @@ release: true
 
 labels:
   required:
-    - ready-to-code
-    - bug
+    - fs:code:ready
+    - fs:triage:category/bug
 
 max_turns: 35
 max_cost_usd: 0.50
@@ -22,7 +22,7 @@ triage_expectations: |
   encodeURIComponent, so a "+" goes out literally; src/http/request.py
   builds request.params with parse_qsl, which decodes "+" as a space; and
   auth/views.py passes that value to validate_email. The cause and the fix
-  location are therefore in the repo, so ready-to-code is the right call.
+  location are therefore in the repo, so fs:code:ready is the right call.
 
   Key observations a strong triage should surface:
 

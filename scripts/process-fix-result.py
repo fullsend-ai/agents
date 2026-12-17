@@ -40,8 +40,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 try:
@@ -373,6 +375,14 @@ _VERIFICATION_HEADING_RE = re.compile(
     rf"^ {{0,3}}###[ \t]+{re.escape(VERIFICATION_HEADING[4:])}[ \t]*(?:#+[ \t]*)?$"
 )
 
+# Include incomplete comments so an ambiguous origin record blocks an update.
+_WORK_ITEM_ORIGIN_RE = re.compile(
+    r"<!--\s*fullsend:work-item\b.*?(?:-->|$)", re.DOTALL | re.IGNORECASE
+)
+# Any work-item comment, however spaced, for stripping from agent text.
+_WORK_ITEM_COMMENT_RE = re.compile(r"<!--\s*fullsend:work-item\b.*?-->", re.DOTALL | re.IGNORECASE)
+_WORK_ITEM_OPENER_RE = re.compile(r"<!--\s*fullsend:work-item\b", re.IGNORECASE)
+
 
 # Markdown code that forges do not treat as live text. Block code (fenced and
 # indented) is found by a line-aware pass that follows list containers and
@@ -462,7 +472,7 @@ def _expand_indent(line):
     return " " * col + line[i:]
 
 
-def _mask_block_code(text, mask_raw_html=False):
+def _mask_block_code(text, mask_raw_html=False, comment_fill=_MASK_CHAR):
     """Mask fenced and indented code blocks, line by line.
 
     Newlines are kept and line endings are normalized to "\\n", so line i of the
@@ -483,6 +493,8 @@ def _mask_block_code(text, mask_raw_html=False):
     end condition or the end of its container, and its content cannot open a
     fence, comment or list item. Its lines are masked only when mask_raw_html is
     set, so callers that must not trust the parse can still see their text.
+    HTML comments are masked with comment_fill, which lets a caller tell a
+    comment from code in the result.
     """
     lines = _normalize_newlines(text).split("\n")
     # Inline code spans can cross lines within a paragraph, so a "<!--" is
@@ -499,9 +511,9 @@ def _mask_block_code(text, mask_raw_html=False):
         if comment:
             # Comment text is raw HTML: a fence or list marker in it does not
             # change the block state, so only the closing "-->" is looked for.
-            out[i], comment = _mask_html_comments(line, shown[i], True)
+            out[i], comment = _mask_html_comments(line, shown[i], True, comment_fill)
             if not comment:
-                para = bool(out[i].replace(_MASK_CHAR, "").strip())
+                para = bool(out[i].replace(_MASK_CHAR, "").replace(comment_fill, "").strip())
             continue
         e = _expand_indent(line)
         if fence is not None:
@@ -613,7 +625,7 @@ def _mask_block_code(text, mask_raw_html=False):
         if kind == "code" or (kind == "raw" and mask_raw_html):
             out[i] = _MASK_CHAR * len(line)
         elif kind != "raw":
-            out[i], comment = _mask_html_comments(line, shown[i], False)
+            out[i], comment = _mask_html_comments(line, shown[i], False, comment_fill)
         para = kind == "text"
     return "\n".join(out)
 
@@ -782,13 +794,36 @@ def _mask_inline_code(text, source=None):
     return "\n".join(out)
 
 
+# Inline raw HTML and autolinks (CommonMark 6.5 and 6.6). They bind tighter than
+# a code span when they start earlier, so a backtick inside one is literal text
+# and opens no span.
+_HTML_ATTR = (
+    r"\s+[A-Za-z_:][A-Za-z0-9_.:-]*"
+    r"(?:\s*=\s*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?"
+)
+_INLINE_HTML_RE = re.compile(
+    r"<!--.*?-->"
+    r"|<\?.*?\?>"
+    r"|<!\[CDATA\[.*?\]\]>"
+    r"|<![A-Za-z]+\s[^>]*>"
+    rf"|</[A-Za-z][A-Za-z0-9-]*\s*>"
+    rf"|<[A-Za-z][A-Za-z0-9-]*(?:{_HTML_ATTR})*\s*/?>"
+    r"|<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>"
+    r"|<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9]"
+    r"(?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*>",
+    re.DOTALL,
+)
+
+
 def _mask_span_segment(text):
     """Mask the inline code spans of one segment.
 
     A span is a backtick run closed by a run of equal length within one
     paragraph. Outside a span a backslash escapes the next character, so an
-    escaped backtick is literal text and cannot open a span; this is why the
-    scan is not a single regex.
+    escaped backtick is literal text and cannot open a span, and an HTML
+    comment, tag or autolink is skipped whole (see _INLINE_HTML_RE), so a
+    backtick inside one cannot open a span; this is why the scan is not a
+    single regex. A comment that is never closed is not skipped.
     """
     out = []
     pos = 0
@@ -799,6 +834,12 @@ def _mask_span_segment(text):
             out.append(text[pos : pos + 2])
             pos += 2
             continue
+        if ch == "<":
+            html = _INLINE_HTML_RE.match(text, pos)
+            if html:
+                out.append(html.group(0))
+                pos = html.end()
+                continue
         if ch != "`":
             out.append(ch)
             pos += 1
@@ -821,7 +862,7 @@ def _mask_span_segment(text):
     return "".join(out)
 
 
-def _mask_html_comments(line, shown, in_comment):
+def _mask_html_comments(line, shown, in_comment, fill=_MASK_CHAR):
     """Mask the HTML comment text of one non-code line.
 
     shown is the same line with its inline code spans masked, including spans
@@ -833,7 +874,7 @@ def _mask_html_comments(line, shown, in_comment):
     masked = list(line)
 
     def mask(start, stop):
-        masked[start:stop] = _MASK_CHAR * (stop - start)
+        masked[start:stop] = fill * (stop - start)
 
     pos = 0
     while True:
@@ -855,14 +896,17 @@ def _mask_html_comments(line, shown, in_comment):
     return "".join(masked), in_comment
 
 
-def _mask_code(text, mask_raw_html=False):
+def _mask_code(text, mask_raw_html=False, comment_fill=_MASK_CHAR):
     """Replace fenced, indented and inline code with a placeholder character.
 
     Newlines are kept. The placeholder is not whitespace, so a keyword followed
     by masked code is not mistaken for a keyword followed by a target. Raw HTML
     blocks are masked as well when mask_raw_html is set (see _mask_block_code).
+    HTML comments are masked too, with comment_fill.
     """
-    return _mask_inline_code(_mask_block_code(text, mask_raw_html), _normalize_newlines(text))
+    return _mask_inline_code(
+        _mask_block_code(text, mask_raw_html, comment_fill), _normalize_newlines(text)
+    )
 
 
 def _strip_closing_keywords(text):
@@ -939,6 +983,56 @@ def _managed_parts(current):
     return refs, "\n".join(tail).strip()
 
 
+_COMMENT_FILL = "\x01"
+
+
+def _live_work_item_spans(text, pattern):
+    """Return the (start, end) spans of work-item comments in text that sit
+    outside Markdown code, found at each opener and matched with pattern; an
+    opener pattern cannot complete is a span of its own.
+
+    Code is found on a copy that keeps every offset (see _mask_code); an opener
+    is code when its "<" is masked as code rather than as a comment, so an
+    example in code is neither found nor removed. Raw HTML blocks stay visible:
+    a misparsed block must not shelter a comment. text must have normalized
+    newlines.
+    """
+    masked = _mask_code(text, comment_fill=_COMMENT_FILL)
+    spans = []
+    end = 0
+    for opener in _WORK_ITEM_OPENER_RE.finditer(text):
+        if opener.start() < end or masked[opener.start()] == _MASK_CHAR:
+            continue
+        m = pattern.match(text, opener.start())
+        span = m.span() if m else opener.span()
+        spans.append(span)
+        end = span[1]
+    return spans
+
+
+def _work_item_origins(text):
+    """Return the work-item comments in text outside Markdown code, as written.
+    An unclosed one counts, since it would hide what follows."""
+    text = _normalize_newlines(text)
+    return [text[a:b] for a, b in _live_work_item_spans(text, _WORK_ITEM_ORIGIN_RE)]
+
+
+def _strip_work_item_origin(text):
+    """Remove every fullsend:work-item comment from text, repeating until
+    stable. The record is post-script-owned, so an agent-written copy is
+    dropped; an unclosed opener, which would hide what follows, goes too.
+    A comment inside Markdown code is a literal example, not a record, and
+    stays."""
+    text = _normalize_newlines(text)
+    while True:
+        stripped = text
+        for a, b in reversed(_live_work_item_spans(text, _WORK_ITEM_COMMENT_RE)):
+            stripped = stripped[:a] + stripped[b:]
+        if stripped == text:
+            return text
+        text = stripped
+
+
 def _mask_live_text(text, mask_raw_html=False):
     """Mask everything a forge does not render as live text: fenced, indented
     and inline code, and HTML comments (an unclosed one runs to the end). Raw
@@ -1007,6 +1101,13 @@ def managed_sections_exposed(merged, current):
     cannot be proven.
     """
     refs, tail_text = _managed_parts(current)
+    # Never relocate a record from the description or an earlier heading.
+    # If the selected footer cannot preserve every record, leave the body alone.
+    # Only records outside Markdown code count: an example in a code span is
+    # literal text, not a record.
+    origins = _work_item_origins(current)
+    if _work_item_origins(tail_text) != origins or _work_item_origins(merged) != origins:
+        return False
     if (refs or tail_text) and _has_unclosed_raw_html(_mask_live_text(merged)):
         return False
     # Raw HTML blocks, tags and link titles are literal, so a heading or
@@ -1042,11 +1143,15 @@ def build_pr_body(proposed, current):
     # Trim before sanitizing, and repeat until the text is stable: trimming
     # can turn an indented line (code at the start of the text) into live text,
     # so the keyword removal must run on the final, trimmed form.
+    # The origin record comes out first: a removed comment can join the text
+    # around it into a keyword or a reference, so the whole pipeline repeats
+    # until none of its steps changes the text.
     description = "\n".join(kept)
     while True:
-        description = _strip_closing_keywords(description.strip())
-        if description == description.strip():
+        normalized = _strip_closing_keywords(_strip_work_item_origin(description.strip())).strip()
+        if normalized == description:
             break
+        description = normalized
     if not description:
         return ""
     parts = [description]
@@ -1071,6 +1176,37 @@ def has_quick_action(text):
     so a parsing mistake cannot let a command through.
     """
     return bool(_QUICK_ACTION_RE.search(_normalize_newlines(text)))
+
+
+def scan_public_text(text):
+    """Scan text bound for a public PR/MR description with gitleaks.
+
+    Returns "clean", "found" or "error" ("error" covers a missing scanner).
+    Built-in rules only, as in post-code's scan_public_text: a file source skips
+    .gitleaks.toml discovery, and the private working directory and explicit
+    ignore path prevent .gitleaksignore discovery. No scanner output is kept,
+    since even a failure may echo sensitive input.
+    """
+    binary = os.environ.get("GITLEAKS_BIN") or shutil.which("gitleaks")
+    if not binary:
+        return "error"
+    env = {k: v for k, v in os.environ.items() if k not in ("GITLEAKS_CONFIG", "GITLEAKS_CONFIG_TOML")}
+    try:
+        with tempfile.TemporaryDirectory() as scan_dir:
+            path = os.path.join(scan_dir, "text")
+            with open(path, "w") as f:
+                f.write(text + "\n")
+            result = subprocess.run(
+                [
+                    binary, "detect", "--source", path, "--no-git", "--redact",
+                    "--exit-code", "2", "--ignore-gitleaks-allow",
+                    "--gitleaks-ignore-path", scan_dir,
+                ],
+                cwd=scan_dir, env=env, capture_output=True, check=False,
+            )
+    except OSError:
+        return "error"
+    return {0: "clean", 2: "found"}.get(result.returncode, "error")
 
 
 def _sha256(text):
@@ -1183,15 +1319,27 @@ def apply_pr_metadata(data, repo, pr_number, schema_validated, secret_scan_passe
             print(
                 "::warning::PR body not updated: the proposed Markdown (for example an"
                 " unclosed code fence or HTML comment) could hide the preserved closing"
-                " references or the post-script verification block",
+                " references or verification block, or the origin metadata is ambiguous",
                 file=sys.stderr,
             )
             notes.append(
                 "body not updated (proposed Markdown could hide the preserved"
-                " references or verification block)"
+                " references or verification block, or origin metadata is ambiguous)"
             )
         else:
-            new_body = merged
+            # The normalized description is what gets published, and removing
+            # an origin comment can join text the proposal's scan saw apart.
+            scan = scan_public_text(merged)
+            if scan == "clean":
+                new_body = merged
+            else:
+                reason = "a secret was detected" if scan == "found" else "the scan did not run"
+                print(
+                    f"::warning::PR body not updated: the final description secret scan"
+                    f" did not pass ({reason})",
+                    file=sys.stderr,
+                )
+                notes.append("body not updated (final description secret scan did not pass)")
 
     if new_title is None and new_body is None:
         return notes

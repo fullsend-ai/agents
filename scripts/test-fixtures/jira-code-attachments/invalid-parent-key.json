@@ -1,0 +1,11 @@
+{
+  "PROJ-42": {
+    "key": "PROJ-42",
+    "fields": {
+      "attachment": [
+        {"id": "81", "filename": "notes.md", "size": 11, "mock_body": "test notes\n"}
+      ],
+      "parent": {"key": "malformed"}
+    }
+  }
+}

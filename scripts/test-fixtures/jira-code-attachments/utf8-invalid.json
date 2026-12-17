@@ -1,0 +1,25 @@
+{
+  "PROJ-42": {
+    "key": "PROJ-42",
+    "fields": {
+      "attachment": [
+        {
+          "id": "401",
+          "filename": "good.md",
+          "size": 9,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/401",
+          "mock_body": "valid é\n"
+        },
+        {
+          "id": "402",
+          "filename": "bad-utf8.md",
+          "size": 5,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/402",
+          "mock_body_hex": "6f6b20ff0a"
+        }
+      ]
+    }
+  }
+}

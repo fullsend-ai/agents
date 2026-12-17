@@ -5,11 +5,11 @@ Feature: Retro files proposals and summarises on the originating issue
   own repository, with a title naming the scenario's issue and a
   duplicate-search receipt of two distinct phrases (post-retro skips a
   proposal without one). The post-script must file the proposal as an
-  issue labeled ready-for-triage and post the summary on the issue.
+  issue labeled fs:triage:ready and post the summary on the issue.
 
   The retro trigger matches only the "/fs-retro" comment, so pull
   requests closed in the slot window do not start stray retros. A triage
-  trigger of "false" keeps the filed ready-for-triage issue from starting
+  trigger of "false" keeps the filed fs:triage:ready issue from starting
   a triage that would run the retro fixture.
 
   Scenario: /fs-retro files a proposal issue and comments the summary
@@ -31,5 +31,5 @@ Feature: Retro files proposals and summarises on the originating issue
       | Emit retro JSON | write_fixture | output/agent-result.json, fixtures/retro/proposal.json |
     When the write actor posts "/fs-retro" on the issue
     Then the harness "retro" workflow completes successfully
-    And an issue with label "ready-for-triage" and title containing "#<issue>" exists
+    And an issue with label "fs:triage:ready" and title containing "#<issue>" exists
     And a comment on the issue contains "Behaviour smoke: retro filed one proposal."
