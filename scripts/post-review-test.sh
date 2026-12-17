@@ -4912,6 +4912,16 @@ run_label_test "risk-degraded-marker-label" \
 run_label_test "risk-degraded-marker-label-added" \
   "${RISK_DEGRADED_RESULT}" \
   "--add-label fs:review:risk/degraded"
+# The marker is written before the level label, so a consumer triggered by
+# the level label's event already sees it.
+add_marker=$(grep -nF -- "--add-label fs:review:risk/degraded" "${GH_LOG}" | head -1 | cut -d: -f1)
+add_level=$(grep -nF -- "--add-label fs:review:risk/moderate" "${GH_LOG}" | head -1 | cut -d: -f1)
+if [[ -n "${add_marker}" && -n "${add_level}" && "${add_marker}" -lt "${add_level}" ]]; then
+  echo "PASS: risk-degraded-marker-before-level-label"
+else
+  echo "FAIL: risk-degraded-marker-before-level-label — marker at line '${add_marker}', level label at '${add_level}'"
+  FAILURES=$((FAILURES + 1))
+fi
 run_label_test_no_pattern "risk-degraded-no-legacy-marker-written" \
   "${RISK_DEGRADED_RESULT}" \
   "gh label create risk/degraded"

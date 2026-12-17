@@ -3049,6 +3049,23 @@ if [[ "${HAS_RISK}" == "true" ]]; then
     # and re-adding it would fire label events on every degraded review.
     remove_stale_risk_labels "${RISK_LEVEL}" "${RISK_DEGRADED}"
 
+    # A degraded score is not a fully computed score. Mark it so consumers
+    # that route or gate on risk can treat it as "no score" — the level
+    # label alone is byte-identical to a fully computed one. The marker goes
+    # on first, so a consumer triggered by the level label's event sees it.
+    if [[ -n "${RISK_DEGRADED}" ]]; then
+      echo "Applying fs:review:risk/degraded marker (${RISK_DEGRADED})"
+      forge_create_label "fs:review:risk/degraded" "PR risk score is degraded (fallback)" "EDEDED"
+      forge_add_label_edit "fs:review:risk/degraded"
+      # As for the tier label below: retire the legacy marker only once the
+      # forge confirms that its replacement is on the PR.
+      if risk_labels=$(forge_get_pr_labels) &&
+        grep -Fxq "fs:review:risk/degraded" <<< "${risk_labels}" &&
+        grep -Fxq "risk/degraded" <<< "${risk_labels}"; then
+        forge_remove_label_edit "risk/degraded"
+      fi
+    fi
+
     # Label color by level
     case "${RISK_LEVEL}" in
       low)      RISK_COLOR="0E8A16" ;;
@@ -3068,22 +3085,6 @@ if [[ "${HAS_RISK}" == "true" ]]; then
       grep -Fxq "fs:review:risk/${RISK_LEVEL}" <<< "${risk_labels}" &&
       grep -Fxq "risk/${RISK_LEVEL}" <<< "${risk_labels}"; then
       forge_remove_label_edit "risk/${RISK_LEVEL}"
-    fi
-
-    # A degraded score is not a fully computed score. Mark it so consumers
-    # that route or gate on risk can treat it as "no score" — the level
-    # label alone is byte-identical to a fully computed one.
-    if [[ -n "${RISK_DEGRADED}" ]]; then
-      echo "Applying fs:review:risk/degraded marker (${RISK_DEGRADED})"
-      forge_create_label "fs:review:risk/degraded" "PR risk score is degraded (fallback)" "EDEDED"
-      forge_add_label_edit "fs:review:risk/degraded"
-      # As for the tier label above: retire the legacy marker only once the
-      # forge confirms that its replacement is on the PR.
-      if risk_labels=$(forge_get_pr_labels) &&
-        grep -Fxq "fs:review:risk/degraded" <<< "${risk_labels}" &&
-        grep -Fxq "risk/degraded" <<< "${risk_labels}"; then
-        forge_remove_label_edit "risk/degraded"
-      fi
     fi
 
     # Post sticky risk comment
