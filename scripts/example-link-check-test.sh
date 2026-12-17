@@ -50,23 +50,12 @@ run_post() {
   return "${rc}"
 }
 
-# The --only-if-exists and --keep-history lines of `fullsend issues
-# post-comment --help`, after and before fullsend-ai/fullsend#9399.
-NEW_CLI_HELP='  --keep-history          deprecated: no effect (every result is posted as a new comment; sticky comments were removed) (default true)
-  --only-if-exists        post only when an earlier comment with this marker exists (for an all-clear that follows earlier findings)'
-OLD_CLI_HELP='  --keep-history          append previous content as collapsed history blocks (set false to replace in-place) (default true)
-  --only-if-exists        update an existing comment with this marker but never create one (for an all-clear that should replace earlier findings)'
-# A fullsend that lists --only-if-exists but not --keep-history; the same
-# flag table under a prose line naming --keep-history without "deprecated",
-# so only a probe that reads the flag table, not the whole text, leaves the
-# flag out; #9399's flag table with the flag marked in capitals; a help
-# whose prose names --only-if-exists though its flag table lacks it; and one
-# whose flag table marks --only-if-exists deprecated.
-NO_KEEP_HISTORY_CLI_HELP='  --only-if-exists        post only when an earlier comment with this marker exists (for an all-clear that follows earlier findings)'
-PROSE_CLI_HELP="Earlier releases used --keep-history to fold old runs into the comment.
-${NO_KEEP_HISTORY_CLI_HELP}"
-UPPERCASE_DEPRECATED_CLI_HELP='  --keep-history          DEPRECATED: no effect (every result is posted as a new comment; sticky comments were removed) (default true)
-  --only-if-exists        post only when an earlier comment with this marker exists (for an all-clear that follows earlier findings)'
+# The --only-if-exists line of `fullsend issues post-comment --help`, after
+# and before fullsend-ai/fullsend#9399.
+NEW_CLI_HELP='  --only-if-exists        post only when an earlier comment with this marker exists (for an all-clear that follows earlier findings)'
+OLD_CLI_HELP='  --only-if-exists        update an existing comment with this marker but never create one (for an all-clear that should replace earlier findings)'
+# A help whose prose names --only-if-exists though its flag table lacks it,
+# and one whose flag table marks --only-if-exists deprecated.
 PROSE_ONLY_IF_EXISTS_CLI_HELP='Later releases add --only-if-exists for an all-clear after earlier findings.
   --dry-run               print what would be posted without posting anything'
 DEPRECATED_ONLY_IF_EXISTS_CLI_HELP='  --only-if-exists        Deprecated: post only when an earlier comment with this marker exists'
@@ -76,14 +65,12 @@ DEPRECATED_ONLY_IF_EXISTS_CLI_HELP='  --only-if-exists        Deprecated: post o
 # records its arguments instead of talking to a forge. This is the only way to
 # see what the script does on the path that actually posts. The stub answers
 # `--help` the way the real CLI does since fullsend-ai/fullsend#9399, where
-# every post is a new comment, --only-if-exists posts only after an earlier
-# marked comment, and --keep-history is deprecated (passing it prints a
-# warning, as the real CLI does). With "edit-in-place-cli" it answers the way
-# a fullsend from before #9399 does: --only-if-exists then replaces the
+# every post is a new comment and --only-if-exists posts only after an
+# earlier marked comment. With "edit-in-place-cli" it answers the way a
+# fullsend from before #9399 does: --only-if-exists then replaces the
 # earlier comment. With "old-cli" it does NOT list --only-if-exists and fails
 # on any post, which is what a runner pinned to a fullsend release older than
-# the generator does. "no-keep-history-cli", "prose-cli",
-# "uppercase-deprecated-cli", "prose-only-if-exists-cli" and
+# the generator does. "prose-only-if-exists-cli" and
 # "deprecated-only-if-exists-cli" behave like the default stub with the help
 # texts named above. Any other name aborts the test run.
 # With "broken-cli:<rc>" the stub's --help itself exits <rc> (127 stands in
@@ -109,9 +96,6 @@ run_post_live() {
   else
     local help="${NEW_CLI_HELP}"
     case "${cli}" in
-      no-keep-history-cli) help="${NO_KEEP_HISTORY_CLI_HELP}" ;;
-      prose-cli) help="${PROSE_CLI_HELP}" ;;
-      uppercase-deprecated-cli) help="${UPPERCASE_DEPRECATED_CLI_HELP}" ;;
       prose-only-if-exists-cli) help="${PROSE_ONLY_IF_EXISTS_CLI_HELP}" ;;
       deprecated-only-if-exists-cli) help="${DEPRECATED_ONLY_IF_EXISTS_CLI_HELP}" ;;
       new-cli) ;;
@@ -122,7 +106,7 @@ run_post_live() {
         exit 2
         ;;
     esac
-    printf '#!/usr/bin/env bash\nif [[ "$*" == *--help* ]]; then printf "%%s\\n" "%s"; exit 0; fi\nif [[ "$*" == *--keep-history* ]]; then echo "warning: --keep-history is deprecated and has no effect; every result is posted as a new comment" >&2; fi\nprintf "%%s\\n" "$@" > "%s/args"\ncat > "%s/stdin"\n' "${help}" "${stubdir}" "${stubdir}" > "${stubdir}/fullsend"
+    printf '#!/usr/bin/env bash\nif [[ "$*" == *--help* ]]; then printf "%%s\\n" "%s"; exit 0; fi\nprintf "%%s\\n" "$@" > "%s/args"\ncat > "%s/stdin"\n' "${help}" "${stubdir}" "${stubdir}" > "${stubdir}/fullsend"
   fi
   chmod +x "${stubdir}/fullsend"
   local rc=0
@@ -220,19 +204,11 @@ EXPECTED_TARGET_ARGS=$'issues\npost-comment\n--tracker\ngithub\n--project\nfulls
 # Since fullsend-ai/fullsend#9399 the all-clear is a new comment and any
 # earlier marked comment counts, so each clean run after a findings comment
 # delegates again: the script never suppresses a later all-clear itself.
-# A fullsend from before #9399 replaces the earlier comment instead, and gets
-# --keep-history=false so repeated clean runs do not stack identical
-# "Previous run" blocks. A fullsend with #9399 does not: the flag is
-# deprecated with no effect there, and passing it prints a warning. Nor does
-# a fullsend whose help does not list --keep-history in its flag table, even
-# when prose in the help names it, nor one whose flag line says DEPRECATED.
+# A fullsend from before #9399 replaces the earlier comment instead, and
+# gets the same arguments.
 
-for _cli in new-cli edit-in-place-cli no-keep-history-cli prose-cli uppercase-deprecated-cli; do
-  if [[ "${_cli}" == "edit-in-place-cli" ]]; then
-    _expected_flags=$'--only-if-exists\n--keep-history=false\n--result\n-'
-  else
-    _expected_flags=$'--only-if-exists\n--result\n-'
-  fi
+_expected_flags=$'--only-if-exists\n--result\n-'
+for _cli in new-cli edit-in-place-cli; do
   if run_post_live '{"status":"ok","summary":"all good","comment":"All documentation links resolve."}' "${_cli}"; then
     if [[ "${LAST_FULLSEND_ARGS}" == *$'issues\npost-comment\n'* && "${LAST_FULLSEND_ARGS}" == *$'--only-if-exists\n'* && "${LAST_FULLSEND_ARGS}" == *$'--marker\n'* ]]; then
       pass "ok-status-live-delegates-only-if-exists:${_cli}"
@@ -248,16 +224,6 @@ for _cli in new-cli edit-in-place-cli no-keep-history-cli prose-cli uppercase-de
       pass "ok-status-live-sends-the-all-clear-body:${_cli}"
     else
       fail "ok-status-live-sends-the-all-clear-body:${_cli}" "unexpected all-clear body on stdin: ${LAST_FULLSEND_STDIN}"
-    fi
-    # Every stub here but the pre-#9399 one is built on the #9399 stub, which
-    # warns when it is passed --keep-history; the pre-#9399 one never warns,
-    # so it cannot fail this check and is skipped.
-    if [[ "${_cli}" != "edit-in-place-cli" ]]; then
-      if [[ "${LAST_STDERR}" != *"deprecated"* ]]; then
-        pass "ok-status-live-no-deprecation-warning:${_cli}"
-      else
-        fail "ok-status-live-no-deprecation-warning:${_cli}" "fullsend warned about a deprecated flag: ${LAST_STDERR}"
-      fi
     fi
   else
     fail "ok-status-live-delegates-only-if-exists:${_cli}" "script exited non-zero: ${LAST_STDERR}"

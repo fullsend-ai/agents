@@ -36,20 +36,23 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/scribe-ops.lib.sh
 source "${SCRIPT_DIR}/lib/scribe-ops.lib.sh"
 
-if [[ -n "${GH_TOKEN:-}" ]]; then
-  echo "::add-mask::${GH_TOKEN}"
-fi
-if [[ -n "${GITLAB_TOKEN:-}" ]]; then
-  echo "::add-mask::${GITLAB_TOKEN}"
-fi
-# With FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET there is no
-# token to mask here: jira-auth.lib.sh masks the access token it mints, the
-# client secret is never printed, and a missing JIRA_API_URL has already
-# failed the load of jira-scribe-ops.lib.sh.
-if [[ -n "${JIRA_TOKEN:-}" ]]; then
-  # Sanitize workflow-command delimiters before interpolating into ::add-mask::
-  # so a crafted token cannot inject additional workflow commands.
-  printf '::add-mask::%s\n' "$(printf '%s' "${JIRA_TOKEN}" | tr -d '\n\r')"
+# ::add-mask:: is GHA-only; on other runners the echo would print the token.
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+  if [[ -n "${GH_TOKEN:-}" ]]; then
+    echo "::add-mask::${GH_TOKEN}"
+  fi
+  if [[ -n "${GITLAB_TOKEN:-}" ]]; then
+    echo "::add-mask::${GITLAB_TOKEN}"
+  fi
+  # With FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET there is no
+  # token to mask here: jira-auth.lib.sh masks the access token it mints, the
+  # client secret is never printed, and a missing JIRA_API_URL has already
+  # failed the load of jira-scribe-ops.lib.sh.
+  if [[ -n "${JIRA_TOKEN:-}" ]]; then
+    # Sanitize workflow-command delimiters before interpolating into ::add-mask::
+    # so a crafted token cannot inject additional workflow commands.
+    printf '::add-mask::%s\n' "$(printf '%s' "${JIRA_TOKEN}" | tr -d '\n\r')"
+  fi
 fi
 
 # ============================================================
@@ -490,23 +493,33 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
   TITLE=$(jq -r ".new_issues[${i}].title" "${RESULT_FILE}")
   BODY=$(jq -r ".new_issues[${i}].body" "${RESULT_FILE}")
   CONFIDENCE=$(jq -r ".new_issues[${i}].confidence" "${RESULT_FILE}")
-  LABELS=$(jq -r ".new_issues[${i}].labels // [\"meeting-notes\"] | join(\",\")" "${RESULT_FILE}")
+  LABELS=$(jq -c ".new_issues[${i}].labels // [\"fs:scribe:meeting-notes\"]" "${RESULT_FILE}")
+  LABEL_TEXT=$(jq -r 'join(",")' <<<"${LABELS}")
 
   # Content gates run before any gate that prints the title, and reject
   # without echoing it.
   # Gate: sensitive content (deterministic PII/secret patterns)
   # Labels are model-produced free text (Jira creates them on the fly), so
   # they pass the same gates as the title and body.
-  if contains_sensitive "${TITLE}" || contains_sensitive "${BODY}" || contains_sensitive "${LABELS}"; then
+  if contains_sensitive "${TITLE}" || contains_sensitive "${BODY}" || contains_sensitive "${LABEL_TEXT}"; then
     gate_reject_content "$((i + 1))" "${NEW_COUNT}" "sensitive content"
     continue
   fi
 
   # Gate: suspicious Unicode (prompt injection defense)
-  if contains_suspicious_unicode "${TITLE}" || contains_suspicious_unicode "${BODY}" || contains_suspicious_unicode "${LABELS}"; then
+  if contains_suspicious_unicode "${TITLE}" || contains_suspicious_unicode "${BODY}" || contains_suspicious_unicode "${LABEL_TEXT}"; then
     gate_reject_content "$((i + 1))" "${NEW_COUNT}" "suspicious Unicode (potential prompt injection)"
     continue
   fi
+
+  # Apply canonical provenance separately from contextual model
+  # labels. An explicit empty list still requests no labels, and Jira's
+  # operator allowlist still decides whether provenance is applied.
+  PROVENANCE_LABEL=""
+  if jq -e 'index("meeting-notes") != null or index("fs:scribe:meeting-notes") != null' <<<"${LABELS}" >/dev/null; then
+    PROVENANCE_LABEL="fs:scribe:meeting-notes"
+  fi
+  LABELS=$(jq -c 'map(select(. != "meeting-notes" and . != "fs:scribe:meeting-notes"))' <<<"${LABELS}")
 
   # Gate: confidence
   if ! is_valid_confidence "${CONFIDENCE}"; then
@@ -551,7 +564,7 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
 
   if [[ "${DRY_RUN}" == "true" ]]; then
     echo "    [DRY RUN] Would create issue: ${SAFE_TITLE}"
-    DISPLAY_LABELS=$(forge_normalize_labels "${LABELS}")
+    DISPLAY_LABELS=$(forge_normalize_labels "${LABELS}" "${PROVENANCE_LABEL}")
     echo "    [DRY RUN] Labels: $(_gha_sanitize "${DISPLAY_LABELS}")"
     echo "    [DRY RUN] Body length: ${BODY_LEN} chars"
     NEW_ISSUE_URLS+=("")
@@ -571,7 +584,7 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
       fi
     fi
     CREATE_RC=0
-    ISSUE_URL=$(printf '%s' "${FULL_BODY}" | forge_create_issue "${SCRIBE_REPO}" "${TITLE}" "${LABELS}") || CREATE_RC=$?
+    ISSUE_URL=$(printf '%s' "${FULL_BODY}" | forge_create_issue "${SCRIBE_REPO}" "${TITLE}" "${LABELS}" "${PROVENANCE_LABEL}") || CREATE_RC=$?
     if [[ ${CREATE_RC} -ne 0 && ${CREATE_RC} -ne 2 ]]; then
       echo "    ERROR: forge_create_issue failed (exit ${CREATE_RC})"
       unset "NEW_ISSUE_TITLES[$((${#NEW_ISSUE_TITLES[@]} - 1))]"
@@ -746,7 +759,9 @@ fi
 # ============================================================
 SLACK_WEBHOOK="${SCRIBE_SLACK_WEBHOOK_URL:-${SLACK_WEBHOOK_URL:-}}"
 if [[ -n "${SLACK_WEBHOOK}" ]]; then
-  echo "::add-mask::${SLACK_WEBHOOK}"
+  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    echo "::add-mask::${SLACK_WEBHOOK}"
+  fi
   RUN_URL=$(forge_run_url "${SCRIBE_REPO}")
 
   SLACK_TEXT=":memo: *Scribe agent* (${RUN_MODE_LABEL})"

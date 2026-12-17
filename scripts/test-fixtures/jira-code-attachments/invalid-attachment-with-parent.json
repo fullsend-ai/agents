@@ -1,0 +1,14 @@
+{
+  "PROJ-42": {
+    "key": "PROJ-42",
+    "fields": {"attachment": {}, "parent": {"key": "FEAT-8"}}
+  },
+  "FEAT-8": {
+    "key": "FEAT-8",
+    "fields": {
+      "attachment": [
+        {"id": "321", "filename": "review.md", "created": "2026-11-19T21:50:20.347+0000", "size": 7, "mock_body": "review\n"}
+      ]
+    }
+  }
+}

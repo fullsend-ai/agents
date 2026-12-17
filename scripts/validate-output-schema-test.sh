@@ -118,10 +118,26 @@ run_test "valid-move-jira-project-key" \
   '{"action":"move","reasoning":"the issue belongs to another Jira project","move_to":{"target":"OTHERPROJ"},"comment":"Moving this issue to the owning Jira project."}' \
   "true"
 
+run_test "valid-move-jira-underscore" \
+  '{"action":"move","reasoning":"the issue belongs to another Jira project","move_to":{"target":"FOO_BAR"},"comment":"Moving this issue to the owning Jira project."}' \
+  "true"
+
+run_test "invalid-move-jira-leading-underscore" \
+  '{"action":"move","reasoning":"the issue belongs to another Jira project","move_to":{"target":"_FOO"},"comment":"Moving this issue to the owning Jira project."}' \
+  "false"
+
 # --- Jira tracker shapes ---
 # duplicate_of is an integer on GitHub/GitLab but a full issue key on Jira.
 run_test "valid-jira-duplicate-key" \
   '{"action":"duplicate","reasoning":"same as PROJ-45","duplicate_of":"PROJ-45","comment":"Duplicate of PROJ-45."}' \
+  "true"
+
+run_test "valid-jira-duplicate-underscore" \
+  '{"action":"duplicate","reasoning":"same report","duplicate_of":"SRC_TEAM-10","comment":"Duplicate of SRC_TEAM-10."}' \
+  "true"
+
+run_test "valid-jira-prerequisite-underscore" \
+  '{"action":"prerequisites","reasoning":"blocked","prerequisites":{"existing":[{"url":"https://x.atlassian.net/browse/SRC_TEAM-10"}],"create":[]},"comment":"Waiting on the other team."}' \
   "true"
 
 # Jira prerequisite targets are bare project keys, not owner/name paths.
@@ -864,69 +880,11 @@ run_test_custom_filename "review-every-listed-category-valid" \
   "${REVIEW_SCHEMA}" \
   "true"
 
-# The category taxonomy is duplicated in the schema, the pre-review and
-# post-review projection allowlists, and the re-review dimension table. All
-# copies must agree, otherwise a schema-valid finding can still break the
-# projection.
-
-# Print the quoted strings inside a jq `def <name>:` block, one per line,
-# ignoring `type == "string"` guards.
-jq_def_strings() {
-  local file="$1" name="$2"
-  awk -v def="def ${name}:" '
-    index($0, def) { found = 1 }
-    found { gsub(/type == "string"/, ""); print }
-    found && /\);/ { exit }
-  ' "${file}" | grep -oE '"[a-z-]+"' | tr -d '"' | sort
-}
-
-assert_same_set() {
-  local test_name="$1" expected="$2" actual="$3"
-  if [[ -z "${expected}" || -z "${actual}" ]]; then
-    echo "FAIL: ${test_name} — could not extract a category list"
-    FAILURES=$((FAILURES + 1))
-  elif [[ "${expected}" == "${actual}" ]]; then
-    echo "PASS: ${test_name}"
-  else
-    echo "FAIL: ${test_name} — category sets differ"
-    diff <(printf '%s\n' "${expected}") <(printf '%s\n' "${actual}") || true
-    FAILURES=$((FAILURES + 1))
-  fi
-}
-
-SCHEMA_CATEGORIES="$(jq -r '."$defs".finding.properties.category.enum[]' "${REVIEW_SCHEMA}" | sort)"
-PRE_REVIEW_ALLOWED="$(jq_def_strings "${SCRIPT_DIR}/pre-review.src.sh" allowed_category)"
-POST_REVIEW_ALLOWED="$(jq_def_strings "${SCRIPT_DIR}/post-review.src.sh" allowed_category)"
-# post-review treats these as non-dimensional; sub-agent-failure is matched
-# separately in non_dimensional_finding.
-POST_REVIEW_NON_DIMENSIONAL="$( (jq_def_strings "${SCRIPT_DIR}/post-review.src.sh" non_dimensional_category; echo "sub-agent-failure") | sort)"
-RE_REVIEW_TABLE="$(awk '
-  /^\| Dimension / { found = 1; next }
-  found && !/^\|/ { exit }
-  found { print }
-' "${SCRIPT_DIR}/../skills/pr-review/references/re-review.md" | grep -oE '`[a-z-]+`' | tr -d '`' | sort)"
-
-assert_same_set "category-allowlist-pre-matches-post" \
-  "${PRE_REVIEW_ALLOWED}" "${POST_REVIEW_ALLOWED}"
-assert_same_set "category-allowlist-matches-re-review-table" \
-  "${PRE_REVIEW_ALLOWED}" "${RE_REVIEW_TABLE}"
-assert_same_set "category-schema-enum-matches-allowlist-plus-non-dimensional" \
-  "${SCHEMA_CATEGORIES}" "$(printf '%s\n%s\n' "${PRE_REVIEW_ALLOWED}" "${POST_REVIEW_NON_DIMENSIONAL}" | sort)"
-
-# The pr-review personas declare their categories in frontmatter; the skill
-# builds each persona's allowed set from it. Together the upstream personas
-# must cover exactly the re-review table.
-PERSONA_CATEGORIES="$(for persona in "${SCRIPT_DIR}"/../skills/pr-review/sub-agents/*.md; do
-  awk '
-    NR == 1 && /^---$/ { in_fm = 1; next }
-    in_fm && /^---$/ { exit }
-    in_fm && /^categories:/ { in_cat = 1; next }
-    in_fm && in_cat && /^  - / { sub(/^  - /, ""); print; next }
-    in_fm && in_cat { in_cat = 0 }
-  ' "${persona}"
-done | sort)"
-assert_same_set "persona-frontmatter-categories-match-re-review-table" \
-  "${RE_REVIEW_TABLE}" "${PERSONA_CATEGORIES}"
+# Every copy of the category taxonomy (schema enum, the pre-review and
+# post-review allowlists, the re-review table, persona frontmatter) must match
+# skills/pr-review/references/category-dimensions.tsv, otherwise a
+# schema-valid finding can still break the projection. That drift check lives
+# in scripts/merge-findings-test.sh.
 
 # --- review-result.schema.json finding dimension ---
 # dimension is optional: results and playback fixtures without it stay valid.
@@ -1023,6 +981,50 @@ run_test "retro-searched-non-string-items-rejected" \
 run_test "retro-related-issues-unknown-key-rejected" \
   '{"summary":"s","proposals":[{"target_repo":"org/repo","title":"T","what_happened":"w","what_could_go_better":"b","proposed_change":"p","validation_criteria":"v","related_issues":{"searched":["a","b"],"bogus":1}}]}' \
   "false"
+
+# In-flight fields are host-validated individually. Even a malformed container
+# must reach post-retro so it can report the problem alongside the summary and
+# valid siblings. This must not loosen the existing proposal contract.
+run_test "retro-legacy-summary-only" \
+  '{"summary":"No actionable findings.","proposals":[]}' \
+  "true"
+
+RETRO_INFLIGHT_RESULT='{"summary":"Some work is already covered.","proposals":[{"target_repo":"org/repo","title":"Independent finding","what_happened":"w","what_could_go_better":"b","proposed_change":"p","validation_criteria":"v","orthogonal_rationale":"The active change handles dispatch, not this parser failure.","related_issues":{"searched":["parser failure","dispatch parsing"],"found":[],"related_in_flight":["https://github.com/org/repo/pull/42"]}}],"suppressed_findings":[{"title":"Dispatch failure","target_repo":"org/repo","disposition":"covered","governing_links":[{"url":"https://github.com/org/repo/pull/42","kind":"open_pr"}],"overlap_reason":"The change replaces the failing dispatch path.","evidence_summary":"The patch and regression test cover the observed failure."}],"in_flight_check":{"repos_checked":["org/repo"],"candidates_scanned":4,"candidates_inspected":1,"requests":3,"read_gaps":[],"budget_exhausted":false}}'
+
+run_test "retro-valid-inflight-result" "${RETRO_INFLIGHT_RESULT}" "true"
+
+run_test "retro-malformed-suppression-keeps-valid-sibling" \
+  "$(jq -c '.suppressed_findings += [null, {disposition: "invalid", governing_links: 42}]' <<<"${RETRO_INFLIGHT_RESULT}")" \
+  "true"
+
+for malformed_value in 'null' '42' '"wrong container"' '{"unexpected":true}'; do
+  run_test "retro-malformed-inflight-containers-${malformed_value//[^a-zA-Z0-9]/_}" \
+    "$(jq -c --argjson bad "${malformed_value}" '.suppressed_findings = $bad | .in_flight_check = $bad' <<<"${RETRO_INFLIGHT_RESULT}")" \
+    "true"
+done
+
+run_test "retro-malformed-inflight-proposal-fields-reach-host" \
+  "$(jq -c '.proposals[0].orthogonal_rationale = {} | .proposals[0].related_issues.related_in_flight = 42' <<<"${RETRO_INFLIGHT_RESULT}")" \
+  "true"
+
+run_test "retro-inflight-does-not-relax-required-proposal-fields" \
+  "$(jq -c 'del(.proposals[0].validation_criteria)' <<<"${RETRO_INFLIGHT_RESULT}")" \
+  "false" \
+  "'validation_criteria' is a required property"
+
+run_test "retro-inflight-does-not-allow-unknown-proposal-fields" \
+  "$(jq -c '.proposals[0].unexpected = true' <<<"${RETRO_INFLIGHT_RESULT}")" \
+  "false"
+
+# Code no-op reasons are optional, bounded strings; older outputs stay valid.
+SCHEMA="${SCRIPT_DIR}/../schemas/code-result.schema.json"
+run_test "code-no-pr-reason" '{"target_branch":"main","no_pr_reason":"Already fixed."}' true
+run_test "code-legacy-pr-body" '{"target_branch":"main","pr_body":"Already fixed."}' true
+run_test "code-no-reason" '{"target_branch":"main"}' true
+run_test "code-empty-reason" '{"target_branch":"main","no_pr_reason":""}' false
+run_test "code-nonstring-reason" '{"target_branch":"main","no_pr_reason":42}' false
+run_test "code-reason-limit" "$(python3 -c 'import json; print(json.dumps({"target_branch":"main","no_pr_reason":"x"*4000}))')" true
+run_test "code-reason-too-long" "$(python3 -c 'import json; print(json.dumps({"target_branch":"main","no_pr_reason":"x"*4001}))')" false
 
 # --- Summary ---
 

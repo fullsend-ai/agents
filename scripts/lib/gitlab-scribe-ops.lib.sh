@@ -19,6 +19,9 @@ GITLAB_SCRIBE_OPS_SH_LOADED=1
 # shellcheck source=gitlab-host-validation.lib.sh
 source "${BASH_SOURCE[0]%/*}/gitlab-host-validation.lib.sh"
 
+# shellcheck source=scribe-labels.lib.sh
+source "${BASH_SOURCE[0]%/*}/scribe-labels.lib.sh"
+
 _gitlab_api() {
   local method="$1"
   shift
@@ -177,6 +180,7 @@ forge_post_issue_comment() {
 # issue web URL.
 forge_create_issue() {
   local repo="$1" title="$2" labels="$3"
+  labels=$(forge_normalize_labels "${labels}" "${4:-}")
   local repo_encoded body_file
   repo_encoded=$(printf '%s' "${repo}" | jq -sRr @uri)
   body_file=$(mktemp)
@@ -208,8 +212,7 @@ forge_issue_url_base() {
 
 # Normalize labels for display and creation. Returns comma-separated string.
 forge_normalize_labels() {
-  local labels="$1"
-  printf '%s' "${labels}"
+  scribe_filter_labels "$1" "${2:-}" | jq -r 'join(",")'
 }
 
 # Return the CI run/job URL for notifications.

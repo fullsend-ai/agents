@@ -24,6 +24,7 @@
 #   FULLSEND_APP_SET   — GitHub App identity prefix (default "fullsend-ai").
 #                         Used to derive the bot/coder bot logins excluded
 #                         from the existing-PR check.
+#   RUNNER_TEMP        — GitHub: directory the issue images are staged in
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -92,27 +93,46 @@ CODE_OPS_SH_LOADED=1
 [[ -n "${FORGE_TRANSIENT_RETRY_SH_LOADED:-}" ]] && return 0
 FORGE_TRANSIENT_RETRY_SH_LOADED=1
 
+# Resolve the filters this lib needs through the system default PATH, like
+# post-failure-report.lib.sh's guard — diagnostics pass through these, and
+# PATH may include repo-installed tools by this point in the run.
+_forge_retry_system_filter() {
+  local tool="$1" resolved=""
+  if ! resolved="$(command -p -v "${tool}")" || [[ "${resolved}" != /* ]] || [ ! -x "${resolved}" ]; then
+    printf 'ERROR: required system filter %s is unavailable in the system default PATH\n' "${tool}" >&2
+    return 1
+  fi
+  printf '%s' "${resolved}"
+}
+# In executed bundles, return is invalid and exit is reached.
+# shellcheck disable=SC2317
+_FORGE_RETRY_TR="$(_forge_retry_system_filter tr)" || { return 1 2>/dev/null || exit 1; }
+# shellcheck disable=SC2317
+_FORGE_RETRY_GREP="$(_forge_retry_system_filter grep)" || { return 1 2>/dev/null || exit 1; }
+# shellcheck disable=SC2317
+_FORGE_RETRY_CAT="$(_forge_retry_system_filter cat)" || { return 1 2>/dev/null || exit 1; }
+
 forge_is_transient_error() {
   local text="$1"
   local lower
-  lower=$(printf '%s' "${text}" | tr '[:upper:]' '[:lower:]')
+  lower=$(printf '%s' "${text}" | "${_FORGE_RETRY_TR}" '[:upper:]' '[:lower:]')
 
-  if echo "${lower}" | grep -qE \
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
     'http[[:space:]]*5[0-9][0-9]|status([:]|[[:space:]]+code:?)[[:space:]]*5[0-9][0-9]|error:[[:space:]]*5[0-9][0-9]|\(http 5[0-9][0-9]\)'; then
     return 0
   fi
-  if echo "${lower}" | grep -qE \
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
     'internal server error|service unavailable|bad gateway|gateway timeout'; then
     return 0
   fi
-  if echo "${lower}" | grep -qE \
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
     'context deadline exceeded|connection reset|i/o timeout|operation timed out|timed out'; then
     return 0
   fi
   # Go net/http (gh) and curl timeout diagnostics that carry no other marker.
   # Specific phrases only: a bare "timeout" would match branch names such as
   # "agent/42-fix-webhook-timeout".
-  if echo "${lower}" | grep -qE \
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
     'tls handshake timeout|ssl connection timeout|timeout awaiting response headers|connection timeout after|client\.timeout exceeded'; then
     return 0
   fi
@@ -123,8 +143,8 @@ forge_is_transient_error() {
 # include this phrase; other 422/400 validation errors do not.
 forge_is_already_exists_error() {
   local lower
-  lower=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
-  grep -qE 'already exists' <<< "${lower}"
+  lower=$(printf '%s' "$1" | "${_FORGE_RETRY_TR}" '[:upper:]' '[:lower:]')
+  "${_FORGE_RETRY_GREP}" -qE 'already exists' <<< "${lower}"
 }
 
 _forge_retry_notice() {
@@ -154,7 +174,7 @@ _forge_retry_sanitize() {
     # length-limited PR comment.
     text="$(sanitize_failure_detail "${text}" 0)"
   fi
-  text="$(printf '%s' "${text}" | LC_ALL=C tr -d '\000-\010\013-\037\177')"
+  text="$(printf '%s' "${text}" | LC_ALL=C "${_FORGE_RETRY_TR}" -d '\000-\010\013-\037\177')"
   text="${text//%/%25}"
   text="${text//::/%3A%3A}"
   printf '%s' "${text}"
@@ -185,11 +205,11 @@ forge_retry_transient() {
     if [ "${rc}" -eq 0 ]; then
       # shellcheck disable=SC2034
       FORGE_RETRY_LAST_ERROR=""
-      cat "${outfile}"
+      "${_FORGE_RETRY_CAT}" "${outfile}"
       return 0
     fi
 
-    combined=$(cat "${outfile}" "${errfile}")
+    combined=$("${_FORGE_RETRY_CAT}" "${outfile}" "${errfile}")
     if [ "${attempt}" -lt "${max_attempts}" ] && forge_is_transient_error "${combined}"; then
       _forge_retry_notice \
         "Transient forge error (attempt ${attempt}/${max_attempts}); retrying in ${delay}s..."
@@ -213,6 +233,27 @@ forge_retry_transient() {
   return 1
 }
 # END bundled: lib/forge-transient-retry.lib.sh
+# shellcheck source=forge-push-url.lib.sh
+# BEGIN bundled: lib/forge-push-url.lib.sh
+# forge-push-url.lib.sh — Shared builder for the credentialed push URL.
+#
+# GitHub uses x-access-token with the server URL; GitLab uses oauth2 with the
+# trusted origin. The shape is identical otherwise, so both forge families
+# build through _forge_push_url_build instead of duplicating the format.
+
+# shellcheck shell=bash
+
+[[ -n "${FORGE_PUSH_URL_SH_LOADED:-}" ]] && return 0
+FORGE_PUSH_URL_SH_LOADED=1
+
+# _forge_push_url_build <user> <host> <token> — print
+#   https://<user>:<token>@<host>/<REPO_FULL_NAME>.git
+# <host> must carry no scheme. REPO_FULL_NAME comes from the environment.
+_forge_push_url_build() {
+  local user="$1" host="$2" token="$3"
+  printf '%s\n' "https://${user}:${token}@${host}/${REPO_FULL_NAME}.git"
+}
+# END bundled: lib/forge-push-url.lib.sh
 
 case "${FULLSEND_FORGE:-}" in
   github)
@@ -235,6 +276,8 @@ GITHUB_CODE_OPS_SH_LOADED=1
 
 # shellcheck source=forge-transient-retry.lib.sh
 # (already bundled: lib/forge-transient-retry.lib.sh)
+# shellcheck source=forge-push-url.lib.sh
+# (already bundled: lib/forge-push-url.lib.sh)
 # forge_push_branch: a plain git push, or with GITHUB_SIGNED_COMMITS=true the
 # API publish that gets the commits signed by GitHub.
 # shellcheck source=github-signed-push.lib.sh
@@ -268,6 +311,9 @@ GITHUB_CODE_OPS_SH_LOADED=1
 #   PUSH_TOKEN     — GitHub App installation token (GH_TOKEN as fallback)
 #   GIT_BOT_EMAIL  — the App bot's noreply address; only a commit it
 #                    authored keeps an existing Authored-by trailer
+#   FORGE_PUSHED_SHA_FILE — optional; after a successful push, receives the
+#                    commit origin/BRANCH was published at, which can differ
+#                    from HEAD when the local branch could not be moved
 # origin must carry push credentials (forge_set_push_remote) for the final
 # fetch.
 
@@ -453,6 +499,11 @@ _signed_push_repo_id() {
   echo "${id}"
 }
 
+# _forge_record_pushed SHA — writes SHA to FORGE_PUSHED_SHA_FILE when set.
+_forge_record_pushed() {
+  [ -z "${FORGE_PUSHED_SHA_FILE:-}" ] || printf '%s\n' "$1" > "${FORGE_PUSHED_SHA_FILE}"
+}
+
 # _signed_push_update_ref BRANCH BEFORE AFTER FORCE — moves refs/heads/BRANCH
 # from BEFORE (all zeros: create) to AFTER. updateRefs applies it only while
 # the ref is still at BEFORE, the compare-and-swap --force-with-lease needs,
@@ -501,10 +552,12 @@ forge_push_branch() {
         echo "error: no remote-tracking ref origin/${branch} to lease on; refusing the non-fast-forward update" >&2
         return 1
       }
-      git push --force-with-lease="refs/heads/${branch}:${lease}" -u origin -- "${branch}"
+      git push --force-with-lease="refs/heads/${branch}:${lease}" -u origin -- "${branch}" || return
+      _forge_record_pushed "$(git rev-parse "refs/heads/${branch}")"
       return
     fi
-    git push "$@" -u origin -- "${branch}"
+    git push "$@" -u origin -- "${branch}" || return
+    _forge_record_pushed "$(git rev-parse "refs/heads/${branch}")"
     return
   fi
   _SIGNED_PUSH_DIR="$(mktemp -d)"
@@ -553,6 +606,7 @@ _forge_push_branch() {
   else
     _signed_push_update_ref "${branch}" "${remote_sha:-${_SIGNED_PUSH_ZERO}}" "${tip}" false || return 1
   fi
+  _forge_record_pushed "${tip}"
 
   # The push is complete once the ref moved; failing to move the local
   # branch is a warning, not a failed push.
@@ -826,11 +880,17 @@ forge_get_default_branch() {
   GH_TOKEN="${token}" gh api "repos/${REPO_FULL_NAME}" --jq '.default_branch' 2>/dev/null || echo 'main'
 }
 
-forge_set_push_remote() {
+# forge_push_remote_url TOKEN — print the credentialed push URL.
+forge_push_remote_url() {
   local token="$1" server
   server=$(_github_server_url) || return 1
-  git remote set-url origin \
-    "https://x-access-token:${token}@${server#https://}/${REPO_FULL_NAME}.git"
+  _forge_push_url_build x-access-token "${server#https://}" "${token}"
+}
+
+forge_set_push_remote() {
+  local url
+  url="$(forge_push_remote_url "$1")" || return 1
+  git remote set-url origin "${url}"
 }
 
 forge_check_remote_branch() {
@@ -1060,6 +1120,8 @@ _validate_gitlab_origin() {
   fi
 }
 # END bundled: lib/gitlab-host-validation.lib.sh
+# shellcheck source=forge-push-url.lib.sh
+# (already bundled: lib/forge-push-url.lib.sh)
 # shellcheck source=forge-transient-retry.lib.sh
 # (already bundled: lib/forge-transient-retry.lib.sh)
 
@@ -1382,10 +1444,17 @@ forge_get_default_branch() {
   echo "${project_json}" | jq -r '.default_branch // "main"' 2>/dev/null || echo 'main'
 }
 
+# forge_push_remote_url TOKEN — print the credentialed push URL.
+forge_push_remote_url() {
+  local token="$1" origin
+  origin="$(_gitlab_trusted_origin)" || return 1
+  _forge_push_url_build oauth2 "${origin#https://}" "${token}"
+}
+
 forge_set_push_remote() {
-  local token="$1"
-  git remote set-url origin \
-    "https://oauth2:${token}@${GITLAB_HOST}/${REPO_FULL_NAME}.git"
+  local url
+  url="$(forge_push_remote_url "$1")" || return 1
+  git remote set-url origin "${url}"
 }
 
 # forge_push_branch BRANCH [--force-with-lease] — plain git push.
@@ -1656,6 +1725,323 @@ forge_append_path() {
     ;;
 esac
 # END bundled: lib/code-ops.lib.sh
+# shellcheck source=lib/github-triage-images.lib.sh
+# BEGIN bundled: lib/github-triage-images.lib.sh
+# shellcheck shell=bash
+# github-triage-images.lib.sh — Stage authorized issue images for the triage
+# and code agents.
+#
+# Bundled into pre-triage.sh and pre-code.sh. On GitHub, triage looks at the images attached
+# to the issue body and its comments (agents/triage.md Step 1a). Only images
+# posted by the issue author, or by a user whose role on the repository is
+# admin, maintain or write, may reach the model (#2172). This runs on the
+# runner, before the sandbox exists: it checks each poster, downloads the
+# allowed images and writes them, with a manifest, to
+# ${RUNNER_TEMP}/fullsend-triage-images. harness/triage.yaml copies each file
+# into the sandbox with an optional host_files entry; the sandbox itself has
+# no route to the image hosts.
+#
+# An image is left out when its poster lacks the role and when the
+# permission lookup fails. The manifest counts those images so the triage
+# comment can report them.
+#
+# The code agent (code_stage_issue_images, #1922) gets the same poster check
+# and the same download, and writes to ${RUNNER_TEMP}/fullsend-code-images.
+# It keeps a file only when its leading bytes are a PNG, JPEG, GIF or WebP
+# signature: the server's content type and the file extension are not trusted,
+# so an SVG, or HTML named .png, never reaches the agent. Its manifest says
+# what the agent got and what it did not get.
+#
+# Expected globals (set by tracker_parse_issue_url):
+#   REPO         — owner/repo
+#   ISSUE_NUMBER — issue number
+#
+# Expected env vars:
+#   GH_TOKEN     — GitHub token that can read the issue and its comments
+#   RUNNER_TEMP  — runner temp directory (set by GitHub Actions)
+
+[[ -n "${GITHUB_TRIAGE_IMAGES_SH_LOADED:-}" ]] && return 0
+GITHUB_TRIAGE_IMAGES_SH_LOADED=1
+
+# harness/triage.yaml mounts manifest.json and image-1 .. image-10 from this
+# directory; keep the names and the limit in sync with it.
+TRIAGE_IMAGES_MAX=10
+
+# _triage_image_role_allows ROLE_NAME PERMISSION — succeed for admin,
+# maintain and write. The collaborator permission endpoint reports maintain
+# as permission "write" and triage as "read", so built-in role names are
+# cross-checked against permission and a custom role falls back to its base
+# permission, as fullsend's e2e gate does (internal/e2eauth/role.go).
+_triage_image_role_allows() {
+  local role_name="$1" permission="$2"
+  case "${role_name}" in
+    admin) [[ "${permission}" == "admin" ]] ;;
+    maintain|write) [[ "${permission}" == "write" ]] ;;
+    triage|read) return 1 ;;
+    *) [[ "${permission}" == "admin" || "${permission}" == "write" ]] ;;
+  esac
+}
+
+# _triage_image_poster_allowed LOGIN — succeed when LOGIN has the admin,
+# maintain or write role on REPO. A login that is not a plain user name
+# (empty for a deleted account, or a bot) and a failed lookup both fail.
+_triage_image_poster_allowed() {
+  local login="$1" fields role_name permission
+  [[ "${login}" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || return 1
+  fields=$(gh api "repos/${REPO}/collaborators/${login}/permission" \
+    --jq '[(.role_name // ""), (.permission // "")] | @tsv' 2>/dev/null) || return 1
+  IFS=$'\t' read -r role_name permission <<< "${fields}"
+  _triage_image_role_allows "${role_name}" "${permission}"
+}
+
+# _triage_image_poster_ok POSTER AUTHOR — succeed when POSTER is the issue
+# author or has the admin, maintain or write role. Each login is looked up
+# once: the caller declares the newline-delimited lists allowed_logins and
+# denied_logins (both starting as $'\n') that this function appends to.
+_triage_image_poster_ok() {
+  local poster="$1" author="$2"
+  [[ -n "${author}" && "${poster}" == "${author}" ]] && return 0
+  [[ "${denied_logins}" == *$'\n'"${poster}"$'\n'* ]] && return 1
+  if [[ "${allowed_logins}" != *$'\n'"${poster}"$'\n'* ]]; then
+    if _triage_image_poster_allowed "${poster}"; then
+      allowed_logins+="${poster}"$'\n'
+    else
+      denied_logins+="${poster}"$'\n'
+      return 1
+    fi
+  fi
+  return 0
+}
+
+# _triage_image_list_posts WORK COMMENT_SOURCE_JQ — fetch the rendered issue
+# and comments and write WORK/posts.tsv (poster, source, URL; a deleted
+# account's empty login is written as "-" so the fields stay aligned). The
+# source of a body image is "issue body"; COMMENT_SOURCE_JQ is the jq
+# expression for a comment's source, evaluated with the comment as $c. Sets
+# the caller's local `author` to the issue author. Fails when the issue or
+# its comments cannot be read.
+_triage_image_list_posts() {
+  local work="$1" comment_source="$2"
+  local issue_json="${work}/issue.json" comments_json="${work}/comments.json"
+  local posts="${work}/posts.tsv"
+  local imgs='def imgs: [(.body_html // "") | scan("src=\"(https://(?:private-)?user-images\\.githubusercontent\\.com/[A-Za-z0-9._~%&;=?/:+-]+)\"") | .[0] | gsub("&amp;"; "&")] | unique | .[];'
+  gh api -H "Accept: application/vnd.github.html+json" \
+      "repos/${REPO}/issues/${ISSUE_NUMBER}" > "${issue_json}" 2>/dev/null \
+    && gh api --paginate -H "Accept: application/vnd.github.html+json" \
+      "repos/${REPO}/issues/${ISSUE_NUMBER}/comments" > "${comments_json}" 2>/dev/null \
+    && author=$(jq -r '.user.login // ""' "${issue_json}" 2>/dev/null) \
+    && jq -r "${imgs}"' . as $i | ($i | imgs) | [(if ($i.user.login // "") == "" then "-" else $i.user.login end), "issue body", .] | @tsv' \
+      "${issue_json}" > "${posts}" 2>/dev/null \
+    && jq -r "${imgs}"' .[] | . as $c | ($c | imgs) | [(if ($c.user.login // "") == "" then "-" else $c.user.login end), '"${comment_source}"', .] | @tsv' \
+      "${comments_json}" >> "${posts}" 2>/dev/null
+}
+
+# _triage_image_download URL OUT — download URL to OUT without credentials
+# and print its content type. Never prints the URL: private image URLs carry
+# a signed token.
+_triage_image_download() {
+  local url="$1" out="$2"
+  curl --fail --silent --proto '=https' --max-time 60 --max-filesize 20000000 \
+    --output "${out}" --write-out '%{content_type}' "${url}" 2>/dev/null
+}
+
+# triage_stage_issue_images — write the allowed images and manifest.json to
+# ${RUNNER_TEMP}/fullsend-triage-images. Never fails the run: when the images
+# cannot be listed, no manifest is written and triage runs without images.
+triage_stage_issue_images() {
+  if [[ -z "${RUNNER_TEMP:-}" ]]; then
+    echo "::warning::RUNNER_TEMP is not set — no issue images staged for triage"
+    return 0
+  fi
+  local dir="${RUNNER_TEMP}/fullsend-triage-images"
+  # A runner that reuses its host could keep an earlier run's images.
+  rm -rf "${dir}"
+  if ! mkdir -p "${dir}"; then
+    echo "::warning::Cannot create the issue image directory — no issue images staged for triage"
+    return 0
+  fi
+
+  local work
+  if ! work=$(mktemp -d); then
+    echo "::warning::Cannot create a work directory — no issue images staged for triage"
+    return 0
+  fi
+  local posts="${work}/posts.tsv" entries="${work}/entries.jsonl"
+  local author
+  if ! _triage_image_list_posts "${work}" '"comment"'; then
+    echo "::warning::Cannot list the images attached to the issue — no issue images staged for triage"
+    rm -rf "${work}"
+    return 0
+  fi
+  : > "${entries}"
+
+  local url_re='^https://(private-)?user-images\.githubusercontent\.com/[A-Za-z0-9._~%&;=?/:+-]+$'
+  local allowed_logins=$'\n' denied_logins=$'\n'
+  local omitted=0 unreadable=0 attempted=0 staged=0
+  local poster source url path ext ctype out
+  while IFS=$'\t' read -r poster source url; do
+    [[ "${url}" =~ ${url_re} ]] || continue
+    path="${url%%\?*}"
+    ext="${path##*.}"
+    case "$(printf '%s' "${ext}" | tr '[:upper:]' '[:lower:]')" in
+      svg|mp4|mov|webm) continue ;;
+    esac
+
+    if ! _triage_image_poster_ok "${poster}" "${author}"; then
+      omitted=$((omitted + 1))
+      continue
+    fi
+
+    [[ "${attempted}" -lt "${TRIAGE_IMAGES_MAX}" ]] || continue
+    attempted=$((attempted + 1))
+    out="${dir}/image-${attempted}"
+    ctype=""
+    if ctype=$(_triage_image_download "${url}" "${out}"); then
+      ctype="$(printf '%s' "${ctype%%;*}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+    else
+      ctype=""
+    fi
+    case "${ctype}" in
+      image/png|image/jpeg|image/gif|image/webp)
+        jq -nc --arg file "image-${attempted}" --arg source "${source}" \
+          --arg posted_by "${poster}" --arg content_type "${ctype}" \
+          '{file: $file, source: $source, posted_by: $posted_by, content_type: $content_type}' >> "${entries}"
+        staged=$((staged + 1))
+        ;;
+      *)
+        rm -f "${out}"
+        unreadable=$((unreadable + 1))
+        ;;
+    esac
+  done < "${posts}"
+
+  if ! jq -n --slurpfile images "${entries}" --argjson omitted "${omitted}" \
+      --argjson unreadable "${unreadable}" \
+      '{images: $images, omitted: $omitted, unreadable: $unreadable}' > "${dir}/manifest.json"; then
+    echo "::warning::Cannot write the issue image manifest — no issue images staged for triage"
+    rm -rf "${dir}" "${work}"
+    return 0
+  fi
+  rm -rf "${work}"
+  echo "Issue images: ${staged} staged, ${omitted} left out (poster not authorized), ${unreadable} unreadable"
+}
+
+# harness/code.yaml mounts manifest.json and image-1 .. image-10 from
+# ${RUNNER_TEMP}/fullsend-code-images; keep the names and the limit in sync
+# with it.
+CODE_IMAGES_MAX=10
+# At most this many downloads are tried in total, kept or failed, so an
+# issue author cannot make the runner download any number of files that fail
+# the type check.
+CODE_IMAGES_MAX_ATTEMPTS=20
+
+# _code_image_type FILE — print the image type found from FILE's leading
+# bytes and succeed for PNG, JPEG, GIF and WebP only. Neither the server's
+# content type nor the file name is consulted, so SVG, HTML named .png and an
+# empty file all fail.
+_code_image_type() {
+  local sig
+  sig=$(od -An -tx1 -N12 -v "$1" 2>/dev/null | tr -d ' \n') || return 1
+  if [[ "${sig}" =~ ^89504e470d0a1a0a ]]; then
+    echo image/png
+  elif [[ "${sig}" =~ ^ffd8ff ]]; then
+    echo image/jpeg
+  elif [[ "${sig}" =~ ^474946383[79]61 ]]; then
+    echo image/gif
+  elif [[ "${sig}" =~ ^52494646.{8}57454250 ]]; then
+    echo image/webp
+  else
+    return 1
+  fi
+}
+
+# code_stage_issue_images — write the allowed raster images and manifest.json
+# to ${RUNNER_TEMP}/fullsend-code-images for the code agent. Expects REPO and
+# ISSUE_NUMBER like triage_stage_issue_images. Never fails the run: when the
+# images cannot be listed, no manifest is written and the agent works without
+# images.
+#
+# manifest.json: {images: [{file, source, posted_by, type, attachment_id}],
+# not_authorized, failed, over_limit}. source is "issue body" or the
+# comment's link; type comes from the file's bytes; attachment_id is the last
+# part of the image URL's path (no query), which maps the file back to its
+# link in the issue. not_authorized counts images left out because of who
+# posted them (or a failed role lookup), failed counts downloads that failed
+# or files that are not PNG, JPEG, GIF or WebP, and over_limit counts
+# authorized images beyond the first CODE_IMAGES_MAX kept or after
+# CODE_IMAGES_MAX_ATTEMPTS downloads were tried. Signed URLs are
+# never written to the manifest or the log.
+code_stage_issue_images() {
+  if [[ -z "${RUNNER_TEMP:-}" ]]; then
+    echo "::warning::RUNNER_TEMP is not set — no issue images staged for the code agent"
+    return 0
+  fi
+  local dir="${RUNNER_TEMP}/fullsend-code-images"
+  # A runner that reuses its host could keep an earlier run's images.
+  rm -rf "${dir}"
+  if ! mkdir -p "${dir}"; then
+    echo "::warning::Cannot create the issue image directory — no issue images staged for the code agent"
+    return 0
+  fi
+
+  local work
+  if ! work=$(mktemp -d); then
+    echo "::warning::Cannot create a work directory — no issue images staged for the code agent"
+    return 0
+  fi
+  local posts="${work}/posts.tsv" entries="${work}/entries.jsonl"
+  local author
+  if ! _triage_image_list_posts "${work}" '($c.html_url // "comment")'; then
+    echo "::warning::Cannot list the images attached to the issue — no issue images staged for the code agent"
+    rm -rf "${dir}" "${work}"
+    return 0
+  fi
+  : > "${entries}"
+
+  local url_re='^https://(private-)?user-images\.githubusercontent\.com/[A-Za-z0-9._~%&;=?/:+-]+$'
+  local allowed_logins=$'\n' denied_logins=$'\n'
+  local not_authorized=0 failed=0 over_limit=0 staged=0 attempted=0
+  local poster source url path out type
+  while IFS=$'\t' read -r poster source url; do
+    [[ "${url}" =~ ${url_re} ]] || continue
+    path="${url%%\?*}"
+
+    if ! _triage_image_poster_ok "${poster}" "${author}"; then
+      not_authorized=$((not_authorized + 1))
+      continue
+    fi
+    if [[ "${staged}" -ge "${CODE_IMAGES_MAX}" \
+        || "${attempted}" -ge "${CODE_IMAGES_MAX_ATTEMPTS}" ]]; then
+      over_limit=$((over_limit + 1))
+      continue
+    fi
+
+    attempted=$((attempted + 1))
+    out="${dir}/image-$((staged + 1))"
+    if _triage_image_download "${url}" "${out}" > /dev/null \
+        && type=$(_code_image_type "${out}"); then
+      staged=$((staged + 1))
+      jq -nc --arg file "image-${staged}" --arg source "${source}" \
+        --arg posted_by "${poster}" --arg type "${type}" \
+        --arg attachment_id "${path##*/}" \
+        '{file: $file, source: $source, posted_by: $posted_by, type: $type, attachment_id: $attachment_id}' >> "${entries}"
+    else
+      rm -f "${out}"
+      failed=$((failed + 1))
+    fi
+  done < "${posts}"
+
+  if ! jq -n --slurpfile images "${entries}" --argjson not_authorized "${not_authorized}" \
+      --argjson failed "${failed}" --argjson over_limit "${over_limit}" \
+      '{images: $images, not_authorized: $not_authorized, failed: $failed, over_limit: $over_limit}' > "${dir}/manifest.json"; then
+    echo "::warning::Cannot write the issue image manifest — no issue images staged for the code agent"
+    rm -rf "${dir}" "${work}"
+    return 0
+  fi
+  rm -rf "${work}"
+  echo "Issue images: ${staged} staged, ${not_authorized} left out (poster not authorized), ${failed} failed, ${over_limit} over the limit"
+}
+# END bundled: lib/github-triage-images.lib.sh
 
 # Sanitize a value for safe interpolation into logged output. Strips ANSI
 # escapes, control chars, and newlines, and escapes :: and % so an
@@ -1715,6 +2101,15 @@ echo "Input validation passed:"
 echo "  ISSUE_NUMBER=${ISSUE_NUMBER}"
 echo "  REPO_FULL_NAME=${REPO_FULL_NAME}"
 echo "  ISSUE_URL=${ISSUE_URL}"
+
+# A GitHub run stages the issue images below, but the skip exits come first,
+# and under a CLI that predates the pre-script output protocol a skipped run
+# still goes on. A runner that reuses its host could hold an earlier run's
+# manifest and images, which the harness would copy into the sandbox, so
+# clear them before anything can exit.
+if [[ "${FULLSEND_FORGE:-}" == "github" && -n "${RUNNER_TEMP:-}" ]]; then
+  rm -rf "${RUNNER_TEMP}/fullsend-code-images"
+fi
 
 # GitLab needs REPO_ENCODED and GITLAB_HOST for API calls — set them before
 # any forge function that hits the API (forge_list_prs_for_issue, labels, etc.).
@@ -1796,8 +2191,8 @@ if [[ "${SKIP_EXISTING_CHECKS}" -eq 0 ]]; then
     echo "::notice::Found existing human PR ${_pr_prefix}${FIRST_PR_NUM} by @${FIRST_PR_AUTHOR}"
 
     # Apply pr-open label to signal work is already underway.
-    forge_create_label "pr-open" "An open PR already addresses this issue" "D4C5F9"
-    forge_add_label "pr-open"
+    forge_create_label "fs:code:pr-open" "An open PR already addresses this issue" "D4C5F9"
+    forge_add_label "fs:code:pr-open"
 
     # Build a markdown list of existing PRs.
     PR_LIST_MD=""
@@ -1849,6 +2244,29 @@ The code agent implements leaf work items. Use the child issues for implementati
   fi
 
   echo "No sub-issues found — proceeding with code agent"
+fi
+
+# ---------------------------------------------------------------------------
+# Issue images (GitHub, #1922)
+# ---------------------------------------------------------------------------
+# Stage the images attached to the issue body and comments for the sandbox
+# (scripts/lib/github-triage-images.lib.sh): only images posted by the issue
+# author or by a user with the admin, maintain or write role, only PNG, JPEG,
+# GIF and WebP by their leading bytes, up to 10, with a manifest.json.
+# harness/code.yaml copies them to /tmp/issue-attachments; the sandbox has no
+# route to the image hosts. Staging never fails the run: without a manifest
+# the agent works without images.
+if [ "${FULLSEND_FORGE}" = "github" ]; then
+  if [[ -n "${GH_TOKEN:-}" ]]; then
+    REPO="${REPO_FULL_NAME}" code_stage_issue_images
+  else
+    # A runner that reuses its host could keep an earlier run's images, and
+    # the harness copies whatever is there into the sandbox.
+    if [[ -n "${RUNNER_TEMP:-}" ]]; then
+      rm -rf "${RUNNER_TEMP}/fullsend-code-images"
+    fi
+    echo "No github token set — no issue images staged for the code agent"
+  fi
 fi
 
 # ---------------------------------------------------------------------------

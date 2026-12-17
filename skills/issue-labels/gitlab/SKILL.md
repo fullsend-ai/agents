@@ -19,6 +19,10 @@ Control labels are managed by each agent's post-script and will be refused
 server-side if recommended. You do not need to track which labels are
 control labels -- just recommend what fits and the pipeline will filter.
 
+The entire `fs:*` namespace and legacy agent control labels are reserved,
+case-insensitively, for both additions and removals. Do not recommend labels
+with leading/trailing whitespace or `::`; these are refused before mutation.
+
 ## Step 0: Request values
 
 Run this first, in its own Bash tool call, before any other GitLab command.
@@ -27,7 +31,7 @@ them:
 
 ```bash
 GITLAB_HOST=$(printf '%s\n' "$ISSUE_URL" | sed -nE 's|^https://([^/]+)/.*|\1|p')
-REPO=$(printf '%s\n' "$ISSUE_URL" | sed -E 's|^https://[^/]+/(.+)/-/issues/[0-9]+$|\1|')
+REPO=$(printf '%s\n' "$ISSUE_URL" | cut -d/ -f4- | sed -E 's|/-/issues/[0-9]+$||')
 REPO_ENCODED=$(printf '%s' "$REPO" | jq -sRr @uri)
 ISSUE_NUMBER="${ISSUE_URL##*/}"
 test -n "${GITLAB_HOST}" || echo "GITLAB_HOST is empty: ISSUE_URL is unset or not an https URL" >&2

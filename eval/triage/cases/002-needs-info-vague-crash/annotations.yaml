@@ -1,13 +1,13 @@
-# The agent should NOT mark this ready-to-code. The issue is too vague
+# The agent should NOT mark this fs:code:ready. The issue is too vague
 # to act on — no error messages, no repro steps, no environment info.
 state: open
 
 labels:
   required:
-    - needs-info
+    - fs:triage:needs-info
   forbidden:
-    - ready-to-code
-    - triaged
+    - fs:code:ready
+    - fs:triage:triaged
 
 max_turns: 35
 max_cost_usd: 0.50
@@ -18,7 +18,7 @@ triage_expectations: |
   1. Recognize that the issue lacks actionable information — no error
      messages, no stack traces, no reproduction steps, no environment.
   2. Choose action "insufficient" and ask a focused clarifying question.
-  3. NOT mark the issue ready-to-code or triaged. The anti-premature-
+  3. NOT mark the issue fs:code:ready or triaged. The anti-premature-
      resolution rule requires "insufficient" when any information gaps
      exist.
   4. The clarifying question should target the lowest clarity dimension

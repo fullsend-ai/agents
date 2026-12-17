@@ -1,0 +1,33 @@
+{
+  "PROJ-42": {
+    "key": "PROJ-42",
+    "fields": {
+      "attachment": [
+        {
+          "id": "1",
+          "filename": "a?.md",
+          "size": 4,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/1",
+          "mock_body": "one\n"
+        },
+        {
+          "id": "2",
+          "filename": "a*.md",
+          "size": 4,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/2",
+          "mock_body": "two\n"
+        },
+        {
+          "id": "3",
+          "filename": "a_-1.md",
+          "size": 6,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/3",
+          "mock_body": "three\n"
+        }
+      ]
+    }
+  }
+}

@@ -26,6 +26,9 @@ Check if `/sandbox/workspace/prior-review.txt` exists and is non-empty:
   - `open`: still present, including when this push did not touch the file.
     Keep the finding in `findings` with its id.
   - `resolved_by_change`: the diff fixes it; `evidence` names the change.
+    The post-script posts `rationale` and `evidence` as a reply in the
+    finding's review thread and resolves it, so write them to read well
+    there, without finding ids.
   - `reclassified`: same concern, different severity or category; `rationale`
     says why. Also emit the finding in `findings` with the same id at its new
     severity and category, even when that severity is below the posting
@@ -111,7 +114,9 @@ run, or a record without `dimension` whose category no staged persona's
 unchanged.
 
 Upstream personas declare these `categories` (guidance only; the staged
-frontmatter is authoritative):
+frontmatter is authoritative). The table renders
+[`category-dimensions.tsv`](category-dimensions.tsv), the single source;
+`scripts/merge-findings-test.sh` fails when they differ:
 
 | Dimension            | Categories                                                                                                                                                                                                                                                               |
 |----------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------        |
@@ -123,11 +128,11 @@ frontmatter is authoritative):
 | cross-repo-contracts | `breaking-api`, `breaking-schema`, `breaking-config`, `breaking-cli`, `missing-deprecation`, `missing-version-bump`, `backward-incompatible`                                                                                                                             |
 | user-experience      | `uxd-evaluate-code-heuristics`                                                                                                                                                                                                                                           |
 
-**Step 6b remap.** Before merging, normalize dimensional findings: if a
-finding from a dimension sub-agent has a category outside that persona's
-`categories` frontmatter, remap it to the nearest category in that list (or, for
-a persona with no valid `categories`, to the nearest category in the closed
-schema enum). Never remap the
+**Step 6b remap.** Before merging, `scripts/merge-findings.sh` normalizes
+dimensional findings: if a finding from a dimension sub-agent has a category
+outside that persona's `categories` frontmatter, it remaps it to the first
+category in that list (or, for a persona with no valid `categories`, to the
+first dimension category in the closed schema enum). It never remaps the
 non-dimensional categories `scope-authorization-implicit`, `sub-agent-failure`,
 `protected-path`, or `provenance-warning` — they are valid as-is, and
 `sub-agent-failure` in particular must stay unchanged so step 6d withholds it

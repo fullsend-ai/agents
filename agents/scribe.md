@@ -3,6 +3,8 @@ name: scribe
 description: Read meeting notes and produce structured JSON mapping discussion topics to existing issues or new issue proposals.
 skills: []
 tools: Bash(jq)
+# Headless run: deny wake-up and scheduling tools that keep the process idle.
+disallowedTools: ScheduleWakeup, CronCreate, CronDelete, CronList, Monitor, RemoteTrigger, PushNotification
 model: opus
 ---
 
@@ -153,7 +155,7 @@ Write a JSON file to `$FULLSEND_OUTPUT_DIR/agent-result.json` containing a singl
       "confidence": 0.85,
       "public_safe": true,
       "public_safe_category": null,
-      "labels": ["meeting-notes"]
+      "labels": ["fs:scribe:meeting-notes"]
     }
   ],
   "stats": {
