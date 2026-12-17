@@ -713,8 +713,8 @@ if jq -e '.findings' "${RESULT_FILE}" >/dev/null 2>&1; then
 
   # A blocking verdict with no blocking finding is semantically wrong:
   # downgrade request-changes/reject to comment. Use "comment" (not
-  # "approve") so the PR gets requires-manual-review, not
-  # ready-for-merge. An entirely empty findings array is deleted
+  # "approve") so the PR gets fs:review:manual-review, not
+  # fs:review:ready-for-merge. An entirely empty findings array is deleted
   # (minItems: 1 in the schema); a disclosure-only array is kept — the
   # disclosures must still reach the review. An approve is left alone
   # here: whether its excluded-content disclosures cover the whole PR is

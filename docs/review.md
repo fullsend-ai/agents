@@ -511,7 +511,7 @@ line. Treat an `excluded-content` finding as a file a human should look at.
 
 When every changed file is excluded, nothing was reviewed. The post-script
 never approves such a PR, on a first review or on a re-review: an approve
-becomes a comment with the `requires-manual-review` label. It does the same
+becomes a comment with the `fs:review:manual-review` label. It does the same
 when an `excluded-content` finding names a path that is not in the PR's
 changed-file list, or two name the same file: it then cannot tell which files
 were reviewed.

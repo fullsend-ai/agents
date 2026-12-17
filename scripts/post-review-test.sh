@@ -1631,13 +1631,13 @@ run_label_test_with_env_stdout "all-excluded-approve-downgrades" \
 
 run_label_test_with_env_stdout "all-excluded-approve-requires-manual-review" \
   "${ALL_EXCLUDED_APPROVE}" \
-  "applying requires-manual-review label" \
+  "applying fs:review:manual-review label" \
   "MOCK_PR_FILES" "package-lock.json"
 
 # A clean PR that also regenerates a lockfile was reviewed: the approve stands.
 run_label_test_with_env_stdout "mixed-excluded-approve-stays-ready-for-merge" \
   "${ALL_EXCLUDED_APPROVE}" \
-  "applying ready-for-merge label" \
+  "applying fs:review:ready-for-merge label" \
   "MOCK_PR_FILES" $'src/main.go\npackage-lock.json'
 
 # The hold does not depend on what else the review found: a kept low finding
@@ -1646,12 +1646,12 @@ EXCLUDED_PLUS_LOW_APPROVE="$(jq -c '.findings += [{"severity":"low","category":"
 
 run_label_test_with_env_stdout "mixed-excluded-approve-with-low-finding-stays-ready-for-merge" \
   "${EXCLUDED_PLUS_LOW_APPROVE}" \
-  "applying ready-for-merge label" \
+  "applying fs:review:ready-for-merge label" \
   "MOCK_PR_FILES" $'src/main.go\npackage-lock.json'
 
 run_label_test_with_env_stdout "all-excluded-approve-with-low-finding-requires-manual-review" \
   "${EXCLUDED_PLUS_LOW_APPROVE}" \
-  "applying requires-manual-review label" \
+  "applying fs:review:manual-review label" \
   "MOCK_PR_FILES" "package-lock.json"
 
 # The disclosures must match the changed-file list one to one, or the
@@ -1671,24 +1671,24 @@ run_label_test_with_env_stdout "excluded-tab-filename-unmatched-downgrades" \
 
 run_label_test_with_env_stdout "excluded-tab-filename-unmatched-requires-manual-review" \
   "${TAB_EXCLUDED_APPROVE}" \
-  "applying requires-manual-review label" \
+  "applying fs:review:manual-review label" \
   "MOCK_PR_FILES" $'vendor/we\tird.js'
 
 run_label_test_with_env_stdout "excluded-newline-filename-unmatched-requires-manual-review" \
   "$(jq -c '.findings[0].file = "vendor/a\\nb.js"' <<< "${ALL_EXCLUDED_APPROVE}")" \
-  "applying requires-manual-review label" \
+  "applying fs:review:manual-review label" \
   "MOCK_PR_FILES" $'vendor/a\nb.js'
 
 run_label_test_with_env_stdout "excluded-duplicate-disclosures-require-manual-review" \
   "$(jq -c '.findings[0].file = "vendor/a" | .findings += [.findings[0]]' <<< "${ALL_EXCLUDED_APPROVE}")" \
-  "applying requires-manual-review label" \
+  "applying fs:review:manual-review label" \
   "MOCK_PR_FILES" $'vendor/a\nvendor/a  +1/-1  evil'
 
 # Fail closed on a mixed PR too: the script cannot tell which changed file
 # the unmatched disclosure stands for.
 run_label_test_with_env_stdout "mixed-excluded-unmatched-requires-manual-review" \
   "${TAB_EXCLUDED_APPROVE}" \
-  "applying requires-manual-review label" \
+  "applying fs:review:manual-review label" \
   "MOCK_PR_FILES" $'src/main.go\nvendor/we\tird.js'
 
 # --- Severity-threshold sanitization tests ---
