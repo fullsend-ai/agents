@@ -575,15 +575,15 @@ precommit_run_gate() {
     # Re-derive changed files after the amend.
     local _pg_new_changed=""
     if [ -n "${_pg_merge_base}" ]; then
-      _pg_new_changed="$(git diff --name-only "${_pg_merge_base}..HEAD")"
+      _pg_new_changed="$(git -c core.quotePath=false diff --name-only "${_pg_merge_base}..HEAD")"
     else
       if [ "${_pg_target_pinned}" = "true" ]; then
         # A pinned target leaves no reason to guess a narrower range.
-        _pg_new_changed="$(git diff --name-only "${_pg_target_rev}..HEAD" 2>/dev/null || true)"
+        _pg_new_changed="$(git -c core.quotePath=false diff --name-only "${_pg_target_rev}..HEAD" 2>/dev/null || true)"
       else
-        _pg_new_changed="$(git diff --name-only \
+        _pg_new_changed="$(git -c core.quotePath=false diff --name-only \
           "${_pg_target_rev}..HEAD" 2>/dev/null \
-          || git diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+          || git -c core.quotePath=false diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
       fi
     fi
 

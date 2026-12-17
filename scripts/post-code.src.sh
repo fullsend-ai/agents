@@ -982,7 +982,7 @@ if [ -z "${MERGE_BASE}" ]; then
   fi
   post_fail_to_issue setup-error "${_mb_detail}"
 fi
-CHANGED_FILES="$(git diff --name-only "${MERGE_BASE}..HEAD")"
+CHANGED_FILES="$(git -c core.quotePath=false diff --name-only "${MERGE_BASE}..HEAD")"
 
 if [ -z "${CHANGED_FILES}" ]; then
   fail_if_uncommitted_work "no changed files in agent's commit(s)"
