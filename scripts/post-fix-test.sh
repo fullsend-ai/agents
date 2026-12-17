@@ -12,6 +12,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=test-lib.sh
 source "${SCRIPT_DIR}/test-lib.sh"
+# Maps the target pin's out-of-repository ls-remote onto fixture remotes.
+export PIN_LS_REMOTE_SHIM="${SCRIPT_DIR}/test-fixtures/pin-ls-remote-shim.sh"
 parse_script_test_args "$@"
 
 FAILURES=0
@@ -76,9 +78,9 @@ else
   echo "PASS: post-failure-has-transient-retry"
 fi
 
-if ! grep -q 'fix-agent-failed' "${FAILURE_LIB_TARGET}"; then
+if ! grep -q 'fs:fix:failed' "${FAILURE_LIB_TARGET}"; then
   echo "FAIL: post-failure-has-last-resort-label"
-  echo "  ${FAILURE_LIB_TARGET} missing fix-agent-failed last-resort label"
+  echo "  ${FAILURE_LIB_TARGET} missing fs:fix:failed last-resort label"
   FAILURES=$((FAILURES + 1))
 else
   echo "PASS: post-failure-has-last-resort-label"
@@ -701,6 +703,7 @@ run_postfix_integration_test() {
     export FULLSEND_FORGE="github"
     export GITHUB_SIGNED_COMMITS="true"
     export FULLSEND_VALIDATED_ITERATION_DIR="${validated_dir}"
+    ensure_pre_agent_head_default
     bash "${POST_SCRIPT}"
   ) > "${INTEGRATION_TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
 
@@ -946,6 +949,8 @@ cat > "${REBASE_MOCK_BIN}/git" <<MOCKEOF
 if [ "\$1" = "remote" ] && [ "\$2" = "set-url" ]; then
   exit 0
 fi
+# The target pin passes the credentialed URL explicitly; map it to the fixture remote.
+$(pin_shim_dispatch "${REBASE_REAL_GIT}")
 exec ${REBASE_REAL_GIT} "\$@"
 MOCKEOF
 chmod +x "${REBASE_MOCK_BIN}/git"
@@ -1012,6 +1017,7 @@ Signed-off-by: Human User <human@example.com>" -q
     export GITHUB_SIGNED_COMMITS="true"
     export TARGET_BRANCH="main"
     export PRE_AGENT_HEAD="${pre_rebase_head}"
+    ensure_pre_agent_head_default
     bash "${POST_SCRIPT}"
   ) > "${stdout_log}" 2>&1 || exit_code=$?
 
@@ -1096,6 +1102,7 @@ run_sec_postfix_test() {
     export REPO_DIR="repo"
     export FULLSEND_FORGE="github"
     export GITHUB_SIGNED_COMMITS="true"
+    ensure_pre_agent_head_default
     bash "${POST_SCRIPT}"
   ) > "${SEC_TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
 
@@ -1209,6 +1216,7 @@ run_gitlab_postfix_test() {
     export REPO_DIR="repo"
     export FULLSEND_FORGE="gitlab"
     export GL_MOCK_DIR="${mock_dir}"
+    ensure_pre_agent_head_default
     bash "${POST_SCRIPT}"
   ) > "${GL_TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
 
@@ -1278,6 +1286,7 @@ run_gitlab_postfix_pr_url_test() {
     export REPO_DIR="repo"
     export FULLSEND_FORGE="gitlab"
     export GL_MOCK_DIR="${mock_dir}"
+    ensure_pre_agent_head_default
     bash "${POST_SCRIPT}"
   ) > "${GL_TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
 
@@ -1335,6 +1344,7 @@ run_gitlab_postfix_host_mismatch_test() {
     export REPO_DIR="repo"
     export FULLSEND_FORGE="gitlab"
     export GL_MOCK_DIR="${mock_dir}"
+    ensure_pre_agent_head_default
     bash "${POST_SCRIPT}"
   ) > "${GL_TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
 
@@ -1406,6 +1416,7 @@ run_gitlab_postfix_invalid_host_test() {
     export REPO_DIR="repo"
     export FULLSEND_FORGE="gitlab"
     export GL_MOCK_DIR="${mock_dir}"
+    ensure_pre_agent_head_default
     bash "${POST_SCRIPT}"
   ) > "${GL_TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
 
@@ -1900,6 +1911,8 @@ cat > "${PUSH_REBASE_MOCK_BIN}/git" <<MOCKEOF
 if [ "\$1" = "remote" ] && [ "\$2" = "set-url" ]; then
   exit 0
 fi
+# The target pin passes the credentialed URL explicitly; map it to the fixture remote.
+$(pin_shim_dispatch "${PUSH_REBASE_REAL_GIT}")
 exec ${PUSH_REBASE_REAL_GIT} "\$@"
 MOCKEOF
 chmod +x "${PUSH_REBASE_MOCK_BIN}/git"
@@ -1956,6 +1969,7 @@ run_push_rebase_postfix() {
     # for the tests here that never populate that file.
     export FULLSEND_OUTPUT_SCHEMA="${SCRIPT_DIR}/../schemas/fix-result.schema.json"
     export GIT_BOT_EMAIL="${GIT_BOT_EMAIL:-}"
+    ensure_pre_agent_head_default
     bash "${POST_SCRIPT}"
   ) > "${stdout_log}" 2>&1 || exit_code=$?
   return "${exit_code}"
@@ -2027,6 +2041,8 @@ if [[ "\$1" == "push" ]]; then
   fi
   exec ${PUSH_REBASE_REAL_GIT} "\$@"
 fi
+# The target pin passes the credentialed URL explicitly; map it to the fixture remote.
+$(pin_shim_dispatch "${PUSH_REBASE_REAL_GIT}")
 exec ${PUSH_REBASE_REAL_GIT} "\$@"
 MOCKEOF
   chmod +x "${mock_bin}/git"
@@ -2237,6 +2253,8 @@ if [ "\$1" = "rev-list" ]; then
     esac
   done
 fi
+# The target pin passes the credentialed URL explicitly; map it to the fixture remote.
+$(pin_shim_dispatch "${PUSH_REBASE_REAL_GIT}")
 exec ${PUSH_REBASE_REAL_GIT} "\$@"
 EOF
   chmod +x "${mock_bin}/git"
@@ -2310,6 +2328,69 @@ run_push_rebase_fresh_branch_test() {
   if ! git --git-dir="${base}/remote.git" show-ref --verify --quiet \
        refs/heads/agent/99-test-fix; then
     echo "FAIL: ${test_name} — remote branch was not created"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  echo "PASS: ${test_name}"
+}
+
+# A checkout whose config names a promisor remote (here only through
+# remote.<name>.partialclonefilter) is refused at setup with a setup error,
+# before the first repository Git read: the logging git below records every
+# Git call, and only config reads may appear. The file:// remote's
+# uploadpack program must never run.
+run_partial_clone_refused_before_repo_read_test() {
+  local test_name="partial-clone-refused-before-repo-read"
+  local base="${PUSH_REBASE_TMPDIR}/${test_name}"
+  mkdir -p "${base}"
+
+  git init -q --bare -b main "${base}/remote.git"
+  git init -q -b main "${base}/seed"
+  push_rebase_ident "${base}/seed"
+  echo "base" > "${base}/seed/file.txt"
+  git -C "${base}/seed" add file.txt
+  git -C "${base}/seed" commit -q -m "init"
+  git -C "${base}/seed" remote add origin "${base}/remote.git"
+  git -C "${base}/seed" push -q -u origin main
+
+  git clone -q "${base}/remote.git" "${base}/repo"
+  push_rebase_ident "${base}/repo"
+  git -C "${base}/repo" checkout -q -b agent/99-test-fix
+  echo "fixed" > "${base}/repo/file.txt"
+  git -C "${base}/repo" add file.txt
+  git -C "${base}/repo" commit -q -m "fix: agent change"
+  git -C "${base}/repo" config remote.lazy.url "file://${base}/remote.git"
+  git -C "${base}/repo" config remote.lazy.partialclonefilter blob:none
+  git -C "${base}/repo" config remote.lazy.uploadpack "touch ${base}/uploadpack-ran;"
+
+  local bin="${base}/bin"
+  mkdir -p "${bin}"
+  ln -s "${PUSH_REBASE_MOCK_BIN}/gh" "${bin}/gh"
+  cat > "${bin}/git" <<MOCKEOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${base}/git-calls.log"
+exec "${PUSH_REBASE_MOCK_BIN}/git" "\$@"
+MOCKEOF
+  chmod +x "${bin}/git"
+
+  local stdout_log="${PUSH_REBASE_TMPDIR}/stdout-${test_name}.log"
+  local exit_code=0
+  # Set here so the harness's own default lookup adds no Git call to the log.
+  PRE_AGENT_HEAD="$(git -C "${base}/repo" rev-parse HEAD~1)" \
+    run_push_rebase_postfix "${base}" "${stdout_log}" "${bin}" || exit_code=$?
+
+  local reads
+  reads="$(grep -vE '(^| )config( |$)' "${base}/git-calls.log" 2>/dev/null || true)"
+  if [ "${exit_code}" -eq 0 ] \
+     || [ -e "${base}/uploadpack-ran" ] \
+     || ! grep -q 'The checkout declares a partial clone; the target pin needs a full object store.' "${stdout_log}" \
+     || grep -q 'Fetching target branch' "${stdout_log}" \
+     || [ -n "${reads}" ]; then
+    echo "FAIL: ${test_name}"
+    echo "  exit code: ${exit_code}"
+    echo "  Git calls other than config reads:"
+    printf '    %s\n' "${reads}"
     cat "${stdout_log}"
     FAILURES=$((FAILURES + 1))
     return
@@ -2443,6 +2524,8 @@ if [ "\$1" = "fetch" ]; then
     esac
   done
 fi
+# The target pin passes the credentialed URL explicitly; map it to the fixture remote.
+$(pin_shim_dispatch "${fetch_fail_real_git}")
 exec ${fetch_fail_real_git} "\$@"
 MOCKEOF
   chmod +x "${fetch_fail_bin}/git"
@@ -2505,6 +2588,14 @@ run_push_target_fetch_failure_test() {
   real_a="$(git -C "${base}/seed" rev-parse HEAD)"
 
   git clone -q "${base}/remote.git" "${base}/repo"
+
+  # Advance the remote target past this clone so the pin cannot skip its
+  # fetch as a no-op and the injected fetch failure actually runs.
+  git -C "${base}/seed" checkout -q main
+  echo "upstream" > "${base}/seed/upstream.txt"
+  git -C "${base}/seed" add upstream.txt
+  git -C "${base}/seed" commit -q -m "upstream: move target"
+  git -C "${base}/seed" push -q origin main
   push_rebase_ident "${base}/repo"
   git -C "${base}/repo" checkout -q -B agent/99-test-fix origin/main
   echo "pr-a" > "${base}/repo/file.txt"
@@ -2525,7 +2616,7 @@ run_push_target_fetch_failure_test() {
 if [ "\$1" = "remote" ] && [ "\$2" = "set-url" ]; then
   exit 0
 fi
-if [ "\$1" = "fetch" ]; then
+if printf ' %s ' "\$@" | grep -q ' fetch '; then
   # Only the trusted-target fetch fails; everything else runs for real.
   for arg in "\$@"; do
     case "\${arg}" in
@@ -2536,6 +2627,8 @@ if [ "\$1" = "fetch" ]; then
     esac
   done
 fi
+# The target pin passes the credentialed URL explicitly; map it to the fixture remote.
+$(pin_shim_dispatch "${fetch_fail_real_git}")
 exec ${fetch_fail_real_git} "\$@"
 MOCKEOF
   chmod +x "${fetch_fail_bin}/git"
@@ -4857,11 +4950,135 @@ run_fix_push_retry_test "push-unexpected-error" \
 run_push_rebase_reconstructed_test
 run_push_rebase_matching_history_test
 run_push_rebase_fresh_branch_test
+run_partial_clone_refused_before_repo_read_test
 run_push_preserves_unflagged_target_merge_test clean
 run_push_preserves_unflagged_target_merge_test conflict
 run_push_rebase_conflict_test
 run_push_rebase_fetch_failure_test
 run_push_target_fetch_failure_test
+
+# The authoritative pre-commit file list on a publishing run comes from the
+# target pinned by a fresh fetch, not from the local origin/main ref the
+# sandbox could have moved. The PR's earlier commit touched pr.txt and the
+# agent's commit touches fix.txt; moving the local ref onto the earlier PR
+# commit must not drop pr.txt from the list pre-commit receives.
+run_push_precommit_list_pinned_target_test() {
+  local test_name="push-precommit-file-list-uses-pinned-target"
+  local base="${PUSH_REBASE_TMPDIR}/${test_name}"
+  mkdir -p "${base}"
+
+  git init -q --bare -b main "${base}/remote.git"
+  git init -q -b main "${base}/seed"
+  push_rebase_ident "${base}/seed"
+  echo "repos: []" > "${base}/seed/.pre-commit-config.yaml"
+  git -C "${base}/seed" add .pre-commit-config.yaml
+  git -C "${base}/seed" commit -q -m "init"
+  git -C "${base}/seed" remote add origin "${base}/remote.git"
+  git -C "${base}/seed" push -q -u origin main
+  git -C "${base}/seed" checkout -q -b agent/99-test-fix
+  echo "pr" > "${base}/seed/pr.txt"
+  git -C "${base}/seed" add pr.txt
+  git -C "${base}/seed" commit -q -m "pr A"
+  git -C "${base}/seed" push -q -u origin agent/99-test-fix
+
+  git clone -q "${base}/remote.git" "${base}/repo"
+  push_rebase_ident "${base}/repo"
+  git -C "${base}/repo" checkout -q agent/99-test-fix
+  echo "fixed" > "${base}/repo/fix.txt"
+  git -C "${base}/repo" add fix.txt
+  git -C "${base}/repo" commit -q -m "fix: agent change"
+  git -C "${base}/repo" update-ref refs/remotes/origin/main HEAD~1
+
+  local mock_bin="${base}/mock-bin"
+  local precommit_log="${base}/pre-commit-args.log"
+  mkdir -p "${mock_bin}"
+  cp "${PUSH_REBASE_MOCK_BIN}/gh" "${PUSH_REBASE_MOCK_BIN}/gitleaks" \
+    "${PUSH_REBASE_MOCK_BIN}/sleep" "${PUSH_REBASE_MOCK_BIN}/git" "${mock_bin}/"
+  cat > "${mock_bin}/pre-commit" <<MOCKEOF
+#!/usr/bin/env bash
+printf '%s\n' "\$@" >> "${precommit_log}"
+exit 0
+MOCKEOF
+  chmod +x "${mock_bin}/pre-commit"
+
+  local stdout_log="${PUSH_REBASE_TMPDIR}/stdout-${test_name}.log"
+  local exit_code=0
+  # shellcheck disable=SC2030,SC2031
+  (
+    export GITHUB_SIGNED_COMMITS=false
+    run_push_rebase_postfix "${base}" "${stdout_log}" "${mock_bin}"
+  ) || exit_code=$?
+
+  if [ "${exit_code}" -ne 0 ]; then
+    echo "FAIL: ${test_name} — exit ${exit_code}, want 0"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  if ! grep -qx 'pr.txt' "${precommit_log}" 2>/dev/null \
+     || ! grep -qx 'fix.txt' "${precommit_log}" 2>/dev/null; then
+    echo "FAIL: ${test_name} — pre-commit did not receive both pr.txt and fix.txt"
+    echo "  pre-commit args: $(tr '\n' ' ' < "${precommit_log}" 2>/dev/null)"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  echo "PASS: ${test_name}"
+}
+
+run_push_precommit_list_pinned_target_test
+
+# A publishing run without PRE_AGENT_HEAD cannot tell which commits the agent
+# made, so it stops with a setup error instead of guessing HEAD~1.
+run_push_pre_agent_head_unset_test() {
+  local test_name="push-pre-agent-head-unset-fails-closed"
+  local base="${PUSH_REBASE_TMPDIR}/${test_name}"
+  mkdir -p "${base}"
+  git init -q --bare -b main "${base}/remote.git"
+  git init -q -b main "${base}/seed"
+  push_rebase_ident "${base}/seed"
+  echo "base" > "${base}/seed/file.txt"
+  git -C "${base}/seed" add file.txt
+  git -C "${base}/seed" commit -q -m "init"
+  git -C "${base}/seed" remote add origin "${base}/remote.git"
+  git -C "${base}/seed" push -q -u origin main
+  git -C "${base}/seed" checkout -q -b agent/99-test-fix
+  echo "pr" > "${base}/seed/pr.txt"
+  git -C "${base}/seed" add pr.txt
+  git -C "${base}/seed" commit -q -m "pr A"
+  git -C "${base}/seed" push -q -u origin agent/99-test-fix
+  local before
+  before="$(git -C "${base}/seed" rev-parse HEAD)"
+  git clone -q "${base}/remote.git" "${base}/repo"
+  push_rebase_ident "${base}/repo"
+  git -C "${base}/repo" checkout -q agent/99-test-fix
+  echo "fixed" > "${base}/repo/fix.txt"
+  git -C "${base}/repo" add fix.txt
+  git -C "${base}/repo" commit -q -m "fix: agent change"
+
+  local stdout_log="${PUSH_REBASE_TMPDIR}/stdout-${test_name}.log"
+  local exit_code=0
+  # shellcheck disable=SC2030,SC2031
+  (
+    export GITHUB_SIGNED_COMMITS=false
+    export TEST_UNSET_PRE_AGENT_HEAD=1
+    run_push_rebase_postfix "${base}" "${stdout_log}"
+  ) || exit_code=$?
+
+  local after
+  after="$(git --git-dir="${base}/remote.git" rev-parse refs/heads/agent/99-test-fix)"
+  if [ "${exit_code}" -ne 0 ] \
+     && grep -q "PRE_AGENT_HEAD is not set" "${stdout_log}" \
+     && [ "${after}" = "${before}" ]; then
+    echo "PASS: ${test_name}"
+  else
+    echo "FAIL: ${test_name} — exit ${exit_code}, remote ${after} (want ${before})"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+
+run_push_pre_agent_head_unset_test
 run_push_rebase_preserves_agent_rebase_onto_target_test
 run_push_rebase_reconstructed_target_advanced_test
 run_push_rebase_bot_trigger_ignores_marker_test
@@ -7919,6 +8136,8 @@ if [ "\$1" = "fetch" ] && [ "\$2" = "-q" ]; then
   echo "fatal: unable to access remote" >&2
   exit 128
 fi
+# The target pin passes the credentialed URL explicitly; map it to the fixture remote.
+$(pin_shim_dispatch "${PUSH_REBASE_REAL_GIT}")
 exec ${PUSH_REBASE_REAL_GIT} "\$@"
 MOCKEOF
   chmod +x "${mock_bin}/gh" "${mock_bin}/git"
@@ -8168,7 +8387,7 @@ MOCK
 }
 run_prefix_budget_gitlab_test
 
-# --- post-fix needs-human label and summary ---
+# --- post-fix fs:fix:needs-human label and summary ---
 # A repo left on main makes post-fix take the NO_PUSH path, which still
 # reaches the iteration-cap warning and summary.
 # run_postfix_budget_test NAME TRIGGER ITERATION LABELS EXPECT_SUMMARY EXPECT_NEEDS_HUMAN
@@ -8208,6 +8427,7 @@ run_postfix_budget_test() {
     PRE_AGENT_HEAD="$(git -C "${base}/repo" rev-parse HEAD)"
     export PRE_AGENT_HEAD
     unset GITHUB_PATH FULLSEND_VALIDATED_ITERATION_DIR
+    ensure_pre_agent_head_default
     bash "${POST_SCRIPT}"
   ) > "${stdout_log}" 2>&1 || exit_code=$?
 
@@ -8224,11 +8444,11 @@ run_postfix_budget_test() {
     return
   fi
   local labelled="no"
-  if grep -q -- '--add-label needs-human' "${gh_log}"; then
+  if grep -q -- '--add-label fs:fix:needs-human' "${gh_log}"; then
     labelled="yes"
   fi
   if [ "${labelled}" != "${expect_needs_human}" ]; then
-    echo "FAIL: ${test_name} — needs-human applied: ${labelled}, expected: ${expect_needs_human}"
+    echo "FAIL: ${test_name} — fs:fix:needs-human applied: ${labelled}, expected: ${expect_needs_human}"
     cat "${gh_log}"
     FAILURES=$((FAILURES + 1))
     return
@@ -8393,6 +8613,7 @@ MOCKEOF
       export PR_URL="https://gitlab.com/test-org/test-repo/-/merge_requests/99"
       export GITLAB_TOKEN="fake-gitlab-token"
     fi
+    ensure_pre_agent_head_default
     bash "${POST_SCRIPT}"
   ) > "${log}" 2>&1 || exit_code=$?
 

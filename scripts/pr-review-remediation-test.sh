@@ -341,7 +341,7 @@ assert_contains "issue context collects title body and available commit referenc
 assert_contains "issue context accepts same-repository URLs" "${SKILL}" \
   'same-repository issue URLs'
 assert_contains "issue context normalizes and deduplicates URLs" "${SKILL}" \
-  'normalize/deduplicate to `#N`'
+  'extract and deduplicate the issue numbers; write them as'
 assert_contains "issue context rejects other repositories" "${SKILL}" \
   'host/repository to PR'
 assert_contains "step heading describes context collection" "${SKILL}" \
@@ -351,7 +351,7 @@ assert_contains "issue context is fetched content rather than bare issue numbers
 assert_not_contains "issue context does not fetch contributor-named repositories" "${SKILL}" \
   'an `owner/repo#N` reference uses the named repository'
 assert_contains "issue context stays in the reviewed repository" "${GITHUB_FORGE}" \
-  'repos/${REPO_FULL_NAME}/issues/<issue-number>'
+  'repos/${REPO_FULL_NAME}/issues/${n}'
 assert_contains "GitHub issue context accepts same-repository URLs" "${GITHUB_FORGE}" \
   'same-repository issue URLs'
 assert_contains "GitLab issue context accepts same-repository URLs" "${GITLAB_FORGE}" \

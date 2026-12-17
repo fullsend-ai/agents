@@ -29,6 +29,7 @@ FULLSEND_ENV_LOG="${TMPDIR}/fullsend-env.log"
 MOCK_ISSUE_LABELS_FILE="${TMPDIR}/mock-issue-labels"
 MOCK_ISSUE_LABELS_FAIL="${TMPDIR}/mock-issue-labels-fail"
 MOCK_ISSUE_LABELS_PERSIST="${TMPDIR}/mock-issue-labels-persist"
+MOCK_ISSUE_LABELS_READS="${TMPDIR}/mock-issue-labels-reads"
 : > "${MOCK_ISSUE_LABELS_FILE}"
 MOCK_BIN="${TMPDIR}/bin"
 mkdir -p "${MOCK_BIN}"
@@ -38,6 +39,12 @@ cat > "${MOCK_BIN}/gh" <<MOCKEOF
 # MOCK_ISSUE_LABELS_FILE, one per line, or fails when MOCK_ISSUE_LABELS_FAIL exists.
 if [[ "\$1" == "api" ]] && [[ "\$2" == *"/issues/"*"/labels" ]] && [[ "\$*" == *"--paginate"* ]] && [[ "\$*" != *"-f "* ]] && [[ "\$*" != *"-X "* ]]; then
   [[ -f "${MOCK_ISSUE_LABELS_FAIL}" ]] && exit 1
+  # MOCK_LATE_LABEL_READ_FAIL=true lets the first read succeed and fails the rest.
+  if [[ "\${MOCK_LATE_LABEL_READ_FAIL:-}" == "true" ]]; then
+    reads=\$(cat "${MOCK_ISSUE_LABELS_READS}" 2>/dev/null || echo 0)
+    echo \$((reads + 1)) > "${MOCK_ISSUE_LABELS_READS}"
+    [[ \${reads} -ge 1 ]] && exit 1
+  fi
   cat "${MOCK_ISSUE_LABELS_FILE}"
   exit 0
 fi
@@ -66,12 +73,18 @@ chmod +x "${MOCK_BIN}/gh"
 #     MOCK_CLI_KNOWN_LABELS (the tracker's label catalog), and fails like the
 #     CLI when combined with --color or --description;
 #   - MOCK_CLI_LABEL_FAIL makes every label change fail with exit 1, and
-#     MOCK_JIRA_FAIL_LABEL_REMOVE (env) every removal;
+#     MOCK_JIRA_FAIL_LABEL_REMOVE (env) every removal. MOCK_JIRA_READ_ONLY
+#     rejects label edits after the move has closed the source.
 #   - MOCK_CLI_CREATE_FAIL makes creates fail with exit 1;
 #     MOCK_CLI_CREATE_NO_URL (env) returns a result without a URL;
 #   - mock-dispatch-fail-remaining fails the first N ready-for-triage adds;
 #   - MOCK_ISSUE_LABELS_PERSIST appends added labels to MOCK_ISSUE_LABELS_FILE;
 #   - MOCK_FULLSEND_FAIL (env) fails comment posting;
+#   - `issues move` logs "fullsend-move <source> -> <target>", refuses a
+#     "disallowed*" target with exit 12, fails with exit 1 under
+#     MOCK_CLI_MOVE_FAIL (env), and returns no dest_url under
+#     MOCK_CLI_MOVE_NO_URL (env). MOCK_CLI_MOVE_URL overrides the returned
+#     link. A Jira source read can also be refused (MOCK_CLI_MOVE_DENY_SOURCE).
 #   - MOCK_CLI_TRANSITION_FAIL (env) fails `issues transition`.
 # `issues list-components`, `get`, `add-component` and `remove-component`
 # model Jira components: the issue's components are listed in
@@ -99,11 +112,14 @@ cat > "${MOCK_BIN}/fullsend" <<MOCKEOF
 #!/usr/bin/env bash
 echo "token=\${FULLSEND_JIRA_TOKEN-unset} email=\${FULLSEND_JIRA_EMAIL-unset} client-id=\${FULLSEND_JIRA_CLIENT_ID-unset} client-secret=\${FULLSEND_JIRA_CLIENT_SECRET:+set} source-github=\${GITHUB_REPOSITORY-unset} source-gitlab=\${CI_PROJECT_PATH-unset}" >> "${FULLSEND_ENV_LOG}"
 TRACKER="" PROJECT="" NUMBER="" LABEL="" COMPONENT="" TITLE="" BODY="" PREV=""
+SOURCE="" TARGET=""
 ONLY_IF_EXISTS=false HAS_LABEL_META=false
 for arg in "\$@"; do
   case "\${PREV}" in
     --tracker) TRACKER="\${arg}" ;;
     --project) PROJECT="\${arg}" ;;
+    --source) SOURCE="\${arg}" ;;
+    --target) TARGET="\${arg}" ;;
     --number) NUMBER="\${arg}" ;;
     --label) LABEL="\${arg}" ;;
     --component) COMPONENT="\${arg}" ;;
@@ -136,12 +152,16 @@ if [[ "\$1" == "issues" ]] && [[ "\$2" == "add-label" || "\$2" == "remove-label"
       exit 13
     fi
   fi
+  if [[ -n "\${MOCK_JIRA_READ_ONLY:-}" ]] && grep -q '^fullsend-move ' "${GH_LOG}"; then
+    echo "Error: closed issue is read-only" >&2
+    exit 1
+  fi
   if [[ -f "${MOCK_CLI_LABEL_FAIL}" ]] || [[ "\$2" == "remove-label" && -n "\${MOCK_JIRA_FAIL_LABEL_REMOVE:-}" ]]; then
     echo "Error: \$2 \${LABEL}: API returned 500" >&2
     exit 1
   fi
   FAIL_FILE="${TMPDIR}/mock-dispatch-fail-remaining"
-  if [[ "\${LABEL}" == "ready-for-triage" ]] && [[ -f "\${FAIL_FILE}" ]]; then
+  if [[ "\${LABEL}" == "fs:triage:ready" ]] && [[ -f "\${FAIL_FILE}" ]]; then
     remaining=\$(cat "\${FAIL_FILE}")
     if [[ "\${remaining}" -gt 0 ]]; then
       echo \$((remaining - 1)) > "\${FAIL_FILE}"
@@ -175,6 +195,35 @@ if [[ "\$1" == "issues" ]] && [[ "\$2" == "create" ]]; then
     jira) echo "{\"number\":999,\"key\":\"\${PROJECT}-999\",\"url\":\"https://test.atlassian.net/browse/\${PROJECT}-999\"}" ;;
     *) echo '{"number":999,"url":"https://github.com/mock-org/mock-repo/issues/999"}' ;;
   esac
+  exit 0
+fi
+if [[ "\$1" == "issues" ]] && [[ "\$2" == "move" ]]; then
+  echo "fullsend \$*" >> "${GH_LOG}"
+  echo "fullsend-move \${SOURCE} -> \${TARGET}" >> "${GH_LOG}"
+  PROJECT="\${TARGET}"
+  if [[ "\${TRACKER}" == jira && -n "\${MOCK_CLI_MOVE_DENY_SOURCE:-}" ]]; then
+    echo "Error: Jira refused to read \${SOURCE}: HTTP 403" >&2
+    exit 12
+  fi
+  if deny_project; then
+    echo "Error: \${TARGET} is not allowed: add it to tracker.\${TRACKER}.allowed_targets" >&2
+    exit 12
+  fi
+  if [[ -n "\${MOCK_CLI_MOVE_FAIL:-}" ]]; then
+    echo "Error: closing source issue: API returned 500" >&2
+    exit 1
+  fi
+  if [[ -n "\${MOCK_CLI_MOVE_NO_URL:-}" ]]; then
+    echo '{"dest_number":7,"method":"close-and-recreate"}'
+    exit 0
+  fi
+  case "\${TRACKER}" in
+    gitlab) DEST_URL="https://gitlab.com/\${TARGET}/-/issues/7" ;;
+    jira) DEST_URL="https://test.atlassian.net/browse/\${TARGET}-7" ;;
+    *) DEST_URL="https://github.com/\${TARGET}/issues/7" ;;
+  esac
+  jq -cn --arg s "\${SOURCE%#*}" --arg d "\${TARGET}" --arg u "\${MOCK_CLI_MOVE_URL:-\${DEST_URL}}" \
+    '{source_project:\$s,source_number:42,dest_project:\$d,dest_number:7,dest_url:\$u,method:"close-and-recreate"}'
   exit 0
 fi
 if [[ "\$1" == "issues" ]] && [[ "\$2" == "list-components" || "\$2" == "add-component" || "\$2" == "remove-component" ]]; then
@@ -332,7 +381,7 @@ run_test "insufficient-uses-plain-comment" \
 
 run_test "insufficient-posts-comment-and-labels" \
   '{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Could you share the exact steps to reproduce this?"}' \
-  "fullsend-label-add test-org/test-repo#42 [needs-info]"
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:needs-info]"
 
 run_test "insufficient-removes-blocked-label" \
   '{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Could you share the exact steps to reproduce this?"}' \
@@ -351,15 +400,15 @@ run_test "insufficient-clears-stale-triaged-label" \
 
 run_test "sufficient-posts-summary-and-labels" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash on save","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_save_crash"},"comment":"## Triage Summary\n\nThis is ready."}' \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code]"
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready]"
 
-run_test "sufficient-bug-gets-ready-to-code" \
+run_test "sufficient-bug-gets-fs:code:ready" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash on save","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_save_crash"},"comment":"## Triage Summary\n\nThis is ready."}' \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code]"
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready]"
 
 run_test "sufficient-bug-gets-bug-label" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash on save","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_save_crash"},"comment":"## Triage Summary\n\nThis is ready."}' \
-  "fullsend-label-add test-org/test-repo#42 [bug]"
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:category/bug]"
 
 # A stale "triaged" label from a prior re-triage (e.g. TRIAGE_AUTO_CODE was
 # "off" at the time) must be cleared even when this run auto-promotes to
@@ -370,31 +419,31 @@ run_test "sufficient-clears-stale-triaged-label" \
 
 run_test "sufficient-feature-gets-triaged" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Add dark mode","severity":"medium","category":"feature","problem":"No dark mode","root_cause_hypothesis":"Not implemented","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Add theme toggle","proposed_test_case":"test_dark_mode"},"comment":"## Triage Summary\n\nThis is a feature."}' \
-  "fullsend-label-add test-org/test-repo#42 [triaged]"
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]"
 
 run_test "sufficient-feature-gets-feature-label" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Add dark mode","severity":"medium","category":"feature","problem":"No dark mode","root_cause_hypothesis":"Not implemented","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Add theme toggle","proposed_test_case":"test_dark_mode"},"comment":"## Triage Summary\n\nThis is a feature."}' \
-  "fullsend-label-add test-org/test-repo#42 [feature]"
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:category/feature]"
 
 run_test "sufficient-other-gets-triaged" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Misc","severity":"low","category":"other","problem":"Misc","root_cause_hypothesis":"Unclear","reproduction_steps":["step 1"],"environment":"Linux","impact":"Some","recommended_fix":"Investigate","proposed_test_case":"test_misc"},"comment":"## Triage Summary\n\nMisc."}' \
-  "fullsend-label-add test-org/test-repo#42 [triaged]"
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]"
 
-run_test "sufficient-performance-gets-ready-to-code" \
+run_test "sufficient-performance-gets-fs:code:ready" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Slow query","severity":"medium","category":"performance","problem":"Slow","root_cause_hypothesis":"Missing index","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Add index","proposed_test_case":"test_query_speed"},"comment":"## Triage Summary\n\nThis is a performance issue."}' \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code]"
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready]"
 
-run_test "sufficient-documentation-gets-ready-to-code" \
+run_test "sufficient-documentation-gets-fs:code:ready" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Update docs","severity":"low","category":"documentation","problem":"Outdated docs","root_cause_hypothesis":"Not updated","reproduction_steps":["step 1"],"environment":"Linux","impact":"Contributors","recommended_fix":"Update README","proposed_test_case":"test_docs"},"comment":"## Triage Summary\n\nThis is a documentation issue."}' \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code]"
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready]"
 
 run_test "sufficient-documentation-gets-documentation-label" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Update docs","severity":"low","category":"documentation","problem":"Outdated docs","root_cause_hypothesis":"Not updated","reproduction_steps":["step 1"],"environment":"Linux","impact":"Contributors","recommended_fix":"Update README","proposed_test_case":"test_docs"},"comment":"## Triage Summary\n\nThis is a documentation issue."}' \
-  "fullsend-label-add test-org/test-repo#42 [documentation]"
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:category/documentation]"
 
 run_test "sufficient-with-empty-info-gaps-passes" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash on save","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_save_crash","information_gaps":[]},"comment":"## Triage Summary\n\nThis is ready."}' \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code]"
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready]"
 
 run_test "sufficient-with-info-gaps-fails" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash on save","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_save_crash","information_gaps":["What label naming convention to use?"]},"comment":"## Triage Summary\n\nThis is ready."}' \
@@ -415,7 +464,7 @@ run_test "sufficient-removes-pr-open-label" \
 
 run_test "duplicate-labels" \
   '{"action":"duplicate","reasoning":"same as #10","duplicate_of":10,"comment":"This appears to be a duplicate of #10."}' \
-  "fullsend-label-add test-org/test-repo#42 [duplicate]"
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:duplicate]"
 
 run_test "duplicate-removes-blocked-label" \
   '{"action":"duplicate","reasoning":"same as #10","duplicate_of":10,"comment":"This appears to be a duplicate of #10."}' \
@@ -440,7 +489,7 @@ run_test "prerequisites-posts-comment-and-labels" \
 
 run_test "prerequisites-applies-blocked-label" \
   '{"action":"prerequisites","reasoning":"needs upstream fix","prerequisites":{"existing":[{"url":"https://github.com/other-org/other-repo/issues/99"}],"create":[]},"comment":"This issue is blocked on an upstream dependency."}' \
-  "fullsend-label-add test-org/test-repo#42 [blocked]"
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:blocked]"
 
 run_test "prerequisites-removes-pr-open-label" \
   '{"action":"prerequisites","reasoning":"needs upstream fix","prerequisites":{"existing":[{"url":"https://github.com/other-org/other-repo/issues/99"}],"create":[]},"comment":"This issue is blocked on an upstream dependency."}' \
@@ -474,7 +523,7 @@ run_test "in-progress-posts-sticky-comment" \
 
 run_test "in-progress-applies-pr-open-label" \
   '{"action":"in-progress","reasoning":"PR #50 fixes the reported bug","pull_requests":[{"url":"https://github.com/test-org/test-repo/pull/50"}],"comment":"An open PR is already addressing this issue."}' \
-  "fullsend-label-add test-org/test-repo#42 [pr-open]"
+  "fullsend-label-add test-org/test-repo#42 [fs:code:pr-open]"
 
 run_test "in-progress-removes-blocked-label" \
   '{"action":"in-progress","reasoning":"PR #50 fixes the reported bug","pull_requests":[{"url":"https://github.com/test-org/test-repo/pull/50"}],"comment":"An open PR is already addressing this issue."}' \
@@ -502,7 +551,7 @@ run_test "in-progress-multiple-prs-second-linked" \
 
 run_test "in-progress-creates-pr-open-label" \
   '{"action":"in-progress","reasoning":"PR #50 fixes the reported bug","pull_requests":[{"url":"https://github.com/test-org/test-repo/pull/50"}],"comment":"An open PR is already addressing this issue."}' \
-  "fullsend issues add-label --tracker github --project test-org/test-repo --number 42 --label pr-open --description An open PR already addresses this issue --color D4C5F9"
+  "fullsend issues add-label --tracker github --project test-org/test-repo --number 42 --label fs:code:pr-open --description An open PR already addresses this issue --color D4C5F9"
 
 run_test "in-progress-missing-comment-fails" \
   '{"action":"in-progress","reasoning":"PR #50 fixes the reported bug","pull_requests":[{"url":"https://github.com/test-org/test-repo/pull/50"}]}' \
@@ -543,7 +592,7 @@ run_test "question-posts-comment" \
 
 run_test "question-applies-question-label" \
   '{"action":"question","reasoning":"issue is asking a question","comment":"Based on the repository docs, Python 4 is not currently supported.\n\nDid this answer your question, or would you like to open a feature request for Python 4 support?"}' \
-  "fullsend-label-add test-org/test-repo#42 [question]"
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:question]"
 
 run_test "question-removes-blocked-label" \
   '{"action":"question","reasoning":"issue is asking a question","comment":"Based on the repository docs, Python 4 is not currently supported."}' \
@@ -568,7 +617,7 @@ run_test "not-planned-posts-comment" \
 
 run_test "not-planned-applies-label" \
   '{"action":"not-planned","reasoning":"out of scope","comment":"This request is out of scope for the project goals."}' \
-  "fullsend-label-add test-org/test-repo#42 [not-planned]"
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:not-planned]"
 
 run_test "not-planned-removes-blocked-label" \
   '{"action":"not-planned","reasoning":"out of scope","comment":"This request is out of scope."}' \
@@ -597,7 +646,7 @@ run_test "completed-posts-comment" \
 
 run_test "completed-applies-label" \
   '{"action":"completed","reasoning":"all child issues are closed","comment":"All tracked work is done."}' \
-  "fullsend-label-add test-org/test-repo#42 [completed]"
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:completed]"
 
 run_test "completed-removes-blocked-label" \
   '{"action":"completed","reasoning":"all child issues are closed","comment":"All tracked work is done."}' \
@@ -738,7 +787,7 @@ run_test_no_pattern() {
 # The refused ready-for-triage add makes no label call (#2082).
 run_test_no_pattern "label-actions-ready-for-triage-not-applied" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady.","label_actions":{"reason":"Re-run triage.","actions":[{"action":"add","label":"ready-for-triage"}]}}' \
-  "fullsend-label-add test-org/test-repo#42 [ready-for-triage"
+  "fullsend-label-add test-org/test-repo#42 [ready-for-triage]"
 
 run_test_no_pattern "label-actions-all-refused-no-reason" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady.","label_actions":{"reason":"Should not appear.","actions":[{"action":"add","label":"ready-to-code"}]}}' \
@@ -761,12 +810,16 @@ for pair in "bug:${CATEGORY_BUG_FIXTURE}" "documentation:${CATEGORY_DOCS_FIXTURE
     if [[ "${label}" == "${category}" ]]; then
       run_test_no_pattern "sufficient-${category}-keeps-${label}-label" \
         "${fixture}" \
-        "${CATEGORY_LABEL_DELETE} [${label}]"
+        "${CATEGORY_LABEL_DELETE} [fs:triage:category/${label}]"
     else
       run_test "sufficient-${category}-clears-stale-${label}-label" \
         "${fixture}" \
-        "${CATEGORY_LABEL_DELETE} [${label}]"
+        "${CATEGORY_LABEL_DELETE} [fs:triage:category/${label}]"
     fi
+  done
+  for label in bug documentation feature question duplicate; do
+    run_test_no_pattern "sufficient-${category}-preserves-bare-${label}" \
+      "${fixture}" "${CATEGORY_LABEL_DELETE} [${label}]"
   done
 done
 
@@ -779,8 +832,8 @@ run_test "canonical-triaged-state-cleaned" "${CATEGORY_BUG_FIXTURE}" \
   "fullsend-label-remove test-org/test-repo#42 [fs:triage:triaged]"
 run_test "canonical-blocked-state-cleaned" "${CATEGORY_BUG_FIXTURE}" \
   "fullsend-label-remove test-org/test-repo#42 [fs:triage:blocked]"
-run_test_no_pattern "compatibility-writer-keeps-legacy-category" "${CATEGORY_BUG_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [fs:"
+run_test "canonical-writer-emits-category" "${CATEGORY_BUG_FIXTURE}" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:category/bug]"
 
 for guarded_label in 'fs:future:state' 'FS:Fix:Opt-In' 'skip-triage' ' ready-to-code' 'ready-to-code ' 'triage::run'; do
   for guarded_action in add remove; do
@@ -859,12 +912,12 @@ run_test_label_order() {
 run_test_label_order "ready-to-code-applied-after-label-actions" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady.","label_actions":{"reason":"Component label.","actions":[{"action":"add","label":"area/api"},{"action":"add","label":"priority/high"}]}}' \
   "fullsend-label-add test-org/test-repo#42 [priority/high" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code"
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready"
 
 # Verify ready-to-code is still applied when there are no label_actions.
 run_test "ready-to-code-applied-without-label-actions" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code]"
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready]"
 
 # Verify label-category consistency guard strips contradicting labels (#39).
 run_test_stdout "label-category-contradiction-stripped" \
@@ -964,32 +1017,32 @@ run_validated_dir_test "validated-dir-neither-filename" \
 # Bug with requires_workflow_changes=true should get triaged instead of ready-to-code.
 run_test "workflow-changes-bug-gets-triaged" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix CI caching step","severity":"high","category":"bug","problem":"CI cache miss","root_cause_hypothesis":"Missing cache key","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Update workflow","proposed_test_case":"test_cache","requires_workflow_changes":true},"comment":"## Triage Summary\n\nThis requires workflow changes."}' \
-  "fullsend-label-add test-org/test-repo#42 [triaged]"
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]"
 
 # Bug with requires_workflow_changes=true should NOT get ready-to-code.
 run_test_no_pattern "workflow-changes-bug-no-ready-to-code" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix CI caching step","severity":"high","category":"bug","problem":"CI cache miss","root_cause_hypothesis":"Missing cache key","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Update workflow","proposed_test_case":"test_cache","requires_workflow_changes":true},"comment":"## Triage Summary\n\nThis requires workflow changes."}' \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code"
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready"
 
 # Documentation with requires_workflow_changes=true should get triaged instead of ready-to-code.
 run_test "workflow-changes-documentation-gets-triaged" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Update CI docs","severity":"low","category":"documentation","problem":"Outdated CI docs","root_cause_hypothesis":"Not updated","reproduction_steps":["step 1"],"environment":"Linux","impact":"Contributors","recommended_fix":"Update workflow and docs","proposed_test_case":"test_docs","requires_workflow_changes":true},"comment":"## Triage Summary\n\nThis requires workflow changes."}' \
-  "fullsend-label-add test-org/test-repo#42 [triaged]"
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]"
 
 # Performance with requires_workflow_changes=true should get triaged instead of ready-to-code.
 run_test "workflow-changes-performance-gets-triaged" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Speed up CI","severity":"medium","category":"performance","problem":"Slow CI","root_cause_hypothesis":"No parallelism","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Add parallel steps","proposed_test_case":"test_speed","requires_workflow_changes":true},"comment":"## Triage Summary\n\nThis requires workflow changes."}' \
-  "fullsend-label-add test-org/test-repo#42 [triaged]"
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]"
 
 # Bug without requires_workflow_changes still gets ready-to-code (regression guard).
 run_test "no-workflow-flag-bug-still-gets-ready-to-code" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code]"
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready]"
 
 # Bug with requires_workflow_changes=false still gets ready-to-code.
 run_test "workflow-false-bug-gets-ready-to-code" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash","requires_workflow_changes":false},"comment":"## Triage Summary\n\nReady."}' \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code]"
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready]"
 
 # Workflow changes warning appears in stdout.
 run_test_stdout "workflow-changes-warning-emitted" \
@@ -1180,18 +1233,18 @@ AUTO_CODE_FEATURE_FIXTURE='{"action":"sufficient","reasoning":"all clear","clari
 # nothing auto-promotes even under the ${TRIAGE_AUTO_CODE:-on} fallback.
 run_test_unset_env "auto-code-default-categories-unset-gets-triaged" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [triaged]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]" \
   "TRIAGE_AUTO_CODE TRIAGE_AUTO_CODE_CATEGORIES"
 
 # TRIAGE_AUTO_CODE=on: bug gets ready-to-code (explicit on).
 run_test_with_env "auto-code-on-bug-gets-ready-to-code" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready]" \
   "false" \
   "TRIAGE_AUTO_CODE=on"
 
 run_test "auto-code-footer-explains-label-trigger" \
- "${AUTO_CODE_BUG_FIXTURE}" 'The `ready-to-code` label was applied and a code agent was dispatched'
+ "${AUTO_CODE_BUG_FIXTURE}" 'The `fs:code:ready` label was applied and a code agent was dispatched'
 
 run_test "auto-code-footer-warns-about-restarting" \
   "${AUTO_CODE_BUG_FIXTURE}" 'This can cancel the current code run.'
@@ -1205,48 +1258,48 @@ run_test_with_env "manual-code-footer-keeps-start-command" \
 # TRIAGE_AUTO_CODE=off: bug gets triaged instead of ready-to-code.
 run_test_with_env "auto-code-off-bug-gets-triaged" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [triaged]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]" \
   "false" \
   "TRIAGE_AUTO_CODE=off"
 
 # TRIAGE_AUTO_CODE=off: bug does NOT get ready-to-code.
 run_test_no_pattern_with_env "auto-code-off-bug-no-ready-to-code" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code" \
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready" \
   "TRIAGE_AUTO_CODE=off"
 
 # TRIAGE_AUTO_CODE=off: documentation gets triaged instead of ready-to-code.
 run_test_with_env "auto-code-off-docs-gets-triaged" \
   "${AUTO_CODE_DOCS_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [triaged]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]" \
   "false" \
   "TRIAGE_AUTO_CODE=off"
 
 # TRIAGE_AUTO_CODE=off: performance gets triaged instead of ready-to-code.
 run_test_with_env "auto-code-off-perf-gets-triaged" \
   "${AUTO_CODE_PERF_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [triaged]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]" \
   "false" \
   "TRIAGE_AUTO_CODE=off"
 
 # TRIAGE_AUTO_CODE=off: feature still gets triaged (unchanged behavior).
 run_test_with_env "auto-code-off-feature-gets-triaged" \
   "${AUTO_CODE_FEATURE_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [triaged]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]" \
   "false" \
   "TRIAGE_AUTO_CODE=off"
 
 # TRIAGE_AUTO_CODE=off: bug still gets the bug category label.
 run_test_with_env "auto-code-off-bug-still-gets-bug-label" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [bug]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:category/bug]" \
   "false" \
   "TRIAGE_AUTO_CODE=off"
 
 # TRIAGE_AUTO_CODE=off: documentation still gets the documentation label.
 run_test_with_env "auto-code-off-docs-still-gets-docs-label" \
   "${AUTO_CODE_DOCS_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [documentation]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:category/documentation]" \
   "false" \
   "TRIAGE_AUTO_CODE=off"
 
@@ -1256,47 +1309,47 @@ run_test_with_env "auto-code-off-docs-still-gets-docs-label" \
 # for auto-promotion to happen at all.
 run_test_unset_env "auto-code-on-categories-unset-gets-triaged" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [triaged]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]" \
   "TRIAGE_AUTO_CODE_CATEGORIES" \
   "TRIAGE_AUTO_CODE=on"
 
 # TRIAGE_AUTO_CODE=on with only bug: bug gets ready-to-code.
 run_test_with_env "auto-code-on-bug-only-bug-gets-ready-to-code" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready]" \
   "false" \
   $'TRIAGE_AUTO_CODE=on\nTRIAGE_AUTO_CODE_CATEGORIES=bug'
 
 # TRIAGE_AUTO_CODE=on with only bug: documentation gets triaged.
 run_test_with_env "auto-code-on-bug-only-docs-gets-triaged" \
   "${AUTO_CODE_DOCS_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [triaged]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]" \
   "false" \
   $'TRIAGE_AUTO_CODE=on\nTRIAGE_AUTO_CODE_CATEGORIES=bug'
 
 # TRIAGE_AUTO_CODE=on with only bug: docs does NOT get ready-to-code.
 run_test_no_pattern_with_env "auto-code-on-bug-only-docs-no-ready-to-code" \
   "${AUTO_CODE_DOCS_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code" \
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready" \
   $'TRIAGE_AUTO_CODE=on\nTRIAGE_AUTO_CODE_CATEGORIES=bug'
 
 # TRIAGE_AUTO_CODE=on with only documentation: performance gets triaged.
 run_test_with_env "auto-code-on-docs-only-perf-gets-triaged" \
   "${AUTO_CODE_PERF_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [triaged]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]" \
   "false" \
   $'TRIAGE_AUTO_CODE=on\nTRIAGE_AUTO_CODE_CATEGORIES=documentation'
 
 # TRIAGE_AUTO_CODE=on with bug,documentation: both get ready-to-code.
 run_test_with_env "auto-code-on-bug-docs-bug-gets-ready-to-code" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready]" \
   "false" \
   $'TRIAGE_AUTO_CODE=on\nTRIAGE_AUTO_CODE_CATEGORIES=bug,documentation'
 
 run_test_with_env "auto-code-on-bug-docs-docs-gets-ready-to-code" \
   "${AUTO_CODE_DOCS_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready]" \
   "false" \
   $'TRIAGE_AUTO_CODE=on\nTRIAGE_AUTO_CODE_CATEGORIES=bug,documentation'
 
@@ -1309,35 +1362,35 @@ run_test_stdout_with_env "auto-code-unrecognized-value-warns" \
 # TRIAGE_AUTO_CODE=garbage: unrecognized value still gets ready-to-code (fallback behavior).
 run_test_with_env "auto-code-unrecognized-value-still-ready-to-code" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready]" \
   "false" \
   "TRIAGE_AUTO_CODE=garbage"
 
 # TRIAGE_AUTO_CODE=on with uppercase category name: still matches (case-insensitive).
 run_test_with_env "auto-code-on-uppercase-still-matches" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready]" \
   "false" \
   $'TRIAGE_AUTO_CODE=on\nTRIAGE_AUTO_CODE_CATEGORIES=Bug,Documentation'
 
 # TRIAGE_AUTO_CODE=off with workflow-changes: still triaged (both guards agree).
 run_test_with_env "auto-code-off-with-workflow-changes-gets-triaged" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix CI","severity":"high","category":"bug","problem":"CI broken","root_cause_hypothesis":"Missing step","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Update workflow","proposed_test_case":"test_ci","requires_workflow_changes":true},"comment":"## Triage Summary\n\nNeeds workflow changes."}' \
-  "fullsend-label-add test-org/test-repo#42 [triaged]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]" \
   "false" \
   "TRIAGE_AUTO_CODE=off"
 
 # TRIAGE_AUTO_CODE=on: feature still gets feature+triaged (unchanged).
 run_test_with_env "auto-code-on-feature-gets-feature-label" \
   "${AUTO_CODE_FEATURE_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [feature]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:category/feature]" \
   "false" \
   $'TRIAGE_AUTO_CODE=on\nTRIAGE_AUTO_CODE_CATEGORIES=bug'
 
 # TRIAGE_AUTO_CODE=on with explicit empty categories: promotes nothing.
 run_test_with_env "auto-code-on-empty-string-gets-triaged" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [triaged]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]" \
   "false" \
   $'TRIAGE_AUTO_CODE=on\nTRIAGE_AUTO_CODE_CATEGORIES='
 
@@ -1346,7 +1399,7 @@ run_test_with_env "auto-code-on-empty-string-gets-triaged" \
 # works — bug would match even a truncated list.
 run_test_with_env "auto-code-on-whitespace-tolerant" \
   "${AUTO_CODE_DOCS_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready]" \
   "false" \
   $'TRIAGE_AUTO_CODE=on\nTRIAGE_AUTO_CODE_CATEGORIES=bug, documentation, performance'
 
@@ -1361,107 +1414,107 @@ AUTO_CODE_FEATURE_PROMOTE_TRUE='{"action":"sufficient","reasoning":"all clear","
 # always is an alias of on: bug still gets ready-to-code.
 run_test_with_env "auto-code-always-bug-gets-ready-to-code" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready]" \
   "false" \
   "TRIAGE_AUTO_CODE=always"
 
 # never is an alias of off: bug gets triaged.
 run_test_with_env "auto-code-never-bug-gets-triaged" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [triaged]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]" \
   "false" \
   "TRIAGE_AUTO_CODE=never"
 
 run_test_no_pattern_with_env "auto-code-never-bug-no-ready-to-code" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code" \
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready" \
   "TRIAGE_AUTO_CODE=never"
 
 # discretionary + promote true: eligible bug gets ready-to-code.
 run_test_with_env "auto-code-discretionary-promote-true-gets-ready-to-code" \
   "${AUTO_CODE_BUG_PROMOTE_TRUE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready]" \
   "false" \
   "TRIAGE_AUTO_CODE=discretionary"
 
 # discretionary + promote false: eligible bug is withheld (triaged).
 run_test_with_env "auto-code-discretionary-promote-false-gets-triaged" \
   "${AUTO_CODE_BUG_PROMOTE_FALSE}" \
-  "fullsend-label-add test-org/test-repo#42 [triaged]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]" \
   "false" \
   "TRIAGE_AUTO_CODE=discretionary"
 
 run_test_no_pattern_with_env "auto-code-discretionary-promote-false-no-ready-to-code" \
   "${AUTO_CODE_BUG_PROMOTE_FALSE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code" \
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready" \
   "TRIAGE_AUTO_CODE=discretionary"
 
 # discretionary withhold still applies the category label.
 run_test_with_env "auto-code-discretionary-promote-false-still-gets-bug-label" \
   "${AUTO_CODE_BUG_PROMOTE_FALSE}" \
-  "fullsend-label-add test-org/test-repo#42 [bug]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:category/bug]" \
   "false" \
   "TRIAGE_AUTO_CODE=discretionary"
 
 # discretionary + field absent: fail closed (triaged), do not promote.
 run_test_with_env "auto-code-discretionary-field-absent-gets-triaged" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [triaged]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]" \
   "false" \
   "TRIAGE_AUTO_CODE=discretionary"
 
 run_test_no_pattern_with_env "auto-code-discretionary-field-absent-no-ready-to-code" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code" \
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready" \
   "TRIAGE_AUTO_CODE=discretionary"
 
 # discretionary + promote true: documentation (eligible) still promotes.
 run_test_with_env "auto-code-discretionary-docs-promote-true-gets-ready-to-code" \
   "${AUTO_CODE_DOCS_PROMOTE_TRUE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready]" \
   "false" \
   "TRIAGE_AUTO_CODE=discretionary"
 
 # discretionary + promote true cannot bypass the category allowlist.
 run_test_with_env "auto-code-discretionary-feature-promote-true-gets-triaged" \
   "${AUTO_CODE_FEATURE_PROMOTE_TRUE}" \
-  "fullsend-label-add test-org/test-repo#42 [triaged]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]" \
   "false" \
   "TRIAGE_AUTO_CODE=discretionary"
 
 run_test_no_pattern_with_env "auto-code-discretionary-feature-promote-true-no-ready-to-code" \
   "${AUTO_CODE_FEATURE_PROMOTE_TRUE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code" \
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready" \
   "TRIAGE_AUTO_CODE=discretionary"
 
 # Legacy on/off ignore the new field, whether it is present or absent (#681).
 run_test_with_env "auto-code-on-ignores-promote-false" \
   "${AUTO_CODE_BUG_PROMOTE_FALSE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready]" \
   "false" \
   "TRIAGE_AUTO_CODE=on"
 
 run_test_with_env "auto-code-off-ignores-promote-true" \
   "${AUTO_CODE_BUG_PROMOTE_TRUE}" \
-  "fullsend-label-add test-org/test-repo#42 [triaged]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]" \
   "false" \
   "TRIAGE_AUTO_CODE=off"
 
 run_test_no_pattern_with_env "auto-code-off-ignores-promote-true-no-ready-to-code" \
   "${AUTO_CODE_BUG_PROMOTE_TRUE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code" \
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready" \
   "TRIAGE_AUTO_CODE=off"
 
 run_test_with_env "auto-code-always-field-absent-gets-ready-to-code" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready]" \
   "false" \
   "TRIAGE_AUTO_CODE=always"
 
 # discretionary + promote true still respects the workflow-change guard.
 run_test_with_env "auto-code-discretionary-promote-true-workflow-changes-gets-triaged" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix CI","severity":"high","category":"bug","problem":"CI broken","root_cause_hypothesis":"Missing step","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Update workflow","proposed_test_case":"test_ci","requires_workflow_changes":true,"promote_to_ready_to_code":true},"comment":"## Triage Summary\n\nNeeds workflow changes."}' \
-  "fullsend-label-add test-org/test-repo#42 [triaged]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]" \
   "false" \
   "TRIAGE_AUTO_CODE=discretionary"
 
@@ -1469,14 +1522,14 @@ run_test_with_env "auto-code-discretionary-promote-true-workflow-changes-gets-tr
 # the agent asked to promote. Exercises the genuine unset path (#681).
 run_test_unset_env "auto-code-discretionary-categories-unset-gets-triaged" \
   "${AUTO_CODE_BUG_PROMOTE_TRUE}" \
-  "fullsend-label-add test-org/test-repo#42 [triaged]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]" \
   "TRIAGE_AUTO_CODE_CATEGORIES" \
   "TRIAGE_AUTO_CODE=discretionary"
 
 # Case-insensitive mode names.
 run_test_with_env "auto-code-discretionary-uppercase-promote-true" \
   "${AUTO_CODE_BUG_PROMOTE_TRUE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready]" \
   "false" \
   "TRIAGE_AUTO_CODE=DISCRETIONARY"
 
@@ -1488,44 +1541,44 @@ run_test_with_env "auto-code-discretionary-uppercase-promote-true" \
 printf '%s\n' "kind/bug" "skip-triage" > "${MOCK_ISSUE_LABELS_FILE}"
 run_test "skip-label-bug-gets-triaged" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [triaged]"
-run_test_no_pattern "skip-label-bug-no-ready-to-code" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]"
+run_test_no_pattern "skip-label-bug-no-fs:code:ready" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code"
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready"
 run_test_stdout "skip-label-bug-logs-notice" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "Issue carries skip label 'skip-triage' — not promoting to ready-to-code"
+  "Issue carries skip label 'skip-triage' — not promoting to fs:code:ready"
 
 printf '%s\n' "needs-design" > "${MOCK_ISSUE_LABELS_FILE}"
 for skip_state in 'fs:triage:skip' $'skip-triage\nfs:triage:skip'; do
   printf '%s\n' "${skip_state}" > "${MOCK_ISSUE_LABELS_FILE}"
   run_test_no_pattern "canonical-or-mixed-skip-prevents-promotion" \
-    "${AUTO_CODE_BUG_FIXTURE}" "fullsend-label-add test-org/test-repo#42 [ready-to-code"
+    "${AUTO_CODE_BUG_FIXTURE}" "fullsend-label-add test-org/test-repo#42 [fs:code:ready"
 done
 printf '%s\n' "needs-design" > "${MOCK_ISSUE_LABELS_FILE}"
 run_test_no_pattern_with_env "configured-skip-label-bug-no-ready-to-code" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code" \
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready" \
   "TRIAGE_SKIP_LABELS=needs-design"
-run_test "unconfigured-label-bug-gets-ready-to-code" \
+run_test "unconfigured-label-bug-gets-fs:code:ready" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code]"
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready]"
 
 # With three skip labels the notice still names the first only.
-printf '%s\n' "needs-design" "on-hold" "skip-triage" > "${MOCK_ISSUE_LABELS_FILE}"
+printf '%s\n' "needs-design" "on-hold" "fs:triage:skip" > "${MOCK_ISSUE_LABELS_FILE}"
 run_test_stdout_with_env "three-skip-labels-bug-logs-first" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "Issue carries skip label 'needs-design' — not promoting to ready-to-code" \
+  "Issue carries skip label 'needs-design' — not promoting to fs:code:ready" \
   "TRIAGE_SKIP_LABELS=needs-design,on-hold"
 
 # Labels that cannot be read withhold promotion.
 touch "${MOCK_ISSUE_LABELS_FAIL}"
 run_test "skip-label-read-failure-gets-triaged" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [triaged]"
-run_test_no_pattern "skip-label-read-failure-no-ready-to-code" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]"
+run_test_no_pattern "skip-label-read-failure-no-fs:code:ready" \
   "${AUTO_CODE_BUG_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code"
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready"
 rm -f "${MOCK_ISSUE_LABELS_FAIL}"
 : > "${MOCK_ISSUE_LABELS_FILE}"
 
@@ -1535,22 +1588,35 @@ SKIP_VIA_LABEL_ACTIONS_FIXTURE='{"action":"sufficient","reasoning":"all clear","
 touch "${MOCK_ISSUE_LABELS_PERSIST}"
 run_test_no_pattern_with_env "label-actions-skip-label-no-ready-to-code" \
   "${SKIP_VIA_LABEL_ACTIONS_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code" \
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready" \
   "TRIAGE_SKIP_LABELS=needs-design"
 : > "${MOCK_ISSUE_LABELS_FILE}"
 run_test_with_env "label-actions-skip-label-gets-triaged" \
   "${SKIP_VIA_LABEL_ACTIONS_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [triaged]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]" \
   "false" \
   "TRIAGE_SKIP_LABELS=needs-design"
 : > "${MOCK_ISSUE_LABELS_FILE}"
 run_test_with_env "label-actions-non-skip-label-gets-ready-to-code" \
   "${SKIP_VIA_LABEL_ACTIONS_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#42 [ready-to-code]" \
+  "fullsend-label-add test-org/test-repo#42 [fs:code:ready]" \
   "false" \
   "TRIAGE_SKIP_LABELS=other-label"
 rm -f "${MOCK_ISSUE_LABELS_PERSIST}"
 : > "${MOCK_ISSUE_LABELS_FILE}"
+
+# A read failure after contextual labels were applied also uses the canonical
+# fallback state and never emits a queue request.
+rm -f "${MOCK_ISSUE_LABELS_READS}"
+run_test_with_env "late-label-read-failure-gets-canonical-triaged" \
+  "${SKIP_VIA_LABEL_ACTIONS_FIXTURE}" \
+  "fullsend-label-add test-org/test-repo#42 [fs:triage:triaged]" \
+  "false" "MOCK_LATE_LABEL_READ_FAIL=true"
+rm -f "${MOCK_ISSUE_LABELS_READS}"
+run_test_no_pattern_with_env "late-label-read-failure-no-code-queue" \
+  "${SKIP_VIA_LABEL_ACTIONS_FIXTURE}" "fullsend-label-add test-org/test-repo#42 [fs:code:ready" \
+  "MOCK_LATE_LABEL_READ_FAIL=true"
+rm -f "${MOCK_ISSUE_LABELS_READS}"
 
 # --- Split action tests (#756) ---
 
@@ -1578,7 +1644,7 @@ run_test "split-appends-sub-issue-links" \
 
 # Only a Jira split comment asks for the label on every sub-issue
 # (#2437; the GitLab and Jira tests are below).
-SPLIT_JIRA_NOTE='These issues are not triaged on their own: add the `ready-for-triage` label to each; if an issue already has it, remove it first.'
+SPLIT_JIRA_NOTE='These issues are not triaged on their own: add the `fs:triage:ready` label to each; if an issue already has it, remove it first.'
 run_test_no_pattern "split-comment-has-no-jira-triage-note" \
   "${SPLIT_FIXTURE}" \
   "${SPLIT_JIRA_NOTE}"
@@ -1629,7 +1695,7 @@ run_test "split-creates-allowed-cross-repo-issue" \
 # trusts that parse instead of the target).
 run_test "split-dispatches-triage-to-target-repo-not-parsed-url" \
   '{"action":"split","reasoning":"spans repos","sub_issues":[{"title":"Local fix","body":"Fix here."},{"repo":"allowed-org/allowed-repo","title":"Upstream fix","body":"Fix upstream."}],"comment":"Split across repos."}' \
-  "fullsend-label-add allowed-org/allowed-repo#999 [ready-for-triage]"
+  "fullsend-label-add allowed-org/allowed-repo#999 [fs:triage:ready]"
 
 # Cross-repo split: a sub-issue the CLI refuses is reported, not created.
 run_test_stdout "split-skips-disallowed-cross-repo-issue" \
@@ -1649,19 +1715,19 @@ run_test "split-defaults-to-source-repo" \
 # repo field, so it defaults to REPO).
 run_test "split-dispatches-triage-for-sub-issues" \
   "${SPLIT_FIXTURE}" \
-  "fullsend-label-add test-org/test-repo#999 [ready-for-triage]"
+  "fullsend-label-add test-org/test-repo#999 [fs:triage:ready]"
 
 # Verify the ready-for-triage label carries its dispatch description and
 # color, used if the CLI creates it in the target repo (cross-repo splits).
 run_test "split-ensures-ready-for-triage-label" \
   "${SPLIT_FIXTURE}" \
-  "fullsend issues add-label --tracker github --project test-org/test-repo --number 999 --label ready-for-triage --description Triggers triage agent dispatch --color 0E8A16"
+  "fullsend issues add-label --tracker github --project test-org/test-repo --number 999 --label fs:triage:ready --description Triggers triage agent dispatch --color 0E8A16"
 
 # Verify triage dispatch is ordered after issue creation.
 run_test_label_order "split-dispatch-after-creation" \
   "${SPLIT_FIXTURE}" \
   "fullsend-create test-org/test-repo --title Fix crash on save" \
-  "fullsend-label-add test-org/test-repo#999 [ready-for-triage]"
+  "fullsend-label-add test-org/test-repo#999 [fs:triage:ready]"
 
 # Verify dispatch stdout message appears.
 run_test_stdout "split-dispatch-triage-logged" \
@@ -1693,7 +1759,7 @@ else
     echo "FAIL: ${DISPATCH_FAIL_NAME} — second sub-issue not created"
     DISPATCH_FAIL_FAILURES=$((DISPATCH_FAIL_FAILURES + 1))
   fi
-  DISPATCH_COUNT=$(grep -cF "[ready-for-triage]" "${GH_LOG}" || true)
+  DISPATCH_COUNT=$(grep -cF "[fs:triage:ready]" "${GH_LOG}" || true)
   if [[ "${DISPATCH_COUNT}" -lt 2 ]]; then
     echo "FAIL: ${DISPATCH_FAIL_NAME} — expected 2 dispatch attempts, got ${DISPATCH_COUNT}"
     DISPATCH_FAIL_FAILURES=$((DISPATCH_FAIL_FAILURES + 1))
@@ -1795,18 +1861,18 @@ else
   fi
 
   # 8. Triage dispatch: ready-for-triage label is added to created sub-issues (#1123).
-  if ! grep -qF "fullsend-label-add test-org/test-repo#999 [ready-for-triage]" "${GH_LOG}"; then
-    echo "FAIL: ${FUNC_TEST_NAME} — triage dispatch (ready-for-triage label) not applied to sub-issue"
+  if ! grep -qF "fullsend-label-add test-org/test-repo#999 [fs:triage:ready]" "${GH_LOG}"; then
+    echo "FAIL: ${FUNC_TEST_NAME} — triage dispatch (fs:triage:ready label) not applied to sub-issue"
     FUNC_FAILURES=$((FUNC_FAILURES + 1))
   fi
-  DISPATCH_COUNT=$(grep -cF "[ready-for-triage]" "${GH_LOG}" || true)
+  DISPATCH_COUNT=$(grep -cF "[fs:triage:ready]" "${GH_LOG}" || true)
   if [[ "${DISPATCH_COUNT}" -lt 2 ]]; then
     echo "FAIL: ${FUNC_TEST_NAME} — expected dispatch for each sub-issue, got ${DISPATCH_COUNT}"
     FUNC_FAILURES=$((FUNC_FAILURES + 1))
   fi
 
   # 9. Triage dispatch happens AFTER sub-issue creation but BEFORE comment posting.
-  DISPATCH_LINE=$(grep -nF "[ready-for-triage]" "${GH_LOG}" | head -1 | cut -d: -f1)
+  DISPATCH_LINE=$(grep -nF "[fs:triage:ready]" "${GH_LOG}" | head -1 | cut -d: -f1)
   if [[ -n "${CREATE_LINE}" ]] && [[ -n "${DISPATCH_LINE}" ]] && [[ "${CREATE_LINE}" -ge "${DISPATCH_LINE}" ]]; then
     echo "FAIL: ${FUNC_TEST_NAME} — triage dispatch should happen after sub-issue creation"
     FUNC_FAILURES=$((FUNC_FAILURES + 1))
@@ -1869,7 +1935,7 @@ failure=""
 if [[ ${CLI_CASE_RC} -ne 0 ]]; then
   failure="exit code ${CLI_CASE_RC}"
 elif ! grep -qF -- "fullsend issues create --tracker github --project test-org/other-repo --title Need X --body - --fullsend-dir ${WORKSPACE}" "${GH_LOG}" \
-     || ! grep -qF -- "fullsend issues add-label --tracker github --project test-org/test-repo --number 42 --label blocked --fullsend-dir ${WORKSPACE}" "${GH_LOG}"; then
+     || ! grep -qF -- "fullsend issues add-label --tracker github --project test-org/test-repo --number 42 --label fs:triage:blocked --fullsend-dir ${WORKSPACE}" "${GH_LOG}"; then
   failure="create or label call did not pass the workspace as --fullsend-dir"
 fi
 cli_case_result "cli-passes-workspace-config-dir" "${failure}"
@@ -1953,7 +2019,7 @@ elif ! grep -qF "**Could not create automatically** (file manually; see the post
   failure="failed create not reported as a failure"
 elif ! grep -qF "::warning::Failed to create issue in 'test-org/other-repo'" "${TMPDIR}/stdout.log"; then
   failure="failed create not logged as a failure"
-elif ! grep -qF "fullsend-label-add test-org/test-repo#42 [blocked]" "${GH_LOG}"; then
+elif ! grep -qF "fullsend-label-add test-org/test-repo#42 [fs:triage:blocked]" "${GH_LOG}"; then
   failure="remaining post-script work did not run"
 fi
 cli_case_result "cli-denied-and-failed-creates-distinct" "${failure}"
@@ -1969,7 +2035,7 @@ elif ! grep -qF "**Label changes not made**" "${GH_LOG}" || ! grep -qF '`area/ap
   failure="refused label not listed in the comment"
 elif grep -qF "**Labels:** API crash matches area/api label." "${GH_LOG}"; then
   failure="the refused label was reported as applied"
-elif ! grep -qF "fullsend-label-add test-org/test-repo#42 [ready-to-code]" "${GH_LOG}"; then
+elif ! grep -qF "fullsend-label-add test-org/test-repo#42 [fs:code:ready]" "${GH_LOG}"; then
   failure="later label changes did not run"
 elif ! grep -qF "::warning::Did not add label 'area/api'" "${TMPDIR}/stdout.log"; then
   failure="refusal not logged"
@@ -1977,7 +2043,7 @@ fi
 cli_case_result "cli-denied-label-reported" "${failure}"
 
 # A refused ready-to-code is not announced as applied.
-printf '%s\n' "ready-to-code" > "${MOCK_CLI_DENY_LABELS}"
+printf '%s\n' "fs:code:ready" > "${MOCK_CLI_DENY_LABELS}"
 run_cli_case "cli-denied-ready-to-code-not-announced" "${AUTO_CODE_BUG_FIXTURE}"
 failure=""
 if [[ ${CLI_CASE_RC} -ne 0 ]]; then
@@ -2032,6 +2098,172 @@ elif ! grep -qF "::warning::Failed to create issue in 'test-org/other-repo'" "${
   failure="create without a URL not reported as a failure"
 fi
 cli_case_result "cli-create-without-url-fails" "${failure}"
+
+# ---------------------------------------------------------------------------
+# Move action (#2462)
+# `move` goes through `fullsend issues move`, which checks allowed_targets,
+# creates the destination and closes the source. The post-script rejects
+# targets that cannot be a move on this tracker before calling the CLI,
+# never closes the source itself, and never applies ready-to-code.
+# ---------------------------------------------------------------------------
+
+# move_fixture TARGET — a move result for TARGET.
+move_fixture() {
+  jq -cn --arg t "$1" '{action:"move",reasoning:"The code lives elsewhere.",move_to:{target:$t,evidence:["internal/cli is in the other repo."]},comment:"This belongs in another repository."}'
+}
+
+# move_common_failure — print why a move run broke an invariant that holds
+# on every path: the post-script closes nothing, applies no ready-to-code,
+# and calls the CLI at most once with no other move strategy.
+move_common_failure() {
+  if grep -qF "gh issue close" "${GH_LOG}"; then
+    echo "post-script closed the source issue"
+  elif grep -qF "fullsend-label-add test-org/test-repo#42 [ready-to-code]" "${GH_LOG}" \
+      || grep -qF "fullsend-label-add test-org/test-repo#42 [fs:code:ready]" "${GH_LOG}"; then
+    echo "ready-to-code was applied"
+  elif [[ "$(grep -c "^fullsend-move " "${GH_LOG}")" -gt 1 ]]; then
+    echo "fullsend issues move called more than once"
+  elif grep -qF "fullsend-create " "${GH_LOG}" || grep -qF "gh api" "${GH_LOG}"; then
+    echo "another move strategy was used"
+  elif grep -qF "unknown action" "${TMPDIR}/stdout.log"; then
+    echo "move reported as an unknown action"
+  fi
+}
+
+run_cli_case "move-success" "$(move_fixture "allowed-org/allowed-repo")"
+failure="$(move_common_failure)"
+if [[ ${CLI_CASE_RC} -ne 0 ]]; then
+  failure="exit code ${CLI_CASE_RC}"
+elif [[ -n "${failure}" ]]; then
+  :
+elif ! grep -qF "fullsend issues move --tracker github --source test-org/test-repo#42 --target allowed-org/allowed-repo --fullsend-dir ${WORKSPACE}" "${GH_LOG}"; then
+  failure="fullsend issues move not called with the source, target and config dir"
+elif ! grep -qF "source-github=test-org/test-repo " "${FULLSEND_ENV_LOG}"; then
+  failure="triaged repo not passed as the CLI source repository"
+elif ! grep -qF "**Moved to:** https://github.com/allowed-org/allowed-repo/issues/7" "${GH_LOG}"; then
+  failure="comment does not link the destination issue"
+elif ! grep -qF "This belongs in another repository." "${GH_LOG}"; then
+  failure="agent comment not posted"
+elif ! grep -qF "fullsend-label-remove test-org/test-repo#42 [ready-to-code]" "${GH_LOG}"; then
+  failure="stale ready-to-code not cleared on the moved issue"
+fi
+cli_case_result "move-success" "${failure}"
+
+# A destination the CLI refuses (exit 12) is reported; the source stays open
+# and the rest of the post-processing finishes.
+run_cli_case "move-denied-keeps-issue-open" "$(move_fixture "disallowed-org/other-repo")"
+failure="$(move_common_failure)"
+if [[ ${CLI_CASE_RC} -ne 0 ]]; then
+  failure="exit code ${CLI_CASE_RC}"
+elif [[ -n "${failure}" ]]; then
+  :
+elif ! grep -qF "fullsend-move test-org/test-repo#42 -> disallowed-org/other-repo" "${GH_LOG}"; then
+  failure="fullsend issues move not called"
+elif ! grep -qF "**Not moved: destination \`disallowed-org/other-repo\` not allowed**" "${GH_LOG}"; then
+  failure="refused move not reported in the comment"
+elif grep -qF "**Moved to:**" "${GH_LOG}"; then
+  failure="comment claims the issue was moved"
+elif grep -qF "fullsend-label-remove test-org/test-repo#42 [ready-to-code]" "${GH_LOG}"; then
+  failure="labels were cleared although nothing was moved"
+elif ! grep -qF "::warning::Did not move issue to 'disallowed-org/other-repo'" "${TMPDIR}/stdout.log"; then
+  failure="refused move not logged"
+fi
+cli_case_result "move-denied-keeps-issue-open" "${failure}"
+
+# Any other CLI failure posts an error comment and fails the step, with no
+# fallback to another move strategy.
+MOCK_CLI_MOVE_FAIL=1 run_cli_case "move-failure-fails-step" "$(move_fixture "allowed-org/allowed-repo")"
+failure="$(move_common_failure)"
+if [[ ${CLI_CASE_RC} -eq 0 ]]; then
+  failure="expected failure but got success"
+elif [[ -n "${failure}" ]]; then
+  :
+elif ! grep -qF "fullsend-move test-org/test-repo#42 -> allowed-org/allowed-repo" "${GH_LOG}"; then
+  failure="fullsend issues move not called"
+elif ! grep -qF "**Move failed:** the move to \`allowed-org/allowed-repo\` did not complete" "${GH_LOG}"; then
+  failure="no error comment posted"
+elif ! grep -qF "Run \`/fs-triage\` to retry" "${GH_LOG}"; then
+  failure="GitHub retry instruction missing from the comment"
+elif ! grep -qF "fullsend issues move exited 1" "${TMPDIR}/stdout.log"; then
+  failure="move failure not logged"
+fi
+cli_case_result "move-failure-fails-step" "${failure}"
+
+# A move result without a destination URL is a failed move.
+MOCK_CLI_MOVE_NO_URL=1 run_cli_case "move-without-url-fails" "$(move_fixture "allowed-org/allowed-repo")"
+failure="$(move_common_failure)"
+if [[ ${CLI_CASE_RC} -eq 0 ]]; then
+  failure="expected failure but got success"
+elif [[ -n "${failure}" ]]; then
+  :
+elif ! grep -qF "**Move failed:**" "${GH_LOG}"; then
+  failure="no error comment posted"
+fi
+cli_case_result "move-without-url-fails" "${failure}"
+
+# Keep the link intact in the comment and escape workflow commands in the log.
+MOCK_CLI_MOVE_URL="https://example.org/issues/7?q=a%20b::c" \
+  run_cli_case "move-encoded-url" "$(move_fixture "allowed-org/allowed-repo")"
+failure=""
+if [[ ${CLI_CASE_RC} -ne 0 ]] || ! grep -qF "**Moved to:** https://example.org/issues/7?q=a%20b::c" "${GH_LOG}"; then
+  failure="destination URL was changed in the comment"
+elif ! grep -qF "Moved: https://example.org/issues/7?q=a%2520b%3A%3Ac" "${TMPDIR}/stdout.log"; then
+  failure="destination URL was not sanitized in the log"
+fi
+cli_case_result "move-encoded-url" "${failure}"
+
+MOCK_CLI_MOVE_URL=$'https://example.org/issues/7\n::warning::injected' \
+  run_cli_case "move-multiline-url-fails" "$(move_fixture "allowed-org/allowed-repo")"
+failure=""
+if [[ ${CLI_CASE_RC} -eq 0 ]] || ! grep -qF "**Move failed:**" "${GH_LOG}"; then
+  failure="accepted a multiline destination URL"
+elif grep -qF "injected" "${GH_LOG}" "${TMPDIR}/stdout.log"; then
+  failure="multiline destination reached the comment or log"
+fi
+cli_case_result "move-multiline-url-fails" "${failure}"
+
+# Untrusted targets that cannot be a move on this tracker are rejected
+# before the CLI is called, and nothing is posted.
+for move_case in "empty|" "same-as-source|test-org/test-repo" "same-as-source-case|Test-Org/Test-Repo" \
+    "jira-key|OTHERPROJ" "dot-segment|test-org/.." "url|https://github.com/a/b" "space|test-org/other repo"; do
+  move_name="move-rejects-target-${move_case%%|*}"
+  run_cli_case "${move_name}" "$(move_fixture "${move_case#*|}")"
+  failure=""
+  if [[ ${CLI_CASE_RC} -eq 0 ]]; then
+    failure="expected failure but got success"
+  elif grep -qF "fullsend-move " "${GH_LOG}"; then
+    failure="fullsend issues move was called"
+  elif grep -qF "issues post-comment" "${GH_LOG}"; then
+    failure="a comment was posted"
+  elif ! grep -qE "ERROR: (move_to.target|action is 'move' but no move_to.target)" "${TMPDIR}/stdout.log"; then
+    failure="target not rejected by the move handler"
+  fi
+  cli_case_result "${move_name}" "${failure}"
+done
+
+run_cli_case "move-rejects-missing-move-to" \
+  '{"action":"move","reasoning":"elsewhere","comment":"This belongs elsewhere."}'
+failure=""
+if [[ ${CLI_CASE_RC} -eq 0 ]]; then
+  failure="expected failure but got success"
+elif grep -qF "fullsend-move " "${GH_LOG}"; then
+  failure="fullsend issues move was called"
+elif ! grep -qF "action is 'move' but no move_to.target provided" "${TMPDIR}/stdout.log"; then
+  failure="missing move_to not rejected by the move handler"
+fi
+cli_case_result "move-rejects-missing-move-to" "${failure}"
+
+run_cli_case "move-missing-comment-fails" \
+  '{"action":"move","reasoning":"elsewhere","move_to":{"target":"allowed-org/allowed-repo"}}'
+failure=""
+if [[ ${CLI_CASE_RC} -eq 0 ]]; then
+  failure="expected failure but got success"
+elif grep -qF "fullsend-move " "${GH_LOG}"; then
+  failure="fullsend issues move was called"
+elif ! grep -qF "action is 'move' but no comment provided" "${TMPDIR}/stdout.log"; then
+  failure="missing comment not rejected by the move handler"
+fi
+cli_case_result "move-missing-comment-fails" "${failure}"
 
 # ---------------------------------------------------------------------------
 # FULLSEND_FORGE backward-compat fallback test
@@ -2234,17 +2466,17 @@ run_gitlab_test "gitlab-insufficient-posts-comment" \
 # GitLab insufficient action adds needs-info label through the CLI.
 run_gitlab_test "gitlab-insufficient-adds-needs-info" \
   '{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Could you share the exact steps to reproduce this?"}' \
-  "fullsend-label-add test-group/test-project#42 [needs-info]"
+  "fullsend-label-add test-group/test-project#42 [fs:triage:needs-info]"
 
 # GitLab sufficient action applies labels.
 run_gitlab_test "gitlab-sufficient-applies-labels" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
-  "fullsend-label-add test-group/test-project#42 [ready-to-code]"
+  "fullsend-label-add test-group/test-project#42 [fs:code:ready]"
 
 # GitLab keeps both "Next steps" footers; only Jira asks for the label.
 run_gitlab_test "gitlab-promoted-footer-keeps-dispatch-note" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
-  'The `ready-to-code` label was applied and a code agent was dispatched'
+  'The `fs:code:ready` label was applied and a code agent was dispatched'
 run_gitlab_test "gitlab-triaged-footer-keeps-fs-code" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Add dark mode","severity":"medium","category":"feature","problem":"No dark mode","root_cause_hypothesis":"Not implemented","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Add theme toggle","proposed_test_case":"test_dark_mode"},"comment":"## Triage Summary\n\nThis is a feature."}' \
   '`/fs-code` — agent creates a PR'
@@ -2254,7 +2486,7 @@ run_gitlab_test "gitlab-triaged-footer-keeps-fs-code" \
 : > "${FULLSEND_ENV_LOG}"
 CI_PROJECT_PATH="test-group/.fullsend" run_gitlab_test "gitlab-cli-source-repo-is-triaged-project" \
   '{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Could you share the exact steps to reproduce this?"}' \
-  "fullsend issues add-label --tracker gitlab --project test-group/test-project --number 42 --label needs-info"
+  "fullsend issues add-label --tracker gitlab --project test-group/test-project --number 42 --label fs:triage:needs-info"
 if grep -qF "source-gitlab=test-group/test-project" "${FULLSEND_ENV_LOG}"; then
   echo "PASS: gitlab-cli-gets-ci-project-path"
 else
@@ -2351,7 +2583,7 @@ run_gitlab_test "gitlab-prerequisites-nested-project-path" \
 # GitLab split: triage dispatch adds ready-for-triage label to created sub-issues (#1123).
 run_gitlab_test "gitlab-split-dispatches-triage" \
   '{"action":"split","reasoning":"bundles two concerns","sub_issues":[{"title":"Fix A","body":"a"},{"title":"Fix B","body":"b"}],"comment":"Splitting."}' \
-  "fullsend-label-add test-group/test-project#999 [ready-for-triage]"
+  "fullsend-label-add test-group/test-project#999 [fs:triage:ready]"
 
 run_gitlab_test_stdout "gitlab-split-dispatch-logged" \
   '{"action":"split","reasoning":"bundles two concerns","sub_issues":[{"title":"Fix A","body":"a"},{"title":"Fix B","body":"b"}],"comment":"Splitting."}' \
@@ -2382,6 +2614,26 @@ if ! grep -qF "failed to close issue #42 in test-group/test-project" "${TMPDIR}/
   cat "${TMPDIR}/stdout.log"
   FAILURES=$((FAILURES + 1))
 fi
+
+# GitLab move (#2462): the full project path, subgroups included, is the
+# source and the target; the CLI closes the source, the post-script does not.
+: > "${CURL_LOG}"
+run_cli_case "gitlab-move-success" "$(move_fixture "test-group/sub/other-project")"
+failure="$(move_common_failure)"
+if [[ ${CLI_CASE_RC} -ne 0 ]]; then
+  failure="exit code ${CLI_CASE_RC}"
+elif [[ -n "${failure}" ]]; then
+  :
+elif ! grep -qF "fullsend issues move --tracker gitlab --source test-group/test-project#42 --target test-group/sub/other-project" "${GH_LOG}"; then
+  failure="fullsend issues move not called with the GitLab source and target"
+elif ! grep -qF "source-gitlab=test-group/test-project" "${FULLSEND_ENV_LOG}"; then
+  failure="triaged project not passed as the CLI source repository"
+elif grep -qF "issues transition" "${GH_LOG}"; then
+  failure="post-script closed the source issue"
+elif ! grep -qF "**Moved to:** https://gitlab.com/test-group/sub/other-project/-/issues/7" "${GH_LOG}"; then
+  failure="comment does not link the destination issue"
+fi
+cli_case_result "gitlab-move-success" "${failure}"
 
 # --- GitLab self-managed origin with a non-default HTTPS port (#1732) ---
 
@@ -2588,7 +2840,7 @@ run_jira_test "jira-insufficient-posts-comment" \
 # Jira insufficient action adds needs-info label via curl PUT.
 run_jira_test "jira-insufficient-adds-needs-info" \
   '{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Could you share the exact steps to reproduce this?"}' \
-  'fullsend-label-add TESTPROJ#42 [needs-info]'
+  'fullsend-label-add TESTPROJ#42 [fs:triage:needs-info]'
 
 # Jira control-label reset: every run clears a stale "triaged" label up front.
 run_jira_test "jira-clears-stale-triaged-label" \
@@ -2625,7 +2877,7 @@ run_jira_test_stdout "jira-ready-for-triage-refused" \
 # Jira split: triage dispatch adds ready-for-triage label to created sub-issues (#1123).
 run_jira_test "jira-split-dispatches-triage" \
   '{"action":"split","reasoning":"bundles two independent features","sub_issues":[{"title":"Feature A","body":"Do A"},{"title":"Feature B","body":"Do B"}],"comment":"Splitting into two sub-issues."}' \
-  'fullsend-label-add TESTPROJ#999 [ready-for-triage]'
+  'fullsend-label-add TESTPROJ#999 [fs:triage:ready]'
 
 run_jira_test_stdout "jira-split-dispatch-logged" \
   '{"action":"split","reasoning":"bundles two independent features","sub_issues":[{"title":"Feature A","body":"Do A"},{"title":"Feature B","body":"Do B"}],"comment":"Splitting into two sub-issues."}' \
@@ -2642,7 +2894,7 @@ run_jira_test "jira-split-asks-for-label-on-every-sub-issue" \
 echo "2" > "${TMPDIR}/mock-dispatch-fail-remaining"
 run_jira_test "jira-split-dispatch-failure-asks-for-label" \
   '{"action":"split","reasoning":"bundles two independent features","sub_issues":[{"title":"Feature A","body":"Do A"},{"title":"Feature B","body":"Do B"}],"comment":"Splitting into two sub-issues."}' \
-  '**Triage dispatch failed** (add the `ready-for-triage` label to these issues; if an issue already has it, remove it first):'
+  '**Triage dispatch failed** (add the `fs:triage:ready` label to these issues; if an issue already has it, remove it first):'
 rm -f "${TMPDIR}/mock-dispatch-fail-remaining"
 if grep -qF -- "/fs-triage" "${GH_LOG}"; then
   echo "FAIL: jira-split-dispatch-failure-omits-fs-triage — /fs-triage found in Jira comment"
@@ -2687,6 +2939,142 @@ elif [[ "$(head -4 "${CLI_BODY_LOG}")" != $'line1\nline2\n\nparagraph two' ]]; t
 else
   echo "PASS: jira-split-multiline-body"
 fi
+
+# Jira uses the issue key as source and the project key as target.
+# The CLI closes the source; the post-script does not.
+: > "${JIRA_CURL_LOG}"
+run_cli_case "jira-move-success" "$(move_fixture "OTHERPROJ")"
+failure=""
+if [[ ${CLI_CASE_RC} -ne 0 ]]; then
+  failure="exit code ${CLI_CASE_RC}"
+elif grep -qF "gh issue close" "${GH_LOG}"; then
+  failure="post-script closed the source issue"
+elif [[ "$(grep -c "^fullsend-move " "${GH_LOG}")" -gt 1 ]]; then
+  failure="fullsend issues move called more than once"
+elif grep -qF "fullsend-create " "${GH_LOG}"; then
+  failure="another move strategy was used"
+elif grep -qE -- "--request (POST|PUT)" "${JIRA_CURL_LOG}"; then
+  failure="Jira REST write sent"
+elif ! grep -qF "fullsend issues move --tracker jira --source TESTPROJ-42 --target OTHERPROJ --fullsend-dir ${FULLSEND_DIR}" "${GH_LOG}"; then
+  failure="fullsend issues move not called with the Jira source, target and config dir"
+elif ! grep -qF "**Moved to:** https://test.atlassian.net/browse/OTHERPROJ-7" "${GH_LOG}"; then
+  failure="comment does not link the destination issue"
+elif ! grep -qF "This belongs in another repository." "${GH_LOG}"; then
+  failure="agent comment not posted"
+elif ! grep -qF "fullsend-label-remove TESTPROJ#42 [ready-to-code]" "${GH_LOG}"; then
+  failure="stale ready-to-code not cleared on the moved issue"
+elif ! grep -qF "fullsend-label-remove TESTPROJ#42 [fs:code:ready]" "${GH_LOG}"; then
+  failure="stale fs:code:ready not cleared on the moved issue"
+fi
+cli_case_result "jira-move-success" "${failure}"
+
+# Closed Jira issues may reject edits. A completed move still gets its link,
+# and classification actions cannot leak onto either issue.
+jira_move_with_edits=$(move_fixture "OTHERPROJ" | jq -c '. + {
+  label_actions:{reason:"API",actions:[{action:"add",label:"area/api"}]},
+  component_actions:{reason:"Backend",actions:[{action:"add",component:"backend"}]}
+}')
+MOCK_JIRA_READ_ONLY=1 run_cli_case "jira-move-read-only" "${jira_move_with_edits}"
+failure=""
+if [[ ${CLI_CASE_RC} -ne 0 ]] || ! grep -qF "**Moved to:** https://test.atlassian.net/browse/OTHERPROJ-7" "${GH_LOG}"; then
+  failure="cleanup prevented the success comment"
+elif ! grep -qF "::warning::Moved issue but could not clear needs-info" "${TMPDIR}/stdout.log"; then
+  failure="failed cleanup was not reported"
+elif grep -qE 'fullsend-label-add|fullsend-component-|issues (get|list-components)|Move failed' "${GH_LOG}"; then
+  failure="applied classification edits or reported a failed move"
+fi
+cli_case_result "jira-move-read-only" "${failure}"
+
+MOCK_FULLSEND_FAIL=1 run_cli_case "jira-move-comment-refused" "$(move_fixture "OTHERPROJ")"
+failure=""
+if [[ ${CLI_CASE_RC} -ne 0 ]] || ! grep -qF "::warning::Moved issue but could not post" "${TMPDIR}/stdout.log"; then
+  failure="a refused comment should only warn after a successful move"
+elif ! grep -qF "Moved: https://test.atlassian.net/browse/OTHERPROJ-7" "${TMPDIR}/stdout.log"; then
+  failure="destination missing from logs when comment failed"
+fi
+cli_case_result "jira-move-comment-refused" "${failure}"
+
+# Both project keys may contain underscores.
+ISSUE_URL="https://test.atlassian.net/browse/SRC_TEAM-42" \
+  run_cli_case "jira-move-underscore-keys" "$(move_fixture "FOO_BAR")"
+failure=""
+if [[ ${CLI_CASE_RC} -ne 0 ]] || ! grep -qF "fullsend-move SRC_TEAM-42 -> FOO_BAR" "${GH_LOG}"; then
+  failure="underscore keys did not reach the CLI"
+elif ! grep -qF "**Moved to:** https://test.atlassian.net/browse/FOO_BAR-7" "${GH_LOG}"; then
+  failure="missing destination link"
+fi
+cli_case_result "jira-move-underscore-keys" "${failure}"
+
+# Exit 12 cannot tell us which project was refused.
+for side in source destination; do
+  : > "${JIRA_CURL_LOG}"
+  if [[ "${side}" == source ]]; then
+    target=OTHERPROJ
+    MOCK_CLI_MOVE_DENY_SOURCE=1 run_cli_case "jira-move-denied-source" "$(move_fixture "${target}")"
+  else
+    target=DISALLOWEDPROJ
+    run_cli_case "jira-move-denied-destination" "$(move_fixture "${target}")"
+  fi
+  failure=""
+  if [[ ${CLI_CASE_RC} -ne 0 ]]; then
+    failure="exit code ${CLI_CASE_RC}"
+  elif grep -qE -- "--request (POST|PUT)" "${JIRA_CURL_LOG}"; then
+    failure="Jira REST write sent"
+  elif ! grep -qF "fullsend-move TESTPROJ-42 -> ${target}" "${GH_LOG}"; then
+    failure="fullsend issues move not called"
+  elif ! grep -qF "**Not moved: source or destination refused." "${GH_LOG}" \
+      || ! grep -qF "source or destination refused" "${TMPDIR}/stdout.log"; then
+    failure="refused move not reported in the comment and log"
+  elif grep -qE 'add the destination|destination not allowed|Moved to:' "${GH_LOG}" "${TMPDIR}/stdout.log"; then
+    failure="comment or log misreported a refused move"
+  elif grep -qF -e "fullsend-label-remove TESTPROJ#42 [ready-to-code]" \
+      -e "fullsend-label-remove TESTPROJ#42 [fs:code:ready]" "${GH_LOG}"; then
+    failure="Code queue label was cleared although nothing was moved"
+  fi
+  cli_case_result "jira-move-denied-${side}" "${failure}"
+done
+
+# Exit 1 covers both permanent refusals and transient errors on Jira.
+: > "${JIRA_CURL_LOG}"
+MOCK_CLI_MOVE_FAIL=1 run_cli_case "jira-move-failure-fails-step" "$(move_fixture "OTHERPROJ")"
+failure=""
+if [[ ${CLI_CASE_RC} -eq 0 ]]; then
+  failure="expected failure but got success"
+elif grep -qE -- "--request (POST|PUT)" "${JIRA_CURL_LOG}"; then
+  failure="Jira REST write sent"
+elif ! grep -qF "fullsend-move TESTPROJ-42 -> OTHERPROJ" "${GH_LOG}"; then
+  failure="fullsend issues move not called"
+elif ! grep -qF "**Move failed:** the move to \`OTHERPROJ\` did not complete" "${GH_LOG}"; then
+  failure="no error comment posted"
+elif ! grep -qF "See the post-triage logs for the reason" "${GH_LOG}"; then
+  failure="Jira move failure did not point to the logs"
+elif grep -qiE 'ready-for-triage|fs:triage:ready|/fs-triage|retry|resumes' "${GH_LOG}"; then
+  failure="promised a retry for a possibly permanent Jira failure"
+elif ! grep -qF "fullsend issues move exited 1" "${TMPDIR}/stdout.log"; then
+  failure="move failure not logged"
+fi
+cli_case_result "jira-move-failure-fails-step" "${failure}"
+
+# Untrusted targets that cannot be a Jira project key are rejected before
+# the CLI is called, and nothing is posted.
+for jira_move_case in "github-path|other-org/other-repo" "same-project|TESTPROJ" "lowercase|otherproj" "leading-underscore|_FOO"; do
+  jira_move_name="jira-move-rejects-target-${jira_move_case%%|*}"
+  : > "${JIRA_CURL_LOG}"
+  run_cli_case "${jira_move_name}" "$(move_fixture "${jira_move_case#*|}")"
+  failure=""
+  if [[ ${CLI_CASE_RC} -eq 0 ]]; then
+    failure="expected failure but got success"
+  elif grep -qF "fullsend-move " "${GH_LOG}"; then
+    failure="fullsend issues move was called"
+  elif grep -qF "issues post-comment" "${GH_LOG}"; then
+    failure="a comment was posted"
+  elif grep -qE -- "--request (POST|PUT)" "${JIRA_CURL_LOG}"; then
+    failure="Jira REST write sent"
+  elif ! grep -qE "ERROR: (move_to.target|move_to.target is the issue's own)" "${TMPDIR}/stdout.log"; then
+    failure="target not rejected by the move handler"
+  fi
+  cli_case_result "${jira_move_name}" "${failure}"
+done
 
 # JIRA_CREATE_ISSUE_TYPE selects the issue type of created issues.
 JIRA_CREATE_ISSUE_TYPE="Story" run_jira_test "jira-create-issue-type-override" \
@@ -2803,12 +3191,12 @@ run_jira_test "jira-sufficient-posts-comment" \
 # Jira sufficient bug action applies bug label.
 run_jira_test "jira-sufficient-bug-adds-label" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
-  'fullsend-label-add TESTPROJ#42 [bug]'
+  'fullsend-label-add TESTPROJ#42 [fs:triage:category/bug]'
 
 # Jira sufficient bug action with TRIAGE_AUTO_CODE=on applies ready-to-code.
 run_jira_test "jira-sufficient-bug-ready-to-code" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
-  'fullsend-label-add TESTPROJ#42 [ready-to-code]'
+  'fullsend-label-add TESTPROJ#42 [fs:code:ready]'
 
 # The deferred-label path must not shell out to `gh` on Jira: REPO is a project
 # key rather than an OWNER/REPO, and Jira has no label registry to create into.
@@ -2826,7 +3214,7 @@ if [[ ${jira_no_gh_exit} -ne 0 ]]; then
   echo "FAIL: jira-ready-to-code-skips-gh-label-create — post script exited ${jira_no_gh_exit}"
   cat "${TMPDIR}/stdout.log"
   FAILURES=$((FAILURES + 1))
-elif ! grep -qF -- 'fullsend-label-add TESTPROJ#42 [ready-to-code]' "${GH_LOG}"; then
+elif ! grep -qF -- 'fullsend-label-add TESTPROJ#42 [fs:code:ready]' "${GH_LOG}"; then
   # Guard against the assertion going vacuous: the deferred label must actually
   # have been applied for "no gh call" to mean anything.
   echo "FAIL: jira-ready-to-code-skips-gh-label-create — deferred ready-to-code label was never applied"
@@ -2843,12 +3231,12 @@ fi
 # Jira sufficient feature action applies triaged label (not ready-to-code).
 run_jira_test "jira-sufficient-feature-gets-triaged" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Add dark mode","severity":"medium","category":"feature","problem":"No dark mode","root_cause_hypothesis":"Not implemented","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Add theme toggle","proposed_test_case":"test_dark_mode"},"comment":"## Triage Summary\n\nThis is a feature."}' \
-  'fullsend-label-add TESTPROJ#42 [triaged]'
+  'fullsend-label-add TESTPROJ#42 [fs:triage:triaged]'
 
-# Jira: the sufficient footer asks for the ready-to-code label instead of
+# Jira: the sufficient footer asks for the fs:code:ready label instead of
 # /fs-code, also when triage promoted the issue, because the poller ignores
 # the label triage adds (fullsend ADR 0096).
-JIRA_NEXT_STEP='- Add the `ready-to-code` label to have the code agent open a pull request for this issue. If the issue already has the label, remove it and add it again.'
+JIRA_NEXT_STEP='- Add the `fs:code:ready` label to have the code agent open a pull request for this issue. If the issue already has the label, remove it and add it again.'
 # check_jira_footer NAME LABEL — the last Jira run applied LABEL, and its
 # comment names no /fs-code and claims no dispatch.
 check_jira_footer() {
@@ -2864,11 +3252,11 @@ check_jira_footer() {
 run_jira_test "jira-promoted-footer-asks-for-label" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
   "${JIRA_NEXT_STEP}"
-check_jira_footer "jira-promoted-footer-omits-fs-code" "ready-to-code"
+check_jira_footer "jira-promoted-footer-omits-fs-code" "fs:code:ready"
 run_jira_test "jira-triaged-footer-asks-for-label" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Add dark mode","severity":"medium","category":"feature","problem":"No dark mode","root_cause_hypothesis":"Not implemented","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Add theme toggle","proposed_test_case":"test_dark_mode"},"comment":"## Triage Summary\n\nThis is a feature."}' \
   "${JIRA_NEXT_STEP}"
-check_jira_footer "jira-triaged-footer-omits-fs-code" "triaged"
+check_jira_footer "jira-triaged-footer-omits-fs-code" "fs:triage:triaged"
 
 # Jira in-progress action posts a sticky comment via fullsend.
 run_jira_test "jira-in-progress-posts-sticky-comment" \
@@ -2878,7 +3266,7 @@ run_jira_test "jira-in-progress-posts-sticky-comment" \
 # Jira in-progress action adds pr-open label.
 run_jira_test "jira-in-progress-adds-pr-open" \
   '{"action":"in-progress","reasoning":"PR linked to issue","pull_requests":[{"url":"https://github.com/test-org/test-repo/pull/50"}],"comment":"An open PR is already addressing this issue."}' \
-  'fullsend-label-add TESTPROJ#42 [pr-open]'
+  'fullsend-label-add TESTPROJ#42 [fs:code:pr-open]'
 
 # Jira in-progress action removes stale labels.
 run_jira_test "jira-in-progress-removes-blocked" \
@@ -2893,7 +3281,7 @@ run_jira_test "jira-question-posts-comment" \
 # Jira question action adds question label.
 run_jira_test "jira-question-adds-label" \
   '{"action":"question","reasoning":"issue is asking a question","comment":"Based on the docs, this is not currently supported."}' \
-  'fullsend-label-add TESTPROJ#42 [question]'
+  'fullsend-label-add TESTPROJ#42 [fs:triage:question]'
 
 # Jira question action removes stale labels.
 run_jira_test "jira-question-removes-needs-info" \
@@ -2926,10 +3314,10 @@ rm -f "${MOCK_CLI_LABEL_FAIL}"
 
 # A Jira label change the CLI refuses is listed in the comment (Jira users
 # do not see workflow annotations) and the run continues.
-printf '%s\n' "needs-info" > "${MOCK_CLI_DENY_LABELS}"
+printf '%s\n' "fs:triage:needs-info" > "${MOCK_CLI_DENY_LABELS}"
 run_jira_test "jira-denied-label-reported" \
   '{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Could you share the exact steps to reproduce this?"}' \
-  '`needs-info` (add)'
+  '`fs:triage:needs-info` (add)'
 rm -f "${MOCK_CLI_DENY_LABELS}"
 
 # --- Jira component_actions tests (#1073) ---
@@ -3450,7 +3838,7 @@ for lm_tracker in github gitlab jira; do
     label_modes_case "${lm_tracker}" "managed-label-metadata" "${LM_IN_PROGRESS_JSON}"
     if [[ ${LM_RC} -ne 0 ]]; then
       label_modes_fail "exit code ${LM_RC}"
-    elif ! grep -qF -- "fullsend issues add-label --tracker ${lm_tracker} --project ${LM_PROJECT} --number 42 --label pr-open --description An open PR already addresses this issue --color D4C5F9" <<<"${LM_CALLS}"; then
+    elif ! grep -qF -- "fullsend issues add-label --tracker ${lm_tracker} --project ${LM_PROJECT} --number 42 --label fs:code:pr-open --description An open PR already addresses this issue --color D4C5F9" <<<"${LM_CALLS}"; then
       label_modes_fail "pr-open not added with --description and --color"
     elif label_modes_no_catalog; then
       echo "PASS: label-modes-${LM_NAME}"

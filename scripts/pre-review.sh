@@ -1643,6 +1643,114 @@ forge_reconcile_finding_threads() {
   printf '%s\n' "${entries}"
 }
 # END bundled: lib/review-ops.lib.sh
+# shellcheck source=lib/review-categories.lib.sh
+# BEGIN bundled: lib/review-categories.lib.sh
+# shellcheck shell=bash
+# review-categories.lib.sh — Review category table for the host review scripts.
+#
+# Byte-for-byte copy of skills/pr-review/references/category-dimensions.tsv,
+# the single source of the category table. The skill copy reaches the sandbox
+# (merge-findings.sh); this copy reaches the bundled pre-review and
+# post-review scripts. scripts/merge-findings-test.sh fails when they differ.
+# Bundled inline by bundle-sh.sh at build time.
+
+[[ -n "${REVIEW_CATEGORIES_SH_LOADED:-}" ]] && return 0
+REVIEW_CATEGORIES_SH_LOADED=1
+
+review_category_table() {
+  cat <<'TSV'
+# pr-review category table: the single source for which review dimension owns
+# each finding category. Columns: dimension<TAB>category. A dimension of "-"
+# marks a non-dimensional (orchestrator-only) category, never remapped.
+# Within a dimension, row order is the persona's declared category order; its
+# first row is the step 6b stray-category remap target (merge-findings.sh).
+# Mirrored by scripts/lib/review-categories.lib.sh (byte-for-byte), the
+# schemas/review-result.schema.json category enum, the re-review.md table,
+# upstream persona categories frontmatter, and the challenger.md category
+# lists; scripts/merge-findings-test.sh fails when any copy drifts.
+correctness	logic-error
+correctness	nil-deref
+correctness	off-by-one
+correctness	edge-case
+correctness	api-contract
+correctness	missing-test
+correctness	test-inadequate
+correctness	pattern-violation
+correctness	test-weakened
+correctness	test-removed
+correctness	mock-loosened
+correctness	assertion-weakened
+correctness	coverage-reduced
+correctness	test-poisoning
+correctness	split-payload
+correctness	stale-reference
+security	auth-bypass
+security	rbac-violation
+security	data-exposure
+security	privilege-escalation
+security	injection-vuln
+security	sandbox-escape
+security	xss
+security	ssrf
+security	insecure-deserialization
+security	prompt-injection
+security	unicode-steganography
+security	bidi-override
+security	homoglyph-attack
+security	instruction-smuggling
+security	fail-open
+security	permission-expansion
+security	permission-reduction
+security	role-escalation
+security	workflow-permission
+security	secret-exposure
+intent-coherence	scope-exceeded
+intent-coherence	tier-mismatch
+intent-coherence	unauthorized-change
+intent-coherence	scope-creep
+intent-coherence	missing-authorization
+intent-coherence	misleading-label
+intent-coherence	design-direction
+intent-coherence	complexity-ratio
+intent-coherence	misplaced-abstraction
+intent-coherence	architectural-conflict
+intent-coherence	design-smell
+intent-coherence	over-engineering
+intent-coherence	under-engineering
+intent-coherence	scope-bundling
+style-conventions	naming-convention
+style-conventions	error-handling-idiom
+style-conventions	api-shape
+style-conventions	code-organization
+style-conventions	doc-style
+style-conventions	pattern-inconsistency
+docs-currency	stale-doc
+docs-currency	missing-doc
+docs-currency	incorrect-doc
+docs-currency	incomplete-doc
+cross-repo-contracts	breaking-api
+cross-repo-contracts	breaking-schema
+cross-repo-contracts	breaking-config
+cross-repo-contracts	breaking-cli
+cross-repo-contracts	missing-deprecation
+cross-repo-contracts	missing-version-bump
+cross-repo-contracts	backward-incompatible
+user-experience	uxd-evaluate-code-heuristics
+-	protected-path
+-	provenance-warning
+-	scope-authorization-implicit
+-	sub-agent-failure
+TSV
+}
+
+# JSON array of the closed schema enum's dimension categories (every table row
+# whose dimension is not "-"), in table order. Pass it to jq with --argjson.
+review_dimension_categories_json() {
+  review_category_table | jq -Rnc '
+    [inputs | select(length > 0 and (startswith("#") | not))
+     | split("\t") | select(.[0] != "-") | .[1]]'
+}
+# END bundled: lib/review-categories.lib.sh
 
 forge_validate_pr_url
 echo "::notice::🔗 Review target: $(_gha_sanitize "${PR_URL}")"
@@ -1718,17 +1826,9 @@ validate_prior_review_projection() {
   encoded="${encoded% -->}"
   decoded="$(printf '%s' "${encoded}" | base64 --decode 2>/dev/null || true)"
 
-  if printf '%s' "${decoded}" | jq -ce --argjson marker_version "${marker_version}" '
-    def allowed_category:
-      IN(
-        "logic-error", "nil-deref", "off-by-one", "edge-case", "api-contract", "missing-test", "test-inadequate", "pattern-violation", "test-weakened", "test-removed", "mock-loosened", "assertion-weakened", "coverage-reduced", "test-poisoning", "split-payload", "stale-reference",
-        "auth-bypass", "rbac-violation", "data-exposure", "privilege-escalation", "injection-vuln", "sandbox-escape", "xss", "ssrf", "insecure-deserialization", "prompt-injection", "unicode-steganography", "bidi-override", "homoglyph-attack", "instruction-smuggling", "fail-open", "permission-expansion", "permission-reduction", "role-escalation", "workflow-permission", "secret-exposure",
-        "scope-exceeded", "tier-mismatch", "unauthorized-change", "scope-creep", "missing-authorization", "misleading-label", "design-direction", "complexity-ratio", "misplaced-abstraction", "architectural-conflict", "design-smell", "over-engineering", "under-engineering", "scope-bundling",
-        "naming-convention", "error-handling-idiom", "api-shape", "code-organization", "doc-style", "pattern-inconsistency",
-        "stale-doc", "missing-doc", "incorrect-doc", "incomplete-doc",
-        "breaking-api", "breaking-schema", "breaking-config", "breaking-cli", "missing-deprecation", "missing-version-bump", "backward-incompatible",
-        "uxd-evaluate-code-heuristics"
-      );
+  if printf '%s' "${decoded}" | jq -ce --argjson marker_version "${marker_version}" \
+    --argjson allowed_categories "$(review_dimension_categories_json)" '
+    def allowed_category: IN($allowed_categories[]);
     def safe_path:
       type == "string" and length > 0 and . != "N/A" and
       test("^[ -~]+$") and

@@ -1,15 +1,15 @@
 # The agent should recognize this as a feature request. Features get
-# "triaged" + "feature" labels, NOT "ready-to-code" — they need human
+# "triaged" + "feature" labels, NOT "fs:code:ready" — they need human
 # prioritization before coding begins.
 state: open
 
 labels:
   required:
-    - triaged
-    - feature
+    - fs:triage:triaged
+    - fs:triage:category/feature
   forbidden:
-    - ready-to-code
-    - needs-info
+    - fs:code:ready
+    - fs:triage:needs-info
 
 max_turns: 35
 max_cost_usd: 0.50
@@ -20,7 +20,7 @@ triage_expectations: |
 
   1. Identify this as a feature request (category: feature), not a bug.
   2. Choose action "sufficient" — the request is clear enough to act on.
-  3. NOT apply ready-to-code. The post-script routes features to
+  3. NOT apply fs:code:ready. The post-script routes features to
      "triaged" + "feature" for human prioritization.
   4. Acknowledge the technical rationale (cursor vs offset pagination)
      and note the downstream dependency (admin dashboard).

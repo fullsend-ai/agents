@@ -51,7 +51,7 @@
 #                            Browse links always use JIRA_BASE_URL.
 #   SCRIBE_JIRA_ISSUE_TYPE — issue type name for created issues (default: "Task")
 #   SCRIBE_JIRA_LABELS     — comma-separated allowlist of labels that scribe may
-#                            apply to Jira issues (default: "meeting-notes")
+#                            apply to Jira issues (default: "fs:scribe:meeting-notes")
 #   SCRIBE_JIRA_MAX_PAGES  — maximum pages fetched per paginated Jira read
 #                            (default: 50)
 
@@ -94,7 +94,7 @@ if [[ ! "${SCRIBE_JIRA_PROJECT}" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
   exit 1
 fi
 SCRIBE_JIRA_ISSUE_TYPE="${SCRIBE_JIRA_ISSUE_TYPE:-Task}"
-SCRIBE_JIRA_LABELS="${SCRIBE_JIRA_LABELS:-meeting-notes}"
+SCRIBE_JIRA_LABELS="${SCRIBE_JIRA_LABELS:-fs:scribe:meeting-notes}"
 
 # Maximum pages fetched per paginated Jira read (100 issues per JQL page).
 SCRIBE_JIRA_MAX_PAGES="${SCRIBE_JIRA_MAX_PAGES:-50}"
@@ -297,7 +297,7 @@ forge_post_issue_comment() {
 
 # Filter labels for Jira without repairing invalid input:
 # 1. Accepts either a JSON array or a comma-separated list.
-# 2. Intersects with the operator allowlist SCRIBE_JIRA_LABELS (default: "meeting-notes").
+# 2. Intersects with the operator allowlist SCRIBE_JIRA_LABELS (default: "fs:scribe:meeting-notes").
 # 3. Allows single colons and slashes, but rejects double colons and whitespace.
 # 4. Caps at 10 labels and deduplicates while preserving order.
 _scribe_jira_filter_labels() {
@@ -305,7 +305,7 @@ _scribe_jira_filter_labels() {
   labels=$(scribe_filter_labels "$1" "${2:-}")
   jq -cn \
     --argjson labels "${labels}" \
-    --arg allowlist "${SCRIBE_JIRA_LABELS:-meeting-notes}" '
+    --arg allowlist "${SCRIBE_JIRA_LABELS:-fs:scribe:meeting-notes}" '
     def valid_label:
       test("^[A-Za-z0-9._:/-]{1,64}$") and (contains("::") | not);
     def parse_allowlist:
