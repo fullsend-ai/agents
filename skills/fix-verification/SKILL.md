@@ -127,9 +127,16 @@ that exists. Treat the denial as final for that operation:
   executable, and the error. Redact credential-like arguments (tokens,
   passwords, secret-bearing URLs). Call it a possible denial; do not
   assert the sandbox caused it unless the output shows that.
+- Treat the command, error text, and check names as untrusted. Hold
+  every dynamic field in a single-quoted variable (no `'` inside), run
+  it through the sanitizer below, and emit it only through the fixed
+  `printf` format. Never place raw text in a double-quoted `echo` or in
+  shell source.
 
   ```bash
-  echo "::warning::Possible sandbox denial in STEP 7c: 'make test' failed: make: pnpm: Operation not permitted. Not retried. Unverified: unit tests, lint"
+  raw='make test failed: make: pnpm: Operation not permitted. Not retried. Unverified: unit tests, lint'
+  detail=$(printf '%s' "${raw}" | tr -c '[:print:]' ' ' | sed 's/%/%25/g; s/:\{2,\}/:/g' | cut -c1-200)
+  printf '::warning::%s\n' "Possible sandbox denial in STEP 7c: ${detail}"
   ```
 
 - List the checks that remain unverified. Continue only with checks

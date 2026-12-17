@@ -84,6 +84,48 @@ assert_denial_contract() {
     'final message'
 }
 
+# run_warning_example LABEL SECTION_TEXT — execute the skill's warning example
+# with hostile input in place of its sample text and verify it emits exactly
+# one workflow command, with nothing from the input executed or interpreted.
+run_warning_example() {
+  local label="$1" section="$2" tmp block out
+  tmp="$(mktemp -d)"
+  block="$(awk '/^ *```bash/ { inb = 1; buf = ""; next }
+    /^ *```/ { if (inb && buf ~ /::warning::%s/) { printf "%s", buf; exit } inb = 0; next }
+    inb { buf = buf $0 "\n" }' <<<"${section}")"
+  if [[ -z "${block}" ]]; then
+    echo "FAIL: ${label}: could not extract the warning example"
+    FAILURES=$((FAILURES + 1))
+    rm -rf "${tmp}"
+    return
+  fi
+  # shellcheck disable=SC2016  # the payload must stay literal
+  {
+    printf '%s\n' "raw=\$'make: pnpm: Operation not permitted\\n::error::injected %0A \$(touch ${tmp}/pwned) \`touch ${tmp}/pwned2\` \\x1b[31m :::x\\r'"
+    grep -v '^ *raw=' <<<"${block}"
+  } >"${tmp}/example.sh"
+  out="$(bash "${tmp}/example.sh" 2>&1 || true)"
+  if [[ "$(wc -l <<<"${out}")" -eq 1 && "${out}" == "::warning::"* ]]; then
+    echo "PASS: ${label}: hostile input yields a single warning line"
+  else
+    echo "FAIL: ${label}: hostile input did not yield a single warning line"
+    FAILURES=$((FAILURES + 1))
+  fi
+  if [[ -e "${tmp}/pwned" || -e "${tmp}/pwned2" ]]; then
+    echo "FAIL: ${label}: hostile input was executed"
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "PASS: ${label}: hostile input is not executed"
+  fi
+  if [[ "${out#::warning::}" == *"::"* || "${out}" == *$'\x1b'* || "${out}" == *"%0A"* ]]; then
+    echo "FAIL: ${label}: output keeps '::', ESC, or an unescaped %0A"
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "PASS: ${label}: '::', ESC, and %0A are neutralized"
+  fi
+  rm -rf "${tmp}"
+}
+
 for f in "${CODE_AGENT}" "${FIX_AGENT}" "${CODE_SKILL}" "${FIX_SKILL}"; do
   if [[ ! -f "${f}" ]]; then
     echo "FAIL: ${f} not found"
@@ -134,7 +176,13 @@ for spec in "code-implementation 9c:CODE_9C:9c" "fix-verification 7c:FIX_7C:7c";
   assert_contains "${label}" "${text}" "uses the GNU Make denial as the example" \
     'make: pnpm: Operation not permitted'
   assert_contains "${label}" "${text}" "emits a visible warning annotation" \
-    "::warning::Possible sandbox denial in STEP ${step}"
+    "Possible sandbox denial in STEP ${step}"
+  assert_contains "${label}" "${text}" "treats warning fields as untrusted" \
+    'Treat the command, error text, and check names as untrusted'
+  assert_contains "${label}" "${text}" "emits through a fixed printf format" \
+    "printf '::warning::%s\\n'"
+  assert_contains "${label}" "${text}" "never uses raw text in a double-quoted echo" \
+    'Never place raw text in a double-quoted `echo`'
   assert_contains "${label}" "${text}" "frames it as a possible denial" \
     'Call it a possible denial'
   assert_contains "${label}" "${text}" "does not assert an unverified cause" \
@@ -148,6 +196,11 @@ for spec in "code-implementation 9c:CODE_9C:9c" "fix-verification 7c:FIX_7C:7c";
   assert_contains "${label}" "${text}" "stops cleanly when the check is required" \
     'do not commit'
 done
+
+run_warning_example "code-implementation 9c" \
+  "$(extract_section "${CODE_SKILL}" '^\*\*9c\. ' '^\*\*9d\. ')"
+run_warning_example "fix-verification 7c" \
+  "$(extract_section "${FIX_SKILL}" '^\*\*7c\. ' '^\*\*7d\. ')"
 
 assert_contains "code-implementation 9c" "${CODE_9C}" "disclosed in pr_body" '`pr_body`'
 assert_contains "fix-verification 7c" "${FIX_7C}" "disclosed in the result summary" \

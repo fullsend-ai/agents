@@ -17,6 +17,10 @@ Control labels are managed by each agent's post-script and will be refused
 server-side if recommended. You do not need to track which labels are
 control labels -- just recommend what fits and the pipeline will filter.
 
+The entire `fs:*` namespace and legacy agent control labels are reserved,
+case-insensitively, for both additions and removals. Do not recommend labels
+with leading/trailing whitespace or `::`; these are refused before mutation.
+
 ## Step 0: Derive variables from ISSUE_URL
 
 ```bash

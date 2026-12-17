@@ -1,0 +1,115 @@
+{
+  "PROJ-42": {
+    "key": "PROJ-42",
+    "fields": {
+      "parent": {"key": "RHAISTRAT-4578"},
+      "attachment": [
+        {
+          "id": "41",
+          "filename": "PROJ-42-frontmatter.yaml",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 16,
+          "mimeType": "application/x-yaml",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/41",
+          "mock_body": "component: test\n"
+        },
+        {
+          "id": "42",
+          "filename": "PROJ-42-repository-evidence.md",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 9,
+          "mimeType": "application/x-yaml",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/42",
+          "mock_body": "evidence\n"
+        },
+        {
+          "id": "43",
+          "filename": "settings.yml",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 14,
+          "mimeType": "application/x-yaml",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/43",
+          "mock_body": "enabled: true\n"
+        },
+        {
+          "id": "44",
+          "filename": "notes.TXT",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 11,
+          "mimeType": "text/plain",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/44",
+          "mock_body": "plain text\n"
+        },
+        {
+          "id": "45",
+          "filename": "README.MD",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 8,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/45",
+          "mock_body": "read me\n"
+        },
+        {
+          "id": "51",
+          "filename": "brief.docx",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 1024,
+          "mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/51"
+        },
+        {
+          "id": "52",
+          "filename": "data.json",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 3,
+          "mimeType": "application/json",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/52",
+          "mock_body": "{}\n"
+        },
+        {
+          "id": "53",
+          "filename": "binary.md",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 13,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/53",
+          "mock_body": "before\u0000after\n"
+        }
+      ]
+    }
+  },
+  "RHAISTRAT-4578": {
+    "key": "RHAISTRAT-4578",
+    "fields": {
+      "attachment": [
+        {
+          "id": "55",
+          "filename": "RHAISTRAT-4578-review.md",
+          "created": "2026-11-10T10:00:00.000+0000",
+          "size": 10,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/55",
+          "mock_body": "review v1\n"
+        },
+        {
+          "id": "57",
+          "filename": "RHAISTRAT-4578-review.md",
+          "created": "2026-11-18T10:00:00.000+0000",
+          "size": 10,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/57",
+          "mock_body": "review v3\n"
+        },
+        {
+          "id": "56",
+          "filename": "RHAISTRAT-4578-review.md",
+          "created": "2026-11-16T10:00:00.000+0000",
+          "size": 10,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/56",
+          "mock_body": "review v2\n"
+        }
+      ]
+    }
+  }
+}

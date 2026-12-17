@@ -62,9 +62,9 @@
       "fingerprint": "8aba1d160bb4c413",
       "rule_id": "context-budget",
       "file_path": "skills/code-implementation/SKILL.md",
-      "message": "Estimated 13,419 tokens exceeds skill error limit of 6,000",
+      "message": "Estimated 14,000 tokens exceeds skill error limit of 6,000",
       "severity": "error",
-      "value": 13419,
+      "value": 14000,
       "baseline_mode": "ceiling"
     },
     {
@@ -80,9 +80,9 @@
       "fingerprint": "0285e1a7243ebead",
       "rule_id": "context-budget",
       "file_path": "skills/pr-review/SKILL.md",
-      "message": "Estimated 17,111 tokens exceeds skill error limit of 6,000",
+      "message": "Estimated 17,416 tokens exceeds skill error limit of 6,000",
       "severity": "error",
-      "value": 17111,
+      "value": 17416,
       "baseline_mode": "ceiling"
     },
     {

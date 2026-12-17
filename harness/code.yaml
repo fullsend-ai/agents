@@ -18,7 +18,7 @@ model: opus
 # effort is unset (internal/runtime/pi_run.go piDefaultThinking). Revisit
 # when the model: above moves to a generation with a different default.
 effort: high
-image: ghcr.io/fullsend-ai/fullsend-code@sha256:0548bcd89b448bfa00ccaba9e63700791b22d2e57b9f86da9bb310ee9e8087ef
+image: ghcr.io/fullsend-ai/fullsend-code@sha256:e07459c35db3fca76eb88a07371623d17d4a9371089bf8da8ffa7f706af2819c
 policy: policies/base.yaml
 providers:
   - vertex-ai
@@ -35,7 +35,10 @@ slug: fullsend-ai-coder
 # the ready-to-code label added to a work item, by a human or a bot (triage
 # applies it on promotion). Work items come from GitHub issues, GitLab
 # issues or Jira, so a Jira poller that dispatches code matches the same
-# events. A GitHub PR comment arrives as a work_item with
+# label events, but only a person's: the poller drops the events of bot
+# accounts, its own included, before matching, so triage's promotion starts
+# nothing on Jira. The poller also drops Jira comments (fullsend ADR 0096).
+# A GitHub PR comment arrives as a work_item with
 # entity.linked_change_proposal set, and a GitLab MR note as a
 # change_proposal; neither matches, as /fs-code is for issues only.
 # Authorization stays with the platform gate and its per-harness threshold,
@@ -51,7 +54,7 @@ trigger: >
         && event.transition.comment.command == "/fs-code"
         && event.actor.kind == "human")
       || (event.transition.kind == "label_changed"
-        && event.transition.label.name == "ready-to-code"
+        && event.transition.label.name in ["ready-to-code", "fs:code:ready"]
         && event.transition.label.action == "added"))
 
 host_files:
@@ -102,6 +105,12 @@ env:
     GIT_AUTHOR_EMAIL: "${GIT_BOT_EMAIL}"
     GIT_COMMITTER_NAME: "fullsend-code"
     GIT_COMMITTER_EMAIL: "${GIT_BOT_EMAIL}"
+    # Jira parent levels the agent reads for context on Jira-sourced runs
+    # (level 1 is the immediate parent). Read by the agent only; it falls
+    # back to 1 when the value is missing or not a positive integer.
+    # Set at the top level like TRIAGE_PARENT_CONTEXT_MAX_HOPS, so a base:
+    # harness overrides it in its own env.sandbox. Non-Jira runs ignore it.
+    CODE_JIRA_PARENT_CONTEXT_MAX_HOPS: "1"
 
 # Per iteration. Mirrored as TIMEOUT_SECONDS in env.sandbox.
 timeout_minutes: 60
@@ -110,19 +119,59 @@ overlays:
   - when: 'runtime.forge == "github"'
     providers:
       - providers/github-code.yaml
-      # Credential-less: lets curl download images attached to the issue
-      # (skills/code-implementation/references/attachments.md).
-      - providers/github-attachments.yaml
     openshell:
       profiles:
         - profiles/fullsend-github-code.yaml
-        - profiles/fullsend-github-attachments.yaml
     skills:
       - skills/github-forge
     host_files:
       - src: env/github/code.env
         dest: /sandbox/workspace/.env.d/forge-code.env
         expand: true
+      # Issue images (skills/code-implementation/references/attachments.md,
+      # #1922). pre-code keeps only images posted by the issue author or by a
+      # user with the admin, maintain or write role, checks the file type on
+      # the downloaded bytes (PNG, JPEG, GIF, WebP), downloads on the runner
+      # and writes them with a manifest under
+      # ${RUNNER_TEMP}/fullsend-code-images
+      # (scripts/lib/github-triage-images.lib.sh). Each entry copies one
+      # fixed file, so there is one optional slot per image, up to 10; a slot
+      # with no file is skipped. The sandbox has no route to the image hosts.
+      # The src is ${VAR}-expanded because fullsend refuses a literal absolute
+      # path in a harness loaded from a URL or used as a `base:`.
+      - src: ${RUNNER_TEMP}/fullsend-code-images/manifest.json
+        dest: /tmp/issue-attachments/manifest.json
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-1
+        dest: /tmp/issue-attachments/image-1
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-2
+        dest: /tmp/issue-attachments/image-2
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-3
+        dest: /tmp/issue-attachments/image-3
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-4
+        dest: /tmp/issue-attachments/image-4
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-5
+        dest: /tmp/issue-attachments/image-5
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-6
+        dest: /tmp/issue-attachments/image-6
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-7
+        dest: /tmp/issue-attachments/image-7
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-8
+        dest: /tmp/issue-attachments/image-8
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-9
+        dest: /tmp/issue-attachments/image-9
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-10
+        dest: /tmp/issue-attachments/image-10
+        optional: true
     env:
       runner:
         ISSUE_URL: "${GITHUB_ISSUE_URL}"
@@ -194,6 +243,24 @@ overlays:
       - src: env/jira/code.env
         dest: /sandbox/workspace/.env.d/jira-code.env
         expand: true
+      # Jira document attachments
+      # (skills/code-implementation/references/jira-attachments.md, #2244).
+      # pre-code-jira stages a manifest and tar archive for the issue and its
+      # immediate parent in a directory named for this CI job under
+      # ${RUNNER_TEMP}/fullsend-code-jira-attachments. GitLab defaults
+      # RUNNER_TEMP to /tmp, which concurrent jobs can share, so job IDs
+      # prevent one job from replacing or deleting another's files.
+      # Keep these paths in step with _jira_code_attachments_dir in
+      # scripts/lib/jira-code-attachments.lib.sh. The src is ${VAR}-expanded
+      # because fullsend refuses a literal absolute path in a harness loaded
+      # from a URL or used as a `base:`. Both slots are optional: staging can
+      # fail or be skipped, including without RUNNER_TEMP or a job identifier.
+      - src: ${RUNNER_TEMP}/fullsend-code-jira-attachments/run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}-${CI_JOB_ID}/manifest.json
+        dest: /tmp/jira-attachments/manifest.json
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-jira-attachments/run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}-${CI_JOB_ID}/attachments.tar
+        dest: /tmp/jira-attachments/attachments.tar
+        optional: true
     env:
       runner:
         JIRA_BASE_URL: "${JIRA_BASE_URL}"
@@ -226,3 +293,16 @@ overlays:
         ISSUE_NUMBER: ""
         ISSUE_URL: "${FULLSEND_WORK_ITEM_URL}"
         JIRA_BASE_URL: "${JIRA_BASE_URL}"
+  # A label added on Jira started this run. fullsend removes that label as
+  # the run starts (fullsend ADR 0096), so the code-implementation skill
+  # must not stop for the missing ready-to-code label. The condition is the
+  # one fullsend removes the label under; a /fs-code comment never sets it.
+  # Kept after the Jira overlay: scripts/harness-jira-test.sh reads every
+  # overlay whose when names jira and expects the Jira overlay first.
+  - when: >-
+      has(event.source) && event.source.system == "jira"
+      && has(event.transition) && event.transition.kind == "label_changed"
+      && has(event.transition.label) && event.transition.label.action == "added"
+    env:
+      sandbox:
+        CODE_STARTED_BY_LABEL: "true"

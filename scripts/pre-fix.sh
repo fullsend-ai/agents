@@ -23,8 +23,9 @@
 #   FIX_CONFLICT_UPDATE_STRATEGY
 #                      — merge (default) or rebase; how to publish a
 #                        forge-reported merge conflict the agent reconciled
-#   RUNNER_TEMP        — GitHub: directory the finding-thread manifest is
-#                        written to (mounted into the sandbox by the harness)
+#   RUNNER_TEMP        — GitHub: directory the finding-thread manifest and
+#                        the human instruction file are written to (mounted
+#                        into the sandbox by the harness)
 #   FULLSEND_APP_SET   — GitHub: app-set prefix whose -review bot is also
 #                        trusted as a finding-thread author
 set -euo pipefail
@@ -41,6 +42,28 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 [[ -n "${FIX_OPS_SH_LOADED:-}" ]] && return 0
 FIX_OPS_SH_LOADED=1
+
+# shellcheck source=forge-push-url.lib.sh
+# BEGIN bundled: lib/forge-push-url.lib.sh
+# forge-push-url.lib.sh — Shared builder for the credentialed push URL.
+#
+# GitHub uses x-access-token with the server URL; GitLab uses oauth2 with the
+# trusted origin. The shape is identical otherwise, so both forge families
+# build through _forge_push_url_build instead of duplicating the format.
+
+# shellcheck shell=bash
+
+[[ -n "${FORGE_PUSH_URL_SH_LOADED:-}" ]] && return 0
+FORGE_PUSH_URL_SH_LOADED=1
+
+# _forge_push_url_build <user> <host> <token> — print
+#   https://<user>:<token>@<host>/<REPO_FULL_NAME>.git
+# <host> must carry no scheme. REPO_FULL_NAME comes from the environment.
+_forge_push_url_build() {
+  local user="$1" host="$2" token="$3"
+  printf '%s\n' "https://${user}:${token}@${host}/${REPO_FULL_NAME}.git"
+}
+# END bundled: lib/forge-push-url.lib.sh
 
 case "${FULLSEND_FORGE:-}" in
   github)
@@ -448,6 +471,8 @@ _github_url_path() {
   printf '%s\n' "${url#"${base}"}"
 }
 # END bundled: lib/github-host.lib.sh
+# shellcheck source=forge-push-url.lib.sh
+# (already bundled: lib/forge-push-url.lib.sh)
 
 if ! declare -F gha_echo >/dev/null 2>&1; then
   gha_echo() {
@@ -530,11 +555,17 @@ forge_get_pr_labels() {
 
 # --- Push operations ---
 
-forge_set_push_remote() {
+# forge_push_remote_url TOKEN — print the credentialed push URL.
+forge_push_remote_url() {
   local token="$1" server
   server=$(_github_server_url) || return 1
-  git remote set-url origin \
-    "https://x-access-token:${token}@${server#https://}/${REPO_FULL_NAME}.git"
+  _forge_push_url_build x-access-token "${server#https://}" "${token}"
+}
+
+forge_set_push_remote() {
+  local url
+  url="$(forge_push_remote_url "$1")" || return 1
+  git remote set-url origin "${url}"
 }
 
 forge_setup_push_token() {
@@ -728,7 +759,9 @@ forge_write_finding_threads_manifest() {
       break
     fi
     page_nodes="$(jq -c '.data.repository.pullRequest.reviewThreads.nodes' <<< "${response}")"
-    nodes_json="$(jq -c --argjson page "${page_nodes}" '. + $page' <<< "${nodes_json}")"
+    # Merge through stdin, not argv: one page can exceed the 128 KiB
+    # single-argument limit (MAX_ARG_STRLEN) and fail with E2BIG.
+    nodes_json="$(printf '%s\n%s\n' "${nodes_json}" "${page_nodes}" | jq -cs 'add')"
     head_sha="$(jq -r '.data.repository.pullRequest.headRefOid // empty' <<< "${response}")"
     has_next="$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage // false' <<< "${response}")"
     cursor="$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.endCursor // empty' <<< "${response}")"
@@ -844,6 +877,8 @@ _validate_gitlab_origin() {
   fi
 }
 # END bundled: lib/gitlab-host-validation.lib.sh
+# shellcheck source=forge-push-url.lib.sh
+# (already bundled: lib/forge-push-url.lib.sh)
 
 if ! declare -F gha_echo >/dev/null 2>&1; then
   gha_echo() {
@@ -977,12 +1012,19 @@ forge_get_pr_labels() {
 
 # --- Push operations ---
 
-forge_set_push_remote() {
-  local token="$1"
+# forge_push_remote_url TOKEN — print the credentialed push URL.
+forge_push_remote_url() {
+  local token="$1" origin
   [[ -n "${GITLAB_HOST:-}" ]] || { echo "ERROR: GITLAB_HOST is not set — call forge_parse_pr_url first" >&2; return 1; }
   _validate_gitlab_host "${GITLAB_HOST}" || return 1
-  git remote set-url origin \
-    "https://oauth2:${token}@${GITLAB_HOST}/${REPO_FULL_NAME}.git"
+  origin="$(_gitlab_trusted_origin)" || return 1
+  _forge_push_url_build oauth2 "${origin#https://}" "${token}"
+}
+
+forge_set_push_remote() {
+  local url
+  url="$(forge_push_remote_url "$1")" || return 1
+  git remote set-url origin "${url}"
 }
 
 # forge_push_branch BRANCH [--force-with-lease] — plain git push.
@@ -1133,7 +1175,7 @@ is_human_history_rewrite_request() {
 }
 
 # fix_budget_from_labels LABELS BOT_CAP — prints the per-PR automatic fix
-# budget N from a maintainer-set `fullsend-fix-budget/N` label when it
+# budget N from a maintainer-set `fullsend-fix-budget/N` or `fs:fix:budget/N` label when it
 # lowers BOT_CAP, or nothing when no label applies (issue #1680). LABELS is
 # newline-separated (forge_get_pr_labels output). A label is ignored when N
 # is not a positive integer without leading zeros, is oversized (more than
@@ -1144,8 +1186,8 @@ fix_budget_from_labels() {
   local labels="${1:-}" bot_cap="${2:-}" label n best=""
   [[ "${bot_cap}" =~ ^[0-9]{1,9}$ ]] || return 0
   while IFS= read -r label; do
-    [[ "${label}" =~ ^fullsend-fix-budget/([1-9][0-9]{0,8})$ ]] || continue
-    n="${BASH_REMATCH[1]}"
+    [[ "${label}" =~ ^(fullsend-fix-budget|fs:fix:budget)/([1-9][0-9]{0,8})$ ]] || continue
+    n="${BASH_REMATCH[2]}"
     [ "${n}" -lt "${bot_cap}" ] || continue
     if [ -z "${best}" ] || [ "${n}" -lt "${best}" ]; then
       best="${n}"
@@ -1306,11 +1348,11 @@ if is_bot_user "${TRIGGER_SOURCE}"; then
   if PR_LABELS_LIVE="$(forge_get_pr_labels "${PR_NUMBER}")"; then
     FIX_BUDGET="$(fix_budget_from_labels "${PR_LABELS_LIVE}" "${BOT_CAP}")"
   else
-    gha_echo warning "Could not read PR labels — any fullsend-fix-budget/N label is ignored for this run"
+    gha_echo warning "Could not read PR labels — any per-PR fix budget label is ignored for this run"
   fi
   CAP="${FIX_BUDGET:-${BOT_CAP}}"
   if [ -n "${FIX_BUDGET}" ]; then
-    echo "Label fullsend-fix-budget/${FIX_BUDGET} lowers the automatic fix cap from ${BOT_CAP} to ${FIX_BUDGET}"
+    echo "Label budget ${FIX_BUDGET} lowers the automatic fix cap from ${BOT_CAP} to ${FIX_BUDGET}"
   fi
 else
   CAP="${HUMAN_CAP}"
@@ -1319,7 +1361,7 @@ fi
 if [[ "${ITERATION}" -gt "${CAP}" ]]; then
   if is_bot_user "${TRIGGER_SOURCE}"; then
     if [ -n "${FIX_BUDGET}" ]; then
-      gha_echo error "Fix iteration ${ITERATION} exceeds the per-PR automatic fix budget of ${CAP} set by label fullsend-fix-budget/${FIX_BUDGET}. Escalating to human."
+      gha_echo error "Fix iteration ${ITERATION} exceeds the per-PR automatic fix budget of ${CAP} set by budget labels: ${FIX_BUDGET}. Escalating to human."
     else
       gha_echo error "Fix iteration ${ITERATION} exceeds bot cap of ${CAP}. Escalating to human."
     fi
@@ -1362,6 +1404,25 @@ if [ "${FULLSEND_FORGE}" = "github" ]; then
     forge_write_finding_threads_manifest "${FINDING_THREADS_MANIFEST}"
   else
     echo "RUNNER_TEMP is not set — no finding-thread manifest written"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Human instruction file (GitHub, issue #2264)
+#
+# Hand the fix agent the whole /fs-fix instruction as a file. Read from the
+# HUMAN_INSTRUCTION env var with a line-oriented command such as
+# `env | grep`, a multi-line instruction shows only its first line. The
+# harness mounts the file into the sandbox. A stale file from an earlier run
+# is removed first. Without RUNNER_TEMP (outside GitHub Actions) nothing is
+# written.
+# ---------------------------------------------------------------------------
+if [ "${FULLSEND_FORGE}" = "github" ] && [[ -n "${RUNNER_TEMP:-}" ]]; then
+  HUMAN_INSTRUCTION_FILE="${RUNNER_TEMP}/fullsend-fix-human-instruction.txt"
+  rm -f "${HUMAN_INSTRUCTION_FILE}"
+  if ! is_bot_user "${TRIGGER_SOURCE}" && [[ -n "${HUMAN_INSTRUCTION:-}" ]]; then
+    printf '%s' "${HUMAN_INSTRUCTION}" > "${HUMAN_INSTRUCTION_FILE}"
+    echo "Wrote human instruction file: $(wc -c < "${HUMAN_INSTRUCTION_FILE}" | tr -d ' ') bytes"
   fi
 fi
 
