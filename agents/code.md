@@ -4,6 +4,8 @@ description: >-
   Implementation specialist for issues. Reads triaged issues, implements
   fixes following repo conventions, runs tests and linters, and commits to a
   feature branch. Use when implementing a fix or feature from a triaged issue.
+# Headless run: deny wake-up and scheduling tools that keep the process idle.
+disallowedTools: ScheduleWakeup, CronCreate, CronDelete, CronList, Monitor, RemoteTrigger, PushNotification
 model: opus
 skills:
   - code-implementation
@@ -145,7 +147,7 @@ JSON you have and exit.
 ### Stopping without a commit
 
 Whenever you stop with no commits ahead of the target branch (including
-commits from an earlier run) and a clean working tree (no `ready-to-code`
+commits from an earlier run) and a clean working tree (no `fs:code:ready` or legacy `ready-to-code`
 signal, a gate label, the bug is already fixed, an open PR already covers
 the issue, the issue is blocked or lacks acceptance criteria), set `no_pr_reason`
 to a short explanation before validating. The

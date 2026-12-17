@@ -36,6 +36,8 @@ _POST_FAILURE_CAT="$(_post_failure_system_filter cat)" || { return 1 2>/dev/null
 # In executed bundles, return is invalid and exit is reached.
 # shellcheck disable=SC2317
 _POST_FAILURE_GREP="$(_post_failure_system_filter grep)" || { return 1 2>/dev/null || exit 1; }
+# shellcheck disable=SC2317
+_POST_FAILURE_TR="$(_post_failure_system_filter tr)" || { return 1 2>/dev/null || exit 1; }
 
 # shellcheck source=forge-transient-retry.lib.sh
 source "${BASH_SOURCE[0]%/*}/forge-transient-retry.lib.sh"
@@ -58,11 +60,12 @@ POST_FAILURE_DETAIL_MAX_LINES="${POST_FAILURE_DETAIL_MAX_LINES:-30}"
 
 _sanitize_workflow_value() {
   local value="$1"
+  # Order matters: strip control characters (keeping newlines), neutralize
+  # percent signs, then remove workflow-command markers — no encoding
+  # round-trip can reassemble a command from the output.
+  value="$(printf '%s' "${value}" | LC_ALL=C "${_POST_FAILURE_TR}" -d '\000-\010\013-\037\177')"
+  value="${value//%/%25}"
   value="${value//::/}"
-  value="${value//%0A/}"
-  value="${value//%0a/}"
-  value="${value//%0D/}"
-  value="${value//%0d/}"
   printf '%s' "${value}"
 }
 
@@ -252,8 +255,17 @@ build_post_failure_comment() {
   local detail="$4"
   local repo_full_name="$5"
   local retry_command="$6"
+  # Optional: name this label instead of retry_command, where a label is how
+  # to ask for the agent (Jira, fullsend ADR 0096).
+  local retry_label="${7:-}"
 
   local label env_note sanitized_detail run_url detail_block indented_detail
+  local retry_hint="Retry with \`${retry_command}\` if appropriate."
+  local logs_hint="Please check the workflow logs for full details and retry with \`${retry_command}\` if appropriate."
+  if [ -n "${retry_label}" ]; then
+    retry_hint="If appropriate, retry by adding the \`${retry_label}\` label again, removing it first if it is still on the issue."
+    logs_hint="Please check the workflow logs for full details. ${retry_hint}"
+  fi
 
   label="$(post_failure_category_label "${category}")"
   env_note="$(post_failure_security_note "${category}")"
@@ -306,7 +318,7 @@ This is not a successful no-op: staged or untracked files were present when the 
 
 ${env_note}**Workflow run:** ${run_url}
 ${detail_block}${recovery_block}
-Retry with \`${retry_command}\` if appropriate.
+${retry_hint}
 EOF
     return 0
   fi
@@ -318,7 +330,7 @@ The ${agent_kind} agent completed, but the post-${agent_kind} script failed befo
 
 ${env_note}**Workflow run:** ${run_url}
 ${detail_block}${recovery_block}
-Please check the workflow logs for full details and retry with \`${retry_command}\` if appropriate.
+${logs_hint}
 EOF
 }
 
@@ -470,13 +482,18 @@ report_post_failure_to_issue() {
   fi
 
   local detail="${POST_FAILURE_DETAIL:-Post-code script failed before push or PR creation completed.}"
-  local body
+  local body retry_label=""
+  # An external work item's comment can only reach Jira (see below), where
+  # a label is how to ask for the code agent (fullsend ADR 0096).
+  if [ "${EXTERNAL_WORK_ITEM:-false}" = "true" ]; then
+    retry_label="fs:code:ready"
+  fi
   # REPO_FULL_NAME is required by post-code.src.sh setup.
   # Reporting must not replace the original failure, even if rendering fails.
   # shellcheck disable=SC2153
   if ! body="$(build_post_failure_comment \
     "code" "${exit_code}" "${category}" "${detail}" \
-    "${REPO_FULL_NAME}" "/fs-code")"; then
+    "${REPO_FULL_NAME}" "/fs-code" "${retry_label}")"; then
     gha_echo warning "Could not build the post-code failure comment; see workflow logs"
     return 0
   fi
@@ -505,14 +522,14 @@ report_post_failure_to_issue() {
   if declare -F forge_post_issue_comment >/dev/null 2>&1; then
     if ! forge_retry_transient forge_post_issue_comment "${body}"; then
       gha_echo warning "Failed to post error comment to issue #${safe_issue_number}"
-      _post_failure_apply_failed_label "code-agent-failed" "issue" || true
+      _post_failure_apply_failed_label "fs:code:failed" "issue" || true
     fi
   else
     if ! forge_retry_transient gh issue comment "${ISSUE_NUMBER}" \
       --repo "${REPO_FULL_NAME}" \
       --body "${body}"; then
       gha_echo warning "Failed to post error comment to issue #${safe_issue_number}"
-      _post_failure_apply_failed_label "code-agent-failed" "issue" || true
+      _post_failure_apply_failed_label "fs:code:failed" "issue" || true
     fi
   fi
 }
@@ -542,14 +559,14 @@ report_post_failure_to_pr() {
   if declare -F forge_post_pr_comment >/dev/null 2>&1; then
     if ! forge_retry_transient forge_post_pr_comment "${PR_NUMBER}" "${body}"; then
       gha_echo warning "Failed to post error comment to PR #${safe_pr_number}"
-      _post_failure_apply_failed_label "fix-agent-failed" "pr" || true
+      _post_failure_apply_failed_label "fs:fix:failed" "pr" || true
     fi
   else
     if ! forge_retry_transient gh pr comment "${PR_NUMBER}" \
       --repo "${REPO_FULL_NAME}" \
       --body "${body}"; then
       gha_echo warning "Failed to post error comment to PR #${safe_pr_number}"
-      _post_failure_apply_failed_label "fix-agent-failed" "pr" || true
+      _post_failure_apply_failed_label "fs:fix:failed" "pr" || true
     fi
   fi
 }

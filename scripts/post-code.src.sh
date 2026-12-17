@@ -158,6 +158,8 @@ source "${SCRIPT_DIR_POST}/lib/pr-assignee.lib.sh"
 source "${SCRIPT_DIR_POST}/lib/branch-guard.lib.sh"
 # shellcheck source=lib/jira-auth.lib.sh
 source "${SCRIPT_DIR_POST}/lib/jira-auth.lib.sh"
+# shellcheck source=lib/trusted-target.lib.sh
+source "${SCRIPT_DIR_POST}/lib/trusted-target.lib.sh"
 
 # SCRIPT_DIR is used by code-ops.lib.sh dispatcher to locate forge-specific
 # ops libraries. Not directly referenced in this file.
@@ -317,18 +319,16 @@ post_jira_code_comment() {
   return "${_comment_rc}"
 }
 
-_post_jira_code_comment_inner() {
-  local marker="$1"
-  local body="$2"
-
-  if [[ ! "${WORK_ITEM_URL}" =~ ^https://([a-zA-Z0-9.-]+\.atlassian\.net)/browse/([A-Z][A-Z0-9]*)-([0-9]+)$ ]]; then
+# Fails unless the work-item URL is a Jira Cloud issue URL that matches
+# WORK_ITEM_KEY and JIRA_BASE_URL. Shared by every Jira write and by the PR/MR
+# origin metadata, so an inconsistent identity is never published.
+validate_jira_work_item_identity() {
+  if [[ ! "${WORK_ITEM_URL}" =~ ^https://([a-zA-Z0-9.-]+\.atlassian\.net)/browse/([A-Z][A-Z0-9_]*)-([0-9]+)$ ]]; then
     gha_echo error "FULLSEND_WORK_ITEM_URL is not a Jira Cloud issue URL"
     return 1
   fi
   local jira_url="https://${BASH_REMATCH[1]}"
-  local project="${BASH_REMATCH[2]}"
-  local number="${BASH_REMATCH[3]}"
-  if [ "${project}-${number}" != "${WORK_ITEM_KEY}" ]; then
+  if [ "${BASH_REMATCH[2]}-${BASH_REMATCH[3]}" != "${WORK_ITEM_KEY}" ]; then
     gha_echo error "FULLSEND_WORK_ITEM_KEY does not match the Jira issue in FULLSEND_WORK_ITEM_URL"
     return 1
   fi
@@ -340,6 +340,16 @@ _post_jira_code_comment_inner() {
     gha_echo error "JIRA_BASE_URL does not match the Jira host in FULLSEND_WORK_ITEM_URL"
     return 1
   fi
+}
+
+_post_jira_code_comment_inner() {
+  local marker="$1"
+  local body="$2"
+
+  validate_jira_work_item_identity || return 1
+  # Validated against WORK_ITEM_URL above.
+  local project="${WORK_ITEM_KEY%-*}"
+  local number="${WORK_ITEM_KEY##*-}"
   # The credentials were withheld from the environment at the start of the
   # script (see "Jira credential isolation"); they are passed to the trusted
   # CLI below and nowhere else. The email is optional: without it the CLI
@@ -457,6 +467,11 @@ fi
 RECOVERY_REPO_READY=false
 BRANCH_PUSHED=false
 
+# Reject inconsistent Jira identity before repository processing or any push.
+if [ "${WORK_ITEM_TRACKER}" = "jira" ]; then
+  validate_jira_work_item_identity || exit 1
+fi
+
 trap 'report_post_failure_to_issue' ERR
 
 if [ "${REPO_DIR}" != "." ]; then
@@ -466,7 +481,6 @@ if [ "${REPO_DIR}" != "." ]; then
   fi
   cd "${REPO_DIR}"
 fi
-RECOVERY_REPO_READY=true
 
 # The checkout came from the agent's sandbox and can rewrite ancestry
 # (refs/replace, grafts, commit-graph); pin Git to the stored graph first.
@@ -507,6 +521,17 @@ if [ "${FULLSEND_FORGE}" = "gitlab" ]; then
   GITLAB_HOST="${_url_host}"
 fi
 
+# A partial clone fetches missing objects on demand through the transport
+# its config names. Refuse one before the first repository Git read, on
+# every path, and turn lazy fetch off for the rest of the run. Placed after
+# the GitLab block so the failure comment has its API host.
+trusted_target_require_full_object_store post_fail_to_issue
+RECOVERY_REPO_READY=true
+MERGE_BASE=""
+TARGET_BRANCH=""
+DEFAULT_BRANCH=""
+
+# ---------------------------------------------------------------------------
 # Scan optional public text with built-in rules, not repository policy.
 # A file source skips .gitleaks.toml discovery; the private working directory
 # and explicit ignore path prevent .gitleaksignore discovery. The subshell
@@ -537,6 +562,7 @@ scan_public_text() (
 post_noop_comment() {
   local reason="$1"
   local issue_ref
+  local retry_hint="Retry with \`/fs-code\` if appropriate."
 
   if [ "${EXTERNAL_WORK_ITEM}" = "true" ]; then
     gha_echo notice "No PR created for ${WORK_ITEM_KEY}: ${reason}"
@@ -544,6 +570,8 @@ post_noop_comment() {
       return 0
     fi
     issue_ref="${WORK_ITEM_KEY}"
+    # On Jira a label is how to ask for the code agent (fullsend ADR 0096).
+    retry_hint="If appropriate, retry by adding the \`fs:code:ready\` label again, removing it first if it is still on the issue."
   else
     issue_ref="issue #$(_sanitize_workflow_value "${ISSUE_NUMBER}")"
     _post_failure_ensure_token
@@ -591,7 +619,7 @@ ${detail_block}
 
 **Workflow run:** ${run_url}
 
-Retry with \`/fs-code\` if appropriate."
+${retry_hint}"
 
   if [ "${EXTERNAL_WORK_ITEM}" = "true" ]; then
     if ! post_jira_code_comment "${JIRA_OUTCOME_MARKER}" "${body}"; then
@@ -1029,9 +1057,9 @@ ${untracked_list}"
   # tree's attributes mark -diff) as compressed base85, which the text scan
   # cannot see through. Withhold the patch rather than risk shipping an
   # unscanned credential in the uploaded artifact. numstat reports "-" for
-  # both counts on binary files; deletions add no new content.
+  # both counts on binary files. A binary deletion also encodes the old blob.
   local withheld="" scan_rc=0 numstat_out numstat_added numstat_deleted has_binary=false
-  if ! numstat_out="$(git diff-tree -r --numstat --diff-filter=d "${base}" "${tree}" 2>/dev/null)"; then
+  if ! numstat_out="$(git diff-tree -r --numstat "${base}" "${tree}" 2>/dev/null)"; then
     withheld="the patch could not be checked for binary content"
   else
     while IFS=$'\t' read -r numstat_added numstat_deleted _; do
@@ -1113,27 +1141,36 @@ Then push the branch and open a pull request.${workflow_note}"
   gha_echo notice "Recovery patch saved to ${POST_FAILURE_RECOVERY_PATCH}"
 }
 
+# Never take a recovery baseline from the sandbox's origin refs or HEAD.
+# The pin helper requires a failure handler that exits.
+recovery_target_pin() (
+  TARGET_BRANCH="${TARGET_BRANCH:-${DEFAULT_BRANCH:-}}"
+  [ -n "${TARGET_BRANCH}" ] || exit 1
+  # shellcheck disable=SC2317  # Called by name inside trusted_target_fetch_pin.
+  recovery_pin_failed() { exit 1; }
+  trusted_target_fetch_pin recovery_pin_failed >/dev/null || exit 1
+  printf '%s' "${TRUSTED_TARGET_SHA}"
+)
+
 post_failure_capture_recovery() {
-  local category="$1" base="${MERGE_BASE:-}" ref work_dir
+  local category="$1" base="${MERGE_BASE:-}" work_dir
   POST_FAILURE_RECOVERY_NOTE=""
   POST_FAILURE_RECOVERY_PATCH=""
   if [ "${RECOVERY_REPO_READY}" != "true" ] || [ "${BRANCH_PUSHED}" = "true" ]; then
     return 0
   fi
 
-  # The starting commit must come from the remote, never from the agent's
-  # own HEAD: a patch against HEAD silently omits everything the agent
-  # already committed. Prefer the merge-base; when that fails, use the
-  # resolved origin/<ref> commit itself, as the main script's
-  # origin/${TARGET_BRANCH}..HEAD fallback does. With neither, report
-  # recovery as unavailable.
+  # Early validation or a timeout can leave work before the normal pin.
+  # Use the same trusted lookup in a subshell. Its failure must neither
+  # recurse into reporting nor replace the original failure.
   if [ -z "${base}" ]; then
-    for ref in "${TARGET_BRANCH:-}" "${DEFAULT_BRANCH:-}" HEAD; do
-      [ -z "${ref}" ] && continue
-      base="$(git merge-base "origin/${ref}" HEAD 2>/dev/null)" && break
-      base="$(git rev-parse --verify -q "origin/${ref}^{commit}" 2>/dev/null)" && break
-      base=""
-    done
+    local pin="${TRUSTED_TARGET_SHA:-}"
+    if [ -z "${pin}" ] && [[ "${category}" == uncommitted-work || "${category}" == branch-validation ]]; then
+      pin="$(recovery_target_pin)" || pin=""
+    fi
+    if [ -n "${pin}" ]; then
+      base="$(trusted_git merge-base "${pin}" HEAD 2>/dev/null)" || base="${pin}"
+    fi
   fi
   if [ -z "${base}" ]; then
     recovery_unavailable "the starting commit could not be determined, so committed work cannot be captured as a patch"
@@ -1144,7 +1181,13 @@ post_failure_capture_recovery() {
     recovery_unavailable "a temporary directory could not be created"
     return 0
   fi
+  # The snapshot handles unscanned patch contents and paths. Keep
+  # them out of the shell trace even when the scanner rejects the patch.
+  local restore_trace=false
+  [[ $- == *x* ]] && restore_trace=true
+  set +x
   recovery_snapshot "${category}" "${base}" "${work_dir}"
+  if [ "${restore_trace}" = true ]; then set -x; fi
   rm -rf "${work_dir}"
   if [ -n "${POST_FAILURE_RECOVERY_NOTE}" ]; then
     print_sanitized_gha_log "${POST_FAILURE_RECOVERY_NOTE}"
@@ -1159,9 +1202,6 @@ post_failure_capture_recovery() {
 # validates it against CODE_ALLOWED_TARGET_BRANCHES (comma-separated list
 # or "*" for any). When unset, only the auto-detected default branch is
 # allowed. Falls back to "main" if the API call fails.
-#
-# This runs after the recovery hook and its dependencies are defined, so a
-# branch-validation failure still preserves the agent's work as a patch.
 # ---------------------------------------------------------------------------
 AGENT_TARGET=""
 # Prefer the validated iteration when set. Trust boundary:
@@ -1271,15 +1311,25 @@ echo "Token source: ${PUSH_TOKEN_SOURCE:-unknown}"
 
 # ---------------------------------------------------------------------------
 # 2. Compute changed files
+#
+# origin/${TARGET_BRANCH} came down with the sandbox's repository, so it is
+# whatever the sandbox left there. MERGE_BASE sizes the changed-file list,
+# the secret scan range and the pre-commit file list, so pin the target from
+# a fresh fetch first (lib/trusted-target.lib.sh) and use only the pinned
+# SHA below. Without a merge-base against it there is no trustworthy range
+# to scan, so fail closed rather than guess one; post-fix deliberately
+# widens here instead — the secret scan is the hard gate.
 # ---------------------------------------------------------------------------
-MERGE_BASE="$(git merge-base "origin/${TARGET_BRANCH}" HEAD 2>/dev/null)" || MERGE_BASE=""
-if [ -n "${MERGE_BASE}" ]; then
-  CHANGED_FILES="$(git diff --name-only "${MERGE_BASE}..HEAD")"
-else
-  gha_echo warning "Could not determine merge-base — trying origin/${TARGET_BRANCH}..HEAD"
-  CHANGED_FILES="$(git diff --name-only "origin/${TARGET_BRANCH}..HEAD" 2>/dev/null \
-    || git diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+trusted_target_fetch_pin post_fail_to_issue
+MERGE_BASE="$(git merge-base "${TRUSTED_TARGET_SHA}" HEAD 2>/dev/null)" || MERGE_BASE=""
+if [ -z "${MERGE_BASE}" ]; then
+  _mb_detail="Could not determine the merge-base of the agent branch and $(sanitize_gha_log_output "${TARGET_BRANCH}") (${TRUSTED_TARGET_SHA}) — refusing to pick a narrower secret scan range."
+  if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = "true" ]; then
+    _mb_detail="${_mb_detail} The checkout is shallow; its history may not reach the commit the branch started from."
+  fi
+  post_fail_to_issue setup-error "${_mb_detail}"
 fi
+CHANGED_FILES="$(git diff --name-only "${MERGE_BASE}..HEAD")"
 
 if [ -z "${CHANGED_FILES}" ]; then
   fail_if_uncommitted_work "no changed files in agent's commit(s)"
@@ -1346,11 +1396,7 @@ if ! install_gitleaks; then
   post_fail_to_issue setup-error "Failed to install gitleaks v${GITLEAKS_VERSION}"
 fi
 
-if [ -n "${MERGE_BASE}" ]; then
-  SCAN_RANGE="${MERGE_BASE}..HEAD"
-else
-  SCAN_RANGE="HEAD~1..HEAD"
-fi
+SCAN_RANGE="${MERGE_BASE}..HEAD"
 
 if ! GITLEAKS_OUTPUT="$(gitleaks detect --source . --log-opts="${SCAN_RANGE}" --redact 2>&1)"; then
   print_sanitized_gha_log "${GITLEAKS_OUTPUT}" stderr
@@ -1392,7 +1438,7 @@ fi
 # ---------------------------------------------------------------------------
 # 4. Auto-install pre-commit tool dependencies
 # ---------------------------------------------------------------------------
-precommit_install_deps "${TARGET_BRANCH}"
+precommit_install_deps "${TARGET_BRANCH}" "${TRUSTED_TARGET_SHA}"
 export PATH="${HOME}/.local/bin:${PATH}"
 
 # ---------------------------------------------------------------------------
@@ -1405,7 +1451,7 @@ while IFS= read -r _changed_line; do
   changed_array+=("${_changed_line}")
 done <<< "${CHANGED_FILES}"
 
-precommit_run_gate changed_array "${SCAN_RANGE}" "${TARGET_BRANCH}" "${MERGE_BASE}"
+precommit_run_gate changed_array "${SCAN_RANGE}" "${TARGET_BRANCH}" "${MERGE_BASE}" "${TRUSTED_TARGET_SHA}"
 
 if [ "${PRECOMMIT_GATE_SECRET_FAIL}" = "true" ]; then
   post_fail_to_issue secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
@@ -1592,11 +1638,7 @@ echo "Creating PR..."
 # When the agent made multiple commits, the first commit is typically the
 # primary work and the last may be a minor follow-up (e.g. lint fix). Use
 # the first commit's subject for the PR title in that case.
-if [ -n "${MERGE_BASE}" ]; then
-  COMMIT_COUNT="$(git rev-list --count "${MERGE_BASE}..HEAD")"
-else
-  COMMIT_COUNT=1
-fi
+COMMIT_COUNT="$(git rev-list --count "${MERGE_BASE}..HEAD")"
 if [ "${COMMIT_COUNT}" -gt 1 ]; then
   COMMIT_SUBJECT="$(git log --format='%s' --reverse "${MERGE_BASE}..HEAD" | sed -n '1p')"
 else
@@ -1702,12 +1744,62 @@ else
   PR_TITLE="${COMMIT_SUBJECT}"
 fi
 
+# Injecting the scope runs after the agent validated its subject with gitlint,
+# so it can push a compliant subject past T1 (fullsend-ai/fullsend#1626). Keep the subject then.
+if [ "${PR_TITLE}" != "${COMMIT_SUBJECT}" ] && [ -f .gitlint ]; then
+  TITLE_MAX="$(awk -F= '/^\[/ { s = ($0 == "[title-max-length]") }
+    s && $1 ~ /^[[:space:]]*line-length[[:space:]]*$/ { gsub(/[[:space:]]/, "", $2); print $2; exit }' .gitlint)"
+  [[ "${TITLE_MAX}" =~ ^[0-9]+$ ]] || TITLE_MAX=72 # gitlint's T1 default
+  if [ "$(LC_ALL=C.UTF-8 bash -c 'echo "${#1}"' _ "${PR_TITLE}")" -gt "${TITLE_MAX}" ]; then
+    gha_echo warning "PR title would exceed .gitlint title-max-length (${TITLE_MAX}) with the injected scope; using the commit subject"
+    PR_TITLE="${COMMIT_SUBJECT}"
+  fi
+fi
+
 if [ -z "${COMMIT_BODY}" ]; then
   COMMIT_BODY="$(extract_commit_body)"
 fi
 
-# Scan the final normalized description after removing trailers. Removing a
-# Signed-off-by line can join text that was separate during the earlier scan.
+# The origin record is post-script-owned: drop any work-item comment the agent
+# wrote, repeating until stable so removal cannot assemble a new one. An
+# unclosed opener would hide the managed footer, so it is removed too. The
+# comment may span lines, so the pattern matches newlines explicitly.
+# Markdown code renders as literal text, so an example of the comment inside a
+# fenced block or an inline code span is kept: the jq pattern consumes code
+# first (scanning left to right, so the earliest construct wins as in
+# CommonMark) and removes only comments outside it. A backslash-escaped
+# backtick opens no span, and an unclosed fence is not treated as code, so
+# neither can shelter a comment. An ordinary HTML comment, tag or autolink is
+# consumed whole the same way, so a backtick inside one cannot open a span that
+# shelters a live comment. An ordinary comment that is unclosed runs to the end
+# of the text, or stops before a work-item opener, which is still removed.
+# Indented code is not recognized, so a comment there
+# is removed.
+_WORK_ITEM_STRIP_JQ='gsub(
+  "(?<keep>"
+  + "\\\\[\\\\`]"
+  + "|(?<![^\\n]) {0,3}(?<bf>`{3,})[^\\n`]*\\n(?:[\\s\\S]*?\\n)? {0,3}\\k<bf>`*[ \\t]*(?![^\\n])"
+  + "|(?<![^\\n]) {0,3}(?<tf>~{3,})[^\\n]*\\n(?:[\\s\\S]*?\\n)? {0,3}\\k<tf>~*[ \\t]*(?![^\\n])"
+  + "|<!--(?!\\s*fullsend:work-item\\b)(?:(?!<!--\\s*fullsend:work-item\\b)[\\s\\S])*?(?:-->|(?=<!--\\s*fullsend:work-item\\b)|\\z)"
+  + "|<\\?[\\s\\S]*?\\?>"
+  + "|<!\\[CDATA\\[[\\s\\S]*?\\]\\]>"
+  + "|<![A-Za-z]+\\s[^>]*>"
+  + "|</[A-Za-z][A-Za-z0-9-]*\\s*>"
+  + "|<[A-Za-z][A-Za-z0-9-]*(?:\\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\\s*=\\s*(?:[^\\s\"\\x27=<>`]+|\\x27[^\\x27]*\\x27|\"[^\"]*\"))?)*\\s*/?>"
+  + "|<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\\s<>]*>"
+  + "|<[A-Za-z0-9.!#$%&\\x27*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*>"
+  + "|(?<!`)(?<t>`+)(?!`)(?:[^\\n]|\\n(?![ \\t]*\\n))*?(?<!`)\\k<t>(?!`)"
+  + ")|<!--\\s*fullsend:work-item\\b(?:[\\s\\S]*?-->)?"
+  ; (.keep // ""); "i")'
+while :; do
+  _commit_body_clean="$(printf '%s' "${COMMIT_BODY}" | jq -Rrs "${_WORK_ITEM_STRIP_JQ}")"
+  [ "${_commit_body_clean}" = "${COMMIT_BODY}" ] && break
+  COMMIT_BODY="${_commit_body_clean}"
+done
+
+# Scan the final normalized description after removing trailers and origin
+# comments. Removing either can join text that was separate during the earlier
+# scan.
 COMMIT_BODY_SCAN_STATUS="skipped"
 if [ -n "${COMMIT_BODY}" ]; then
   GL_RC=0
@@ -1764,13 +1856,22 @@ else
   ISSUE_REFERENCE="Closes #${ISSUE_NUMBER}"
 fi
 
+# Keep the originating work item in the managed footer so later fix runs
+# can distinguish Jira-originated work from an incidental link in the body.
+WORK_ITEM_ORIGIN=""
+if [ "${WORK_ITEM_TRACKER}" = "jira" ]; then
+  WORK_ITEM_ORIGIN="$(jq -nr --arg key "${WORK_ITEM_KEY}" --arg url "${WORK_ITEM_URL}" \
+    '{source: "jira", key: $key, url: $url} | tojson | gsub("<"; "\\u003c") | gsub(">"; "\\u003e")')"
+  WORK_ITEM_ORIGIN=$'\n'"<!-- fullsend:work-item ${WORK_ITEM_ORIGIN} -->"
+fi
+
 PR_BODY="${DESCRIPTION}
 
 ---
 
 ${ISSUE_REFERENCE}
 
-### Post-script verification
+### Post-script verification${WORK_ITEM_ORIGIN}
 
 - [x] Branch is not main/master (\`${BRANCH}\`)
 - [x] Secret scan passed (gitleaks — \`${SCAN_RANGE}\`)
@@ -1803,8 +1904,8 @@ forge_write_output "pr_url" "${PR_URL}"
 # .github/scripts/check-e2e-authorization-test.sh for trusted-actor rules.
 # Note: variable name is PR_NUMBER_FROM_URL (not PR_NUMBER) to avoid SC2153.
 PR_NUMBER_FROM_URL="${PR_URL##*/}"
-forge_ensure_label "ready-for-review"
-forge_add_label "ready-for-review" "pr" "${PR_NUMBER_FROM_URL}"
+forge_ensure_label "fs:review:ready"
+forge_add_label "fs:review:ready" "pr" "${PR_NUMBER_FROM_URL}"
 
 # ---------------------------------------------------------------------------
 # 9. Auto-merge

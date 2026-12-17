@@ -47,12 +47,13 @@ Feature: Review personas come from the staged skill files
   The review entry's trigger matches only a human's /fs-review, so
   opening the pull request starts no review. A changes-requested review
   would start fix and closing the pull request would start retro, so
-  fullsend-no-fix and a retro trigger of "false" keep this scenario to
+  fs:fix:no-fix and a retro trigger of "false" keep this scenario to
   the one review run.
 
   @requires:capability:review-skill-overrides
   Scenario: A persona added by a skill file override is dispatched by a real review
     Given the enrolled test repository
+    And the label "fs:fix:no-fix" exists
     And a custom harness "review" with:
       """
       base: https://raw.githubusercontent.com/fullsend-ai/agents/d3566f0121a05d2ac8d642c1a96b7488d12fde4c/harness/review.yaml#sha256=c6db342731181835bf1f006cf9fda21e84e0771995d8436b4465d2ce26bb95bc
@@ -114,7 +115,7 @@ Feature: Review personas come from the staged skill files
       marker, then ": line 1 has no heading."
       """
     And a pull request that changes "behaviour-canary.txt"
-    And the pull request is labeled "fullsend-no-fix"
+    And the pull request is labeled "fs:fix:no-fix"
     When the write actor posts "/fs-review" on the pull request
     Then the harness "review" workflow completes successfully
     And the harness "review" workflow logs contain "applying its file overrides to base skill"

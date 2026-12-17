@@ -226,6 +226,8 @@ _POST_FAILURE_CAT="$(_post_failure_system_filter cat)" || { return 1 2>/dev/null
 # In executed bundles, return is invalid and exit is reached.
 # shellcheck disable=SC2317
 _POST_FAILURE_GREP="$(_post_failure_system_filter grep)" || { return 1 2>/dev/null || exit 1; }
+# shellcheck disable=SC2317
+_POST_FAILURE_TR="$(_post_failure_system_filter tr)" || { return 1 2>/dev/null || exit 1; }
 
 # shellcheck source=forge-transient-retry.lib.sh
 # BEGIN bundled: lib/forge-transient-retry.lib.sh
@@ -250,27 +252,46 @@ _POST_FAILURE_GREP="$(_post_failure_system_filter grep)" || { return 1 2>/dev/nu
 [[ -n "${FORGE_TRANSIENT_RETRY_SH_LOADED:-}" ]] && return 0
 FORGE_TRANSIENT_RETRY_SH_LOADED=1
 
+# Resolve the filters this lib needs through the system default PATH, like
+# post-failure-report.lib.sh's guard — diagnostics pass through these, and
+# PATH may include repo-installed tools by this point in the run.
+_forge_retry_system_filter() {
+  local tool="$1" resolved=""
+  if ! resolved="$(command -p -v "${tool}")" || [[ "${resolved}" != /* ]] || [ ! -x "${resolved}" ]; then
+    printf 'ERROR: required system filter %s is unavailable in the system default PATH\n' "${tool}" >&2
+    return 1
+  fi
+  printf '%s' "${resolved}"
+}
+# In executed bundles, return is invalid and exit is reached.
+# shellcheck disable=SC2317
+_FORGE_RETRY_TR="$(_forge_retry_system_filter tr)" || { return 1 2>/dev/null || exit 1; }
+# shellcheck disable=SC2317
+_FORGE_RETRY_GREP="$(_forge_retry_system_filter grep)" || { return 1 2>/dev/null || exit 1; }
+# shellcheck disable=SC2317
+_FORGE_RETRY_CAT="$(_forge_retry_system_filter cat)" || { return 1 2>/dev/null || exit 1; }
+
 forge_is_transient_error() {
   local text="$1"
   local lower
-  lower=$(printf '%s' "${text}" | tr '[:upper:]' '[:lower:]')
+  lower=$(printf '%s' "${text}" | "${_FORGE_RETRY_TR}" '[:upper:]' '[:lower:]')
 
-  if echo "${lower}" | grep -qE \
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
     'http[[:space:]]*5[0-9][0-9]|status([:]|[[:space:]]+code:?)[[:space:]]*5[0-9][0-9]|error:[[:space:]]*5[0-9][0-9]|\(http 5[0-9][0-9]\)'; then
     return 0
   fi
-  if echo "${lower}" | grep -qE \
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
     'internal server error|service unavailable|bad gateway|gateway timeout'; then
     return 0
   fi
-  if echo "${lower}" | grep -qE \
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
     'context deadline exceeded|connection reset|i/o timeout|operation timed out|timed out'; then
     return 0
   fi
   # Go net/http (gh) and curl timeout diagnostics that carry no other marker.
   # Specific phrases only: a bare "timeout" would match branch names such as
   # "agent/42-fix-webhook-timeout".
-  if echo "${lower}" | grep -qE \
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
     'tls handshake timeout|ssl connection timeout|timeout awaiting response headers|connection timeout after|client\.timeout exceeded'; then
     return 0
   fi
@@ -281,8 +302,8 @@ forge_is_transient_error() {
 # include this phrase; other 422/400 validation errors do not.
 forge_is_already_exists_error() {
   local lower
-  lower=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
-  grep -qE 'already exists' <<< "${lower}"
+  lower=$(printf '%s' "$1" | "${_FORGE_RETRY_TR}" '[:upper:]' '[:lower:]')
+  "${_FORGE_RETRY_GREP}" -qE 'already exists' <<< "${lower}"
 }
 
 _forge_retry_notice() {
@@ -312,7 +333,7 @@ _forge_retry_sanitize() {
     # length-limited PR comment.
     text="$(sanitize_failure_detail "${text}" 0)"
   fi
-  text="$(printf '%s' "${text}" | LC_ALL=C tr -d '\000-\010\013-\037\177')"
+  text="$(printf '%s' "${text}" | LC_ALL=C "${_FORGE_RETRY_TR}" -d '\000-\010\013-\037\177')"
   text="${text//%/%25}"
   text="${text//::/%3A%3A}"
   printf '%s' "${text}"
@@ -343,11 +364,11 @@ forge_retry_transient() {
     if [ "${rc}" -eq 0 ]; then
       # shellcheck disable=SC2034
       FORGE_RETRY_LAST_ERROR=""
-      cat "${outfile}"
+      "${_FORGE_RETRY_CAT}" "${outfile}"
       return 0
     fi
 
-    combined=$(cat "${outfile}" "${errfile}")
+    combined=$("${_FORGE_RETRY_CAT}" "${outfile}" "${errfile}")
     if [ "${attempt}" -lt "${max_attempts}" ] && forge_is_transient_error "${combined}"; then
       _forge_retry_notice \
         "Transient forge error (attempt ${attempt}/${max_attempts}); retrying in ${delay}s..."
@@ -390,11 +411,12 @@ POST_FAILURE_DETAIL_MAX_LINES="${POST_FAILURE_DETAIL_MAX_LINES:-30}"
 
 _sanitize_workflow_value() {
   local value="$1"
+  # Order matters: strip control characters (keeping newlines), neutralize
+  # percent signs, then remove workflow-command markers — no encoding
+  # round-trip can reassemble a command from the output.
+  value="$(printf '%s' "${value}" | LC_ALL=C "${_POST_FAILURE_TR}" -d '\000-\010\013-\037\177')"
+  value="${value//%/%25}"
   value="${value//::/}"
-  value="${value//%0A/}"
-  value="${value//%0a/}"
-  value="${value//%0D/}"
-  value="${value//%0d/}"
   printf '%s' "${value}"
 }
 
@@ -584,8 +606,17 @@ build_post_failure_comment() {
   local detail="$4"
   local repo_full_name="$5"
   local retry_command="$6"
+  # Optional: name this label instead of retry_command, where a label is how
+  # to ask for the agent (Jira, fullsend ADR 0096).
+  local retry_label="${7:-}"
 
   local label env_note sanitized_detail run_url detail_block indented_detail
+  local retry_hint="Retry with \`${retry_command}\` if appropriate."
+  local logs_hint="Please check the workflow logs for full details and retry with \`${retry_command}\` if appropriate."
+  if [ -n "${retry_label}" ]; then
+    retry_hint="If appropriate, retry by adding the \`${retry_label}\` label again, removing it first if it is still on the issue."
+    logs_hint="Please check the workflow logs for full details. ${retry_hint}"
+  fi
 
   label="$(post_failure_category_label "${category}")"
   env_note="$(post_failure_security_note "${category}")"
@@ -638,7 +669,7 @@ This is not a successful no-op: staged or untracked files were present when the 
 
 ${env_note}**Workflow run:** ${run_url}
 ${detail_block}${recovery_block}
-Retry with \`${retry_command}\` if appropriate.
+${retry_hint}
 EOF
     return 0
   fi
@@ -650,7 +681,7 @@ The ${agent_kind} agent completed, but the post-${agent_kind} script failed befo
 
 ${env_note}**Workflow run:** ${run_url}
 ${detail_block}${recovery_block}
-Please check the workflow logs for full details and retry with \`${retry_command}\` if appropriate.
+${logs_hint}
 EOF
 }
 
@@ -802,13 +833,18 @@ report_post_failure_to_issue() {
   fi
 
   local detail="${POST_FAILURE_DETAIL:-Post-code script failed before push or PR creation completed.}"
-  local body
+  local body retry_label=""
+  # An external work item's comment can only reach Jira (see below), where
+  # a label is how to ask for the code agent (fullsend ADR 0096).
+  if [ "${EXTERNAL_WORK_ITEM:-false}" = "true" ]; then
+    retry_label="fs:code:ready"
+  fi
   # REPO_FULL_NAME is required by post-code.src.sh setup.
   # Reporting must not replace the original failure, even if rendering fails.
   # shellcheck disable=SC2153
   if ! body="$(build_post_failure_comment \
     "code" "${exit_code}" "${category}" "${detail}" \
-    "${REPO_FULL_NAME}" "/fs-code")"; then
+    "${REPO_FULL_NAME}" "/fs-code" "${retry_label}")"; then
     gha_echo warning "Could not build the post-code failure comment; see workflow logs"
     return 0
   fi
@@ -837,14 +873,14 @@ report_post_failure_to_issue() {
   if declare -F forge_post_issue_comment >/dev/null 2>&1; then
     if ! forge_retry_transient forge_post_issue_comment "${body}"; then
       gha_echo warning "Failed to post error comment to issue #${safe_issue_number}"
-      _post_failure_apply_failed_label "code-agent-failed" "issue" || true
+      _post_failure_apply_failed_label "fs:code:failed" "issue" || true
     fi
   else
     if ! forge_retry_transient gh issue comment "${ISSUE_NUMBER}" \
       --repo "${REPO_FULL_NAME}" \
       --body "${body}"; then
       gha_echo warning "Failed to post error comment to issue #${safe_issue_number}"
-      _post_failure_apply_failed_label "code-agent-failed" "issue" || true
+      _post_failure_apply_failed_label "fs:code:failed" "issue" || true
     fi
   fi
 }
@@ -874,14 +910,14 @@ report_post_failure_to_pr() {
   if declare -F forge_post_pr_comment >/dev/null 2>&1; then
     if ! forge_retry_transient forge_post_pr_comment "${PR_NUMBER}" "${body}"; then
       gha_echo warning "Failed to post error comment to PR #${safe_pr_number}"
-      _post_failure_apply_failed_label "fix-agent-failed" "pr" || true
+      _post_failure_apply_failed_label "fs:fix:failed" "pr" || true
     fi
   else
     if ! forge_retry_transient gh pr comment "${PR_NUMBER}" \
       --repo "${REPO_FULL_NAME}" \
       --body "${body}"; then
       gha_echo warning "Failed to post error comment to PR #${safe_pr_number}"
-      _post_failure_apply_failed_label "fix-agent-failed" "pr" || true
+      _post_failure_apply_failed_label "fs:fix:failed" "pr" || true
     fi
   fi
 }
@@ -1043,8 +1079,8 @@ install_gitleaks() {
 #   source "${SCRIPT_DIR}/lib/precommit-gate.lib.sh"
 #
 # Provides:
-#   precommit_install_deps  — Auto-install pre-commit tool dependencies
-#   precommit_run_gate      — Run pre-commit with optional auto-fix retry
+#   precommit_install_deps     — Auto-install pre-commit tool dependencies
+#   precommit_run_gate         — Run pre-commit with optional auto-fix retry
 #
 # Output contract (set by precommit_run_gate, read by callers):
 #   PRECOMMIT_GATE_RESULT       — "pass" | "fail" | "skip"
@@ -1232,14 +1268,18 @@ signoff_strip_range() {
 }
 
 # ---------------------------------------------------------------------------
-# precommit_install_deps <target_branch>
+# precommit_install_deps <target_branch> [<target_rev>]
 #
 # Auto-install pre-commit tool dependencies from .pre-commit-tools.yaml.
+# The target branch's copy of .pre-commit-tools.yaml is read from
+# <target_rev> (default: origin/<target_branch>); publishing callers pass
+# the SHA they pinned from a fresh fetch of the target.
 # Looks for resolve-precommit-tools.py and install-precommit-tools.sh
 # relative to the calling script, then in workspace fallback paths.
 # ---------------------------------------------------------------------------
 precommit_install_deps() {
   local _pid_target_branch="${1:-main}"
+  local _pid_target_rev="${2:-origin/${_pid_target_branch}}"
 
   if [ ! -f .pre-commit-config.yaml ]; then
     return 0
@@ -1288,7 +1328,7 @@ precommit_install_deps() {
   _pid_manifest="$(mktemp)"
   _pid_local_reg="$(mktemp)"
   local _pid_args=(".")
-  if git show "origin/${_pid_target_branch}:.pre-commit-tools.yaml" \
+  if git show "${_pid_target_rev}:.pre-commit-tools.yaml" \
        > "${_pid_local_reg}" 2>/dev/null; then
     _pid_args+=("--local-registry" "${_pid_local_reg}")
   fi
@@ -1304,7 +1344,159 @@ precommit_install_deps() {
 }
 
 # ---------------------------------------------------------------------------
-# precommit_run_gate <changed_files_var> <scan_range> <target_branch> <merge_base>
+# _precommit_cached_python
+#
+# pre-commit resolves a hook's language_version through PATH: when
+# default_language_version is set, it asks virtualenv for that interpreter
+# before it can build any language:python hook environment. The GitHub runner
+# images put only the OS python on PATH (3.12 on ubuntu-24.04) and keep newer
+# interpreters in the tool cache, which reaches PATH only after
+# actions/setup-python or astral-sh/setup-uv has run. Neither runs in a
+# harness post-script, so a repo that pins a newer interpreter fails to build
+# its hook environments and the gate fails — even for a docs-only change,
+# because the text-file hooks (trailing-whitespace, end-of-file-fixer) live in
+# a language:python repository.
+#
+# Prints the cached executable for the explicit pre-commit default Python
+# declaration. Exact patch pins must match the executable's version. Project
+# metadata does not select pre-commit's hook interpreter.
+#
+# Uses an interpreter already in the runner's tool cache, on hosted or
+# self-hosted runners. Warns rather than downloading one in a post-script.
+#
+# Never fails the run: no declaration, or an interpreter already on PATH, is a
+# silent no-op. An unsatisfiable one warns and leaves the gate to report the
+# failure as it does today.
+#
+# PRECOMMIT_PYTHON_TOOLCACHE_DIR overrides the tool-cache root (tests).
+# ---------------------------------------------------------------------------
+_precommit_cached_python() {
+  local raw="" spec minor arch candidate version version_dir
+  local -a version_dirs
+  local cache_dir="${PRECOMMIT_PYTHON_TOOLCACHE_DIR:-${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}/Python}"
+
+  if [ -f .pre-commit-config.yaml ]; then
+    if ! raw="$(
+      if [[ "$(yq --version 2>/dev/null)" == *mikefarah/yq*" version v4."* ]]; then
+        yq -r '.default_language_version.python | select(tag == "!!str")' .pre-commit-config.yaml 2>/dev/null
+      elif python3 -P -c 'import yaml' >/dev/null 2>&1; then
+        python3 -P - 2>/dev/null <<'PY'
+import yaml
+
+with open(".pre-commit-config.yaml", encoding="utf-8") as config_file:
+    config = yaml.safe_load(config_file)
+if isinstance(config, dict):
+    versions = config.get("default_language_version")
+    if isinstance(versions, dict) and isinstance(versions.get("python"), str):
+        print(versions["python"])
+PY
+      else
+        # Without a YAML parser, recognize only literal block and single-entry
+        # flow mappings. Aliases and other YAML forms need a proper parser.
+        awk '
+          function print_pin(value, quote) {
+            sub(/^[[:space:]]+/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            quote = substr(value, 1, 1)
+            if ((quote == "\"" || quote == "\047") && substr(value, length(value), 1) == quote)
+              value = substr(value, 2, length(value) - 2)
+            if (value ~ /^(python|cpython-)?[0-9]+\.[0-9]+(\.[0-9]+)?$/)
+              print value
+          }
+          { sub(/[[:space:]]+#.*/, ""); sub(/[[:space:]]+$/, "") }
+          /^default_language_version:([[:space:]]|$)/ {
+            sub(/^default_language_version:[[:space:]]*/, "")
+            if ($0 == "") { in_block = 1; next }
+            if (sub(/^\{[[:space:]]*python:[[:space:]]+/, "") && sub(/\}$/, ""))
+              print_pin($0)
+            exit
+          }
+          in_block && /^(#|$)/ { next }
+          in_block && /^[^[:space:]]/ { exit }
+          in_block {
+            match($0, /^ +/)
+            if (!child_indent) child_indent = RLENGTH
+            if (RLENGTH == child_indent && sub(/^ +python:[[:space:]]+/, "")) {
+              print_pin($0)
+              exit
+            }
+          }
+        ' .pre-commit-config.yaml
+      fi
+)"; then
+      gha_echo warning "Could not read the Python declaration in .pre-commit-config.yaml" >&2
+      return 0
+    fi
+  fi
+  spec="$(printf '%s' "${raw}" | tr -d '[:space:]')"
+  spec="${spec//\"/}"
+  spec="${spec//\'/}"
+  spec="${spec#cpython-}"
+  spec="${spec#python}"
+  [[ "${spec}" =~ ^([0-9]+\.[0-9]+)(\.[0-9]+)?$ ]] || return 0
+  minor="${BASH_REMATCH[1]}"
+
+  [[ "${cache_dir}" == /* ]] || cache_dir="${PWD}/${cache_dir}"
+  if [ "${spec}" = "${minor}" ]; then
+    if command -v "python${minor}" >/dev/null 2>&1; then
+      return 0
+    fi
+    version_dirs=("${cache_dir}/${minor}".*)
+  else
+    for candidate in "python${spec}" "python${minor}"; do
+      if version="$(command "${candidate}" --version 2>/dev/null)" &&
+           [ "${version}" = "Python ${spec}" ]; then
+        return 0
+      fi
+    done
+    version_dirs=("${cache_dir}/${spec}")
+  fi
+
+  case "${RUNNER_ARCH:-$(uname -m)}" in
+    X64|x64|x86_64|amd64) arch=x64 ;;
+    ARM64|arm64|aarch64) arch=arm64 ;;
+    *)
+      gha_echo warning "Pre-commit pins Python ${spec}, but the runner architecture has no supported Python tool-cache layout" >&2
+      return 0
+      ;;
+  esac
+
+  for version_dir in "${version_dirs[@]}"; do
+    candidate="${version_dir}/${arch}/bin/python${minor}"
+    [ -x "${candidate}" ] || continue
+    version="$("${candidate}" --version 2>/dev/null)" || continue
+    if [[ "${version}" == "Python ${spec}" ||
+          ( "${spec}" == "${minor}" && "${version}" == "Python ${minor}."* ) ]]; then
+      printf '%s\n' "${candidate}"
+      return 0
+    fi
+  done
+
+  gha_echo warning "Pre-commit pins Python ${spec}, but no matching interpreter was found on PATH or in the ${arch} tool cache" >&2
+  return 0
+}
+
+# Give virtualenv the versioned executable without shadowing the runner's
+# python or pip. The subshell owns both PATH and the temporary directory.
+_precommit_run_with_python() (
+  local interpreter="$1" link_dir="" hook_path="${PATH}"
+  shift
+  if [ -n "${interpreter}" ]; then
+    if link_dir="$(mktemp -d)"; then
+      trap 'rm -rf -- "${link_dir}"' EXIT
+    fi
+    if [ -n "${link_dir}" ] && ln -s "${interpreter}" "${link_dir}/${interpreter##*/}"; then
+      echo "Pre-commit interpreter: using ${interpreter}"
+      hook_path="${link_dir}:${PATH}"
+    else
+      gha_echo warning "Could not expose ${interpreter} to pre-commit"
+    fi
+  fi
+  PATH="${hook_path}" pre-commit run --files "$@"
+)
+
+# ---------------------------------------------------------------------------
+# precommit_run_gate <changed_files_var> <scan_range> <target_branch> <merge_base> [<target_rev>]
 #
 # Run pre-commit on changed files with optional auto-fix retry.
 #
@@ -1317,6 +1509,9 @@ precommit_install_deps() {
 #        stripped before use — they add --first-parent internally instead.
 #   $3 — target branch name (for fallback diff derivation)
 #   $4 — merge-base commit (for diff derivation after auto-fix)
+#   $5 — optional target revision for the fallback diff when $4 is empty
+#        (default: origin/<target_branch>); publishing callers pass the SHA
+#        they pinned from a fresh fetch of the target
 #
 # The function always returns 0.  Callers inspect the output variables to
 # decide what to do (post_fail_to_issue, exit 1, etc.).
@@ -1331,6 +1526,8 @@ precommit_run_gate() {
   local _pg_scan_range="$2"
   local _pg_target_branch="$3"
   local _pg_merge_base="$4"
+  local _pg_target_rev="${5:-origin/${_pg_target_branch}}"
+  local _pg_target_pinned="${5:+true}"
   # signoff_* helpers take a plain git-rev-list range and add --first-parent
   # themselves; strip any "--first-parent " prefix a caller folded into $2
   # for the gitleaks --log-opts use below, so the two don't fight over quoting.
@@ -1367,8 +1564,9 @@ precommit_run_gate() {
   fi
 
   echo "Running pre-commit on changed files..."
-  local _pg_output=""
-  if _pg_output="$(pre-commit run --files "${_pg_files[@]}" 2>&1)"; then
+  local _pg_output="" _pg_python
+  _pg_python="$(_precommit_cached_python)"
+  if _pg_output="$(_precommit_run_with_python "${_pg_python}" "${_pg_files[@]}" 2>&1)"; then
     print_sanitized_gha_log "${_pg_output}"
     echo "Pre-commit passed — all hooks clean"
     # shellcheck disable=SC2034
@@ -1453,9 +1651,14 @@ precommit_run_gate() {
     if [ -n "${_pg_merge_base}" ]; then
       _pg_new_changed="$(git diff --name-only "${_pg_merge_base}..HEAD")"
     else
-      _pg_new_changed="$(git diff --name-only \
-        "origin/${_pg_target_branch}..HEAD" 2>/dev/null \
-        || git diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+      if [ "${_pg_target_pinned}" = "true" ]; then
+        # A pinned target leaves no reason to guess a narrower range.
+        _pg_new_changed="$(git diff --name-only "${_pg_target_rev}..HEAD" 2>/dev/null || true)"
+      else
+        _pg_new_changed="$(git diff --name-only \
+          "${_pg_target_rev}..HEAD" 2>/dev/null \
+          || git diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+      fi
     fi
 
     if [ -z "${_pg_new_changed}" ]; then
@@ -1476,7 +1679,7 @@ precommit_run_gate() {
 
     # Single retry.
     local _pg_retry_output=""
-    if _pg_retry_output="$(pre-commit run --files "${_pg_files[@]}" 2>&1)"; then
+    if _pg_retry_output="$(_precommit_run_with_python "${_pg_python}" "${_pg_files[@]}" 2>&1)"; then
       print_sanitized_gha_log "${_pg_retry_output}"
       if git diff --name-only -- "${_pg_files[@]}" | grep -q .; then
         # shellcheck disable=SC2034
@@ -2076,6 +2279,374 @@ jira_auth_fullsend() {
   fi
 }
 # END bundled: lib/jira-auth.lib.sh
+# shellcheck source=lib/trusted-target.lib.sh
+# BEGIN bundled: lib/trusted-target.lib.sh
+# shellcheck shell=bash
+# trusted-target.lib.sh — fetch the target branch fresh and pin its SHA once.
+#
+# refs/remotes/origin/<target> in the downloaded repository is a local ref
+# that the sandbox could have moved or deleted. The post-scripts size the
+# authoritative secret scan and the pre-commit file list from the target
+# branch, so they read it from a fresh fetch over the push remote, never from
+# that ref, and reuse the pinned SHA instead of re-reading the mutable ref.
+#
+# The caller provides forge_push_remote_url (the forge ops lib),
+# forge_retry_transient (forge-transient-retry.lib.sh), and
+# _redact_literal_token, print_sanitized_gha_log, sanitize_gha_log_output
+# and _POST_FAILURE_CAT (post-failure-report.lib.sh, loaded first in both
+# post-scripts), and sets TARGET_BRANCH and PUSH_TOKEN.
+
+[[ -n "${TRUSTED_TARGET_SH_LOADED:-}" ]] && return 0
+TRUSTED_TARGET_SH_LOADED=1
+
+
+# Set once by a completed pin and reused for the rest of the process; the
+# library is one-shot by contract — callers must not reset it. The single
+# exception is the controlled re-entry inside the library itself for the
+# moved-target race (see the cat-file check at the end).
+TRUSTED_TARGET_SHA=""
+
+# trusted_target_fetch_pin <fail_fn>
+#
+# Read the tip of refs/heads/${TARGET_BRANCH} from the remote, fetch that
+# branch, and set TRUSTED_TARGET_SHA to the tip ls-remote observed. Later
+# calls reuse the pinned SHA without fetching again.
+#
+# The SHA comes from the ls-remote output parsed in this shell, never from a
+# file or ref read back from the repository afterwards: files under .git can
+# be rewritten by processes this script does not control. ls-remote runs
+# outside the repository against a URL built here, so the repository's own
+# config (url.*.insteadOf and the like) cannot point it elsewhere.
+#
+# The credentialed fetch never runs inside the repository: the branch is
+# fetched into a bare repository created under a fresh empty directory. A
+# second, token-free fetch from that path then moves the objects into this
+# repository, locked to the file transport via GIT_ALLOW_PROTOCOL=file so no
+# protocol.*.allow config, including one planted by the checkout, can allow
+# anything else. The objects land via the FETCH_HEAD file — the refspec has
+# no destination, so no ref is written — and
+# refs/remotes/origin/${TARGET_BRANCH} is then refreshed
+# with update-ref --no-deref for compatibility, but callers must use
+# TRUSTED_TARGET_SHA for decisions.
+# The pin names the commit the remote reported; the integrity of the
+# downloaded object store is the download boundary's concern, not this
+# helper's.
+#
+# <fail_fn> is the caller's failure reporter (post_fail_to_pr or
+# post_fail_to_issue); it is called as `<fail_fn> setup-error <detail>` and
+# must not return.
+#
+# The CA keys Git resolves for the checkout are carried into the probe
+# subshells only, appended after any inherited GIT_CONFIG_* entries, so
+# the caller's environment is never modified by the pin.
+
+# _pin_apply_ca_keys — append the CA keys collected by trusted_target_fetch_pin
+# (in _PIN_CA_*) after any inherited GIT_CONFIG_* entries. Call only inside an
+# isolated probe subshell; the caller's environment is never modified.
+_pin_apply_ca_keys() {
+  [ "${_PIN_CA_COUNT:-0}" -gt 0 ] || return 0
+  local _count="${GIT_CONFIG_COUNT:-0}" _i=0 _name
+  [[ "${_count}" =~ ^[0-9]+$ ]] || _count=0
+  while [ "${_i}" -lt "${_PIN_CA_COUNT}" ]; do
+    _name="_PIN_CA_KEY_${_i}"
+    printf -v "GIT_CONFIG_KEY_${_count}" '%s' "${!_name}"
+    _name="_PIN_CA_VALUE_${_i}"
+    printf -v "GIT_CONFIG_VALUE_${_count}" '%s' "${!_name}"
+    export "GIT_CONFIG_KEY_${_count}" "GIT_CONFIG_VALUE_${_count}"
+    _count=$((_count + 1))
+    _i=$((_i + 1))
+  done
+  export GIT_CONFIG_COUNT="${_count}"
+}
+
+# _pin_release_ca — drop the stashed CA keys from this shell's environment.
+_pin_release_ca() {
+  local _i=0
+  while [ "${_i}" -lt "${_PIN_CA_COUNT:-0}" ]; do
+    unset "_PIN_CA_KEY_${_i}" "_PIN_CA_VALUE_${_i}"
+    _i=$((_i + 1))
+  done
+  unset _PIN_CA_COUNT
+}
+
+# _pin_cleanup_temps — remove the probe's temporary directories and files.
+_pin_cleanup_temps() {
+  local d
+  for d in "$@"; do
+    [ -n "${d}" ] && rm -rf "${d}"
+  done
+  return 0
+}
+
+# _pin_declares_partial_clone <git -c args...> — succeed when the checkout's
+# config names a promisor remote (extensions.partialClone, any
+# remote.<name>.partialclonefilter with any value, or any
+# remote.<name>.promisor set to true), the config Git reads to decide on an
+# on-demand object fetch. A config read that fails for any other reason
+# counts as a partial clone. Reading config runs nothing.
+_pin_declares_partial_clone() {
+  local rc=0 values line
+  git "$@" config --get extensions.partialClone >/dev/null 2>&1 || rc=$?
+  [ "${rc}" -ne 1 ] && return 0
+  rc=0
+  git "$@" config --get-regexp '^remote\..+\.partialclonefilter$' >/dev/null 2>&1 || rc=$?
+  [ "${rc}" -ne 1 ] && return 0
+  rc=0
+  values="$(git "$@" config --bool --get-regexp '^remote\..+\.promisor$' 2>/dev/null)" || rc=$?
+  [ "${rc}" -eq 1 ] && return 1
+  [ "${rc}" -ne 0 ] && return 0
+  while IFS= read -r line; do
+    [ "${line##* }" = "true" ] && return 0
+  done <<< "${values}"
+  return 1
+}
+
+_PIN_PARTIAL_CLONE_DETAIL="The checkout declares a partial clone; the target pin needs a full object store."
+
+# trusted_target_require_full_object_store <fail_fn>
+#
+# Stop the run through <fail_fn> (`<fail_fn> setup-error <detail>`, must not
+# return) when the checkout declares a partial clone, then export
+# GIT_NO_LAZY_FETCH=1 for the rest of the run. Call it once, before the first
+# repository Git read, on every path: every later Git command, gitleaks
+# included, needs a full object store. Git releases that ignore
+# GIT_NO_LAZY_FETCH rely on the refusal alone.
+trusted_target_require_full_object_store() {
+  local fail_fn="${1:-}"
+  if [ -z "${fail_fn}" ]; then
+    echo "trusted_target_require_full_object_store: missing <fail_fn> argument" >&2
+    exit 2
+  fi
+  if _pin_declares_partial_clone; then
+    "${fail_fn}" setup-error "${_PIN_PARTIAL_CLONE_DETAIL}"
+    exit 1
+  fi
+  export GIT_NO_LAZY_FETCH=1
+}
+
+trusted_target_fetch_pin() {
+  local fail_fn="${1:-}"
+  if [ -z "${fail_fn}" ]; then
+    echo "trusted_target_fetch_pin: missing <fail_fn> argument" >&2
+    exit 2
+  fi
+  local _safe_branch
+  _safe_branch="$(sanitize_gha_log_output "${TARGET_BRANCH}")"
+  local remote_url ls_dir ls_output ls_err_file ls_err ls_rc fetch_output fetch_rc
+  local fetch_dir bare
+  local line sha ref pinned="" matches=0
+  # The repository's own hooks, fsmonitor, alternate-refs command, and ext::
+  # transport commands must not run during these operations (command-line -c
+  # overrides repo config). Uses the same hook/fsmonitor keys as
+  # uncommitted_work_status in post-code. The in-repo cat-file and update-ref
+  # calls also set GIT_NO_LAZY_FETCH=1, plus GIT_ALLOW_PROTOCOL=file for Git
+  # that ignores it (before 2.44.1/2.45.0 and the April 2024 maintenance
+  # releases), so a missing object never triggers a partial-clone fetch.
+  # A checkout that declares a partial clone is refused before either call
+  # runs, since older Git can still fetch from a file:// promisor remote.
+  local pin_cfg=(-c core.hooksPath=/dev/null -c core.fsmonitor=false
+    -c core.useBuiltinFSMonitor=false -c core.alternateRefsCommand=
+    -c protocol.ext.allow=never)
+  # Remove the probe's temporary files even when the ERR trap in the caller
+  # stops the run mid-function; disarmed on the success path. Note the
+  # disarm drops any caller EXIT trap — callers set none at top level
+  # today (post-code's only EXIT trap lives inside a subshell).
+  trap '_pin_cleanup_temps "${ls_dir:-}" "${ls_err_file:-}" "${fetch_dir:-}"' EXIT
+  if [ -n "${TRUSTED_TARGET_SHA}" ]; then
+    trap - EXIT
+    return 0
+  fi
+  if ! git check-ref-format --branch "${TARGET_BRANCH}" >/dev/null 2>&1; then
+    "${fail_fn}" setup-error \
+      "Target branch name is not valid for refs/heads/."
+    exit 1
+  fi
+  # The post-scripts already ran trusted_target_require_full_object_store at
+  # setup; this repeat keeps the pin safe for any caller that did not.
+  if _pin_declares_partial_clone "${pin_cfg[@]}"; then
+    "${fail_fn}" setup-error "${_PIN_PARTIAL_CLONE_DETAIL}"
+    exit 1
+  fi
+  echo "Fetching target branch ${_safe_branch}..."
+  if ! remote_url="$(forge_push_remote_url "${PUSH_TOKEN}")" || [ -z "${remote_url}" ]; then
+    "${fail_fn}" setup-error \
+      "Could not build the push remote URL to fetch target branch '${_safe_branch}'."
+    exit 1
+  fi
+  # Collect the CA keys Git resolves for the checkout — local plus the
+  # host's global/system config, where runner-provided private-CA settings
+  # typically live — for the isolated probes; nothing else that Git would
+  # read is passed on. Local-scope keys are deliberate: the fullsend
+  # download boundary verifies them — it rebuilds the checkout's local
+  # config from the trusted pre-upload snapshot, with http.* CA keys an
+  # explicit allowlist entry and nothing copied from the downloaded tree
+  # (fullsend internal/sandbox/snapshot.go), so the keys present in a
+  # supported pairing are host-restored, not agent-planted. On a pairing
+  # that skips that rebuild this trust does not hold; the probes forward
+  # whatever CA config the checkout resolves. The keys are stashed in
+  # _PIN_CA_* and appended inside the probe subshells only, so this
+  # shell's GIT_CONFIG_* — whatever git_graph_policy_init exported — is
+  # never modified.
+  local _ci_count=0 _ci_line
+  while IFS= read -r -d '' _ci_line; do
+    printf -v "_PIN_CA_KEY_${_ci_count}" '%s' "${_ci_line%%$'\n'*}"
+    printf -v "_PIN_CA_VALUE_${_ci_count}" '%s' "${_ci_line#*$'\n'}"
+    export "_PIN_CA_KEY_${_ci_count}" "_PIN_CA_VALUE_${_ci_count}"
+    _ci_count=$((_ci_count + 1))
+  done < <(git config --null --get-regexp '^http.*(sslcainfo|sslcapath)$' 2>/dev/null)
+  export _PIN_CA_COUNT="${_ci_count}"
+  # Run ls-remote from an empty directory outside the repository, with the
+  # repository-locating variables cleared, so no repo-local config is read.
+  # The token is in this command's argv, as it is for git push URLs here.
+  ls_dir="$(mktemp -d)"
+  ls_err_file="$(mktemp)"
+  if ls_output="$(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
+        GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE
+      # shellcheck disable=SC2030
+      export GIT_CEILING_DIRECTORIES="${ls_dir%/*}"
+      _pin_apply_ca_keys
+      forge_retry_transient git -C "${ls_dir}" "${pin_cfg[@]}" ls-remote -- \
+        "${remote_url}" "refs/heads/${TARGET_BRANCH}" 2>"${ls_err_file}")"; then
+    ls_rc=0
+  else
+    ls_rc=$?
+  fi
+  ls_err="$("${_POST_FAILURE_CAT}" "${ls_err_file}")"
+  rm -f "${ls_err_file}"
+  rmdir "${ls_dir}" 2>/dev/null || true
+  ls_err="$(_redact_literal_token "${ls_err}" "${PUSH_TOKEN}")"
+  if [ "${ls_rc}" -ne 0 ]; then
+    print_sanitized_gha_log "${ls_err}" stderr
+    "${fail_fn}" setup-error \
+      "Could not fetch target branch '${_safe_branch}': $(sanitize_failure_detail "${ls_err}")"
+    exit 1
+  fi
+  # ls-remote patterns match ref-name tails; keep only the exact ref.
+  while IFS= read -r line; do
+    [ -z "${line}" ] && continue
+    sha="${line%%$'\t'*}"
+    ref="${line#*$'\t'}"
+    if [ "${ref}" = "refs/heads/${TARGET_BRANCH}" ]; then
+      matches=$((matches + 1))
+      pinned="${sha}"
+    fi
+  done <<< "${ls_output}"
+  if [ "${matches}" -ne 1 ] || [[ ! "${pinned}" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+    "${fail_fn}" setup-error \
+      "Could not resolve target branch '${_safe_branch}' on the remote to a single commit SHA."
+    exit 1
+  fi
+  fetch_rc=0
+  fetch_output=""
+  if GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=file git "${pin_cfg[@]}" cat-file -e "${pinned}^{commit}" 2>/dev/null; then
+    # The pinned commit already arrived with the checkout (the agent forked
+    # from this tip), so the isolated download is skipped; only the tracking
+    # ref is refreshed, without the token.
+    if ! GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=file git "${pin_cfg[@]}" update-ref --no-deref "refs/remotes/origin/${TARGET_BRANCH}" "${pinned}"; then
+      "${fail_fn}" setup-error \
+        "Could not update refs/remotes/origin/${_safe_branch} to the pinned target."
+      exit 1
+    fi
+    trap - EXIT
+    _pin_release_ca
+    TRUSTED_TARGET_SHA="${pinned}"
+    echo "Target branch ${_safe_branch} pinned at ${TRUSTED_TARGET_SHA}"
+    return 0
+  else
+    # The credentialed fetch never runs inside the repository either. The
+    # branch is fetched into a bare repository created under a fresh empty
+    # directory (its only config is what git init wrote, from an empty
+    # template). A second, token-free fetch from that path then moves the
+    # objects into this repository through FETCH_HEAD, locked to the file
+    # transport via GIT_ALLOW_PROTOCOL=file — no protocol.*.allow config,
+    # including one planted by the checkout, can turn it into ssh/http —
+    # and the fetch shares the redirected group so its output is redacted
+    # and sanitized. refs/remotes/origin/${TARGET_BRANCH} is written only
+    # after the pinned commit is verified present, with update-ref
+    # --no-deref, so a planted symref there is replaced, never followed.
+    fetch_dir="$(mktemp -d)"
+    bare="${fetch_dir}/target.git"
+    if fetch_output="$(
+          unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
+            GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE
+          # Neither fetch needs PUSH_TOKEN in its environment: the
+          # credentialed one carries it in remote_url's argv.
+          # shellcheck disable=SC2030
+          unset PUSH_TOKEN
+          # shellcheck disable=SC2031
+          export GIT_CEILING_DIRECTORIES="${fetch_dir%/*}"
+          _pin_apply_ca_keys
+          {
+            git -C "${fetch_dir}" "${pin_cfg[@]}" init -q --bare \
+              --template= -b "${TARGET_BRANCH}" "${bare}" &&
+            forge_retry_transient git -C "${fetch_dir}" "${pin_cfg[@]}" \
+              --git-dir "${bare}" fetch --no-tags --no-recurse-submodules -- \
+              "${remote_url}" \
+              "+refs/heads/${TARGET_BRANCH}:refs/heads/${TARGET_BRANCH}" &&
+            # Lock the in-repo object fetch to the file transport from here
+            # on: GIT_ALLOW_PROTOCOL overrides every protocol.*.allow key,
+            # including one planted by the checkout. Scoped to this subshell,
+            # so the credentialed fetch above (https) stays allowed.
+            export GIT_ALLOW_PROTOCOL=file &&
+            # One-sided refspec: objects land and only the .git/FETCH_HEAD
+            # file is written — no ref is created or updated, so no planted
+            # symref is followed and no branch named FETCH_HEAD appears.
+            git "${pin_cfg[@]}" fetch --no-tags --no-recurse-submodules -- \
+              "${bare}" \
+              "refs/heads/${TARGET_BRANCH}"
+          } 2>&1
+        )"; then
+      fetch_rc=0
+    else
+      fetch_rc=$?
+    fi
+    rm -rf "${fetch_dir}" 2>/dev/null || true
+  fi
+  # Redact PUSH_TOKEN before any output can reach a log line or a posted
+  # failure message: print_sanitized_gha_log only strips GHA workflow-command
+  # syntax, not credential values, and forge_mask_token's ::add-mask:: is a
+  # documented no-op on GitLab CI.
+  fetch_output="$(_redact_literal_token "${fetch_output}" "${PUSH_TOKEN}")"
+  if [ "${fetch_rc}" -ne 0 ]; then
+    print_sanitized_gha_log "${fetch_output}" stderr
+    "${fail_fn}" setup-error \
+      "Could not fetch target branch '${_safe_branch}': $(sanitize_failure_detail "${fetch_output}")"
+    exit 1
+  fi
+  if [ -n "${fetch_output}" ]; then
+    print_sanitized_gha_log "${fetch_output}"
+  fi
+  # Non-zero means the pinned commit is considered absent: the run stops.
+  # The remote may have moved between the ls-remote and the fetch
+  # (force-push): the old pinned commit is then not in this fetch.
+  # Re-observe and fetch once more; the nested call sets TRUSTED_TARGET_SHA
+  # itself and exits on a hard failure, so returning from it means success.
+  if ! GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=file git "${pin_cfg[@]}" cat-file -e "${pinned}^{commit}" 2>/dev/null; then
+    if [ "${_PIN_RESOLVED_RETRY:-0}" != "1" ]; then
+      _PIN_RESOLVED_RETRY=1
+      TRUSTED_TARGET_SHA=""
+      trusted_target_fetch_pin "$1"
+      return 0
+    fi
+    "${fail_fn}" setup-error \
+      "Target branch '${_safe_branch}' commit ${pinned} is not present after the fetch."
+    exit 1
+  fi
+  # The pinned commit is verified present, so the tracking ref can be
+  # written to it now — never through a planted symref, and never before
+  # the objects it names are actually in this repository.
+  if ! GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=file git "${pin_cfg[@]}" update-ref --no-deref \
+      "refs/remotes/origin/${TARGET_BRANCH}" "${pinned}"; then
+    "${fail_fn}" setup-error \
+      "Could not update refs/remotes/origin/${_safe_branch} to the pinned target."
+    exit 1
+  fi
+  trap - EXIT
+  _pin_release_ca
+  TRUSTED_TARGET_SHA="${pinned}"
+  echo "Target branch ${_safe_branch} pinned at ${TRUSTED_TARGET_SHA}"
+}
+# END bundled: lib/trusted-target.lib.sh
 
 # SCRIPT_DIR is used by code-ops.lib.sh dispatcher to locate forge-specific
 # ops libraries. Not directly referenced in this file.
@@ -2097,6 +2668,27 @@ CODE_OPS_SH_LOADED=1
 # pre-code scripts that wrap commands outside the forge-specific libs).
 # shellcheck source=forge-transient-retry.lib.sh
 # (already bundled: lib/forge-transient-retry.lib.sh)
+# shellcheck source=forge-push-url.lib.sh
+# BEGIN bundled: lib/forge-push-url.lib.sh
+# forge-push-url.lib.sh — Shared builder for the credentialed push URL.
+#
+# GitHub uses x-access-token with the server URL; GitLab uses oauth2 with the
+# trusted origin. The shape is identical otherwise, so both forge families
+# build through _forge_push_url_build instead of duplicating the format.
+
+# shellcheck shell=bash
+
+[[ -n "${FORGE_PUSH_URL_SH_LOADED:-}" ]] && return 0
+FORGE_PUSH_URL_SH_LOADED=1
+
+# _forge_push_url_build <user> <host> <token> — print
+#   https://<user>:<token>@<host>/<REPO_FULL_NAME>.git
+# <host> must carry no scheme. REPO_FULL_NAME comes from the environment.
+_forge_push_url_build() {
+  local user="$1" host="$2" token="$3"
+  printf '%s\n' "https://${user}:${token}@${host}/${REPO_FULL_NAME}.git"
+}
+# END bundled: lib/forge-push-url.lib.sh
 
 case "${FULLSEND_FORGE:-}" in
   github)
@@ -2119,6 +2711,8 @@ GITHUB_CODE_OPS_SH_LOADED=1
 
 # shellcheck source=forge-transient-retry.lib.sh
 # (already bundled: lib/forge-transient-retry.lib.sh)
+# shellcheck source=forge-push-url.lib.sh
+# (already bundled: lib/forge-push-url.lib.sh)
 # forge_push_branch: a plain git push, or with GITHUB_SIGNED_COMMITS=true the
 # API publish that gets the commits signed by GitHub.
 # shellcheck source=github-signed-push.lib.sh
@@ -2721,11 +3315,17 @@ forge_get_default_branch() {
   GH_TOKEN="${token}" gh api "repos/${REPO_FULL_NAME}" --jq '.default_branch' 2>/dev/null || echo 'main'
 }
 
-forge_set_push_remote() {
+# forge_push_remote_url TOKEN — print the credentialed push URL.
+forge_push_remote_url() {
   local token="$1" server
   server=$(_github_server_url) || return 1
-  git remote set-url origin \
-    "https://x-access-token:${token}@${server#https://}/${REPO_FULL_NAME}.git"
+  _forge_push_url_build x-access-token "${server#https://}" "${token}"
+}
+
+forge_set_push_remote() {
+  local url
+  url="$(forge_push_remote_url "$1")" || return 1
+  git remote set-url origin "${url}"
 }
 
 forge_check_remote_branch() {
@@ -2955,6 +3555,8 @@ _validate_gitlab_origin() {
   fi
 }
 # END bundled: lib/gitlab-host-validation.lib.sh
+# shellcheck source=forge-push-url.lib.sh
+# (already bundled: lib/forge-push-url.lib.sh)
 # shellcheck source=forge-transient-retry.lib.sh
 # (already bundled: lib/forge-transient-retry.lib.sh)
 
@@ -3277,10 +3879,17 @@ forge_get_default_branch() {
   echo "${project_json}" | jq -r '.default_branch // "main"' 2>/dev/null || echo 'main'
 }
 
+# forge_push_remote_url TOKEN — print the credentialed push URL.
+forge_push_remote_url() {
+  local token="$1" origin
+  origin="$(_gitlab_trusted_origin)" || return 1
+  _forge_push_url_build oauth2 "${origin#https://}" "${token}"
+}
+
 forge_set_push_remote() {
-  local token="$1"
-  git remote set-url origin \
-    "https://oauth2:${token}@${GITLAB_HOST}/${REPO_FULL_NAME}.git"
+  local url
+  url="$(forge_push_remote_url "$1")" || return 1
+  git remote set-url origin "${url}"
 }
 
 # forge_push_branch BRANCH [--force-with-lease] — plain git push.
@@ -3564,13 +4173,19 @@ esac
 [[ -n "${LABELS_SH_LOADED:-}" ]] && return 0
 LABELS_SH_LOADED=1
 
-MANDATORY_LABELS=("ready-for-review" "ready-to-code" "ready-for-triage")
+MANDATORY_LABELS=(
+  "ready-for-review" "ready-to-code" "ready-for-triage"
+  "fs:review:ready" "fs:code:ready" "fs:triage:ready"
+)
 
 _labels_mandatory_defaults() {
   printf '%s\t%s\t%s\n' \
     "ready-for-review" "Triggers review agent dispatch" "0E8A16" \
     "ready-to-code" "Triggers code agent dispatch" "0E8A16" \
-    "ready-for-triage" "Triggers triage agent dispatch" "0E8A16"
+    "ready-for-triage" "Triggers triage agent dispatch" "0E8A16" \
+    "fs:review:ready" "Triggers review agent dispatch" "0E8A16" \
+    "fs:code:ready" "Triggers code agent dispatch" "0E8A16" \
+    "fs:triage:ready" "Triggers triage agent dispatch" "0E8A16"
 }
 
 forge_ensure_label() {
@@ -3752,18 +4367,16 @@ post_jira_code_comment() {
   return "${_comment_rc}"
 }
 
-_post_jira_code_comment_inner() {
-  local marker="$1"
-  local body="$2"
-
-  if [[ ! "${WORK_ITEM_URL}" =~ ^https://([a-zA-Z0-9.-]+\.atlassian\.net)/browse/([A-Z][A-Z0-9]*)-([0-9]+)$ ]]; then
+# Fails unless the work-item URL is a Jira Cloud issue URL that matches
+# WORK_ITEM_KEY and JIRA_BASE_URL. Shared by every Jira write and by the PR/MR
+# origin metadata, so an inconsistent identity is never published.
+validate_jira_work_item_identity() {
+  if [[ ! "${WORK_ITEM_URL}" =~ ^https://([a-zA-Z0-9.-]+\.atlassian\.net)/browse/([A-Z][A-Z0-9_]*)-([0-9]+)$ ]]; then
     gha_echo error "FULLSEND_WORK_ITEM_URL is not a Jira Cloud issue URL"
     return 1
   fi
   local jira_url="https://${BASH_REMATCH[1]}"
-  local project="${BASH_REMATCH[2]}"
-  local number="${BASH_REMATCH[3]}"
-  if [ "${project}-${number}" != "${WORK_ITEM_KEY}" ]; then
+  if [ "${BASH_REMATCH[2]}-${BASH_REMATCH[3]}" != "${WORK_ITEM_KEY}" ]; then
     gha_echo error "FULLSEND_WORK_ITEM_KEY does not match the Jira issue in FULLSEND_WORK_ITEM_URL"
     return 1
   fi
@@ -3775,6 +4388,16 @@ _post_jira_code_comment_inner() {
     gha_echo error "JIRA_BASE_URL does not match the Jira host in FULLSEND_WORK_ITEM_URL"
     return 1
   fi
+}
+
+_post_jira_code_comment_inner() {
+  local marker="$1"
+  local body="$2"
+
+  validate_jira_work_item_identity || return 1
+  # Validated against WORK_ITEM_URL above.
+  local project="${WORK_ITEM_KEY%-*}"
+  local number="${WORK_ITEM_KEY##*-}"
   # The credentials were withheld from the environment at the start of the
   # script (see "Jira credential isolation"); they are passed to the trusted
   # CLI below and nowhere else. The email is optional: without it the CLI
@@ -3892,6 +4515,11 @@ fi
 RECOVERY_REPO_READY=false
 BRANCH_PUSHED=false
 
+# Reject inconsistent Jira identity before repository processing or any push.
+if [ "${WORK_ITEM_TRACKER}" = "jira" ]; then
+  validate_jira_work_item_identity || exit 1
+fi
+
 trap 'report_post_failure_to_issue' ERR
 
 if [ "${REPO_DIR}" != "." ]; then
@@ -3901,7 +4529,6 @@ if [ "${REPO_DIR}" != "." ]; then
   fi
   cd "${REPO_DIR}"
 fi
-RECOVERY_REPO_READY=true
 
 # The checkout came from the agent's sandbox and can rewrite ancestry
 # (refs/replace, grafts, commit-graph); pin Git to the stored graph first.
@@ -3942,6 +4569,17 @@ if [ "${FULLSEND_FORGE}" = "gitlab" ]; then
   GITLAB_HOST="${_url_host}"
 fi
 
+# A partial clone fetches missing objects on demand through the transport
+# its config names. Refuse one before the first repository Git read, on
+# every path, and turn lazy fetch off for the rest of the run. Placed after
+# the GitLab block so the failure comment has its API host.
+trusted_target_require_full_object_store post_fail_to_issue
+RECOVERY_REPO_READY=true
+MERGE_BASE=""
+TARGET_BRANCH=""
+DEFAULT_BRANCH=""
+
+# ---------------------------------------------------------------------------
 # Scan optional public text with built-in rules, not repository policy.
 # A file source skips .gitleaks.toml discovery; the private working directory
 # and explicit ignore path prevent .gitleaksignore discovery. The subshell
@@ -3972,6 +4610,7 @@ scan_public_text() (
 post_noop_comment() {
   local reason="$1"
   local issue_ref
+  local retry_hint="Retry with \`/fs-code\` if appropriate."
 
   if [ "${EXTERNAL_WORK_ITEM}" = "true" ]; then
     gha_echo notice "No PR created for ${WORK_ITEM_KEY}: ${reason}"
@@ -3979,6 +4618,8 @@ post_noop_comment() {
       return 0
     fi
     issue_ref="${WORK_ITEM_KEY}"
+    # On Jira a label is how to ask for the code agent (fullsend ADR 0096).
+    retry_hint="If appropriate, retry by adding the \`fs:code:ready\` label again, removing it first if it is still on the issue."
   else
     issue_ref="issue #$(_sanitize_workflow_value "${ISSUE_NUMBER}")"
     _post_failure_ensure_token
@@ -4026,7 +4667,7 @@ ${detail_block}
 
 **Workflow run:** ${run_url}
 
-Retry with \`/fs-code\` if appropriate."
+${retry_hint}"
 
   if [ "${EXTERNAL_WORK_ITEM}" = "true" ]; then
     if ! post_jira_code_comment "${JIRA_OUTCOME_MARKER}" "${body}"; then
@@ -4464,9 +5105,9 @@ ${untracked_list}"
   # tree's attributes mark -diff) as compressed base85, which the text scan
   # cannot see through. Withhold the patch rather than risk shipping an
   # unscanned credential in the uploaded artifact. numstat reports "-" for
-  # both counts on binary files; deletions add no new content.
+  # both counts on binary files. A binary deletion also encodes the old blob.
   local withheld="" scan_rc=0 numstat_out numstat_added numstat_deleted has_binary=false
-  if ! numstat_out="$(git diff-tree -r --numstat --diff-filter=d "${base}" "${tree}" 2>/dev/null)"; then
+  if ! numstat_out="$(git diff-tree -r --numstat "${base}" "${tree}" 2>/dev/null)"; then
     withheld="the patch could not be checked for binary content"
   else
     while IFS=$'\t' read -r numstat_added numstat_deleted _; do
@@ -4548,27 +5189,36 @@ Then push the branch and open a pull request.${workflow_note}"
   gha_echo notice "Recovery patch saved to ${POST_FAILURE_RECOVERY_PATCH}"
 }
 
+# Never take a recovery baseline from the sandbox's origin refs or HEAD.
+# The pin helper requires a failure handler that exits.
+recovery_target_pin() (
+  TARGET_BRANCH="${TARGET_BRANCH:-${DEFAULT_BRANCH:-}}"
+  [ -n "${TARGET_BRANCH}" ] || exit 1
+  # shellcheck disable=SC2317  # Called by name inside trusted_target_fetch_pin.
+  recovery_pin_failed() { exit 1; }
+  trusted_target_fetch_pin recovery_pin_failed >/dev/null || exit 1
+  printf '%s' "${TRUSTED_TARGET_SHA}"
+)
+
 post_failure_capture_recovery() {
-  local category="$1" base="${MERGE_BASE:-}" ref work_dir
+  local category="$1" base="${MERGE_BASE:-}" work_dir
   POST_FAILURE_RECOVERY_NOTE=""
   POST_FAILURE_RECOVERY_PATCH=""
   if [ "${RECOVERY_REPO_READY}" != "true" ] || [ "${BRANCH_PUSHED}" = "true" ]; then
     return 0
   fi
 
-  # The starting commit must come from the remote, never from the agent's
-  # own HEAD: a patch against HEAD silently omits everything the agent
-  # already committed. Prefer the merge-base; when that fails, use the
-  # resolved origin/<ref> commit itself, as the main script's
-  # origin/${TARGET_BRANCH}..HEAD fallback does. With neither, report
-  # recovery as unavailable.
+  # Early validation or a timeout can leave work before the normal pin.
+  # Use the same trusted lookup in a subshell. Its failure must neither
+  # recurse into reporting nor replace the original failure.
   if [ -z "${base}" ]; then
-    for ref in "${TARGET_BRANCH:-}" "${DEFAULT_BRANCH:-}" HEAD; do
-      [ -z "${ref}" ] && continue
-      base="$(git merge-base "origin/${ref}" HEAD 2>/dev/null)" && break
-      base="$(git rev-parse --verify -q "origin/${ref}^{commit}" 2>/dev/null)" && break
-      base=""
-    done
+    local pin="${TRUSTED_TARGET_SHA:-}"
+    if [ -z "${pin}" ] && [[ "${category}" == uncommitted-work || "${category}" == branch-validation ]]; then
+      pin="$(recovery_target_pin)" || pin=""
+    fi
+    if [ -n "${pin}" ]; then
+      base="$(trusted_git merge-base "${pin}" HEAD 2>/dev/null)" || base="${pin}"
+    fi
   fi
   if [ -z "${base}" ]; then
     recovery_unavailable "the starting commit could not be determined, so committed work cannot be captured as a patch"
@@ -4579,7 +5229,13 @@ post_failure_capture_recovery() {
     recovery_unavailable "a temporary directory could not be created"
     return 0
   fi
+  # The snapshot handles unscanned patch contents and paths. Keep
+  # them out of the shell trace even when the scanner rejects the patch.
+  local restore_trace=false
+  [[ $- == *x* ]] && restore_trace=true
+  set +x
   recovery_snapshot "${category}" "${base}" "${work_dir}"
+  if [ "${restore_trace}" = true ]; then set -x; fi
   rm -rf "${work_dir}"
   if [ -n "${POST_FAILURE_RECOVERY_NOTE}" ]; then
     print_sanitized_gha_log "${POST_FAILURE_RECOVERY_NOTE}"
@@ -4594,9 +5250,6 @@ post_failure_capture_recovery() {
 # validates it against CODE_ALLOWED_TARGET_BRANCHES (comma-separated list
 # or "*" for any). When unset, only the auto-detected default branch is
 # allowed. Falls back to "main" if the API call fails.
-#
-# This runs after the recovery hook and its dependencies are defined, so a
-# branch-validation failure still preserves the agent's work as a patch.
 # ---------------------------------------------------------------------------
 AGENT_TARGET=""
 # Prefer the validated iteration when set. Trust boundary:
@@ -4706,15 +5359,25 @@ echo "Token source: ${PUSH_TOKEN_SOURCE:-unknown}"
 
 # ---------------------------------------------------------------------------
 # 2. Compute changed files
+#
+# origin/${TARGET_BRANCH} came down with the sandbox's repository, so it is
+# whatever the sandbox left there. MERGE_BASE sizes the changed-file list,
+# the secret scan range and the pre-commit file list, so pin the target from
+# a fresh fetch first (lib/trusted-target.lib.sh) and use only the pinned
+# SHA below. Without a merge-base against it there is no trustworthy range
+# to scan, so fail closed rather than guess one; post-fix deliberately
+# widens here instead — the secret scan is the hard gate.
 # ---------------------------------------------------------------------------
-MERGE_BASE="$(git merge-base "origin/${TARGET_BRANCH}" HEAD 2>/dev/null)" || MERGE_BASE=""
-if [ -n "${MERGE_BASE}" ]; then
-  CHANGED_FILES="$(git diff --name-only "${MERGE_BASE}..HEAD")"
-else
-  gha_echo warning "Could not determine merge-base — trying origin/${TARGET_BRANCH}..HEAD"
-  CHANGED_FILES="$(git diff --name-only "origin/${TARGET_BRANCH}..HEAD" 2>/dev/null \
-    || git diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+trusted_target_fetch_pin post_fail_to_issue
+MERGE_BASE="$(git merge-base "${TRUSTED_TARGET_SHA}" HEAD 2>/dev/null)" || MERGE_BASE=""
+if [ -z "${MERGE_BASE}" ]; then
+  _mb_detail="Could not determine the merge-base of the agent branch and $(sanitize_gha_log_output "${TARGET_BRANCH}") (${TRUSTED_TARGET_SHA}) — refusing to pick a narrower secret scan range."
+  if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = "true" ]; then
+    _mb_detail="${_mb_detail} The checkout is shallow; its history may not reach the commit the branch started from."
+  fi
+  post_fail_to_issue setup-error "${_mb_detail}"
 fi
+CHANGED_FILES="$(git diff --name-only "${MERGE_BASE}..HEAD")"
 
 if [ -z "${CHANGED_FILES}" ]; then
   fail_if_uncommitted_work "no changed files in agent's commit(s)"
@@ -4781,11 +5444,7 @@ if ! install_gitleaks; then
   post_fail_to_issue setup-error "Failed to install gitleaks v${GITLEAKS_VERSION}"
 fi
 
-if [ -n "${MERGE_BASE}" ]; then
-  SCAN_RANGE="${MERGE_BASE}..HEAD"
-else
-  SCAN_RANGE="HEAD~1..HEAD"
-fi
+SCAN_RANGE="${MERGE_BASE}..HEAD"
 
 if ! GITLEAKS_OUTPUT="$(gitleaks detect --source . --log-opts="${SCAN_RANGE}" --redact 2>&1)"; then
   print_sanitized_gha_log "${GITLEAKS_OUTPUT}" stderr
@@ -4827,7 +5486,7 @@ fi
 # ---------------------------------------------------------------------------
 # 4. Auto-install pre-commit tool dependencies
 # ---------------------------------------------------------------------------
-precommit_install_deps "${TARGET_BRANCH}"
+precommit_install_deps "${TARGET_BRANCH}" "${TRUSTED_TARGET_SHA}"
 export PATH="${HOME}/.local/bin:${PATH}"
 
 # ---------------------------------------------------------------------------
@@ -4840,7 +5499,7 @@ while IFS= read -r _changed_line; do
   changed_array+=("${_changed_line}")
 done <<< "${CHANGED_FILES}"
 
-precommit_run_gate changed_array "${SCAN_RANGE}" "${TARGET_BRANCH}" "${MERGE_BASE}"
+precommit_run_gate changed_array "${SCAN_RANGE}" "${TARGET_BRANCH}" "${MERGE_BASE}" "${TRUSTED_TARGET_SHA}"
 
 if [ "${PRECOMMIT_GATE_SECRET_FAIL}" = "true" ]; then
   post_fail_to_issue secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
@@ -5027,11 +5686,7 @@ echo "Creating PR..."
 # When the agent made multiple commits, the first commit is typically the
 # primary work and the last may be a minor follow-up (e.g. lint fix). Use
 # the first commit's subject for the PR title in that case.
-if [ -n "${MERGE_BASE}" ]; then
-  COMMIT_COUNT="$(git rev-list --count "${MERGE_BASE}..HEAD")"
-else
-  COMMIT_COUNT=1
-fi
+COMMIT_COUNT="$(git rev-list --count "${MERGE_BASE}..HEAD")"
 if [ "${COMMIT_COUNT}" -gt 1 ]; then
   COMMIT_SUBJECT="$(git log --format='%s' --reverse "${MERGE_BASE}..HEAD" | sed -n '1p')"
 else
@@ -5137,12 +5792,62 @@ else
   PR_TITLE="${COMMIT_SUBJECT}"
 fi
 
+# Injecting the scope runs after the agent validated its subject with gitlint,
+# so it can push a compliant subject past T1 (fullsend-ai/fullsend#1626). Keep the subject then.
+if [ "${PR_TITLE}" != "${COMMIT_SUBJECT}" ] && [ -f .gitlint ]; then
+  TITLE_MAX="$(awk -F= '/^\[/ { s = ($0 == "[title-max-length]") }
+    s && $1 ~ /^[[:space:]]*line-length[[:space:]]*$/ { gsub(/[[:space:]]/, "", $2); print $2; exit }' .gitlint)"
+  [[ "${TITLE_MAX}" =~ ^[0-9]+$ ]] || TITLE_MAX=72 # gitlint's T1 default
+  if [ "$(LC_ALL=C.UTF-8 bash -c 'echo "${#1}"' _ "${PR_TITLE}")" -gt "${TITLE_MAX}" ]; then
+    gha_echo warning "PR title would exceed .gitlint title-max-length (${TITLE_MAX}) with the injected scope; using the commit subject"
+    PR_TITLE="${COMMIT_SUBJECT}"
+  fi
+fi
+
 if [ -z "${COMMIT_BODY}" ]; then
   COMMIT_BODY="$(extract_commit_body)"
 fi
 
-# Scan the final normalized description after removing trailers. Removing a
-# Signed-off-by line can join text that was separate during the earlier scan.
+# The origin record is post-script-owned: drop any work-item comment the agent
+# wrote, repeating until stable so removal cannot assemble a new one. An
+# unclosed opener would hide the managed footer, so it is removed too. The
+# comment may span lines, so the pattern matches newlines explicitly.
+# Markdown code renders as literal text, so an example of the comment inside a
+# fenced block or an inline code span is kept: the jq pattern consumes code
+# first (scanning left to right, so the earliest construct wins as in
+# CommonMark) and removes only comments outside it. A backslash-escaped
+# backtick opens no span, and an unclosed fence is not treated as code, so
+# neither can shelter a comment. An ordinary HTML comment, tag or autolink is
+# consumed whole the same way, so a backtick inside one cannot open a span that
+# shelters a live comment. An ordinary comment that is unclosed runs to the end
+# of the text, or stops before a work-item opener, which is still removed.
+# Indented code is not recognized, so a comment there
+# is removed.
+_WORK_ITEM_STRIP_JQ='gsub(
+  "(?<keep>"
+  + "\\\\[\\\\`]"
+  + "|(?<![^\\n]) {0,3}(?<bf>`{3,})[^\\n`]*\\n(?:[\\s\\S]*?\\n)? {0,3}\\k<bf>`*[ \\t]*(?![^\\n])"
+  + "|(?<![^\\n]) {0,3}(?<tf>~{3,})[^\\n]*\\n(?:[\\s\\S]*?\\n)? {0,3}\\k<tf>~*[ \\t]*(?![^\\n])"
+  + "|<!--(?!\\s*fullsend:work-item\\b)(?:(?!<!--\\s*fullsend:work-item\\b)[\\s\\S])*?(?:-->|(?=<!--\\s*fullsend:work-item\\b)|\\z)"
+  + "|<\\?[\\s\\S]*?\\?>"
+  + "|<!\\[CDATA\\[[\\s\\S]*?\\]\\]>"
+  + "|<![A-Za-z]+\\s[^>]*>"
+  + "|</[A-Za-z][A-Za-z0-9-]*\\s*>"
+  + "|<[A-Za-z][A-Za-z0-9-]*(?:\\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\\s*=\\s*(?:[^\\s\"\\x27=<>`]+|\\x27[^\\x27]*\\x27|\"[^\"]*\"))?)*\\s*/?>"
+  + "|<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\\s<>]*>"
+  + "|<[A-Za-z0-9.!#$%&\\x27*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*>"
+  + "|(?<!`)(?<t>`+)(?!`)(?:[^\\n]|\\n(?![ \\t]*\\n))*?(?<!`)\\k<t>(?!`)"
+  + ")|<!--\\s*fullsend:work-item\\b(?:[\\s\\S]*?-->)?"
+  ; (.keep // ""); "i")'
+while :; do
+  _commit_body_clean="$(printf '%s' "${COMMIT_BODY}" | jq -Rrs "${_WORK_ITEM_STRIP_JQ}")"
+  [ "${_commit_body_clean}" = "${COMMIT_BODY}" ] && break
+  COMMIT_BODY="${_commit_body_clean}"
+done
+
+# Scan the final normalized description after removing trailers and origin
+# comments. Removing either can join text that was separate during the earlier
+# scan.
 COMMIT_BODY_SCAN_STATUS="skipped"
 if [ -n "${COMMIT_BODY}" ]; then
   GL_RC=0
@@ -5199,13 +5904,22 @@ else
   ISSUE_REFERENCE="Closes #${ISSUE_NUMBER}"
 fi
 
+# Keep the originating work item in the managed footer so later fix runs
+# can distinguish Jira-originated work from an incidental link in the body.
+WORK_ITEM_ORIGIN=""
+if [ "${WORK_ITEM_TRACKER}" = "jira" ]; then
+  WORK_ITEM_ORIGIN="$(jq -nr --arg key "${WORK_ITEM_KEY}" --arg url "${WORK_ITEM_URL}" \
+    '{source: "jira", key: $key, url: $url} | tojson | gsub("<"; "\\u003c") | gsub(">"; "\\u003e")')"
+  WORK_ITEM_ORIGIN=$'\n'"<!-- fullsend:work-item ${WORK_ITEM_ORIGIN} -->"
+fi
+
 PR_BODY="${DESCRIPTION}
 
 ---
 
 ${ISSUE_REFERENCE}
 
-### Post-script verification
+### Post-script verification${WORK_ITEM_ORIGIN}
 
 - [x] Branch is not main/master (\`${BRANCH}\`)
 - [x] Secret scan passed (gitleaks — \`${SCAN_RANGE}\`)
@@ -5238,8 +5952,8 @@ forge_write_output "pr_url" "${PR_URL}"
 # .github/scripts/check-e2e-authorization-test.sh for trusted-actor rules.
 # Note: variable name is PR_NUMBER_FROM_URL (not PR_NUMBER) to avoid SC2153.
 PR_NUMBER_FROM_URL="${PR_URL##*/}"
-forge_ensure_label "ready-for-review"
-forge_add_label "ready-for-review" "pr" "${PR_NUMBER_FROM_URL}"
+forge_ensure_label "fs:review:ready"
+forge_add_label "fs:review:ready" "pr" "${PR_NUMBER_FROM_URL}"
 
 # ---------------------------------------------------------------------------
 # 9. Auto-merge

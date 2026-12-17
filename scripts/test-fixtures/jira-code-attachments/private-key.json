@@ -1,0 +1,28 @@
+{
+  "PROJ-42": {
+    "key": "PROJ-42",
+    "fields": {
+      "attachment": [
+        {
+          "id": "301",
+          "filename": "rsa.md",
+          "size": 38,
+          "mock_body_prefix": "Notes\n",
+          "mock_pem_header": "RSA"
+        },
+        {
+          "id": "302",
+          "filename": "openssh.md",
+          "size": 36,
+          "mock_pem_header": "OPENSSH"
+        },
+        {
+          "id": "303",
+          "filename": "public.md",
+          "size": 27,
+          "mock_body": "-----BEGIN PUBLIC KEY-----\n"
+        }
+      ]
+    }
+  }
+}
