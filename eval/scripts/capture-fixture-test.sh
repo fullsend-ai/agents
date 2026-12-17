@@ -303,6 +303,19 @@ else
   fail "non-empty gh pr diff is written to pr-7.diff"
 fi
 
+# A kill or a failed mv between the write and the rename leaves the temp file
+# in output/, which is uploaded: its name must end in .diff, a suffix
+# scrub-eval-results.sh redacts.
+rm -rf "$TMP/diff-ok"
+# shellcheck disable=SC2317,SC2329 # invoked by fetch_pr_diff
+( mv() { return 1; }; try_diff ok ) || true
+left="$(cd "$TMP/diff-ok" && printf '%s ' *)"
+if [[ "$left" == "pr-7.tmp.diff " ]]; then
+  pass "a diff left behind by a failed rename ends in .diff"
+else
+  fail "a failed rename left: ${left}"
+fi
+
 # --- run_go_checks ----------------------------------------------------------
 
 # assert_checks <expect-json> <dir> <description>

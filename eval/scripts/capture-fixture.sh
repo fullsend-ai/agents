@@ -89,16 +89,18 @@ fetch_pr_files() {
 # Written through tmp+mv like the state file: a kill mid-write would
 # otherwise leave a truncated diff beside the pass-1 diff_fetch_failed:false,
 # and removed_symbols would blame the agent for the missing deletion lines.
+# The temp name ends in .diff so scrub-eval-results.sh still redacts it if a
+# kill leaves it in output/, which is uploaded with the run.
 fetch_pr_diff() {
   local num="$1"
-  local diff attempt out="${OUTPUT_DIR}/pr-${num}.diff"
+  local diff attempt out="${OUTPUT_DIR}/pr-${num}.diff" tmp="${OUTPUT_DIR}/pr-${num}.tmp.diff"
   # Non-empty is part of success: retry_cmd passes on exit status alone,
   # and an exit-0 empty body during post-creation replication would
   # short-circuit the readiness poll below — recording a blank diff as
   # healthy and letting removed_symbols blame the agent for a capture
   # gap. A PR here always changes files, so an empty diff is never valid.
   if diff=$(retry_cmd gh pr diff "$num" --repo "$EPHEMERAL_REPO") && [[ -n "$diff" ]]; then
-    printf '%s\n' "$diff" > "${out}.tmp" && mv "${out}.tmp" "$out"
+    printf '%s\n' "$diff" > "$tmp" && mv "$tmp" "$out"
     return
   fi
   # retry_cmd's ~3s of backoff lands immediately after PR creation, exactly
@@ -110,7 +112,7 @@ fetch_pr_diff() {
   for attempt in 1 2 3 4; do
     sleep $((attempt))
     if diff=$(gh pr diff "$num" --repo "$EPHEMERAL_REPO" 2>/dev/null) && [[ -n "$diff" ]]; then
-      printf '%s\n' "$diff" > "${out}.tmp" && mv "${out}.tmp" "$out"
+      printf '%s\n' "$diff" > "$tmp" && mv "$tmp" "$out"
       return
     fi
   done
