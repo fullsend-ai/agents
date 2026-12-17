@@ -252,14 +252,11 @@ if ! test -s "$W/pr-diff.txt"; then
 fi
 ```
 
-It fails open: any failure leaves every diff as fetched and the review
-unfiltered, never a lost diff. "All excluded" skips dispatch only: 6e
-(injection, metadata, scope, protected paths) still runs, with the
-disclosures as the adjudicated set. "Own commits all excluded" is not
-that: the full diff still has reviewable dependency code, so the
-security reviewers keep it. What it strips (lockfiles,
-minified/sourcemap, vendored, generated; migrations exempt) and its
-residual risk are in `filter-review-diff.sh`'s header.
+It fails open: any failure leaves every diff as fetched. "All excluded"
+skips dispatch only: 6e still runs, with the disclosures as the
+adjudicated set. "Own commits all excluded" is not that: the full diff
+still has dependency code, so the security reviewers keep it. What it
+strips and its residual risk are in `filter-review-diff.sh`'s header.
 
 `$S` (never on stdout) is the orchestrator's context only; step 7
 discloses its paths. Only the diffs omit those files: the composer's
