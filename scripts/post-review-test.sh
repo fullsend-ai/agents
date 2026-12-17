@@ -4764,10 +4764,10 @@ run_risk_comment_test() {
 export MOCK_PR_FILES="internal/auth/token.go"
 run_label_test "risk-floor-raises-label" \
   "${RISK_LOW_RESULT}" \
-  "gh label create risk/moderate"
+  "gh label create fs:review:risk/moderate"
 run_label_test_no_pattern "risk-floor-no-low-label" \
   "${RISK_LOW_RESULT}" \
-  "gh label create risk/low"
+  "gh label create fs:review:risk/low"
 run_label_test_stdout "risk-floor-logged" \
   "${RISK_LOW_RESULT}" \
   "Risk raised to the security floor"
@@ -4779,28 +4779,28 @@ run_risk_comment_test "risk-floor-comment-header" \
 RISK_ABOVE_FLOOR='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"LGTM","risk_assessment":{"score":3,"level":"elevated","rationale":"Bigger."}}'
 run_label_test "risk-floor-does-not-lower" \
   "${RISK_ABOVE_FLOOR}" \
-  "gh label create risk/elevated"
+  "gh label create fs:review:risk/elevated"
 # A non-approve action has no PR_FILES yet; the floor block fetches them.
 RISK_LOW_COMMENT='{"action":"comment","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"Looks fine.","risk_assessment":{"score":1,"level":"low","rationale":"Small auth tweak."}}'
 run_label_test "risk-floor-on-comment-action" \
   "${RISK_LOW_COMMENT}" \
-  "gh label create risk/moderate"
+  "gh label create fs:review:risk/moderate"
 # The label follows level, and post-review also runs on results the schema
 # did not validate, so the floor must hold on the level too: "low" beside a
 # score already at the floor, or beside an invalid score, cannot label low.
 RISK_FLOOR_LEVEL_MISMATCH='{"action":"comment","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"Looks fine.","risk_assessment":{"score":2,"level":"low","rationale":"Small auth tweak."}}'
 run_label_test "risk-floor-holds-on-mismatched-level" \
   "${RISK_FLOOR_LEVEL_MISMATCH}" \
-  "gh label create risk/moderate"
+  "gh label create fs:review:risk/moderate"
 RISK_FLOOR_INVALID_SCORE='{"action":"comment","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"Looks fine.","risk_assessment":{"score":0,"level":"low","rationale":"Small auth tweak."}}'
 run_label_test_no_pattern "risk-floor-holds-on-invalid-score" \
   "${RISK_FLOOR_INVALID_SCORE}" \
-  "gh label create risk/low"
+  "gh label create fs:review:risk/low"
 unset MOCK_PR_FILES
 # Default mock files (src/main.go) touch no security path: no floor.
 run_label_test "risk-floor-no-security-path-stays-low" \
   "${RISK_LOW_RESULT}" \
-  "gh label create risk/low"
+  "gh label create fs:review:risk/low"
 # The floor's own fetch fails closed. A non-approve action fetches the file
 # list in the floor block; when it is still empty after one retry, nothing
 # was measured, so the change is treated as security-sensitive instead of
@@ -4809,17 +4809,17 @@ run_label_test "risk-floor-no-security-path-stays-low" \
 export MOCK_PR_FILES_FAIL="1"
 run_label_test "risk-floor-fetch-failure-fails-closed-on-comment" \
   "${RISK_LOW_COMMENT}" \
-  "gh label create risk/moderate"
+  "gh label create fs:review:risk/moderate"
 run_label_test_no_pattern "risk-floor-fetch-failure-no-low-label-on-comment" \
   "${RISK_LOW_COMMENT}" \
-  "gh label create risk/low"
+  "gh label create fs:review:risk/low"
 run_label_test_stdout "risk-floor-fetch-failure-warns" \
   "${RISK_LOW_COMMENT}" \
   "treating the change as security-sensitive"
 RISK_LOW_REQUEST_CHANGES='{"action":"request-changes","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"Issues found","findings":[{"severity":"high","category":"bug","file":"main.go","description":"nil deref"}],"risk_assessment":{"score":1,"level":"low","rationale":"Small auth tweak."}}'
 run_label_test "risk-floor-fetch-failure-fails-closed-on-request-changes" \
   "${RISK_LOW_REQUEST_CHANGES}" \
-  "gh label create risk/moderate"
+  "gh label create fs:review:risk/moderate"
 # Unlike the approve path, this one does not abort: the review still posts.
 run_label_test "risk-floor-fetch-failure-still-posts-review" \
   "${RISK_LOW_COMMENT}" \
@@ -4834,12 +4834,12 @@ export MOCK_FILES_CALL_MARKER="${TMPDIR}/marker-risk-floor-retry" \
 rm -f "${MOCK_FILES_CALL_MARKER}"
 run_label_test "risk-floor-fetch-retry-recovers-security-path" \
   "${RISK_LOW_COMMENT}" \
-  "gh label create risk/moderate"
+  "gh label create fs:review:risk/moderate"
 export MOCK_PR_FILES_ON_RETRY="src/main.go"
 rm -f "${MOCK_FILES_CALL_MARKER}"
 run_label_test "risk-floor-fetch-retry-recovers-plain-path-stays-low" \
   "${RISK_LOW_COMMENT}" \
-  "gh label create risk/low"
+  "gh label create fs:review:risk/low"
 unset MOCK_PR_FILES_ON_RETRY MOCK_FILES_CALL_MARKER
 
 # A renamed file touches its old path as well as its new one. Both forges
@@ -4860,21 +4860,21 @@ run_path_change_test() {
 }
 for dir in mint auth oidc rbac permissions secrets crypto token tokens trust policies; do
   run_path_change_test "risk-floor-rename-out-of-${dir}" "${dir}/policy.go" "legacy/policy.go" \
-    "${RISK_LOW_COMMENT}" "Applying risk/moderate label"
+    "${RISK_LOW_COMMENT}" "Applying fs:review:risk/moderate label"
 done
 run_path_change_test "risk-floor-rename-into-auth" "legacy/policy.go" "auth/policy.go" \
-  "${RISK_LOW_COMMENT}" "Applying risk/moderate label"
+  "${RISK_LOW_COMMENT}" "Applying fs:review:risk/moderate label"
 run_path_change_test "risk-floor-deletion-in-auth" "auth/policy.go" "" \
-  "${RISK_LOW_COMMENT}" "Applying risk/moderate label"
+  "${RISK_LOW_COMMENT}" "Applying fs:review:risk/moderate label"
 # The floor above comes from the path, not from a failed fetch: a move
 # between two plain directories stays low.
 run_path_change_test "risk-floor-plain-rename-stays-low" "lib/policy.go" "legacy/policy.go" \
-  "${RISK_LOW_COMMENT}" "Applying risk/low label"
+  "${RISK_LOW_COMMENT}" "Applying fs:review:risk/low label"
 # The protected-path check on the approve path reads the same list.
 run_path_change_test "protected-path-rename-out-downgrades" "scripts/deploy.sh" "legacy/deploy.sh" \
   "${APPROVE_JSON}" "PR touches protected paths"
 run_path_change_test "protected-path-plain-rename-approves" "lib/deploy.sh" "legacy/deploy.sh" \
-  "${APPROVE_JSON}" "Approve disposition — applying ready-for-merge label"
+  "${APPROVE_JSON}" "Approve disposition — applying fs:review:ready-for-merge label"
 
 # post-review.src.sh and risk-tier1.sh must carry the same pattern list.
 if diff \
