@@ -1,0 +1,44 @@
+{
+  "PROJ-42": {
+    "key": "PROJ-42",
+    "fields": {
+      "parent": {"key": "FEAT-8"},
+      "attachment": [
+        {
+          "id": "1",
+          "filename": "issue-a.md",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 9,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/1",
+          "mock_body": "issue A.\n"
+        },
+        {
+          "id": "2",
+          "filename": "issue-b.md",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 9,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/2",
+          "mock_body": "issue B.\n"
+        }
+      ]
+    }
+  },
+  "FEAT-8": {
+    "key": "FEAT-8",
+    "fields": {
+      "attachment": [
+        {
+          "id": "3",
+          "filename": "parent.md",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 9,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/3",
+          "mock_body": "parent!!\n"
+        }
+      ]
+    }
+  }
+}

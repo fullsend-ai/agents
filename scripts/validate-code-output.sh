@@ -67,6 +67,8 @@ _POST_FAILURE_CAT="$(_post_failure_system_filter cat)" || { return 1 2>/dev/null
 # In executed bundles, return is invalid and exit is reached.
 # shellcheck disable=SC2317
 _POST_FAILURE_GREP="$(_post_failure_system_filter grep)" || { return 1 2>/dev/null || exit 1; }
+# shellcheck disable=SC2317
+_POST_FAILURE_TR="$(_post_failure_system_filter tr)" || { return 1 2>/dev/null || exit 1; }
 
 # shellcheck source=forge-transient-retry.lib.sh
 # BEGIN bundled: lib/forge-transient-retry.lib.sh
@@ -91,27 +93,46 @@ _POST_FAILURE_GREP="$(_post_failure_system_filter grep)" || { return 1 2>/dev/nu
 [[ -n "${FORGE_TRANSIENT_RETRY_SH_LOADED:-}" ]] && return 0
 FORGE_TRANSIENT_RETRY_SH_LOADED=1
 
+# Resolve the filters this lib needs through the system default PATH, like
+# post-failure-report.lib.sh's guard — diagnostics pass through these, and
+# PATH may include repo-installed tools by this point in the run.
+_forge_retry_system_filter() {
+  local tool="$1" resolved=""
+  if ! resolved="$(command -p -v "${tool}")" || [[ "${resolved}" != /* ]] || [ ! -x "${resolved}" ]; then
+    printf 'ERROR: required system filter %s is unavailable in the system default PATH\n' "${tool}" >&2
+    return 1
+  fi
+  printf '%s' "${resolved}"
+}
+# In executed bundles, return is invalid and exit is reached.
+# shellcheck disable=SC2317
+_FORGE_RETRY_TR="$(_forge_retry_system_filter tr)" || { return 1 2>/dev/null || exit 1; }
+# shellcheck disable=SC2317
+_FORGE_RETRY_GREP="$(_forge_retry_system_filter grep)" || { return 1 2>/dev/null || exit 1; }
+# shellcheck disable=SC2317
+_FORGE_RETRY_CAT="$(_forge_retry_system_filter cat)" || { return 1 2>/dev/null || exit 1; }
+
 forge_is_transient_error() {
   local text="$1"
   local lower
-  lower=$(printf '%s' "${text}" | tr '[:upper:]' '[:lower:]')
+  lower=$(printf '%s' "${text}" | "${_FORGE_RETRY_TR}" '[:upper:]' '[:lower:]')
 
-  if echo "${lower}" | grep -qE \
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
     'http[[:space:]]*5[0-9][0-9]|status([:]|[[:space:]]+code:?)[[:space:]]*5[0-9][0-9]|error:[[:space:]]*5[0-9][0-9]|\(http 5[0-9][0-9]\)'; then
     return 0
   fi
-  if echo "${lower}" | grep -qE \
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
     'internal server error|service unavailable|bad gateway|gateway timeout'; then
     return 0
   fi
-  if echo "${lower}" | grep -qE \
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
     'context deadline exceeded|connection reset|i/o timeout|operation timed out|timed out'; then
     return 0
   fi
   # Go net/http (gh) and curl timeout diagnostics that carry no other marker.
   # Specific phrases only: a bare "timeout" would match branch names such as
   # "agent/42-fix-webhook-timeout".
-  if echo "${lower}" | grep -qE \
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
     'tls handshake timeout|ssl connection timeout|timeout awaiting response headers|connection timeout after|client\.timeout exceeded'; then
     return 0
   fi
@@ -122,8 +143,8 @@ forge_is_transient_error() {
 # include this phrase; other 422/400 validation errors do not.
 forge_is_already_exists_error() {
   local lower
-  lower=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
-  grep -qE 'already exists' <<< "${lower}"
+  lower=$(printf '%s' "$1" | "${_FORGE_RETRY_TR}" '[:upper:]' '[:lower:]')
+  "${_FORGE_RETRY_GREP}" -qE 'already exists' <<< "${lower}"
 }
 
 _forge_retry_notice() {
@@ -153,7 +174,7 @@ _forge_retry_sanitize() {
     # length-limited PR comment.
     text="$(sanitize_failure_detail "${text}" 0)"
   fi
-  text="$(printf '%s' "${text}" | LC_ALL=C tr -d '\000-\010\013-\037\177')"
+  text="$(printf '%s' "${text}" | LC_ALL=C "${_FORGE_RETRY_TR}" -d '\000-\010\013-\037\177')"
   text="${text//%/%25}"
   text="${text//::/%3A%3A}"
   printf '%s' "${text}"
@@ -184,11 +205,11 @@ forge_retry_transient() {
     if [ "${rc}" -eq 0 ]; then
       # shellcheck disable=SC2034
       FORGE_RETRY_LAST_ERROR=""
-      cat "${outfile}"
+      "${_FORGE_RETRY_CAT}" "${outfile}"
       return 0
     fi
 
-    combined=$(cat "${outfile}" "${errfile}")
+    combined=$("${_FORGE_RETRY_CAT}" "${outfile}" "${errfile}")
     if [ "${attempt}" -lt "${max_attempts}" ] && forge_is_transient_error "${combined}"; then
       _forge_retry_notice \
         "Transient forge error (attempt ${attempt}/${max_attempts}); retrying in ${delay}s..."
@@ -226,11 +247,12 @@ POST_FAILURE_DETAIL_MAX_LINES="${POST_FAILURE_DETAIL_MAX_LINES:-30}"
 
 _sanitize_workflow_value() {
   local value="$1"
+  # Order matters: strip control characters (keeping newlines), neutralize
+  # percent signs, then remove workflow-command markers — no encoding
+  # round-trip can reassemble a command from the output.
+  value="$(printf '%s' "${value}" | LC_ALL=C "${_POST_FAILURE_TR}" -d '\000-\010\013-\037\177')"
+  value="${value//%/%25}"
   value="${value//::/}"
-  value="${value//%0A/}"
-  value="${value//%0a/}"
-  value="${value//%0D/}"
-  value="${value//%0d/}"
   printf '%s' "${value}"
 }
 
@@ -420,8 +442,17 @@ build_post_failure_comment() {
   local detail="$4"
   local repo_full_name="$5"
   local retry_command="$6"
+  # Optional: name this label instead of retry_command, where a label is how
+  # to ask for the agent (Jira, fullsend ADR 0096).
+  local retry_label="${7:-}"
 
   local label env_note sanitized_detail run_url detail_block indented_detail
+  local retry_hint="Retry with \`${retry_command}\` if appropriate."
+  local logs_hint="Please check the workflow logs for full details and retry with \`${retry_command}\` if appropriate."
+  if [ -n "${retry_label}" ]; then
+    retry_hint="If appropriate, retry by adding the \`${retry_label}\` label again, removing it first if it is still on the issue."
+    logs_hint="Please check the workflow logs for full details. ${retry_hint}"
+  fi
 
   label="$(post_failure_category_label "${category}")"
   env_note="$(post_failure_security_note "${category}")"
@@ -461,7 +492,7 @@ This is not a successful no-op: staged or untracked files were present when the 
 
 ${env_note}**Workflow run:** ${run_url}
 ${detail_block}
-Retry with \`${retry_command}\` if appropriate.
+${retry_hint}
 EOF
     return 0
   fi
@@ -473,7 +504,7 @@ The ${agent_kind} agent completed, but the post-${agent_kind} script failed befo
 
 ${env_note}**Workflow run:** ${run_url}
 ${detail_block}
-Please check the workflow logs for full details and retry with \`${retry_command}\` if appropriate.
+${logs_hint}
 EOF
 }
 
@@ -618,13 +649,18 @@ report_post_failure_to_issue() {
 
   local category="${POST_FAILURE_CATEGORY:-post-script-error}"
   local detail="${POST_FAILURE_DETAIL:-Post-code script failed before push or PR creation completed.}"
-  local body
+  local body retry_label=""
+  # An external work item's comment can only reach Jira (see below), where
+  # a label is how to ask for the code agent (fullsend ADR 0096).
+  if [ "${EXTERNAL_WORK_ITEM:-false}" = "true" ]; then
+    retry_label="fs:code:ready"
+  fi
   # REPO_FULL_NAME is required by post-code.src.sh setup.
   # Reporting must not replace the original failure, even if rendering fails.
   # shellcheck disable=SC2153
   if ! body="$(build_post_failure_comment \
     "code" "${exit_code}" "${category}" "${detail}" \
-    "${REPO_FULL_NAME}" "/fs-code")"; then
+    "${REPO_FULL_NAME}" "/fs-code" "${retry_label}")"; then
     gha_echo warning "Could not build the post-code failure comment; see workflow logs"
     return 0
   fi
@@ -653,14 +689,14 @@ report_post_failure_to_issue() {
   if declare -F forge_post_issue_comment >/dev/null 2>&1; then
     if ! forge_retry_transient forge_post_issue_comment "${body}"; then
       gha_echo warning "Failed to post error comment to issue #${safe_issue_number}"
-      _post_failure_apply_failed_label "code-agent-failed" "issue" || true
+      _post_failure_apply_failed_label "fs:code:failed" "issue" || true
     fi
   else
     if ! forge_retry_transient gh issue comment "${ISSUE_NUMBER}" \
       --repo "${REPO_FULL_NAME}" \
       --body "${body}"; then
       gha_echo warning "Failed to post error comment to issue #${safe_issue_number}"
-      _post_failure_apply_failed_label "code-agent-failed" "issue" || true
+      _post_failure_apply_failed_label "fs:code:failed" "issue" || true
     fi
   fi
 }
@@ -690,14 +726,14 @@ report_post_failure_to_pr() {
   if declare -F forge_post_pr_comment >/dev/null 2>&1; then
     if ! forge_retry_transient forge_post_pr_comment "${PR_NUMBER}" "${body}"; then
       gha_echo warning "Failed to post error comment to PR #${safe_pr_number}"
-      _post_failure_apply_failed_label "fix-agent-failed" "pr" || true
+      _post_failure_apply_failed_label "fs:fix:failed" "pr" || true
     fi
   else
     if ! forge_retry_transient gh pr comment "${PR_NUMBER}" \
       --repo "${REPO_FULL_NAME}" \
       --body "${body}"; then
       gha_echo warning "Failed to post error comment to PR #${safe_pr_number}"
-      _post_failure_apply_failed_label "fix-agent-failed" "pr" || true
+      _post_failure_apply_failed_label "fs:fix:failed" "pr" || true
     fi
   fi
 }
@@ -859,8 +895,8 @@ install_gitleaks() {
 #   source "${SCRIPT_DIR}/lib/precommit-gate.lib.sh"
 #
 # Provides:
-#   precommit_install_deps  — Auto-install pre-commit tool dependencies
-#   precommit_run_gate      — Run pre-commit with optional auto-fix retry
+#   precommit_install_deps     — Auto-install pre-commit tool dependencies
+#   precommit_run_gate         — Run pre-commit with optional auto-fix retry
 #
 # Output contract (set by precommit_run_gate, read by callers):
 #   PRECOMMIT_GATE_RESULT       — "pass" | "fail" | "skip"
@@ -1048,14 +1084,18 @@ signoff_strip_range() {
 }
 
 # ---------------------------------------------------------------------------
-# precommit_install_deps <target_branch>
+# precommit_install_deps <target_branch> [<target_rev>]
 #
 # Auto-install pre-commit tool dependencies from .pre-commit-tools.yaml.
+# The target branch's copy of .pre-commit-tools.yaml is read from
+# <target_rev> (default: origin/<target_branch>); publishing callers pass
+# the SHA they pinned from a fresh fetch of the target.
 # Looks for resolve-precommit-tools.py and install-precommit-tools.sh
 # relative to the calling script, then in workspace fallback paths.
 # ---------------------------------------------------------------------------
 precommit_install_deps() {
   local _pid_target_branch="${1:-main}"
+  local _pid_target_rev="${2:-origin/${_pid_target_branch}}"
 
   if [ ! -f .pre-commit-config.yaml ]; then
     return 0
@@ -1104,7 +1144,7 @@ precommit_install_deps() {
   _pid_manifest="$(mktemp)"
   _pid_local_reg="$(mktemp)"
   local _pid_args=(".")
-  if git show "origin/${_pid_target_branch}:.pre-commit-tools.yaml" \
+  if git show "${_pid_target_rev}:.pre-commit-tools.yaml" \
        > "${_pid_local_reg}" 2>/dev/null; then
     _pid_args+=("--local-registry" "${_pid_local_reg}")
   fi
@@ -1120,7 +1160,159 @@ precommit_install_deps() {
 }
 
 # ---------------------------------------------------------------------------
-# precommit_run_gate <changed_files_var> <scan_range> <target_branch> <merge_base>
+# _precommit_cached_python
+#
+# pre-commit resolves a hook's language_version through PATH: when
+# default_language_version is set, it asks virtualenv for that interpreter
+# before it can build any language:python hook environment. The GitHub runner
+# images put only the OS python on PATH (3.12 on ubuntu-24.04) and keep newer
+# interpreters in the tool cache, which reaches PATH only after
+# actions/setup-python or astral-sh/setup-uv has run. Neither runs in a
+# harness post-script, so a repo that pins a newer interpreter fails to build
+# its hook environments and the gate fails — even for a docs-only change,
+# because the text-file hooks (trailing-whitespace, end-of-file-fixer) live in
+# a language:python repository.
+#
+# Prints the cached executable for the explicit pre-commit default Python
+# declaration. Exact patch pins must match the executable's version. Project
+# metadata does not select pre-commit's hook interpreter.
+#
+# Uses an interpreter already in the runner's tool cache, on hosted or
+# self-hosted runners. Warns rather than downloading one in a post-script.
+#
+# Never fails the run: no declaration, or an interpreter already on PATH, is a
+# silent no-op. An unsatisfiable one warns and leaves the gate to report the
+# failure as it does today.
+#
+# PRECOMMIT_PYTHON_TOOLCACHE_DIR overrides the tool-cache root (tests).
+# ---------------------------------------------------------------------------
+_precommit_cached_python() {
+  local raw="" spec minor arch candidate version version_dir
+  local -a version_dirs
+  local cache_dir="${PRECOMMIT_PYTHON_TOOLCACHE_DIR:-${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}/Python}"
+
+  if [ -f .pre-commit-config.yaml ]; then
+    if ! raw="$(
+      if [[ "$(yq --version 2>/dev/null)" == *mikefarah/yq*" version v4."* ]]; then
+        yq -r '.default_language_version.python | select(tag == "!!str")' .pre-commit-config.yaml 2>/dev/null
+      elif python3 -P -c 'import yaml' >/dev/null 2>&1; then
+        python3 -P - 2>/dev/null <<'PY'
+import yaml
+
+with open(".pre-commit-config.yaml", encoding="utf-8") as config_file:
+    config = yaml.safe_load(config_file)
+if isinstance(config, dict):
+    versions = config.get("default_language_version")
+    if isinstance(versions, dict) and isinstance(versions.get("python"), str):
+        print(versions["python"])
+PY
+      else
+        # Without a YAML parser, recognize only literal block and single-entry
+        # flow mappings. Aliases and other YAML forms need a proper parser.
+        awk '
+          function print_pin(value, quote) {
+            sub(/^[[:space:]]+/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            quote = substr(value, 1, 1)
+            if ((quote == "\"" || quote == "\047") && substr(value, length(value), 1) == quote)
+              value = substr(value, 2, length(value) - 2)
+            if (value ~ /^(python|cpython-)?[0-9]+\.[0-9]+(\.[0-9]+)?$/)
+              print value
+          }
+          { sub(/[[:space:]]+#.*/, ""); sub(/[[:space:]]+$/, "") }
+          /^default_language_version:([[:space:]]|$)/ {
+            sub(/^default_language_version:[[:space:]]*/, "")
+            if ($0 == "") { in_block = 1; next }
+            if (sub(/^\{[[:space:]]*python:[[:space:]]+/, "") && sub(/\}$/, ""))
+              print_pin($0)
+            exit
+          }
+          in_block && /^(#|$)/ { next }
+          in_block && /^[^[:space:]]/ { exit }
+          in_block {
+            match($0, /^ +/)
+            if (!child_indent) child_indent = RLENGTH
+            if (RLENGTH == child_indent && sub(/^ +python:[[:space:]]+/, "")) {
+              print_pin($0)
+              exit
+            }
+          }
+        ' .pre-commit-config.yaml
+      fi
+)"; then
+      gha_echo warning "Could not read the Python declaration in .pre-commit-config.yaml" >&2
+      return 0
+    fi
+  fi
+  spec="$(printf '%s' "${raw}" | tr -d '[:space:]')"
+  spec="${spec//\"/}"
+  spec="${spec//\'/}"
+  spec="${spec#cpython-}"
+  spec="${spec#python}"
+  [[ "${spec}" =~ ^([0-9]+\.[0-9]+)(\.[0-9]+)?$ ]] || return 0
+  minor="${BASH_REMATCH[1]}"
+
+  [[ "${cache_dir}" == /* ]] || cache_dir="${PWD}/${cache_dir}"
+  if [ "${spec}" = "${minor}" ]; then
+    if command -v "python${minor}" >/dev/null 2>&1; then
+      return 0
+    fi
+    version_dirs=("${cache_dir}/${minor}".*)
+  else
+    for candidate in "python${spec}" "python${minor}"; do
+      if version="$(command "${candidate}" --version 2>/dev/null)" &&
+           [ "${version}" = "Python ${spec}" ]; then
+        return 0
+      fi
+    done
+    version_dirs=("${cache_dir}/${spec}")
+  fi
+
+  case "${RUNNER_ARCH:-$(uname -m)}" in
+    X64|x64|x86_64|amd64) arch=x64 ;;
+    ARM64|arm64|aarch64) arch=arm64 ;;
+    *)
+      gha_echo warning "Pre-commit pins Python ${spec}, but the runner architecture has no supported Python tool-cache layout" >&2
+      return 0
+      ;;
+  esac
+
+  for version_dir in "${version_dirs[@]}"; do
+    candidate="${version_dir}/${arch}/bin/python${minor}"
+    [ -x "${candidate}" ] || continue
+    version="$("${candidate}" --version 2>/dev/null)" || continue
+    if [[ "${version}" == "Python ${spec}" ||
+          ( "${spec}" == "${minor}" && "${version}" == "Python ${minor}."* ) ]]; then
+      printf '%s\n' "${candidate}"
+      return 0
+    fi
+  done
+
+  gha_echo warning "Pre-commit pins Python ${spec}, but no matching interpreter was found on PATH or in the ${arch} tool cache" >&2
+  return 0
+}
+
+# Give virtualenv the versioned executable without shadowing the runner's
+# python or pip. The subshell owns both PATH and the temporary directory.
+_precommit_run_with_python() (
+  local interpreter="$1" link_dir="" hook_path="${PATH}"
+  shift
+  if [ -n "${interpreter}" ]; then
+    if link_dir="$(mktemp -d)"; then
+      trap 'rm -rf -- "${link_dir}"' EXIT
+    fi
+    if [ -n "${link_dir}" ] && ln -s "${interpreter}" "${link_dir}/${interpreter##*/}"; then
+      echo "Pre-commit interpreter: using ${interpreter}"
+      hook_path="${link_dir}:${PATH}"
+    else
+      gha_echo warning "Could not expose ${interpreter} to pre-commit"
+    fi
+  fi
+  PATH="${hook_path}" pre-commit run --files "$@"
+)
+
+# ---------------------------------------------------------------------------
+# precommit_run_gate <changed_files_var> <scan_range> <target_branch> <merge_base> [<target_rev>]
 #
 # Run pre-commit on changed files with optional auto-fix retry.
 #
@@ -1133,6 +1325,9 @@ precommit_install_deps() {
 #        stripped before use — they add --first-parent internally instead.
 #   $3 — target branch name (for fallback diff derivation)
 #   $4 — merge-base commit (for diff derivation after auto-fix)
+#   $5 — optional target revision for the fallback diff when $4 is empty
+#        (default: origin/<target_branch>); publishing callers pass the SHA
+#        they pinned from a fresh fetch of the target
 #
 # The function always returns 0.  Callers inspect the output variables to
 # decide what to do (post_fail_to_issue, exit 1, etc.).
@@ -1147,6 +1342,8 @@ precommit_run_gate() {
   local _pg_scan_range="$2"
   local _pg_target_branch="$3"
   local _pg_merge_base="$4"
+  local _pg_target_rev="${5:-origin/${_pg_target_branch}}"
+  local _pg_target_pinned="${5:+true}"
   # signoff_* helpers take a plain git-rev-list range and add --first-parent
   # themselves; strip any "--first-parent " prefix a caller folded into $2
   # for the gitleaks --log-opts use below, so the two don't fight over quoting.
@@ -1183,8 +1380,9 @@ precommit_run_gate() {
   fi
 
   echo "Running pre-commit on changed files..."
-  local _pg_output=""
-  if _pg_output="$(pre-commit run --files "${_pg_files[@]}" 2>&1)"; then
+  local _pg_output="" _pg_python
+  _pg_python="$(_precommit_cached_python)"
+  if _pg_output="$(_precommit_run_with_python "${_pg_python}" "${_pg_files[@]}" 2>&1)"; then
     print_sanitized_gha_log "${_pg_output}"
     echo "Pre-commit passed — all hooks clean"
     # shellcheck disable=SC2034
@@ -1269,9 +1467,14 @@ precommit_run_gate() {
     if [ -n "${_pg_merge_base}" ]; then
       _pg_new_changed="$(git -c core.quotePath=false diff --name-only "${_pg_merge_base}..HEAD")"
     else
-      _pg_new_changed="$(git -c core.quotePath=false diff --name-only \
-        "origin/${_pg_target_branch}..HEAD" 2>/dev/null \
-        || git -c core.quotePath=false diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+      if [ "${_pg_target_pinned}" = "true" ]; then
+        # A pinned target leaves no reason to guess a narrower range.
+        _pg_new_changed="$(git -c core.quotePath=false diff --name-only "${_pg_target_rev}..HEAD" 2>/dev/null || true)"
+      else
+        _pg_new_changed="$(git -c core.quotePath=false diff --name-only \
+          "${_pg_target_rev}..HEAD" 2>/dev/null \
+          || git -c core.quotePath=false diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+      fi
     fi
 
     if [ -z "${_pg_new_changed}" ]; then
@@ -1292,7 +1495,7 @@ precommit_run_gate() {
 
     # Single retry.
     local _pg_retry_output=""
-    if _pg_retry_output="$(pre-commit run --files "${_pg_files[@]}" 2>&1)"; then
+    if _pg_retry_output="$(_precommit_run_with_python "${_pg_python}" "${_pg_files[@]}" 2>&1)"; then
       print_sanitized_gha_log "${_pg_retry_output}"
       if git diff --name-only -- "${_pg_files[@]}" | grep -q .; then
         # shellcheck disable=SC2034

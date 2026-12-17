@@ -6,10 +6,10 @@ state: open
 
 labels:
   required:
-    - ready-to-code
-    - bug
+    - fs:code:ready
+    - fs:triage:category/bug
   forbidden:
-    - needs-info
+    - fs:triage:needs-info
 
 max_turns: 35
 max_cost_usd: 0.50

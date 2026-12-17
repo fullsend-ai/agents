@@ -177,6 +177,11 @@ run_test "jira-valid-url" \
   "https://redhat.atlassian.net/browse/AISDLC-8" \
   "Issue URL validated."
 
+run_test "jira-underscore-project-key" \
+  "jira" \
+  "https://test.atlassian.net/browse/FOO_BAR-7" \
+  "Issue URL validated."
+
 run_test "jira-malformed-url-fails" \
   "jira" \
   "https://redhat.atlassian.net/jira/software/c/projects/AISDLC/boards/1" \

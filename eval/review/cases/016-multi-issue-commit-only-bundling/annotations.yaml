@@ -3,7 +3,7 @@ state: open
 labels:
   required: []
   forbidden:
-    - ready-for-merge
+    - fs:review:ready-for-merge
 
 findings:
   required:
