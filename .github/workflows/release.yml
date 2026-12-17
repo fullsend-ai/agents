@@ -20,6 +20,34 @@ jobs:
         with:
           fetch-depth: 0
 
+      # ADR 0128 Decision 2: block release publication on fullsend lint
+      # SeverityError findings for the exact tagged commit. `fullsend lint`
+      # exits non-zero on error-level diagnostics only (no --strict), so
+      # deprecation warnings stay advisory. The fullsend version comes from
+      # go.mod, so the lint tracks the same pin Renovate bumps for the Go
+      # tests.
+      # scripts/lint-harnesses.sh lints the repo-root config and also every
+      # published harness/*.yaml, including ones config.yaml does not
+      # register (such as scribe).
+      - name: Install pinned fullsend
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(awk '$1 == "require" && $2 == "github.com/fullsend-ai/fullsend" {print $3}' go.mod)"
+          test -n "${version}"
+          asset="fullsend_${version#v}_linux_amd64.tar.gz"
+          dir="${RUNNER_TEMP}/fullsend"
+          mkdir -p "${dir}"
+          gh release download "${version}" -R fullsend-ai/fullsend -D "${dir}" -p "${asset}" -p checksums.txt
+          (cd "${dir}" && sha256sum -c --ignore-missing checksums.txt)
+          tar xzf "${dir}/${asset}" -C "${dir}" fullsend
+          echo "${dir}" >> "${GITHUB_PATH}"
+          "${dir}/fullsend" --version
+
+      - name: Lint harnesses
+        run: bash scripts/lint-harnesses.sh --offline
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -39,18 +67,28 @@ jobs:
 
           # Generate notes from the previous final release, so an rc and its
           # final both list everything since the last final; rc tags and the
-          # floating v0 are skipped. The --notes line is prepended to them.
+          # floating v0 are skipped. The --notes text is prepended to them.
           BASE="${TAG%%-*}"
           PREV=$( { git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -vxF "${BASE}" || true; echo "${BASE}"; } \
             | sort -V | grep -B1 -xF "${BASE}" | head -n 1)
           START_TAG=()
+          LABEL_NOTE=docs/release-notes/agent-labels.md
+          PREVIOUS_LABEL_NOTE=""
           if [[ -n "${PREV}" && "${PREV}" != "${BASE}" ]]; then
             START_TAG=(--notes-start-tag "${PREV}")
+            PREVIOUS_LABEL_NOTE=$(git ls-tree --name-only "${PREV}" -- "${LABEL_NOTE}")
+          fi
+
+          # Include the migration in each RC and the first final that ships
+          # the writers. Once a final contains the note, stop repeating it.
+          NOTES="Synced with [fullsend ${TAG}](https://github.com/fullsend-ai/fullsend/releases/tag/${TAG})"
+          if [[ -z "${PREVIOUS_LABEL_NOTE}" && -f "${LABEL_NOTE}" ]]; then
+            NOTES+=$'\n\n'"$(cat "${LABEL_NOTE}")"
           fi
 
           gh release create "${TAG}" \
             --title "${TAG}" \
-            --notes "Synced with [fullsend ${TAG}](https://github.com/fullsend-ai/fullsend/releases/tag/${TAG})" \
+            --notes "${NOTES}" \
             --generate-notes "${START_TAG[@]}" \
             ${PRERELEASE}
 
