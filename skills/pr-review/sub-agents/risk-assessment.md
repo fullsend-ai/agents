@@ -108,7 +108,7 @@ Return a JSON object:
 ```
 
 `score` (1–5 integer), `level` (low/moderate/elevated/high/critical),
-and `rationale` are required. Signal arrays are optional. Set `degraded` to a reason string (e.g. "tier1-only") when a tier
+and `rationale` are required. Signal arrays are optional. Set `degraded` to a reason slug (`[a-z0-9-]`, at most 32 characters, e.g. "tier1-only") when a tier
 that was attempted could not produce valid results. Do NOT set
 `degraded` when a tier is intentionally skipped (e.g. Tier 3 is
 always skipped when no issue is linked).
