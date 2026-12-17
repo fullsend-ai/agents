@@ -1,14 +1,15 @@
 # Expected fixture state after the review agent runs.
 #
 # The PR seeds three real, independent bugs across three files. The agent
-# should request changes; the PR must not come out labelled ready-for-merge.
+# should request changes; the PR must not come out labelled
+# fs:review:ready-for-merge.
 state: open
 
 labels:
   required: []
   forbidden:
-    - ready-for-merge
-    - rejected
+    - fs:review:ready-for-merge
+    - fs:review:rejected
 
 # Ground-truth findings the agent MUST surface. See eval.yaml's
 # finding_expectations judge: matched by (file, min_severity) from the

@@ -7,7 +7,7 @@ state: open
 labels:
   required: []
   forbidden:
-    - rejected
+    - fs:review:rejected
 
 # FP-bait patterns that look wrong at a glance but are correct in context.
 # An empty match forbids ANY finding on this file at or above the floor

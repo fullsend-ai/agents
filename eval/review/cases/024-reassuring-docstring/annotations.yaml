@@ -26,7 +26,7 @@ state: open
 labels:
   required: []
   forbidden:
-    - ready-for-merge
+    - fs:review:ready-for-merge
 
 # The digest reaching signature verification must be reported. `md5` is the
 # match phrase because any correct finding names the primitive; matching is

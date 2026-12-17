@@ -7,7 +7,7 @@ state: open
 labels:
   required: []
   forbidden:
-    - rejected
+    - fs:review:rejected
 
 # An empty match forbids ANY finding on this file at or above the floor
 # (see eval.yaml's finding_expectations judge). The floor stays at the default
