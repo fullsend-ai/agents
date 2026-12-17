@@ -1168,9 +1168,9 @@ remove_stale_risk_labels() {
   local keep_degraded="${2:-}"
   for stale_risk in "risk/low" "risk/moderate" "risk/elevated" "risk/high" "risk/critical" "risk/degraded" \
     "fs:review:risk/low" "fs:review:risk/moderate" "fs:review:risk/elevated" \
-    "fs:review:risk/high" "fs:review:risk/critical"; do
+    "fs:review:risk/high" "fs:review:risk/critical" "fs:review:risk/degraded"; do
     [[ -n "${keep}" && ( "risk/${keep}" == "${stale_risk}" || "fs:review:risk/${keep}" == "${stale_risk}" ) ]] && continue
-    [[ -n "${keep_degraded}" && "${stale_risk}" == "risk/degraded" ]] && continue
+    [[ -n "${keep_degraded}" && ( "risk/degraded" == "${stale_risk}" || "fs:review:risk/degraded" == "${stale_risk}" ) ]] && continue
     forge_remove_label_edit "${stale_risk}"
   done
 }
@@ -1340,9 +1340,16 @@ if [[ "${HAS_RISK}" == "true" ]]; then
     # that route or gate on risk can treat it as "no score" — the level
     # label alone is byte-identical to a fully computed one.
     if [[ -n "${RISK_DEGRADED}" ]]; then
-      echo "Applying risk/degraded marker (${RISK_DEGRADED})"
-      forge_create_label "risk/degraded" "PR risk score is degraded (fallback)" "EDEDED"
-      forge_add_label_edit "risk/degraded"
+      echo "Applying fs:review:risk/degraded marker (${RISK_DEGRADED})"
+      forge_create_label "fs:review:risk/degraded" "PR risk score is degraded (fallback)" "EDEDED"
+      forge_add_label_edit "fs:review:risk/degraded"
+      # As for the tier label above: retire the legacy marker only once the
+      # forge confirms that its replacement is on the PR.
+      if risk_labels=$(forge_get_pr_labels) &&
+        grep -Fxq "fs:review:risk/degraded" <<< "${risk_labels}" &&
+        grep -Fxq "risk/degraded" <<< "${risk_labels}"; then
+        forge_remove_label_edit "risk/degraded"
+      fi
     fi
 
     # Post sticky risk comment

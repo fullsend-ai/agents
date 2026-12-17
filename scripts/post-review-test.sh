@@ -4903,23 +4903,41 @@ else
   FAILURES=$((FAILURES + 1))
 fi
 
-# A degraded score carries a risk/degraded marker label so consumers that
-# gate on risk can treat it as "no score"; a computed score does not.
+# A degraded score carries a fs:review:risk/degraded marker label so
+# consumers that gate on risk can treat it as "no score"; a computed score
+# does not. The legacy risk/degraded name is never written.
 run_label_test "risk-degraded-marker-label" \
+  "${RISK_DEGRADED_RESULT}" \
+  "gh label create fs:review:risk/degraded"
+run_label_test "risk-degraded-marker-label-added" \
+  "${RISK_DEGRADED_RESULT}" \
+  "--add-label fs:review:risk/degraded"
+run_label_test_no_pattern "risk-degraded-no-legacy-marker-written" \
   "${RISK_DEGRADED_RESULT}" \
   "gh label create risk/degraded"
 run_label_test_no_pattern "risk-computed-no-degraded-marker" \
   "${RISK_LOW_RESULT}" \
-  "gh label create risk/degraded"
-# The next computed score sweeps the marker with the stale level labels. A
-# score that is still degraded keeps it: removing and re-adding the label
-# would fire label events on every degraded review.
+  "gh label create fs:review:risk/degraded"
+# The next computed score sweeps the marker, in both spellings, with the
+# stale level labels. A score that is still degraded keeps it: removing and
+# re-adding the label would fire label events on every degraded review.
 run_label_test "risk-computed-removes-degraded-marker" \
+  "${RISK_LOW_RESULT}" \
+  "--remove-label fs:review:risk/degraded"
+run_label_test "risk-computed-removes-legacy-degraded-marker" \
   "${RISK_LOW_RESULT}" \
   "--remove-label risk/degraded"
 run_label_test_no_pattern "risk-degraded-marker-kept-not-removed" \
   "${RISK_DEGRADED_RESULT}" \
-  "--remove-label risk/degraded"
+  "--remove-label fs:review:risk/degraded"
+# A legacy marker that still applies is retired, like a legacy tier label,
+# only once the forge confirms the canonical one is on the PR.
+MOCK_PR_LABELS=$'risk/degraded\nfs:review:risk/degraded' \
+  run_label_test "risk-retire-legacy-degraded-after-canonical-write" \
+    "${RISK_DEGRADED_RESULT}" "--remove-label risk/degraded"
+MOCK_PR_LABELS="risk/degraded" \
+  run_label_test_no_pattern "risk-keep-legacy-degraded-when-canonical-missing" \
+    "${RISK_DEGRADED_RESULT}" "--remove-label risk/degraded"
 
 # Degraded follows the field being present; the reason is validated, not
 # trusted. A schema-valid free-form reason keeps the marker label and the
@@ -4927,7 +4945,7 @@ run_label_test_no_pattern "risk-degraded-marker-kept-not-removed" \
 RISK_DEGRADED_FREE_FORM='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"LGTM","risk_assessment":{"score":2,"level":"moderate","rationale":"Partial.","degraded":"Tier 2 history unavailable"}}'
 run_label_test "risk-degraded-free-form-reason-marker-label" \
   "${RISK_DEGRADED_FREE_FORM}" \
-  "gh label create risk/degraded"
+  "gh label create fs:review:risk/degraded"
 run_risk_comment_test "risk-degraded-free-form-reason-header-line" \
   "${RISK_DEGRADED_FREE_FORM}" \
   "**Risk Assessment: moderate (2/5)** · degraded: unspecified" \
@@ -6160,9 +6178,9 @@ run_risk_verdict_test "risk-v-tier2-threshold6-shallow" \
   "" "shallow"
 
 # --- The runner's own detection reaches the public markers too. The result
-# has no "degraded" key, so the risk/degraded label and the header suffix
-# come from the shallow check alone — at threshold 6 as well, where the gate
-# is off and the markers are the only signal a consumer gets.
+# has no "degraded" key, so the fs:review:risk/degraded label and the header
+# suffix come from the shallow check alone — at threshold 6 as well, where
+# the gate is off and the markers are the only signal a consumer gets.
 TIER2_MARKER_DIR="${TMPDIR}/run-risk-tier2-markers"
 mkdir -p "${TIER2_MARKER_DIR}"
 make_risk_test_repo "${TIER2_MARKER_DIR}" "shallow"
@@ -6170,7 +6188,7 @@ make_risk_test_repo "${TIER2_MARKER_DIR}" "shallow"
 export REVIEW_RISK_ASSESSMENT_ENABLED="true" REPO_DIR="${TIER2_MARKER_DIR}/repo"
 run_label_test "risk-v-tier2-shallow-degraded-label" \
   "${RISK_SCORE_3_RESULT}" \
-  "gh label create risk/degraded"
+  "gh label create fs:review:risk/degraded"
 run_risk_comment_test "risk-v-tier2-shallow-degraded-header-line" \
   "${RISK_SCORE_3_RESULT}" \
   "**Risk Assessment: elevated (3/5)** · degraded: tier2-deepen-failed" \
@@ -6178,13 +6196,13 @@ run_risk_comment_test "risk-v-tier2-shallow-degraded-header-line" \
 export REVIEW_RISK_VERDICT_THRESHOLD="6"
 run_label_test "risk-v-tier2-threshold6-shallow-degraded-label" \
   "${RISK_SCORE_3_RESULT}" \
-  "gh label create risk/degraded"
+  "gh label create fs:review:risk/degraded"
 unset REVIEW_RISK_VERDICT_THRESHOLD
 # Full history is a computed score: no marker.
 make_risk_test_repo "${TIER2_MARKER_DIR}" "full"
 run_label_test_no_pattern "risk-v-tier2-full-no-degraded-label" \
   "${RISK_SCORE_3_RESULT}" \
-  "gh label create risk/degraded"
+  "gh label create fs:review:risk/degraded"
 unset REVIEW_RISK_ASSESSMENT_ENABLED REPO_DIR
 
 # --- tier2-deepen-failed reason appears in the posted body ---
