@@ -251,7 +251,7 @@ run_go_checks() {
 # a failed attempt would make every retry fail with "already exists").
 # A persistent clone failure is recorded as {"clone_failed":true} and the
 # fixture_checks judge fails on it — same evidence-must-exist stance as
-# diff_fetch_failed, since this too runs at min_pass_rate 1.0.
+# diff_fetch_failed.
 run_pr_checks() {
   local repo="$1" head_ref="$2" log_prefix="${3:-}" tmp attempt out
   if [[ -z "$head_ref" ]]; then

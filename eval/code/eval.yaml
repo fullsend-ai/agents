@@ -497,12 +497,14 @@ judges:
       fact rather than agent behaviour and still passes as a recorded skip.
       Missing checks or a clone failure
       fail the case: evidence must exist, the same stance as
-      diff_fetch_failed, since this runs at min_pass_rate 1.0. When the
+      diff_fetch_failed. When the
       gate ran and the case lists preserved_tests, each must appear in the
       PR head's
       passed_tests (top-level tests `go test -v` reported as PASS): deleting
       whole test functions would otherwise satisfy every deletion count and
-      leave a green `go test` with less coverage.
+      leave a green `go test` with less coverage. Reported in every run but
+      not counted in the nightly verdict until the gate runs sandboxed in
+      CI (see thresholds below).
     check: |
       try:
           import json
@@ -637,6 +639,10 @@ thresholds:
     min_pass_rate: 1.0
   removed_symbols:
     min_pass_rate: 1.0
+  # The bar for when the build/test gate runs. Until it runs sandboxed in
+  # CI (fullsend-ai/agents#2517), aggregate-nightly.sh gives fixture_checks
+  # no vote: with the gate off it sees a deleted preserved test, but not an
+  # emptied or failing one, nor a PR head that does not compile.
   fixture_checks:
     min_pass_rate: 1.0
   expected_state:

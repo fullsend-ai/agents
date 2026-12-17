@@ -201,18 +201,24 @@ expect "expected_state false in 2 of 3 runs fails; expected_review_action false 
   '^expected_review_action .*nightly pass rate 1.00 over 1 case\(s\) -> PASS$' \
   '^NIGHTLY VERDICT: FAIL$'
 
-# eval/code's removed_symbols and fixture_checks vote the same way: the same
-# inputs under those two names.
+# eval/code's removed_symbols votes the same way. fixture_checks does not
+# vote, threshold or not: its build/test gate is off in CI, so it cannot see
+# an emptied or failing test (fullsend-ai/agents#2517). Here it is false in 2
+# of 3 runs, which would fail the verdict if it were counted.
 as_code_checks() {
-  sed -e 's/expected_state/removed_symbols/' -e 's/expected_review_action/fixture_checks/' "$1" > "$1.code"
+  sed -e 's/expected_state/fixture_checks/' -e 's/expected_review_action/removed_symbols/' "$1" > "$1.code"
   echo "$1.code"
 }
 run_agg "$(as_code_checks "${TMPDIR}/eval-state-action.yaml")" \
   "$(as_code_checks "${TMPDIR}/sa1.yaml")" "$(as_code_checks "${TMPDIR}/sa2.yaml")" "$(as_code_checks "${TMPDIR}/sa3.yaml")"
-expect "removed_symbols false in 2 of 3 runs fails; fixture_checks false once passes" 1 \
-  '^removed_symbols .*false in 2\+ runs: 001-a -> FAIL$' \
-  '^fixture_checks .*nightly pass rate 1.00 over 1 case\(s\) -> PASS$' \
-  '^NIGHTLY VERDICT: FAIL$'
+expect "removed_symbols false once passes" 0 \
+  '^removed_symbols .*nightly pass rate 1.00 over 1 case\(s\) -> PASS$' \
+  '^NIGHTLY VERDICT: PASS$'
+if grep -q 'fixture_checks' <<< "$OUT"; then
+  fail "fixture_checks false in 2 of 3 runs has no vote and is not reported (output: ${OUT})"
+else
+  pass "fixture_checks false in 2 of 3 runs has no vote and is not reported"
+fi
 
 # --- Quality judges -----------------------------------------------------
 
