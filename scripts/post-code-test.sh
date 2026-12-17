@@ -3817,6 +3817,22 @@ exit 0
 MOCKEOF
   chmod +x "${mock_bin}/gitleaks"
 
+  # MOCK_CAT_FAIL makes reading a recovery patch fail after printing part of
+  # it; every other cat call is delegated to the real binary.
+  cat > "${mock_bin}/cat" <<MOCKEOF
+#!/usr/bin/env bash
+if [ -n "\${MOCK_CAT_FAIL:-}" ]; then
+  for _a in "\$@"; do
+    if [[ "\${_a}" == *agent-work.patch ]]; then
+      head -c 64 -- "\${_a}"
+      exit 1
+    fi
+  done
+fi
+exec "$(command -v cat)" "\$@"
+MOCKEOF
+  chmod +x "${mock_bin}/cat"
+
   cat > "${mock_bin}/gh" <<'MOCKEOF'
 #!/usr/bin/env bash
 case "$1 $2" in
@@ -3858,7 +3874,7 @@ MOCKEOF
     export REPO_DIR="repo"
     export FULLSEND_FORGE="github"
     export GITHUB_SIGNED_COMMITS="false"
-    unset MOCK_PUSH_FAIL MOCK_GITLEAKS_TEXT_FINDING MOCK_GITLEAKS_COMMIT_FAIL
+    unset MOCK_PUSH_FAIL MOCK_GITLEAKS_TEXT_FINDING MOCK_GITLEAKS_COMMIT_FAIL MOCK_CAT_FAIL
     local _assignment
     for _assignment in "$@"; do
       export "${_assignment?}"
@@ -3944,6 +3960,30 @@ elif ! grep -q "Push rejected — workflows permission" "${_rec_log}" \
      || ! grep -q "open the pull request manually" "${_rec_log}" \
      || ! grep -q "recovery/agent-work.patch" "${_rec_log}"; then
   recovery_fail "${_rec_name}" "comment missing reason or manual recovery path" "${_rec_log}"
+else
+  echo "PASS: ${_rec_name}"
+fi
+
+# --- Patch read fails: withheld, nothing written, content not leaked --------
+_rec_name="recovery-patch-read-failure-withheld"
+_rec_dir="${SEC_CODE_TMPDIR}/run-${_rec_name}"
+_rec_log="${SEC_CODE_TMPDIR}/stdout-${_rec_name}.log"
+setup_sec_code_repo "${_rec_dir}" "agent/99-recover-read-fail"
+echo "value RECOVERY-READ-MARKER-42" > "${_rec_dir}/repo/config.txt"
+_rec_rc=0
+run_recovery_post_code "${_rec_dir}" "${_rec_log}" \
+  "MOCK_PUSH_FAIL=fatal: repository not found" \
+  "RECOVERY_TEST_TRACE=true" "MOCK_CAT_FAIL=1" || _rec_rc=$?
+if [ "${_rec_rc}" -eq 0 ]; then
+  recovery_fail "${_rec_name}" "expected non-zero exit" "${_rec_log}"
+elif [ -e "${_rec_dir}/recovery" ]; then
+  recovery_fail "${_rec_name}" "recovery files written despite failed patch read" "${_rec_log}"
+elif grep -q "RECOVERY-READ-MARKER-42" "${_rec_log}"; then
+  recovery_fail "${_rec_name}" "patch content leaked into the log" "${_rec_log}"
+elif ! grep -q "Recovered work withheld" "${_rec_log}" \
+     || ! grep -q "could not be read for the secret scan" "${_rec_log}" \
+     || ! grep -q "config.txt" "${_rec_log}"; then
+  recovery_fail "${_rec_name}" "comment missing withheld reason or changed paths" "${_rec_log}"
 else
   echo "PASS: ${_rec_name}"
 fi

@@ -5106,7 +5106,7 @@ ${untracked_list}"
   # cannot see through. Withhold the patch rather than risk shipping an
   # unscanned credential in the uploaded artifact. numstat reports "-" for
   # both counts on binary files. A binary deletion also encodes the old blob.
-  local withheld="" scan_rc=0 numstat_out numstat_added numstat_deleted has_binary=false
+  local withheld="" scan_rc=0 patch_text="" numstat_out numstat_added numstat_deleted has_binary=false
   if ! numstat_out="$(git diff-tree -r --numstat "${base}" "${tree}" 2>/dev/null)"; then
     withheld="the patch could not be checked for binary content"
   else
@@ -5125,12 +5125,19 @@ ${untracked_list}"
   elif ! install_gitleaks; then
     withheld="the secret scan could not run"
   else
-    scan_public_text "$(cat "${patch}")" || scan_rc=$?
-    if [ "${scan_rc}" -eq 2 ]; then
-      withheld="the secret scan found a possible secret in them"
-    elif [ "${scan_rc}" -ne 0 ]; then
-      withheld="the secret scan could not complete"
+    # Read the patch explicitly: a failed read must not hand the scanner
+    # empty or partial text while the original patch is still saved.
+    if ! patch_text="$(cat -- "${patch}")"; then
+      withheld="the patch could not be read for the secret scan"
+    else
+      scan_public_text "${patch_text}" || scan_rc=$?
+      if [ "${scan_rc}" -eq 2 ]; then
+        withheld="the secret scan found a possible secret in them"
+      elif [ "${scan_rc}" -ne 0 ]; then
+        withheld="the secret scan could not complete"
+      fi
     fi
+    patch_text=""
   fi
   if [ -n "${withheld}" ]; then
     gha_echo warning "Recovery patch withheld: ${withheld}"
