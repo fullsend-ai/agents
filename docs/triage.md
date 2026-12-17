@@ -537,8 +537,11 @@ end with a note saying so. Footers other than **Next steps** (label and
 component reasons, updates Jira could not apply) are held to 1000
 characters, so **Next steps** is always posted whole. The prompt keeps the agent's comment under 2500 characters, which
 leaves room for the lists and footers. The stored state keeps every cause
-(at most 10 open, 25 ruled out); over 30000 characters of JSON with
-non-ASCII escaped, under Jira's 32768-character property limit, it drops
+(at most 10 open, 25 ruled out); over 30000 characters of its escaped JSON
+serialisation as the state builder writes it (quotes and backslashes
+already doubled there, so never counted twice; non-ASCII counted as its
+\uXXXX escape, the longest form Jira may store), under Jira's
+32768-character property limit, it drops
 evidence and then cuts cause text, and fails the
 run, before any label or comment changes, if the names alone do not fit.
 When the "Other open candidates" evidence is what does not fit, the error
@@ -558,10 +561,12 @@ and nobody else last edited (`agents/triage.md` step 2e). Without one, for
 comments written before this change or when no comment is trusted, the agent
 rebuilds the lists once from the earlier comments, every cause as an
 unverified claim. The agent tells its own comments apart per tracker (this
-list restates `agents/triage.md` step 2e, which is the source of truth: a
+list restates the account checks from `agents/triage.md` step 2e, which is
+the source of truth — each tracker's last-editor check lives there too: a
 change to the checks lands there first and this list follows it):
 
-- **GitHub:** a `Bot` author (never a `User`, whatever its login) whose App is `<owner>-triage`,
+- **GitHub:** a `Bot` author (never a `User`, whatever its login) whose App
+  (or `user.login` without `[bot]`) is `<owner>-triage`,
   `fullsend-ai-triage` or, when `FULLSEND_APP_SET` is not empty,
   `${FULLSEND_APP_SET}-triage`. This App-name list is an interim naming
   convention, which fullsend's
