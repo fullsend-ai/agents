@@ -863,7 +863,7 @@ _jira_api_with_status() {
 # --- URL handling ---
 
 tracker_validate_issue_url() {
-  if [[ ! "${ISSUE_URL}" =~ ^https://[a-zA-Z0-9.-]+/browse/[A-Z][A-Z0-9]*-[0-9]+$ ]]; then
+  if [[ ! "${ISSUE_URL}" =~ ^https://[a-zA-Z0-9.-]+/browse/[A-Z][A-Z0-9_]*-[0-9]+$ ]]; then
     echo "ERROR: ISSUE_URL does not match expected Jira pattern: ${ISSUE_URL}" >&2
     return 1
   fi
@@ -1264,28 +1264,37 @@ tracker_create_issue() {
   printf '%s\n' "${response}"
 }
 
-# tracker_move_issue TARGET — move the triaged GitHub/GitLab issue to the
-# repository TARGET (owner/repo, or the full GitLab project path) with
+# tracker_move_issue TARGET — move the triaged issue to TARGET with
 # `fullsend issues move`, and print the CLI's JSON result, which carries the
-# destination's dest_number and dest_url. The CLI creates the destination,
-# closes the source with a cross-link, and resumes a partly finished move
-# from its marker. Returns ISSUES_CLI_DENIED_RC when the destination is
-# refused, non-zero otherwise on failure.
+# destination's dest_number and dest_url. TARGET is owner/repo, the full
+# GitLab project path, or a Jira project key. The CLI creates the
+# destination, closes the source with a cross-link, and resumes a partly
+# finished move from its marker. Returns ISSUES_CLI_DENIED_RC for a
+# refused move (either project on Jira), non-zero otherwise on failure.
 tracker_move_issue() {
-  local target="$1" response rc=0
-  response=$(issues_cli move --source "${REPO}#${ISSUE_NUMBER}" --target "${target}") || rc=$?
+  local target="$1" response rc=0 source
+  if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+    source="${ISSUE_NUMBER}"
+  else
+    source="${REPO}#${ISSUE_NUMBER}"
+  fi
+  response=$(issues_cli move --source "${source}" --target "${target}") || rc=$?
   if [[ ${rc} -ne 0 ]]; then
     return "${rc}"
   fi
-  if ! jq -e '(.dest_number | type == "number") and (.dest_url | type == "string" and length > 0)' \
+  # Require one result with a single-line link. Preserve URL encoding in
+  # the comment; only the Actions log needs _gha_sanitize.
+  if ! jq -se 'length == 1 and (.[0] |
+      (.dest_number | type == "number") and
+      (.dest_url | type == "string" and test("^https?://[^[:space:][:cntrl:]<>]+\\z")))' \
       <<<"${response}" > /dev/null 2>&1; then
-    echo "ERROR: fullsend issues move returned no destination number and URL for ${target}" >&2
+    echo "ERROR: fullsend issues move returned an invalid destination number or URL for $(_gha_sanitize "${target}")" >&2
     return 1
   fi
   printf '%s\n' "${response}"
 }
 
-# tracker_dispatch_triage TARGET NUMBER CREATED_URL — apply ready-for-triage
+# tracker_dispatch_triage TARGET NUMBER CREATED_URL — apply fs:triage:ready
 # to an issue this run created, so the dispatch shim picks it up:
 # issues.opened from a workflow-driven create may not start a new run, while
 # issues.labeled does. TARGET and NUMBER are the create's destination and the
@@ -1296,13 +1305,13 @@ tracker_dispatch_triage() {
   # A label missing from the target (e.g. after a cross-repo split) is
   # created with its dispatch description and color.
   issues_cli add-label --project "${target}" --number "${number}" \
-    --label "ready-for-triage" \
+    --label "fs:triage:ready" \
     --description "Triggers triage agent dispatch" --color "0E8A16" > /dev/null || rc=$?
   if [[ ${rc} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
-    echo "::warning::ready-for-triage was not added to $(_gha_sanitize "${created_url}"): refused by allowed_targets or the tracker" >&2
+    echo "::warning::fs:triage:ready was not added to $(_gha_sanitize "${created_url}"): refused by allowed_targets or the tracker" >&2
     return 1
   elif [[ ${rc} -ne 0 ]]; then
-    echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
+    echo "::warning::Failed to add fs:triage:ready label to $(_gha_sanitize "${created_url}")" >&2
     return 1
   fi
 }
@@ -1872,17 +1881,17 @@ else
       # get a backslash; [ and < none, since its sanitizeDetail escapes them.
       SKIP_LABELS="$(sed 's/[\\`*_&]/\\&/g' <<< "${SKIP_LABELS}")"
       # Name every skip label: while one stays on the issue, adding
-      # ready-for-triage again does not triage it. The names go last,
+      # fs:triage:ready again does not triage it. The names go last,
       # because fullsend's status comment shortens a long reason.
       SKIP_NAMES=""
       while IFS= read -r label; do
         SKIP_NAMES+="${SKIP_NAMES:+, }'${label}'"
       done <<< "${SKIP_LABELS}"
       SKIP_WHAT="a skip label"
-      SKIP_HINT="to triage it, remove it (and ready-for-triage if present), then add ready-for-triage. Skip label: ${SKIP_NAMES}"
+      SKIP_HINT="to triage it, remove it (and fs:triage:ready if present), then add fs:triage:ready. Skip label: ${SKIP_NAMES}"
       if [[ "${SKIP_LABELS}" == *$'\n'* ]]; then
         SKIP_WHAT="skip labels"
-        SKIP_HINT="to triage it, remove all of them (and ready-for-triage if present), then add ready-for-triage. Skip labels: ${SKIP_NAMES}"
+        SKIP_HINT="to triage it, remove all of them (and fs:triage:ready if present), then add fs:triage:ready. Skip labels: ${SKIP_NAMES}"
       fi
     fi
     prescript_output "reason" "issue carries ${SKIP_WHAT}; ${SKIP_HINT}"
@@ -1896,7 +1905,7 @@ fi
 echo "Resetting triage labels on ${REPO}#${ISSUE_NUMBER}"
 
 TRIAGE_LABELS=(
-  needs-info ready-to-code duplicate feature question not-planned completed pr-open
+  needs-info ready-to-code not-planned completed pr-open
   fs:triage:needs-info fs:code:ready fs:triage:duplicate fs:triage:category/feature
   fs:triage:question fs:triage:not-planned fs:triage:completed fs:code:pr-open
 )

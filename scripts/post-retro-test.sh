@@ -339,7 +339,7 @@ done
 
 # Label creation — succeed silently
 if [[ "${URL}" == *"/labels" ]] && [[ " $* " == *" POST "* || " $* " == *" -X POST "* ]]; then
-  echo '{"id": 1, "name": "ready-for-triage"}'
+  echo '{"id": 1, "name": "fs:triage:ready"}'
   exit 0
 fi
 
@@ -1273,26 +1273,26 @@ run_test "happy-path-issue-created" \
   "${FIXTURE_ONE_PROPOSAL}" \
   "fullsend issues create --tracker github --project test-org/target-repo --title"
 
-# Verify that the happy-path applied the ready-for-triage label to the issue
+# Verify that the happy-path applied the fs:triage:ready label to the issue
 # it created, through the fullsend CLI.
 run_test "happy-path-triage-label" \
   "${FIXTURE_ONE_PROPOSAL}" \
-  "fullsend-label-add test-org/target-repo#99 [ready-for-triage]"
+  "fullsend-label-add test-org/target-repo#99 [fs:triage:ready]"
 
 # The label event dispatches triage, so the label is applied after the
 # create. The CLI creates a missing label with the description and color
 # passed here; the script neither looks it up nor creates it.
 run_test "label-applied-with-metadata" \
   "${FIXTURE_ONE_PROPOSAL}" \
-  "fullsend issues add-label --tracker github --project test-org/target-repo --number 99 --label ready-for-triage --description Triggers triage agent dispatch --color 0E8A16"
+  "fullsend issues add-label --tracker github --project test-org/target-repo --number 99 --label fs:triage:ready --description Triggers triage agent dispatch --color 0E8A16"
 create_line=$(grep -nF "fullsend issues create --tracker github" "${GH_LOG}" | head -1 | cut -d: -f1)
-apply_line=$(grep -nF "fullsend-label-add test-org/target-repo#99 [ready-for-triage]" "${GH_LOG}" | head -1 | cut -d: -f1)
+apply_line=$(grep -nF "fullsend-label-add test-org/target-repo#99 [fs:triage:ready]" "${GH_LOG}" | head -1 | cut -d: -f1)
 if [[ -n "${create_line}" && -n "${apply_line}" ]] \
   && [[ "${create_line}" -lt "${apply_line}" ]] \
   && ! grep -qF "gh label create" "${GH_LOG}"; then
-  echo "PASS: ready-for-triage-applied-after-create"
+  echo "PASS: fs:triage:ready-applied-after-create"
 else
-  echo "FAIL: ready-for-triage-applied-after-create — expected create, then label, and no gh label create"
+  echo "FAIL: fs:triage:ready-applied-after-create — expected create, then label, and no gh label create"
   cat "${GH_LOG}"
   FAILURES=$((FAILURES + 1))
 fi
@@ -1526,7 +1526,7 @@ run_test_stdin "allow-targets-summary-names-config" \
 # Mixed targets: the allowed proposal is filed and the refused one skipped.
 run_test "allow-targets-mixed-allowed-filed" \
   "${FIXTURE_MIXED_TARGETS}" \
-  "fullsend-label-add test-org/target-repo#99 [ready-for-triage]"
+  "fullsend-label-add test-org/target-repo#99 [fs:triage:ready]"
 
 run_test_stdout "allow-targets-mixed-disallowed-skipped" \
   "${FIXTURE_MIXED_TARGETS}" \
@@ -2093,7 +2093,7 @@ run_gl_test_no_gh_call "gl-happy-path-no-proposals" \
   "${GL_FIXTURE_NO_PROPOSALS}" \
   "Post-retro complete."
 
-# GitLab: the fullsend CLI creates the issue and applies ready-for-triage
+# GitLab: the fullsend CLI creates the issue and applies fs:triage:ready
 # after the create, with the config checkout as --fullsend-dir.
 run_gl_test "gl-issue-created-via-cli" \
   "${GL_FIXTURE_ONE_PROPOSAL}" \
@@ -2101,9 +2101,9 @@ run_gl_test "gl-issue-created-via-cli" \
 assert_file_contains "gl-issue-create-cli-call" "${GH_LOG}" \
   "fullsend issues create --tracker gitlab --project test-group/target-project --title Improve error handling in widget service --body - --fullsend-dir ${GL_WORKSPACE}"
 assert_file_contains "gl-issue-triage-label-applied" "${GH_LOG}" \
-  "fullsend-label-add test-group/target-project#99 [ready-for-triage]"
+  "fullsend-label-add test-group/target-project#99 [fs:triage:ready]"
 assert_file_contains "gl-issue-triage-label-metadata" "${GH_LOG}" \
-  "fullsend issues add-label --tracker gitlab --project test-group/target-project --number 99 --label ready-for-triage --description Triggers triage agent dispatch --color 0E8A16"
+  "fullsend issues add-label --tracker gitlab --project test-group/target-project --number 99 --label fs:triage:ready --description Triggers triage agent dispatch --color 0E8A16"
 
 # GitLab: evidence-for filtering works the same.
 run_gl_test "gl-evidence-for-rejected" \
@@ -2541,7 +2541,7 @@ assert_no_jira_rest "jira/live-no-direct-jira-calls"
 # Filing goes through the CLI: the installed CLI is checked once, then the
 # duplicate search, the create and the label run as fullsend issues commands.
 if grep -qF -- "fullsend issues find-duplicates --tracker jira --project PROJ --title Improve error handling in widget service --max-candidates 5000 --fullsend-dir ${FULLSEND_DIR}" "${FULLSEND_LOG}" \
-  && grep -qF -- 'fullsend issues add-label --tracker jira --project PROJ --number 100 --label ready-for-triage' "${FULLSEND_LOG}"; then
+  && grep -qF -- 'fullsend issues add-label --tracker jira --project PROJ --number 100 --label fs:triage:ready' "${FULLSEND_LOG}"; then
   echo "PASS: jira/live-cli-duplicate-search-and-label"
 else
   echo "FAIL: jira/live-cli-duplicate-search-and-label — expected find-duplicates and add-label through the CLI"
@@ -2960,7 +2960,7 @@ JIRA_LABEL_TWO_PROPOSAL_FIXTURE=$(printf '%s' "${FIXTURE_ONE_PROPOSAL}" \
 run_test_stdout "jira/label-attempted-per-issue" \
   "${JIRA_LABEL_TWO_PROPOSAL_FIXTURE}" \
   "Post-retro complete."
-JIRA_LABEL_CALLS=$(grep -cF 'fullsend issues add-label --tracker jira --project PROJ --number 100 --label ready-for-triage' "${FULLSEND_LOG}" 2>/dev/null || true)
+JIRA_LABEL_CALLS=$(grep -cF 'fullsend issues add-label --tracker jira --project PROJ --number 100 --label fs:triage:ready' "${FULLSEND_LOG}" 2>/dev/null || true)
 if [[ "${JIRA_LABEL_CALLS}" -eq 2 ]]; then
   echo "PASS: jira/label-attempted-per-issue-count"
 else
@@ -3241,7 +3241,7 @@ FULLSEND_MOCK_DENY_PROJECT="PROJ" run_test_stdout "jira/issues-only-skipped-exit
 export RETRO_MODE="all"
 
 # RETRO_JIRA_LABELS is the applied-label allowlist; it can replace or suppress
-# the default ready-for-triage label for Jira without changing forge labels.
+# the default fs:triage:ready label for Jira without changing forge labels.
 export RETRO_JIRA_LABELS="retro"
 cat > "${FULLSEND_DIR}/config.yaml" <<CFGEOF
 version: "1"
@@ -3256,10 +3256,21 @@ run_test_stdout "jira/custom-label-policy-applied" \
   "${FIXTURE_ONE_PROPOSAL}" \
   "Created: https://mock.atlassian.net/browse/PROJ-100"
 if grep -qF -- 'fullsend issues add-label --tracker jira --project PROJ --number 100 --label retro' "${FULLSEND_LOG}" \
-  && ! grep -qF -- '--label ready-for-triage' "${FULLSEND_LOG}"; then
+  && ! grep -qF -- '--label fs:triage:ready' "${FULLSEND_LOG}"; then
   echo "PASS: jira/custom-label-policy-label-sent"
 else
   echo "FAIL: jira/custom-label-policy-label-sent"
+  FAILURES=$((FAILURES + 1))
+fi
+export RETRO_JIRA_LABELS="ready-for-triage"
+run_test_stdout "jira/legacy-triage-label-override" \
+  "${FIXTURE_ONE_PROPOSAL}" \
+  "Created: https://mock.atlassian.net/browse/PROJ-100"
+if grep -qF -- 'fullsend issues add-label --tracker jira --project PROJ --number 100 --label ready-for-triage' "${FULLSEND_LOG}" \
+  && ! grep -qF -- '--label fs:triage:ready' "${FULLSEND_LOG}"; then
+  echo "PASS: jira/legacy-triage-label-only"
+else
+  echo "FAIL: jira/legacy-triage-label-only"
   FAILURES=$((FAILURES + 1))
 fi
 export RETRO_JIRA_LABELS=""
