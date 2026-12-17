@@ -64,51 +64,34 @@ as plain text on other platforms). **Do this at steps 1, 3, 5, 9a,
 
 ## Time budget
 
-The sandbox may have a hard timeout enforced by the harness. If the
-`TIMEOUT_SECONDS` environment variable is set, use it to avoid
-burning the entire budget on retries. If it is not set, skip all time
-checks — you have no budget to measure against.
-
-Capture the start time at the very beginning of step 1:
+The sandbox may have a hard timeout enforced by the harness. Each Bash
+tool call runs in a new shell, so never carry the clock in a shell
+variable. Write the start marker at the very beginning of step 1:
 
 ```bash
-AGENT_START=$(date +%s)
+date +%s > /sandbox/workspace/agent-start
 ```
 
 Before starting pre-commit (9b), before the direct-execution fallback
 inside 9b, before each retry iteration (9c), and before commit (10),
-check remaining time **only if `TIMEOUT_SECONDS` is set**:
+run the **time check** from
+[references/timing.md](references/timing.md) as one Bash call. It
+reads `FULLSEND_ITERATION_DEADLINE` (the Unix time the runner kills
+this iteration), falling back to the start marker measured against
+`TIMEOUT_SECONDS`. If it reports the check skipped, skip the
+thresholds. Otherwise, with `TIMEOUT_SECONDS` set, apply these
+(fractions of the budget; the 300s fallback floor is flat):
 
-```bash
-if test -n "${TIMEOUT_SECONDS:-}"; then
-  NOW=$(date +%s)
-  ELAPSED=$((NOW - AGENT_START))
-  REMAINING=$((TIMEOUT_SECONDS - ELAPSED))
-  echo "::notice::Time check: ${ELAPSED}s elapsed, ${REMAINING}s remaining"
-fi
-```
-
-When `TIMEOUT_SECONDS` is set, use these thresholds (fractions of the
-budget so they scale to any timeout value; the one flat value is the
-300s fallback floor, whose cost does not scale with the budget):
-
-- **Before 9b (pre-commit):** If less than 10% of the budget remaining,
-  skip pre-commit entirely. Note: the post-script's authoritative
-  pre-commit check runs **after the sandbox is destroyed** — failures
-  caught there are terminal (`pre-commit-blocked`) and require human
-  re-dispatch. Running hooks in-sandbox, even via direct execution
-  when `pre-commit` itself cannot fetch repos (see step 9b STEP C),
-  is almost always cheaper than a terminal post-script failure.
-- **Before the direct-execution fallback in 9b:** if STEP B failed on
-  infrastructure and less than 300s remains, skip the fallback,
-  disclose it, and proceed to 9c (STEP C, RULE 1).
-- **Before a retry in 9c:** If less than 20% of the budget remaining,
-  do NOT retry. Commit what you have with a disclosure that tests
-  failed, or stop if nothing is committable. A disclosed partial commit
-  is better than a timeout with zero artifacts.
-- **Before 10 (commit):** If less than 8% of the budget remaining, skip
-  gitlint validation and commit immediately. A commit that fails gitlint
-  CI is better than no commit at all.
+- **Before 9b (pre-commit):** under 10% remaining → skip pre-commit
+  (rationale and the post-script's terminal `pre-commit-blocked`
+  failure: see the reference).
+- **Before the direct-execution fallback in 9b:** under 300s remaining →
+  skip the fallback and disclose it (STEP C, RULE 1).
+- **Before a retry in 9c:** under 20% remaining → do NOT retry. Commit
+  with a disclosure that tests failed, or stop if nothing is
+  committable.
+- **Before 10 (commit):** under 8% remaining → skip gitlint validation
+  and commit immediately.
 
 ## Critical rule — commit before exit
 
@@ -146,14 +129,14 @@ in your prompt is the whole of what you are given.
 On a retry iteration, do these in order. They are lettered so they are
 not confused with the numbered process steps below:
 
-**R1. Start your clock.** Step 1 normally captures `AGENT_START`, and you
-   are skipping it — without this the time checks at 9b, 9c and 10
-   compute against an unset variable, conclude the budget is exhausted,
-   and skip pre-commit and gitlint on the very iteration that most needs
-   to pass them.
+**R1. Start your clock.** Step 1 normally writes the start marker the
+   time checks fall back on without `FULLSEND_ITERATION_DEADLINE`, and
+   you are skipping it — a stale marker makes the budget look exhausted,
+   so 9b, 9c and 10 skip pre-commit and gitlint on the very iteration
+   that most needs to pass them.
 
    ```bash
-   AGENT_START=$(date +%s)
+   date +%s > /sandbox/workspace/agent-start
    ```
 
 **R2. Read the failure text** in your prompt. It describes the specific
@@ -734,25 +717,9 @@ The first run may be slow (installs hook environments). This is normal.
   timing out mid-install leaves no commit at all — worse than committing
   with the hooks disclosed as unrun. Re-check against a flat 300s floor
   (its cost does not scale with the budget; it may sit below 9c's 20%
-  retry floor, deliberately):
-
-  ```bash
-  RUN_FALLBACK=1
-  if test -n "${TIMEOUT_SECONDS:-}" && test -n "${AGENT_START:-}"; then
-    NOW=$(date +%s)
-    REMAINING=$((TIMEOUT_SECONDS - (NOW - AGENT_START)))
-    if test "$REMAINING" -lt 300; then
-      RUN_FALLBACK=0; echo "::warning::Direct-execution fallback skipped: ${REMAINING}s remaining < 300s floor"
-    else
-      echo "::notice::Fallback time check: ${REMAINING}s remaining >= 300s floor — proceeding"
-    fi
-  else
-    echo "::notice::Fallback time check skipped: TIMEOUT_SECONDS or AGENT_START unset — no floor applied"
-  fi
-  ```
-
-  Guard both variables (an unset `AGENT_START` reads as 0 and would
-  always skip) and print on every path.
+  retry floor, deliberately). Run the "9b fallback time recheck" in
+  [references/timing.md](references/timing.md) as one Bash call; it
+  recomputes the remaining time itself and sets `RUN_FALLBACK`.
 
   If `RUN_FALLBACK` is `0`: skip substeps 1-5 (`repo: local` hooks
   included — a local `entry` can fetch too; 9c's lint still runs), treat

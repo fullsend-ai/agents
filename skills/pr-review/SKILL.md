@@ -565,7 +565,7 @@ For each selected sub-agent, assemble a context package containing:
 - `repo_full_name`: `owner/repo`
 - `changed_files`: list of relative file paths modified
 - `prior_findings`: structured projection (`severity`, `category`, `file`,
-  optional `line`, `id`, and `status`) for this dimension only (from 3a);
+  optional `line`, `id`, `summary`, and `status`) for this dimension only (from 3a);
   v2 may use null `file` for PR-level context, never path-matched or
   severity-anchored; never include description or remediation text
 - `remediation_candidates`: structured candidate records from all dimensions

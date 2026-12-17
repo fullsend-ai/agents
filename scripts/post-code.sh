@@ -1649,15 +1649,15 @@ precommit_run_gate() {
     # Re-derive changed files after the amend.
     local _pg_new_changed=""
     if [ -n "${_pg_merge_base}" ]; then
-      _pg_new_changed="$(git diff --name-only "${_pg_merge_base}..HEAD")"
+      _pg_new_changed="$(git -c core.quotePath=false diff --name-only "${_pg_merge_base}..HEAD")"
     else
       if [ "${_pg_target_pinned}" = "true" ]; then
         # A pinned target leaves no reason to guess a narrower range.
-        _pg_new_changed="$(git diff --name-only "${_pg_target_rev}..HEAD" 2>/dev/null || true)"
+        _pg_new_changed="$(git -c core.quotePath=false diff --name-only "${_pg_target_rev}..HEAD" 2>/dev/null || true)"
       else
-        _pg_new_changed="$(git diff --name-only \
+        _pg_new_changed="$(git -c core.quotePath=false diff --name-only \
           "${_pg_target_rev}..HEAD" 2>/dev/null \
-          || git diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+          || git -c core.quotePath=false diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
       fi
     fi
 
@@ -5377,7 +5377,7 @@ if [ -z "${MERGE_BASE}" ]; then
   fi
   post_fail_to_issue setup-error "${_mb_detail}"
 fi
-CHANGED_FILES="$(git diff --name-only "${MERGE_BASE}..HEAD")"
+CHANGED_FILES="$(git -c core.quotePath=false diff --name-only "${MERGE_BASE}..HEAD")"
 
 if [ -z "${CHANGED_FILES}" ]; then
   fail_if_uncommitted_work "no changed files in agent's commit(s)"

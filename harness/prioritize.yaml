@@ -57,8 +57,14 @@ validation_loop:
 
 timeout_minutes: 10
 
-forge:
-  github:
+# CEL-guarded overlays (fullsend ADR 0088). Each overlay is selected by
+# runtime.forge alone, exactly like the forge.<platform> map it replaces: the
+# source system of the triggering event never changes the selection, and runs
+# without a normalized event (scheduled scoring, manual runs) still select by
+# runtime.forge. The conditions are mutually exclusive, so at most one
+# overlay matches. harness/triggertest/trigger_test.go checks the selection.
+overlays:
+  - when: 'runtime.forge == "github"'
     providers:
       - github-ro
     skills:
@@ -77,7 +83,7 @@ forge:
       sandbox:
         ISSUE_URL: "${GITHUB_ISSUE_URL}"
         FULLSEND_FORGE: github
-  gitlab:
+  - when: 'runtime.forge == "gitlab"'
     providers:
       - providers/gitlab-ro.yaml
     openshell:
@@ -99,9 +105,9 @@ forge:
         FULLSEND_FORGE: gitlab
   # Dark / opt-in. GitHub and GitLab /fs-prioritize comments, the GitHub
   # project-board poller, and existing prioritize behavior are unchanged.
-  # This block is used only when runtime.forge is jira (FULLSEND_FORGE=jira).
+  # This overlay is used only when runtime.forge is jira (FULLSEND_FORGE=jira).
   # Nothing in this repo dispatches prioritize onto Jira yet.
-  jira:
+  - when: 'runtime.forge == "jira"'
     # The builtin `jira` provider (profile `fullsend-jira`, shipped with
     # fullsend) gives the sandbox a placeholder, never the real credential,
     # like the triage and code Jira overlays.
