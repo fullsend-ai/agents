@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # jira-ops-drift-test.sh — Drift tests for the duplicated Jira triage helpers.
 #
-# tracker_list_issue_labels and _jira_own_marked_comments live verbatim in
-# four places: scripts/lib/jira-triage-ops.lib.sh and the bundles in
-# scripts/pre-triage.sh, scripts/pre-code-jira.sh and scripts/post-triage.sh
-# (make script-build inlines the lib into all three; edit the lib or the
+# tracker_list_issue_labels lives verbatim in scripts/lib/triage-ops.lib.sh
+# (fullsend CLI) and the bundles scripts/pre-triage.sh and
+# scripts/post-triage.sh; _jira_own_marked_comments lives verbatim in
+# scripts/lib/jira-triage-ops.lib.sh and all three bundles (make script-build
+# inlines the libs into the bundles; edit the lib or the
 # .src.sh files, never a generated .sh). make check-bundle fails when a
 # committed bundle drifts from its sources; these tests additionally
 # compare the committed copies against the lib directly, so the same
@@ -21,19 +22,12 @@ trap 'rm -rf "${TMPROOT}"' EXIT
 pass() { echo "PASS: $1"; }
 fail() { echo "FAIL: $1"; FAILURES=$((FAILURES + 1)); }
 
-COPIES=(
-  "${ROOT}/scripts/lib/jira-triage-ops.lib.sh"
-  "${ROOT}/scripts/pre-triage.sh"
-  "${ROOT}/scripts/pre-code-jira.sh"
-  "${ROOT}/scripts/post-triage.sh"
-)
-
-# extract FILE FUNCTION — print the function's comment block and body: the
-# contiguous comment lines above its definition through its closing brace.
-# pre-triage.sh and post-triage.sh define tracker_list_issue_labels for
-# every forge; the Jira variant is the one whose body calls _jira_api.
+# extract FILE FUNCTION MARKER — print the function's comment block and body:
+# the contiguous comment lines above its definition through its closing brace,
+# of the definition whose body calls MARKER (the CLI get or the Jira API
+# call), so a same-named definition for another forge is not matched.
 extract() {
-  awk -v fn="$2" '
+  awk -v fn="$2" -v marker="$3" '
     { lines[NR] = $0 }
     END {
       found = 0
@@ -42,7 +36,7 @@ extract() {
         body = ""
         j = i
         while (j <= NR && lines[j] !~ /^}/) { body = body lines[j] "\n"; j++ }
-        if (body !~ /_jira_api/) continue
+        if (body !~ marker) continue
         b = i - 1
         while (b > 0 && lines[b] ~ /^#/) b--
         for (k = b + 1; k <= j; k++) print lines[k]
@@ -55,25 +49,39 @@ extract() {
 }
 
 # ---------------------------------------------------------------------------
-# 1. Each copy matches the lib, comment block and body.
+# 1. Each copy matches the lib it is inlined from, comment block and body.
 # ---------------------------------------------------------------------------
 for fn in tracker_list_issue_labels _jira_own_marked_comments; do
+  case "${fn}" in
+    tracker_list_issue_labels)
+      lib="${ROOT}/scripts/lib/triage-ops.lib.sh"
+      marker="issues_cli"
+      copies=("${ROOT}/scripts/pre-triage.sh" "${ROOT}/scripts/post-triage.sh")
+      ;;
+    _jira_own_marked_comments)
+      lib="${ROOT}/scripts/lib/jira-triage-ops.lib.sh"
+      marker="_jira_api"
+      copies=("${ROOT}/scripts/pre-triage.sh" \
+        "${ROOT}/scripts/pre-code-jira.sh" "${ROOT}/scripts/post-triage.sh")
+      ;;
+  esac
+  libname="scripts/lib/$(basename "${lib}")"
   ref="${TMPROOT}/lib.${fn}"
-  if ! extract "${COPIES[0]}" "${fn}" > "${ref}"; then
-    fail "scripts/lib/jira-triage-ops.lib.sh: ${fn} not found"
+  if ! extract "${lib}" "${fn}" "${marker}" > "${ref}"; then
+    fail "${libname}: ${fn} not found"
     continue
   fi
-  for file in "${COPIES[@]:1}"; do
+  for file in "${copies[@]}"; do
     name="$(basename "${file}")"
     out="${TMPROOT}/${name}.${fn}"
-    if ! extract "${file}" "${fn}" > "${out}"; then
+    if ! extract "${file}" "${fn}" "${marker}" > "${out}"; then
       fail "${name}: ${fn} not found"
       continue
     fi
     if diff -q "${ref}" "${out}" >/dev/null; then
-      pass "${name}: ${fn} matches scripts/lib/jira-triage-ops.lib.sh"
+      pass "${name}: ${fn} matches ${libname}"
     else
-      fail "${name}: ${fn} drifted from scripts/lib/jira-triage-ops.lib.sh"
+      fail "${name}: ${fn} drifted from ${libname}"
       diff -u "${ref}" "${out}" || true
     fi
   done
