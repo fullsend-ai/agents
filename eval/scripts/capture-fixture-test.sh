@@ -12,7 +12,8 @@
 # gate's fallback backwards is silent: cases that need output/pr-<num>.diff
 # would fail their content judge for a missing artifact. Wrong exit-code
 # plumbing in run_go_checks would let a non-compiling PR read as clean.
-# run_pr_checks' clone half needs live GitHub state and is not exercised.
+# run_pr_checks' clone half and the pass-2 merge into fixture-state.json run
+# against the same gh stub, whose clone writes a tiny Go module.
 #
 # Run from the repo root:
 #   bash eval/scripts/capture-fixture-test.sh
@@ -56,7 +57,7 @@ case "$1 $2" in
     ;;
   "pr list")
     case "${GH_STUB_PR_LIST}" in
-      one) echo '[{"number":7,"title":"fix","url":"https://github.com/o/r/pull/7","state":"OPEN","headRefName":"agent/1-x","baseRefName":"main"}]' ;;
+      one|pass2) echo '[{"number":7,"title":"fix","url":"https://github.com/o/r/pull/7","state":"OPEN","headRefName":"agent/1-x","baseRefName":"main"}]' ;;
       empty) echo '[]' ;;
       blank) ;;  # exits 0 with empty stdout
       error) echo "HTTP 502: Bad Gateway (https://api.github.com/graphql)" >&2; exit 1 ;;
@@ -79,10 +80,19 @@ case "$1 $2" in
       *) exit 1 ;;
     esac
     ;;
+  "repo clone")
+    # gh repo clone <repo> <dir> -- <git clone flags>
+    echo "gh $*" >> "${GH_STUB_CALLS:-/dev/null}"
+    [[ "${GH_STUB_CLONE:-}" == ok ]] || exit 1
+    mkdir -p "$4"
+    printf 'module m\n\ngo 1.21\n' > "$4/go.mod"
+    printf 'package m\n\nimport "testing"\n\nfunc TestA(t *testing.T) {}\n' > "$4/a_test.go"
+    ;;
   *) echo "unexpected gh call: $*" >&2; exit 1 ;;
 esac
 STUB
 chmod +x "$TMP/bin/gh"
+STUB_PATH="$TMP/bin:$PATH"
 
 # 001-fix-add declares no removed_symbols, so capture skips the PR-diff
 # fetch and the build/test clone (both need live GitHub state).
@@ -96,7 +106,7 @@ run_capture() {
   fi
   mkdir -p "$ws"
   PATH="$TMP/bin:$PATH" GH_STUB_PR_LIST="$mode" GH_TOKEN="ghp_stubtokenvalue" \
-    CASE_WORKSPACE="$ws" CASE_SOURCE_DIR="$CASE_001" EPHEMERAL_REPO="o/r" FIXTURE_NUMBER=1 \
+    CASE_WORKSPACE="$ws" CASE_SOURCE_DIR="${CASE_DIR:-$CASE_001}" EPHEMERAL_REPO="o/r" FIXTURE_NUMBER=1 \
     FIXTURE_TYPE="$fixture_type" FIXTURE_URL="https://github.com/o/r/$url_path/1" \
     bash "$CAPTURE" >/dev/null 2>"$ws/stderr"
 }
@@ -377,6 +387,64 @@ if [[ "$(jq -c '.declared_tests | sort' <<<"$declared_json")" == "$declared_want
 else
   fail "taskrunner declared_tests ${declared_json} != preserved_tests ${declared_want}"
 fi
+
+# --- run_pr_checks and pass 2 -------------------------------------------------
+
+pr_checks_src="$(sed -n '/^run_pr_checks() {/,/^}/p' "$CAPTURE")"
+if [[ -z "$pr_checks_src" ]]; then
+  echo "ERROR: run_pr_checks not found in capture-fixture.sh" >&2
+  exit 1
+fi
+eval "$pr_checks_src"
+
+# The head ref is a name the agent's run chose. One that git could read as
+# an option, or the Actions log as a workflow command, is rejected before
+# any clone and not echoed (printf %q keeps this test's own log inert too).
+calls="${TMP}/clone-calls"
+for ref in "" "-x" "--upload-pack=touch /tmp/x" $'agent/1\n::error::injected' "::warning::injected" "agent/1 x"; do
+  : > "$calls"
+  got="$(PATH="$STUB_PATH" GH_STUB_CALLS="$calls" GH_STUB_CLONE=ok run_pr_checks o/r "$ref" 2>"${TMP}/clone-err")"
+  err="$(cat "${TMP}/clone-err")"
+  if [[ "$got" == '{"clone_failed":true}' && ! -s "$calls" && ( -z "$ref" || "$err" != *"$ref"* ) ]]; then
+    pass "head ref $(printf '%q' "$ref") is rejected before any clone and not echoed"
+  else
+    fail "head ref $(printf '%q' "$ref"): got ${got}, clone calls: $(printf '%q' "$(cat "$calls")"), stderr: $(printf '%q' "$err")"
+  fi
+done
+
+# A plain branch name is cloned with each attempt under `timeout` (a stub
+# here that records how it was called), and the checkout gets run_go_checks.
+mkdir -p "$TMP/tbin"
+cat > "$TMP/tbin/timeout" <<'STUB'
+#!/usr/bin/env bash
+echo "timeout $*" >> "$GH_STUB_CALLS"
+shift 3  # --kill-after <grace> <limit>
+exec "$@"
+STUB
+chmod +x "$TMP/tbin/timeout"
+: > "$calls"
+got="$(PATH="$TMP/tbin:$STUB_PATH" GH_STUB_CALLS="$calls" GH_STUB_CLONE=ok run_pr_checks o/r agent/1-x 2>/dev/null)"
+if [[ "$got" == '{"skipped":"host execution disabled","declared_tests":["TestA"]}' ]] \
+  && grep -q '^timeout --kill-after 5 10 gh repo clone o/r ' "$calls"; then
+  pass "a plain head ref is cloned under a per-attempt timeout → ${got}"
+else
+  fail "a plain head ref: got ${got}, calls: $(cat "$calls")"
+fi
+
+# Pass 2 end to end: for a case that declares removed_symbols the hook saves
+# the diff and merges its flag and the clone's checks into fixture-state.json.
+CASE_DIR="$with_symbols" GH_STUB_PR_DIFF=ok GH_STUB_CLONE=ok EVAL_HOST_GO_CHECKS=0 run_capture pass2
+expect_state pass2 '.pull_requests[0] | .diff_fetch_failed == false
+  and .checks == {"skipped": "host execution disabled", "declared_tests": ["TestA"]}' \
+  "pass 2 merges the diff flag and the clone's checks into the PR entry"
+pass2_files="$(cd "$TMP/pass2/output" && printf '%s ' *)"
+if [[ "$pass2_files" == "fixture-state.json pr-7.diff " && -s "$TMP/pass2/output/pr-7.diff" ]]; then
+  pass "pass2: pr-7.diff is saved and no temp file is left behind"
+else
+  fail "pass2: output holds ${pass2_files}"
+fi
+expect_judge pass2 fixture_checks True "checks skipped (host execution disabled)" \
+  '{"removed_symbols":{"VerboseLogging":{"config/config.go":2}},"preserved_tests":["TestA"]}'
 
 # Everything below runs real go on modules this test writes, so it opts in.
 EVAL_HOST_GO_CHECKS=1

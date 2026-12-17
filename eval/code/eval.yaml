@@ -113,18 +113,19 @@ hooks:
   after_each:
     - command: "capture-fixture.sh"
       # 180 rather than the sibling suites' 60: removed_symbols cases also
-      # shallow-clone the PR head (up to 6 attempts, ~15s backoff) and,
-      # where EVAL_HOST_GO_CHECKS=1 switches the gate on (never in CI, which
-      # records a skip), run go build + go test on it, each under its own
-      # `timeout 45` plus a
-      # 5s --kill-after grace (see run_go_checks), on top of the diff-fetch
-      # readiness poll (~16s) and the retried gh reads (~12s): ~143s worst
-      # case, with slack for the clone/build themselves. A test that forks
-      # a detached child can still outlive both, which is the residual
-      # run_go_checks documents. The script writes fixture-state.json
-      # before this expensive stage, so even an overrun here costs the
-      # fixture_checks verdict, not every judge's input. Counted in
-      # execution.timeout's job-budget arithmetic above.
+      # fetch the PR diff (readiness poll, ~16s) and shallow-clone the PR
+      # head: up to 6 attempts, each under `timeout 10` plus a 5s
+      # --kill-after grace (see run_pr_checks), with ~15s of backoff, so at
+      # most ~105s. With the retried gh reads (~12s) that is ~133s worst
+      # case in CI, where the build/test gate records a skip. Where
+      # EVAL_HOST_GO_CHECKS=1 switches the gate on, go build and go test add
+      # up to 2 x 50s (`timeout 45` plus the same grace, see run_go_checks),
+      # so a run whose clone succeeds only on a late attempt can overrun,
+      # and a test that forks a detached child can outlive both bounds.
+      # The script writes fixture-state.json before this expensive stage,
+      # so an overrun here costs the fixture_checks verdict, not every
+      # judge's input. Counted in execution.timeout's job-budget arithmetic
+      # above.
       timeout: 180
       description: "Capture issue + PR state for judges"
     - command: "teardown-fixture.sh"

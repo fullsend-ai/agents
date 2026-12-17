@@ -86,17 +86,20 @@ fetch_pr_files() {
 # actually changed, not just which files it touched. On persistent failure
 # returns non-zero so callers can record diff_fetch_failed instead of a
 # missing file being indistinguishable from "capture never ran".
+# Written through tmp+mv like the state file: a kill mid-write would
+# otherwise leave a truncated diff beside the pass-1 diff_fetch_failed:false,
+# and removed_symbols would blame the agent for the missing deletion lines.
 fetch_pr_diff() {
   local num="$1"
-  local diff attempt
+  local diff attempt out="${OUTPUT_DIR}/pr-${num}.diff"
   # Non-empty is part of success: retry_cmd passes on exit status alone,
   # and an exit-0 empty body during post-creation replication would
   # short-circuit the readiness poll below — recording a blank diff as
   # healthy and letting removed_symbols blame the agent for a capture
   # gap. A PR here always changes files, so an empty diff is never valid.
   if diff=$(retry_cmd gh pr diff "$num" --repo "$EPHEMERAL_REPO") && [[ -n "$diff" ]]; then
-    printf '%s\n' "$diff" > "${OUTPUT_DIR}/pr-${num}.diff"
-    return 0
+    printf '%s\n' "$diff" > "${out}.tmp" && mv "${out}.tmp" "$out"
+    return
   fi
   # retry_cmd's ~3s of backoff lands immediately after PR creation, exactly
   # when the API may still be replicating. Poll a little longer before giving
@@ -107,8 +110,8 @@ fetch_pr_diff() {
   for attempt in 1 2 3 4; do
     sleep $((attempt))
     if diff=$(gh pr diff "$num" --repo "$EPHEMERAL_REPO" 2>/dev/null) && [[ -n "$diff" ]]; then
-      printf '%s\n' "$diff" > "${OUTPUT_DIR}/pr-${num}.diff"
-      return 0
+      printf '%s\n' "$diff" > "${out}.tmp" && mv "${out}.tmp" "$out"
+      return
     fi
   done
   return 1
@@ -257,7 +260,13 @@ run_go_checks() {
 # diff_fetch_failed.
 run_pr_checks() {
   local repo="$1" head_ref="$2" log_prefix="${3:-}" tmp attempt out
-  if [[ -z "$head_ref" ]]; then
+  # head_ref is the PR's headRefName, a name the agent's run chose. It
+  # becomes git's --branch value and part of the WARNING below, so check it
+  # here instead of relying on GitHub's branch-name rules: a leading "-",
+  # a control character or a "::" workflow command cannot pass this
+  # allowlist, and a rejected name is not echoed.
+  if [[ ! "$head_ref" =~ ^[A-Za-z0-9._/][A-Za-z0-9._/-]*$ ]]; then
+    echo "WARNING: PR head ref is empty or not a plain branch name; recording clone_failed" >&2
     printf '{"clone_failed":true}'
     return 0
   fi
@@ -266,11 +275,18 @@ run_pr_checks() {
   # 6 attempts with linear backoff (~15s), matching resolve_head_sha's
   # patience: cloning a branch pushed seconds earlier races the same
   # replication window its ref read does, and deserves the same budget.
+  # Each attempt gets its own timeout, as run_go_checks gives go, so a
+  # network hang fails that attempt instead of spending the whole hook
+  # budget (see after_each in eval/code/eval.yaml); unbounded where there
+  # is no `timeout` (stock macOS). A tiny repo at depth 1 clones in a
+  # second or two.
   # The WARNING makes a slow-but-successful clone distinguishable from a
   # genuinely broken one in the run artifacts.
+  local clone=(gh)
+  command -v timeout >/dev/null 2>&1 && clone=(timeout --kill-after 5 10 gh)
   for attempt in 1 2 3 4 5 6; do
     rm -rf "${tmp}/co"
-    if gh repo clone "$repo" "${tmp}/co" -- --depth 1 --branch "$head_ref" >/dev/null 2>&1; then
+    if "${clone[@]}" repo clone "$repo" "${tmp}/co" -- --depth 1 --branch "$head_ref" >/dev/null 2>&1; then
       out=$(run_go_checks "${tmp}/co" "$log_prefix")
       break
     fi
