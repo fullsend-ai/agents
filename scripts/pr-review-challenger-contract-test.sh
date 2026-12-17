@@ -101,10 +101,18 @@ assert_contains "time-budget skip keeps the merged set" \
 assert_contains "time-budget skip records a low finding" \
   'record the item-4 `low` finding with the reason `time budget:'
 
+assert_contains "prompt-size guard runs in the size guard script" \
+  'skills/pr-review/scripts/check-findings-size.sh'
+assert_contains "prompt-size guard is never estimated by the model" \
+  'Never split by hand or estimate the size yourself;'
 assert_contains "prompt-size guard withholds low and info findings" \
-  'tokens, withhold `low` and `info` findings from the challenger'
+  'the script also withholds `low` and `info` findings'
 assert_contains "prompt-size guard restores withheld findings" \
-  "input and re-append them, unchallenged, after step 3."
+  're-appended unchallenged after step 3'
+assert_contains "withheld findings re-appended from the script's withheld set" \
+  'exactly as `challenger-withheld.json` lists them'
+assert_not_contains "no token-count instruction remains" \
+  'tokens, withhold'
 assert_contains "sub-agent-failure findings are always withheld from the challenger" \
   '`sub-agent-failure` findings are always withheld'
 assert_contains "sub-agent-failure findings are re-appended unchanged" \

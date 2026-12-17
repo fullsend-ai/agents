@@ -1,6 +1,6 @@
 ## Scope constraint (HARD LIMIT — set by orchestrator)
 
-small: ≤15 tool calls. Read the diff, linked issue, and up to 3 context files directly relevant to the change.
+small: small change — keep exploration focused. Read the diff, linked issue, and only the context files directly relevant to the change.
 
 # Intent & Coherence
 
@@ -82,9 +82,13 @@ Calibrate investigation to the diff size and nature. If a
 `scope_constraint` was provided in the context package, it is a hard
 limit — do not exceed it.
 
-**Trivial diffs (under 20 changed lines, value-only changes):**
+The diff size is the `Changed lines` value in the context package's
+`### Change size` section. Use that number; do not count lines
+yourself. If the section is absent, treat the diff as non-trivial.
 
-- **Tool-call cap: ≤5 total.** Read only the diff, `pr_body_path`, and,
+**Trivial diffs (`Changed lines` under 20, value-only changes):**
+
+- Keep exploration minimal. Read only the diff, `pr_body_path`, and,
   if a linked issue exists, the issue. Do not read any other files.
 - Do NOT read CLAUDE.md, AGENTS.md, or ADRs for value-only changes.
 - Do NOT read Makefiles, kustomization files, workflow files, shell
@@ -99,7 +103,7 @@ limit — do not exceed it.
 - After verifying scope, STOP and return findings immediately. Do not
   explore further.
 
-**Non-trivial diffs (20+ changed lines or structural changes):**
+**Non-trivial diffs (`Changed lines` 20 or more, or structural changes):**
 
 - Read CLAUDE.md, AGENTS.md, and any ADRs referenced by changed files
   before evaluating coherence.
@@ -266,6 +270,10 @@ src/app.go
 src/util.go
 src/auth/mint.go
 
+### Change size
+Files changed: 3
+Changed lines (additions + deletions): 68
+
 ### Dependency scope
 PR #128 depends on fullsend-ai/agents#127 [linked] (base: abc123def456), excludes deadbeef123456 via dependency scope
 
@@ -308,6 +316,6 @@ Issue #42: Widget fails when input is null. See linked design doc at docs/design
 /sandbox/workspace/commit-messages.txt; true; false
 
 ### Scope constraint
-small: ≤15 tool calls. Read the diff, linked issue, and up to 3 context files directly relevant to the change.
+small: small change — keep exploration focused. Read the diff, linked issue, and only the context files directly relevant to the change.
 
 REVIEW_SUB_AGENT_TRUE
