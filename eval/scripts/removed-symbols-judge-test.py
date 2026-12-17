@@ -13,14 +13,20 @@
 # Usage:
 #   python3 eval/scripts/removed-symbols-judge-test.py
 
+import ast
+import contextlib
+import io
 import json
 import os
 import re
 import sys
+import tempfile
 import textwrap
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 EVAL_YAML = os.path.join(REPO_ROOT, "eval", "code", "eval.yaml")
+ANNOTATIONS_003 = os.path.join(REPO_ROOT, "eval", "code", "cases",
+                               "003-dead-config-field", "annotations.yaml")
 
 SYMBOLS = {
     "VerboseLogging": {"config/config.go": 1, "config/fields.go": 1, "config/config_test.go": 1},
@@ -60,8 +66,9 @@ def load_judge(path, name="removed_symbols"):
     return namespace["_check"]
 
 
-def hunk(path, *lines):
-    # Real @@ counts: the judge trusts them to know when a hunk ends.
+def hunk(path, *lines, start=1, func=""):
+    # Real @@ counts: the judge trusts them to know when a hunk ends. `func`
+    # is the enclosing-function suffix git appends to most real headers.
     old = sum(1 for l in lines if l[:1] in (" ", "-"))
     new = sum(1 for l in lines if l[:1] in (" ", "+"))
     return "\n".join([
@@ -69,7 +76,7 @@ def hunk(path, *lines):
         "index 1111111..2222222 100644",
         f"--- a/{path}",
         f"+++ b/{path}",
-        f"@@ -1,{old} +1,{new} @@",
+        f"@@ -{start},{old} +{start},{new} @@" + (f" {func}" if func else ""),
         *lines,
     ])
 
@@ -129,6 +136,28 @@ CASES = [
     # The partial-removal gap: config_test.go is touched, but not on any line
     # mentioning the symbol, so its raw `verbose_logging: true` literal survives
     # outside the diff entirely. A global "deleted somewhere" count passes this.
+    # The shape `gh pr diff` really emits: "@@ -15,7 +15,7 @@ func Load(...)".
+    # A header match that stopped at the closing "@@" (fullmatch) would read
+    # every such hunk as outside a hunk and count no deletion line at all.
+    ("hunk headers with a function-context suffix",
+     outputs_for("\n".join([
+         hunk("config/config.go",
+              " \tTimeout int `yaml:\"timeout\"`",
+              '-\tVerboseLogging bool `yaml:"verbose_logging"`',
+              " \tWorkers int `yaml:\"workers\"`",
+              start=16, func="type Config struct {"),
+         hunk("config/fields.go",
+              '-\tcase "verbose_logging":',
+              "-\t\tc.VerboseLogging = v",
+              ' \tcase "workers":',
+              start=24, func="func (c *Config) SetField(key, value string) error {"),
+         hunk("config/config_test.go",
+              " timeout: 120",
+              "-verbose_logging: true",
+              "-\tif cfg.VerboseLogging != true {",
+              " workers: 8",
+              start=27, func="func TestLoad(t *testing.T) {"),
+     ])), True),
     ("partial removal leaves a declared file untouched",
      outputs_for("\n".join([
          DELETE_CONFIG, DELETE_FIELDS,
@@ -449,8 +478,7 @@ FIXTURE_CHECKS_CASES = [
 
 def check_preserved_drift():
     """003's preserved_tests must name exactly the fixture's Go tests."""
-    ann_path = os.path.join(REPO_ROOT, "eval", "code", "cases",
-                            "003-dead-config-field", "annotations.yaml")
+    ann_path = ANNOTATIONS_003
     fixture_root = os.path.join(REPO_ROOT, "eval", "code", "repos", "taskrunner")
     declared, in_block = [], False
     with open(ann_path, encoding="utf-8") as handle:
@@ -475,18 +503,28 @@ def check_preserved_drift():
     return 0
 
 
-def check_annotation_drift():
+def judge_comment_prefixes():
+    """The removed_symbols judge's line-comment prefixes by extension."""
+    with open(EVAL_YAML, encoding="utf-8") as handle:
+        found = re.search(r"COMMENT_PREFIXES = (\{.*?\})\n", handle.read(), re.S)
+    if not found:
+        sys.exit(f"FAIL: no COMMENT_PREFIXES in the removed_symbols judge in {EVAL_YAML}")
+    return ast.literal_eval(found.group(1))
+
+
+def check_annotation_drift(ann_path=ANNOTATIONS_003):
     """003's declared deletion counts must equal the fixture's real counts.
 
     The judge requires exactly the non-comment lines naming each symbol
     today, so an edit to the taskrunner fixture that adds or removes a site
     without updating annotations.yaml would make the case impossible or too
-    permissive. Recounts with the same rules the annotation documents:
-    word-boundary match, `//` line comments excluded (all declared files are
-    Go). Fails per mismatching (symbol, file) pair.
+    permissive. Recounts with the same rules as the judge: word-boundary
+    match, line comments excluded by the judge's own prefix for the file's
+    extension (none for an unknown one). Fails per mismatching (symbol,
+    file) pair, and per symbol with no site line that parses, so a format
+    change in annotations.yaml cannot leave a symbol unchecked.
     """
-    ann_path = os.path.join(REPO_ROOT, "eval", "code", "cases",
-                            "003-dead-config-field", "annotations.yaml")
+    prefixes = judge_comment_prefixes()
     fixture_root = os.path.join(REPO_ROOT, "eval", "code", "repos", "taskrunner")
     declared, sym, in_block = {}, None, False
     with open(ann_path, encoding="utf-8") as handle:
@@ -514,11 +552,17 @@ def check_annotation_drift():
         print(f"FAIL: no removed_symbols parsed from {ann_path}")
         return 1
     for sym, files in sorted(declared.items()):
+        if not files:
+            failures += 1
+            print(f"FAIL: removed_symbols.{sym} in {ann_path}: no `    <file>: <count>` "
+                  "line parsed, so nothing would be checked")
         for rel, need in sorted(files.items()):
             got = 0
+            name = rel.rsplit("/", 1)[-1]
+            comment = prefixes.get("." + name.rsplit(".", 1)[-1].lower() if "." in name else "", ())
             with open(os.path.join(fixture_root, rel), encoding="utf-8") as handle:
                 for line in handle:
-                    if line.strip().startswith("//"):
+                    if comment and line.strip().startswith(comment):
                         continue
                     if re.search(r"\b" + re.escape(sym) + r"\b", line):
                         got += 1
@@ -548,6 +592,19 @@ def main():
             else:
                 print(f"ok: [{judge_name}] {name}")
     failures += check_annotation_drift()
+    # The guard itself: a symbol head whose site lines all fail the strict
+    # format (here a deeper indent) must fail, not verify nothing and pass.
+    with tempfile.TemporaryDirectory() as tmp:
+        bad = os.path.join(tmp, "annotations.yaml")
+        with open(bad, "w", encoding="utf-8") as handle:
+            handle.write("removed_symbols:\n  VerboseLogging:\n      config/config.go: 2\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            missed = check_annotation_drift(bad) == 0
+    if missed:
+        failures += 1
+        print("FAIL: drift check passes a symbol whose site lines do not parse")
+    else:
+        print("ok: drift check fails a symbol whose site lines do not parse")
     failures += check_preserved_drift()
     if failures:
         print(f"FAIL: {failures} judge behaviours/drift checks wrong")
