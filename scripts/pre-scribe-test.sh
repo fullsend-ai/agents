@@ -752,7 +752,7 @@ test_jira_backlog_page_cap_truncation() {
 }
 EOF
 
-  # Mock curl: handles Jira, Google OAuth, and Drive API search
+  # Mock curl: handles Jira, Google OAuth, and Drive API search.
   cat > "${jira_bin}/curl" <<'MOCKEOF'
 #!/usr/bin/env bash
 URL=""
@@ -767,13 +767,28 @@ done
 if [[ "${URL}" == *oauth2.googleapis.com/token* ]]; then
   echo '{"access_token":"fake-token"}'
   exit 0
+elif [[ "${URL}" == */issue/createmeta/PROJ/issuetypes/10001\?* ]]; then
+  printf '%s\n' fields >> "${ACTIVITY_CALLS}"
+  jq -cn --argjson opts "${ACTIVITY_FIXTURE}" '{fields:[{fieldId:"customfield_12345",schema:{type:"option"},allowedValues:$opts}]}'
+  exit 0
+elif [[ "${URL}" == */issue/createmeta/PROJ/issuetypes\?* ]]; then
+  printf '%s\n' types >> "${ACTIVITY_CALLS}"
+  echo '{"issueTypes":[{"name":"Task","id":"10001"}]}'
+  exit 0
+elif [[ "${URL}" == *googleapis.com/drive/v3/files/*/export* ]]; then
+  printf 'Summary\nSynthetic notes.\n' > "${OUT_FILE}"
+  echo '200'
+  exit 0
 elif [[ "${URL}" == *googleapis.com/drive/v3/files* ]]; then
-  # Return zero documents so pre-scribe writes scribe-meta.json and exits 0
+  body='{"files":[]}'
+  if [[ "${ACTIVITY_WITH_NOTES}" == 1 ]]; then
+    body='{"files":[{"id":"doc1","name":"Synthetic meeting","createdTime":"2026-08-06T10:00:00Z","webViewLink":"https://docs.google.com/document/d/doc1"}]}'
+  fi
   if [[ -n "${OUT_FILE}" ]]; then
-    echo '{"files":[]}' > "${OUT_FILE}"
+    printf '%s\n' "${body}" > "${OUT_FILE}"
     echo "200"
   else
-    echo '{"files":[]}'
+    printf '%s\n' "${body}"
   fi
   exit 0
 elif [[ "${URL}" == */search/approximate-count* ]]; then
@@ -800,28 +815,53 @@ exit 0
 MOCKEOF
   chmod +x "${jira_bin}/gh"
 
-  local out
-  if ! out=$(
-    PATH="${jira_bin}:${PATH}" \
-    RUNNER_TEMP="${runner_temp}" \
-    FULLSEND_FORGE="github" \
-    FULLSEND_TRACKER="jira" \
-    SCRIBE_REPO="mock-org/mock-repo" \
-    SCRIBE_SEARCH_QUERY="test query" \
-    GOOGLE_APPLICATION_CREDENTIALS="${sa_key}" \
-    GH_TOKEN="fake-gh-token" \
-    JIRA_BASE_URL="https://mock.atlassian.net" \
-    JIRA_USER_EMAIL="bot@mock.example" \
-    JIRA_TOKEN="fake-jira-token" \
-    FULLSEND_DIR="${TMPDIR}/dot-fullsend" \
-    SCRIBE_JIRA_PROJECT="PROJ" \
-    SCRIBE_JIRA_MAX_PAGES="1" \
-    bash "${PRE_SCRIPT}" 2>&1
-  ); then
-    echo "FAIL: ${test_name} — script failed: ${out}"
-    FAILURES=$((FAILURES + 1))
-    return
-  fi
+  local out scenario expected notes field fixture expected_calls
+  local calls="${runner_temp}/activity-calls.log"
+  local activity_options
+  activity_options=$(jq -cn '[
+    {id:"1",value:"Feature"},{id:"2",value:"Tech debt"},
+    {id:"3",value:"Disabled",disabled:true},
+    {id:"4",value:"Duplicate"},{id:"5",value:"Duplicate"},
+    {id:"6",value:"Invisible\u200b"},{id:"7",value:"N\u0000UL"},
+    {id:"8",value:"line\nfeed"},{id:"9",value:("x"*129)},
+    {id:"invalid",value:"Invalid ID"}]')
+  for scenario in disabled empty-notes with-notes oversized; do
+    : > "${calls}"
+    notes=0 field=customfield_12345 fixture="${activity_options}" expected='["Feature","Tech debt"]' expected_calls=$'types\nfields'
+    case "${scenario}" in
+      disabled) field='' expected='[]' expected_calls='' ;;
+      with-notes) notes=1 ;;
+      oversized) fixture=$(jq -cn '[range(101) | {id:(. | tostring),value:"Option \(.)"}]'); expected='[]' ;;
+    esac
+    if ! out=$(
+      ACTIVITY_FIXTURE="${fixture}" ACTIVITY_CALLS="${calls}" ACTIVITY_WITH_NOTES="${notes}" \
+      SCRIBE_JIRA_ACTIVITY_TYPE_FIELD="${field}" \
+      PATH="${jira_bin}:${PATH}" \
+      RUNNER_TEMP="${runner_temp}" \
+      FULLSEND_FORGE="github" \
+      FULLSEND_TRACKER="jira" \
+      SCRIBE_REPO="mock-org/mock-repo" \
+      SCRIBE_SEARCH_QUERY="test query" \
+      GOOGLE_APPLICATION_CREDENTIALS="${sa_key}" \
+      GH_TOKEN="fake-gh-token" \
+      JIRA_BASE_URL="https://mock.atlassian.net" \
+      JIRA_USER_EMAIL="bot@mock.example" \
+      JIRA_TOKEN="fake-jira-token" \
+      FULLSEND_DIR="${TMPDIR}/dot-fullsend" \
+      SCRIBE_JIRA_PROJECT="PROJ" \
+      SCRIBE_JIRA_MAX_PAGES="1" \
+      bash "${PRE_SCRIPT}" 2>&1
+    ); then
+      echo "FAIL: ${test_name}/${scenario} — script failed: ${out}"
+      FAILURES=$((FAILURES + 1))
+      return
+    fi
+    local meta="${runner_temp}/scribe-workspace/scribe-meta.json"
+    assert_eq "jira/activity-types-${scenario}" "${expected}" "$(jq -c '.activity_types' "${meta}")" || return
+    assert_eq "jira/activity-types-${scenario}-requests" "${expected_calls}" "$(cat "${calls}")" || return
+    assert_eq "jira/activity-types-${scenario}-document-count" "${notes}" "$(jq -r '.docs_downloaded' "${meta}")" || return
+    echo "PASS: jira/activity-types-${scenario}"
+  done
 
   local meta_file="${runner_temp}/scribe-workspace/scribe-meta.json"
   if [[ ! -f "${meta_file}" ]]; then

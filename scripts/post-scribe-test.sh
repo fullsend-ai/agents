@@ -66,6 +66,13 @@ if [[ "\$1" == "issue" ]] && [[ "\$2" == "comment" ]]; then
 fi
 if [[ "\$1" == "issue" ]] && [[ "\$2" == "create" ]]; then
   echo "gh \$*" >> "${GH_LOG}"
+  while [[ \$# -gt 1 ]]; do
+    if [[ "\$1" == '--body-file' ]]; then
+      cat -- "\$2" > "${TMPDIR}/github-issue-body.md" || exit 1
+      break
+    fi
+    shift
+  done
   echo "https://github.com/mock-org/mock-repo/issues/999"
   exit 0
 fi
@@ -606,6 +613,23 @@ run_test_stdout "github/new-issues-only-invalid-confidence-rejected" \
 export SCRIBE_MODE="all"
 
 export SCRIBE_DRY_RUN="false"
+run_test "github/split-acceptance-criteria-create" \
+  '{"topics":[],"new_issues":[{"title":"Add dark mode","summary":"Add a theme.","body":"## Problem\nNo dark mode.\n\n## Related\nSource: [Meeting notes](https://docs.google.com/document/d/abc123)","acceptance_criteria":"- [ ] Toggle works\n- [ ] Selection persists","confidence":0.9,"public_safe":true,"labels":[]}],"stats":{"notes_processed":1,"topics_extracted":0,"existing_matched":0,"new_proposed":1,"omitted":0}}' \
+  'gh issue create'
+if [[ "$(grep -c '^gh issue create ' "${GH_LOG}")" == 1 ]] && \
+    diff -u <(printf '%s\n' '> [!NOTE]' \
+      '> This issue was automatically generated from meeting notes by the scribe agent.' \
+      '> Please review, edit, and add any missing context before prioritizing.' '' \
+      '## Problem' 'No dark mode.' '' '## Acceptance criteria' \
+      '- [ ] Toggle works' '- [ ] Selection persists' '' '## Related'; \
+      printf '%s' 'Source: [Meeting notes](https://docs.google.com/document/d/abc123)') \
+      "${TMPDIR}/github-issue-body.md"; then
+  echo 'PASS: github/split-acceptance-criteria-body'
+else
+  echo 'FAIL: github/split-acceptance-criteria-body — expected one issue with criteria before Related'
+  FAILURES=$((FAILURES + 1))
+fi
+
 run_test "github/live-mode-uses-paginate-for-idempotency" \
   '{"topics":[{"topic":"CI reliability","summary":"**Meeting update — 2026-04-28**\n\n**Relevant to this issue:** flaky matrix tests.\n\n[Meeting notes](https://docs.google.com/document/d/abc123)","existing_issue":42,"confidence":0.9,"public_safe":true,"public_safe_category":null,"omit_reason":null}],"new_issues":[],"stats":{"notes_processed":1,"topics_extracted":1,"existing_matched":1,"new_proposed":0,"omitted":0}}' \
   "api --paginate repos/mock-org/mock-repo/issues/42/comments"
@@ -1543,7 +1567,12 @@ assert_fields_test "legacy-create-has-one-checklist" test "$(grep -c 'Legacy che
 assert_fields_test "legacy-related-section-retained" grep -qF '## Related' "${ISSUE_BODY}"
 assert_fields_test "omitted-activity-no-warning" test "$(grep -c 'WARNING: Jira custom field skipped' "${TMPDIR}/stdout.log")" -eq 0
 
-for label in 'Invented label' '' 'Uncategorized' 'Incidents & Support' $'Future Sustainability\n'; do
+UNCATEGORIZED_ACTIVITY=$(jq -c '.new_issues[0].activity_type = "Uncategorized"' <<< "${JIRA_FIELDS_ISSUE}")
+run_test_stdout "jira/enabled-uncategorized-option" "${UNCATEGORIZED_ACTIVITY}" 'Created:'
+assert_fields_test "enabled-uncategorized-option-resolves" grep -qFx \
+  'CUSTOM_PUT_DATA={"fields":{"customfield_10464":{"id":"952"}}}' "${CURL_LOG}"
+
+for label in 'Invented label' '' 'Incidents & Support' $'Future Sustainability\n'; do
   BAD_ACTIVITY=$(jq -c --arg activity "${label}" '.new_issues[0].activity_type = $activity' <<< "${JIRA_FIELDS_ISSUE}")
   run_test_stdout "jira/invalid-activity-${label:-blank}" "${BAD_ACTIVITY}" 'empty or unmatched Activity Type'
   assert_fields_test "invalid-activity-no-write-${label:-blank}" test "$(grep -c '^CUSTOM_PUT_DATA=' "${CURL_LOG}")" -eq 1

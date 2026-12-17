@@ -268,12 +268,16 @@ env:
   suspicious-Unicode and 15,000-character gates apply. When unset, or on
   GitHub/GitLab, criteria stay in the description.
 - `SCRIBE_JIRA_ACTIVITY_TYPE_FIELD` targets a Jira single-select field. Scribe
-  matches the emitted label exactly to an enabled option from the configured
-  project and issue type's create metadata, cached for the run. The
-  [Scribe prompt](../agents/scribe.md#new-issue-body-format) defines the
-  priority order and tie-breaks.
-  Ambiguous work omits the label; a supplied blank, unknown or `Uncategorized`
-  label is skipped with a warning. When unset, no Activity Type is written.
+  reads the configured project and issue type's create metadata before the
+  agent runs and passes eligible option names, not IDs, in `activity_types`.
+  It excludes disabled, ambiguous and unsafe labels and labels longer than 128
+  characters. If more than 100 options are enabled, it supplies an empty list
+  rather than a partial one. Keep team-specific priorities and tie-breaks in
+  your downstream agent guidance, not the shared prompt.
+  The agent omits Activity Type when no option clearly fits. Before writing,
+  Scribe checks the emitted label against current Jira metadata and warns when
+  it cannot resolve an exact, eligible match. When unset, Scribe does not
+  discover or write Activity Type.
 
 Fields must be editable on the new issue. Activity Type must also be on the
 create screen for the configured project and issue type. Scribe stops before

@@ -1439,16 +1439,39 @@ _scribe_jira_add_labels() {
   _scribe_jira_api_with_status PUT "/issue/${key}" --data "${ops}" > /dev/null
 }
 
-# Resolve an exact label against cached project/type metadata. Never use a
-# disabled or ambiguous option, or the explicit fallback "Uncategorized".
-# Check codepoints for NUL because jq 1.6's contains("\u0000") matches every string.
+# Shared jq predicate for decoded labels that can be presented to the model
+# and accepted on write. Reject rather than normalize controls, line separators,
+# and suspicious Unicode (including zero-width, bidi, and tag characters).
+_SCRIBE_ACTIVITY_LABEL_FILTER='
+  def safe_activity_label:
+    strings | select(length <= 128 and test("\\S")) |
+    select(all(explode[];
+      . >= 32 and (. < 127 or . > 159) and
+      (. < 8203 or . > 8207) and (. < 8232 or . > 8238) and
+      (. < 8294 or . > 8297) and . != 65279 and (. < 917504 or . > 917631)));
+'
+
+# Resolve an exact label against current project/type metadata. Never use a
+# disabled or ambiguous option.
 tracker_activity_option_id() {
   local result="$1" index="$2"
-  jq -er --slurpfile result "${result}" --argjson index "${index}" '
-    ($result[0].new_issues[$index].activity_type // "") as $want |
-    select(($want | test("\\S")) and ($want | ascii_downcase) != "uncategorized" and ($want | explode | index(0) == null)) |
+  jq -er --slurpfile result "${result}" --argjson index "${index}" "${_SCRIBE_ACTIVITY_LABEL_FILTER}"'
+    ($result[0].new_issues[$index].activity_type | safe_activity_label) as $want |
     [.[] | select(.value == $want and .disabled != true)] |
     select(length == 1) | .[0].id | strings | select(test("\\A[0-9]+\\z"))
+  ' <<< "${SCRIBE_JIRA_ACTIVITY_OPTIONS}"
+}
+
+# Pass only exact, uniquely resolvable labels into the sandbox. If the active
+# list is too large, withhold it rather than advertise a misleading subset.
+tracker_activity_labels() {
+  jq -c "${_SCRIBE_ACTIVITY_LABEL_FILTER}"'
+    map(select(.disabled != true)) |
+    if length > 100 then [] else
+      map(select(.value | safe_activity_label)) | group_by(.value) |
+      map(select(length == 1) | .[0] |
+        select(.id | strings | test("\\A[0-9]+\\z")) | .value)
+    end
   ' <<< "${SCRIBE_JIRA_ACTIVITY_OPTIONS}"
 }
 
@@ -1553,12 +1576,64 @@ _scribe_jira_createmeta_all() {
   return 1
 }
 
-# Check that the configured project and issue type exist and that every
-# required create field without a default is one scribe supplies. Fails
-# before any create call when the project needs extra fields.
+# Discover the configured project/type's create fields for both scripts.
+_scribe_jira_create_fields() {
+  local types type_id
+  types=$(_scribe_jira_createmeta_all "/issue/createmeta/${SCRIBE_JIRA_PROJECT}/issuetypes") || {
+    echo "ERROR: cannot read create metadata for Jira project ${SCRIBE_JIRA_PROJECT} (missing project or no create permission)" >&2
+    return 1
+  }
+  type_id=$(printf '%s' "${types}" | jq -r --arg name "${SCRIBE_JIRA_ISSUE_TYPE}" \
+    '[.[] | select(.name == $name)][0].id // empty')
+  if [[ ! "${type_id}" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: issue type '$(_gha_sanitize "${SCRIBE_JIRA_ISSUE_TYPE}")' is not available in Jira project ${SCRIBE_JIRA_PROJECT}" >&2
+    return 1
+  fi
+  _scribe_jira_createmeta_all "/issue/createmeta/${SCRIBE_JIRA_PROJECT}/issuetypes/${type_id}" "${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}" || {
+    echo "ERROR: cannot read create fields for issue type '$(_gha_sanitize "${SCRIBE_JIRA_ISSUE_TYPE}")' in Jira project ${SCRIBE_JIRA_PROJECT}" >&2
+    return 1
+  }
+}
+
+# Read create metadata from stdin and cache the configured single-select field.
+tracker_load_activity_options() {
+  local field_meta
+  if [[ ! "${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}" =~ ^customfield_[0-9]+$ ]]; then
+    echo "ERROR: Scribe Jira custom fields must use customfield_NNNNN IDs" >&2
+    return 1
+  fi
+  field_meta=$(jq -c --arg field "${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}" \
+    '[.[] | select((.fieldId // .key) == $field)][0] // empty') || return 1
+  if [[ -z "${field_meta}" ]]; then
+    echo "ERROR: Jira Activity Type field ${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD} is not on the create screen; check the field ID and screen configuration" >&2
+    return 1
+  fi
+  if ! jq -e '.schema.type == "option" and ((.schema.custom // "") | endswith(":cascadingselect") | not)' \
+      <<< "${field_meta}" >/dev/null; then
+    echo "ERROR: Jira Activity Type field ${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD} must be single-select" >&2
+    return 1
+  fi
+  SCRIBE_JIRA_ACTIVITY_OPTIONS=$(jq -c '[.allowedValues | arrays | .[] | objects]' <<< "${field_meta}") || return 1
+  if ! jq -e "${_SCRIBE_ACTIVITY_LABEL_FILTER}"'
+    any(.[]; .disabled != true and (.value | [safe_activity_label] | length > 0)
+      and (.id | strings | test("\\A[0-9]+\\z")))
+  ' <<< "${SCRIBE_JIRA_ACTIVITY_OPTIONS}" >/dev/null; then
+    echo "ERROR: Jira Activity Type field ${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD} has no enabled options with usable IDs in create metadata" >&2
+    return 1
+  fi
+}
+
+tracker_discover_activity_labels() {
+  local meta
+  meta=$(_scribe_jira_create_fields) || return 1
+  tracker_load_activity_options <<< "${meta}" || return 1
+  tracker_activity_labels
+}
+
+# Fail before creation if project/type metadata requires fields Scribe cannot
+# supply. Recheck Activity Type independently of the sandbox's input metadata.
 tracker_validate_create() {
-  local types type_id meta missing field_meta
-  local field
+  local meta missing field_meta field
   for field in "${SCRIBE_JIRA_ACCEPTANCE_FIELD}" "${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}"; do
     if [[ -n "${field}" && ! "${field}" =~ ^customfield_[0-9]+$ ]]; then
       echo "ERROR: Scribe Jira custom fields must use customfield_NNNNN IDs" >&2
@@ -1569,47 +1644,14 @@ tracker_validate_create() {
     echo "ERROR: Acceptance Criteria and Activity Type must use different Jira custom fields" >&2
     return 1
   fi
-  # Preflight: verify that the fullsend CLI ships `issues create`.
-  # The config-backed form (--tracker jira --fullsend-dir) was introduced in
-  # fullsend#9078 and may not be present in older binaries. Failing here surfaces the problem on
-  # dry-run instead of silently passing validation and then exploding
-  # on the first live create.
+  # The config-backed Jira create command was introduced in fullsend#9078.
   if ! fullsend issues create --help >/dev/null 2>&1; then
     echo "ERROR: 'fullsend issues create' is not available — upgrade fullsend to a version that includes the config-backed Jira commands (fullsend#9078)" >&2
     return 1
   fi
-  types=$(_scribe_jira_createmeta_all "/issue/createmeta/${SCRIBE_JIRA_PROJECT}/issuetypes") || {
-    echo "ERROR: cannot read create metadata for Jira project ${SCRIBE_JIRA_PROJECT} (missing project or no create permission)" >&2
-    return 1
-  }
-  type_id=$(printf '%s' "${types}" | jq -r --arg name "${SCRIBE_JIRA_ISSUE_TYPE}" \
-    '[.[] | select(.name == $name)][0].id // empty')
-  if [[ -z "${type_id}" ]]; then
-    echo "ERROR: issue type '$(_gha_sanitize "${SCRIBE_JIRA_ISSUE_TYPE}")' is not available in Jira project ${SCRIBE_JIRA_PROJECT}" >&2
-    return 1
-  fi
-  meta=$(_scribe_jira_createmeta_all "/issue/createmeta/${SCRIBE_JIRA_PROJECT}/issuetypes/${type_id}" "${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}") || {
-    echo "ERROR: cannot read create fields for issue type '$(_gha_sanitize "${SCRIBE_JIRA_ISSUE_TYPE}")' in Jira project ${SCRIBE_JIRA_PROJECT}" >&2
-    return 1
-  }
+  meta=$(_scribe_jira_create_fields) || return 1
   if [[ -n "${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}" ]]; then
-    field_meta=$(jq -c --arg field "${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}" \
-      '[.[] | select((.fieldId // .key) == $field)][0] // empty' <<< "${meta}")
-    if [[ -z "${field_meta}" ]]; then
-      echo "ERROR: Jira Activity Type field ${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD} is not on the create screen; check the field ID and screen configuration" >&2
-      return 1
-    fi
-    if ! jq -e '.schema.type == "option" and ((.schema.custom // "") | endswith(":cascadingselect") | not)' \
-        <<< "${field_meta}" >/dev/null; then
-      echo "ERROR: Jira Activity Type field ${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD} must be single-select" >&2
-      return 1
-    fi
-    SCRIBE_JIRA_ACTIVITY_OPTIONS=$(jq -c '[.allowedValues | arrays | .[] | objects]' <<< "${field_meta}")
-    if ! jq -e 'any(.[]; .disabled != true and (.value | strings | test("\\S")) and (.id | strings | test("\\A[0-9]+\\z")))' \
-        <<< "${SCRIBE_JIRA_ACTIVITY_OPTIONS}" >/dev/null; then
-      echo "ERROR: Jira Activity Type field ${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD} has no enabled options with usable IDs in create metadata" >&2
-      return 1
-    fi
+    tracker_load_activity_options <<< "${meta}" || return 1
   fi
   if [[ -n "${SCRIBE_JIRA_ACCEPTANCE_FIELD}" ]]; then
     field_meta=$(jq -c --arg field "${SCRIBE_JIRA_ACCEPTANCE_FIELD}" \
