@@ -4188,16 +4188,20 @@ am_signature() {
     | grep -v '^fullsend issues transition ' || true
 }
 
-# am_closed REASON — check the issue was closed with REASON ("duplicate",
-# "not planned" or "completed") the tracker's way.
-am_closed() {
-  local reason="$1" transition_id
+# am_close_patterns REASON — the extended regexes, one per line, for the
+# tracker's close step with REASON ("duplicate", "not planned" or
+# "completed"). Each must match exactly one call in a closing run: GitHub's
+# `gh issue close --reason`, GitLab's `fullsend issues transition --state
+# closed`, or Jira's REST call listing transitions and its call applying the
+# configured transition ID.
+am_close_patterns() {
+  local reason="$1" transition_id jira_url
   case "${FULLSEND_TRACKER}" in
     github)
-      grep -qxF -- "gh issue close 42 --repo ${LM_PROJECT} --reason ${reason}" <<<"${LM_CALLS}"
+      printf '%s\n' "^gh issue close 42 --repo ${LM_PROJECT} --reason ${reason}\$"
       ;;
     gitlab)
-      grep -qF -- "fullsend issues transition --tracker gitlab --project ${LM_PROJECT} --number 42 --state closed" <<<"${LM_CALLS}"
+      printf '%s\n' "^fullsend issues transition --tracker gitlab --project ${LM_PROJECT} --number 42 --state closed --fullsend-dir [^ ]+\$"
       ;;
     jira)
       case "${reason}" in
@@ -4205,11 +4209,20 @@ am_closed() {
         "not planned") transition_id=41 ;;
         *) transition_id=51 ;;
       esac
-      grep -E '^curl .*--request POST' <<<"${LM_CALLS}" \
-        | grep -F "/rest/api/3/issue/TESTPROJ-42/transitions" \
-        | grep -qF "{\"transition\":{\"id\":\"${transition_id}\"}}"
+      jira_url="https://test[.]atlassian[.]net/rest/api/3/issue/TESTPROJ-42/transitions"
+      printf '%s\n' "^curl .* --request GET ${jira_url}\$"
+      printf '%s\n' "^curl .* --request POST ${jira_url} --data [{]\"transition\":[{]\"id\":\"${transition_id}\"[}][}]\$"
       ;;
   esac
+}
+
+# am_closed REASON — check the issue was closed with REASON the tracker's
+# way: each expected close call was made exactly once.
+am_closed() {
+  local pattern
+  while IFS= read -r pattern; do
+    [[ "$(grep -cE -- "${pattern}" <<<"${LM_CALLS}" || true)" -eq 1 ]] || return 1
+  done < <(am_close_patterns "$1")
 }
 
 # am_not_closed — check no close was attempted.
@@ -4217,11 +4230,16 @@ am_not_closed() {
   ! grep -qE '^gh issue close|^fullsend issues transition|^curl .*/transitions' <<<"${LM_CALLS}"
 }
 
-# am_cli_only — fails when a gh, glab or curl call was made for anything but
-# the tracker's close step.
+# am_cli_only [REASON] — fails when a gh, glab or curl call was made for
+# anything but the exact close calls for REASON (no such call is allowed
+# when REASON is empty).
 am_cli_only() {
-  if grep -E '^(gh|glab|curl) ' <<<"${LM_CALLS}" \
-      | grep -vE '^gh issue close 42 |^curl .*/rest/api/3/issue/TESTPROJ-42/transitions' | grep -q .; then
+  local extra
+  extra=$(grep -E '^(gh|glab|curl) ' <<<"${LM_CALLS}" || true)
+  if [[ -n "${1:-}" && -n "${extra}" ]]; then
+    extra=$(grep -vE -f <(am_close_patterns "$1") <<<"${extra}" || true)
+  fi
+  if [[ -n "${extra}" ]]; then
     action_matrix_fail "gh, glab or curl call for an operation the fullsend CLI supports"
     return 1
   fi
@@ -4278,7 +4296,7 @@ for am_tracker in github gitlab jira; do
         action_matrix_fail "comment not posted through the CLI"
       elif ! am_closed "${am_reason}"; then
         action_matrix_fail "issue not closed with reason '${am_reason}'"
-      elif am_cli_only; then
+      elif am_cli_only "${am_reason}"; then
         echo "PASS: action-matrix-${LM_NAME}"
       fi
     done
@@ -4311,7 +4329,7 @@ for am_tracker in github gitlab jira; do
       action_matrix_fail "forge comment gained the Jira-only triage hint"
     elif ! am_closed "completed"; then
       action_matrix_fail "original issue not closed as completed"
-    elif am_cli_only; then
+    elif am_cli_only "completed"; then
       echo "PASS: action-matrix-${LM_NAME}"
     fi
 
@@ -4334,7 +4352,7 @@ for am_tracker in github gitlab jira; do
       action_matrix_fail "refused dispatch not reported with the tracker's retry hint"
     elif ! am_closed "completed"; then
       action_matrix_fail "original issue not closed as completed"
-    elif am_cli_only; then
+    elif am_cli_only "completed"; then
       echo "PASS: action-matrix-${LM_NAME}"
     fi
 
@@ -4350,19 +4368,22 @@ for am_tracker in github gitlab jira; do
       action_matrix_fail "refused label not reported in the comment"
     elif ! am_closed "not planned"; then
       action_matrix_fail "issue not closed after a refused label"
-    elif am_cli_only; then
+    elif am_cli_only "not planned"; then
       echo "PASS: action-matrix-${LM_NAME}"
     fi
 
-    # Failed comment: the run fails and the issue is not closed.
+    # Failed comment: the comment is attempted through the CLI, the run
+    # fails, and the issue is not closed.
     MOCK_FULLSEND_FAIL=1 label_modes_case "${am_tracker}" "comment-failure" "${AM_NOT_PLANNED_JSON}"
     if [[ ${LM_RC} -eq 0 ]]; then
       action_matrix_fail "expected failure but got success"
+    elif ! grep -qF -- "fullsend issues post-comment --tracker ${am_tracker} --project ${LM_PROJECT} --number 42" <<<"${LM_CALLS}"; then
+      action_matrix_fail "comment not attempted through the CLI"
     elif ! am_not_closed; then
       action_matrix_fail "issue closed although the comment failed"
     elif grep -qF -- "Post-triage complete." "${TMPDIR}/stdout.log"; then
       action_matrix_fail "failed comment reported as complete"
-    else
+    elif am_cli_only; then
       echo "PASS: action-matrix-${LM_NAME} (expected failure, got exit code ${LM_RC})"
     fi
   )

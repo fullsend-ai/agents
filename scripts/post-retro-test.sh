@@ -3863,6 +3863,14 @@ fi
 # `fullsend issues post-comment --from-url` for a Jira-originated run. No
 # other gh or curl call is made.
 
+# post-retro never calls glab. The mock logs any call next to the gh calls so
+# rm_cli_only can fail on it.
+cat > "${MOCK_BIN}/glab" <<GLABMOCK
+#!/usr/bin/env bash
+echo "glab \$*" >> "${GH_LOG}"
+GLABMOCK
+chmod +x "${MOCK_BIN}/glab"
+
 RETRO_MATRIX_FAILURES="${TMPDIR}/retro-matrix-failures"
 : > "${RETRO_MATRIX_FAILURES}"
 RETRO_MATRIX_SIGS="${TMPDIR}/retro-matrix-signatures"
@@ -3943,7 +3951,7 @@ rm_case() {
   RM_RC=0
   (cd "${run_dir}" && bash "${POST_SCRIPT}") > "${TMPDIR}/stdout.log" 2>&1 || RM_RC=$?
   RM_CLI="$(cat "${FULLSEND_LOG}")"
-  RM_OTHER="$(grep -h '^gh ' "${GH_LOG}"; cat "${CURL_LOG}")"
+  RM_OTHER="$(grep -hE '^(gh|glab) ' "${GH_LOG}"; cat "${CURL_LOG}")"
   RM_COMMENT="$(cat "${comment_log}")"
 }
 
@@ -3955,13 +3963,40 @@ retro_matrix_fail() {
   echo "${RM_NAME}" >> "${RETRO_MATRIX_FAILURES}"
 }
 
-# rm_cli_only — fails when a gh or curl call was made for anything but the
-# tracker's summary comment.
+# rm_cli_only — fails when a gh, glab or curl call was made for anything but
+# the tracker's summary comment.
 rm_cli_only() {
   if grep -v '^$' <<<"${RM_OTHER}" | grep -vE -- "${RM_ALLOWED_OTHER}" | grep -q .; then
-    retro_matrix_fail "gh or curl call for an operation the fullsend CLI supports"
+    retro_matrix_fail "gh, glab or curl call for an operation the fullsend CLI supports"
     return 1
   fi
+}
+
+# rm_one_summary — fails unless the tracker's summary comment was attempted
+# exactly once.
+rm_one_summary() {
+  local count
+  count=$(grep -cF -- "${RM_COMMENT_CALL}" <<<"${RM_CLI}"$'\n'"${RM_OTHER}" || true)
+  if [[ "${count}" -ne 1 ]]; then
+    retro_matrix_fail "summary comment attempted ${count} times, expected once"
+    return 1
+  fi
+}
+
+# rm_created_then_labeled — fails unless the proposal was created through the
+# CLI and the dispatch label was then added to the created issue.
+rm_created_then_labeled() {
+  local create_line label_line
+  create_line=$(grep -nE "^fullsend issues create --tracker ${rm_tracker} .*--project ${RM_PROJECT} " <<<"${RM_CLI}" | head -1 | cut -d: -f1)
+  label_line=$(grep -nF -- "fullsend issues add-label --tracker ${rm_tracker} --project ${RM_PROJECT} --number ${RM_NUMBER} --label fs:triage:ready" <<<"${RM_CLI}" | head -1 | cut -d: -f1)
+  if [[ -z "${create_line}" ]]; then
+    retro_matrix_fail "proposal not created through the CLI in ${RM_PROJECT}"
+  elif [[ -z "${label_line}" ]] || [[ ${label_line} -lt ${create_line} ]]; then
+    retro_matrix_fail "fs:triage:ready not added to the created issue after the create"
+  else
+    return 0
+  fi
+  return 1
 }
 
 # rm_record NAME — save the run's create and label calls, with per-tracker
@@ -4002,7 +4037,7 @@ for rm_tracker in github gitlab jira; do
       retro_matrix_fail "summary comment not posted the tracker's way"
     elif ! grep -qF -- "### Proposals filed" <<<"${RM_COMMENT}" || ! grep -qF -- "[${RM_TITLE}](" <<<"${RM_COMMENT}"; then
       retro_matrix_fail "filed proposal not listed in the summary comment"
-    elif rm_cli_only; then
+    elif rm_cli_only && rm_one_summary; then
       echo "PASS: retro-matrix-${RM_NAME}"
     fi
 
@@ -4023,7 +4058,7 @@ for rm_tracker in github gitlab jira; do
       retro_matrix_fail "refused proposal not listed in the summary comment"
     elif grep -qF -- "### Proposals filed" <<<"${RM_COMMENT}"; then
       retro_matrix_fail "refused proposal reported as filed"
-    elif rm_cli_only; then
+    elif rm_cli_only && rm_one_summary; then
       echo "PASS: retro-matrix-${RM_NAME}"
     fi
 
@@ -4038,7 +4073,7 @@ for rm_tracker in github gitlab jira; do
       retro_matrix_fail "failed dispatch label not warned about"
     elif ! grep -qF -- "### Proposals filed" <<<"${RM_COMMENT}"; then
       retro_matrix_fail "filed proposal not listed after a failed label"
-    elif rm_cli_only; then
+    elif rm_cli_only && rm_one_summary; then
       echo "PASS: retro-matrix-${RM_NAME}"
     fi
 
@@ -4053,19 +4088,22 @@ for rm_tracker in github gitlab jira; do
       retro_matrix_fail "refused comment not reported as a permission failure"
     elif ! grep -qF -- "Created: " "${TMPDIR}/stdout.log"; then
       retro_matrix_fail "proposal not filed"
-    elif rm_cli_only; then
+    elif rm_cli_only && rm_one_summary; then
       echo "PASS: retro-matrix-${RM_NAME}"
     fi
 
-    # Summary comment failure (500): the run fails.
+    # Summary comment failure (500): the proposal is created and labeled
+    # through the CLI, the comment is attempted once, and the run fails.
     rm_comment_fail "${rm_tracker}" 500
     rm_case "${rm_tracker}" "comment-failure" "${FIXTURE_ONE_PROPOSAL}"
     unset GH_MOCK_COMMENT_FAIL CURL_MOCK_COMMENT_FAIL FULLSEND_MOCK_POST_COMMENT_FAIL
     if [[ ${RM_RC} -eq 0 ]]; then
       retro_matrix_fail "expected failure but got success"
+    elif ! rm_created_then_labeled; then
+      :
     elif ! grep -qF -- "failed to post summary comment" "${TMPDIR}/stdout.log"; then
       retro_matrix_fail "comment failure not surfaced"
-    else
+    elif rm_cli_only && rm_one_summary; then
       echo "PASS: retro-matrix-${RM_NAME} (expected failure, got exit code ${RM_RC})"
     fi
   )
@@ -4092,6 +4130,7 @@ for rm_name in filed destination-denied label-failure; do
   [[ "${rm_same}" == "true" ]] && echo "PASS: retro-matrix-same-cli-calls-${rm_name}"
 done
 
+rm -f "${MOCK_BIN}/glab"
 FAILURES=$((FAILURES + $(wc -l < "${RETRO_MATRIX_FAILURES}")))
 
 # --- Results ---
