@@ -378,14 +378,46 @@ else
   assert_fail "code-jira-forge-skill" "skills/jira-forge not in the code Jira overlay"
 fi
 
-# code-implementation reads only the immediate Jira parent (#1954).
-CODE_SKILL="${REPO_ROOT}/skills/code-implementation/SKILL.md"
-if grep -qF '**Parent Issue**' "${CODE_SKILL}" \
-  && grep -qF 'Do not fetch' "${CODE_SKILL}" \
-  && grep -qF '(`next_parent`)' "${CODE_SKILL}"; then
-  assert_pass "code-skill-jira-parent-one-level"
+# Jira parent depth (#2226): a top-level sandbox literal defaulting to 1, so
+# a base: harness overrides it; never a runner variable. The traversal itself
+# is simulated in code-jira-parent-depth-test.sh.
+code_parent_hops="$(yq -r '.env.sandbox.CODE_JIRA_PARENT_CONTEXT_MAX_HOPS // ""' "${CODE_HARNESS}")"
+if [[ "${code_parent_hops}" == "1" ]]; then
+  assert_pass "code-parent-hops-default-1"
 else
-  assert_fail "code-skill-jira-parent-one-level" "code-implementation lacks the one-level Jira parent read"
+  assert_fail "code-parent-hops-default-1" "env.sandbox.CODE_JIRA_PARENT_CONTEXT_MAX_HOPS is '${code_parent_hops}', want '1'"
+fi
+code_runner_keys="$(yq -r '.env.runner // {} | keys | .[]' "${CODE_HARNESS}")"
+if grep -qxF CODE_JIRA_PARENT_CONTEXT_MAX_HOPS <<< "${code_runner_keys}"; then
+  assert_fail "code-parent-hops-sandbox-only" "CODE_JIRA_PARENT_CONTEXT_MAX_HOPS is in env.runner"
+else
+  assert_pass "code-parent-hops-sandbox-only"
+fi
+
+# code-implementation walks Jira parents up to the configured depth and
+# names every stop condition.
+CODE_SKILL="${REPO_ROOT}/skills/code-implementation/SKILL.md"
+missing=""
+for phrase in '**Parent Issue**' 'CODE_JIRA_PARENT_CONTEXT_MAX_HOPS' \
+  'The immediate parent is level 1' 'the chain repeats' \
+  'If this ancestor is level `MAX_HOPS`, stop' '**failed lookup or fetch**' \
+  'is not a missing parent' 'ancestor context was unavailable' \
+  'Do not quote, paraphrase or summarize details found only in an ancestor'; do
+  grep -qF -- "${phrase}" "${CODE_SKILL}" || missing="${missing} [${phrase}]"
+done
+if [[ -z "${missing}" ]]; then
+  assert_pass "code-skill-jira-parent-depth"
+else
+  assert_fail "code-skill-jira-parent-depth" "code-implementation lacks:${missing}"
+fi
+
+CODE_DOC="${REPO_ROOT}/docs/code.md"
+if grep -qF '| `CODE_JIRA_PARENT_CONTEXT_MAX_HOPS` |' "${CODE_DOC}" \
+  && grep -qF '## Jira parent context' "${CODE_DOC}" \
+  && grep -qF 'CODE_JIRA_PARENT_CONTEXT_MAX_HOPS: "2"' "${CODE_DOC}"; then
+  assert_pass "code-doc-jira-parent-depth"
+else
+  assert_fail "code-doc-jira-parent-depth" "docs/code.md lacks the variable row, section or custom-harness example"
 fi
 
 # fullsend removes the label that started a Jira run (fullsend ADR 0096), so
@@ -394,84 +426,41 @@ fi
 # /fs-code runs (TestCodeStartedByLabelOverlay checks the overlay). Line
 # breaks are folded, so any wrapping passes and any reordering fails.
 code_skill_flat="$(tr -s '[:space:]' ' ' < "${CODE_SKILL}")"
-# Dual-read may name the canonical alias next to ready-to-code; keep the
+# The label clause names fs:code:ready first, then the leftover ready-to-code; keep the
 # CODE_STARTED_BY_LABEL-first order and the triage-complete qualifier.
-if [[ "${code_skill_flat}" == *'If the sandbox env var `CODE_STARTED_BY_LABEL` is `true`, triage is already complete; go on to step 2. Otherwise, if the issue does not have a `ready-to-code'*'label (or equivalent signal that triage is complete), follow'* ]]; then
+if [[ "${code_skill_flat}" == *'If the sandbox env var `CODE_STARTED_BY_LABEL` is `true`, triage is already complete; go on to step 2. Otherwise, if the issue does not have a `fs:code:ready` (or leftover `ready-to-code`) label (or equivalent signal that triage is complete), follow'* ]]; then
   assert_pass "code-skill-started-by-label-signal"
 else
   assert_fail "code-skill-started-by-label-signal" "code-implementation stop rule must check CODE_STARTED_BY_LABEL before the label rule and keep its triage-complete qualifier"
 fi
 
 # ---------------------------------------------------------------------------
-# Prioritize harness tests (forge.jira map, not overlays — dark / opt-in)
+# Prioritize harness tests (Jira overlay selected by runtime.forge — dark /
+# opt-in)
 # ---------------------------------------------------------------------------
 PRIORITIZE_HARNESS="${REPO_ROOT}/harness/prioritize.yaml"
 
-jira_forge_field() {
-  local harness_file="$1"
-  local yq_expr="$2"
-  yq -r ".forge.jira | ${yq_expr}" "${harness_file}"
-}
+check_builtin_jira_provider "${PRIORITIZE_HARNESS}" prioritize
 
-jira_forge_has() {
-  local out
-  out="$(jira_forge_field "$1" "$2")"
-  grep -qF "$3" <<< "${out}"
-}
-
-prio_providers="$(jira_forge_field "${PRIORITIZE_HARNESS}" "(.providers // []) | .[]")"
-prio_profiles="$(jira_forge_field "${PRIORITIZE_HARNESS}" "(.openshell.profiles // []) | .[]")"
-if grep -qxF "jira" <<< "${prio_providers}"; then
-  assert_pass "prioritize-jira-builtin-provider"
-else
-  assert_fail "prioritize-jira-builtin-provider" "builtin provider 'jira' not in forge.jira (got: ${prio_providers//$'\n'/ })"
-fi
-if grep -qF "jira-ro" <<< "${prio_providers}${prio_profiles}"; then
-  assert_fail "prioritize-jira-no-jira-ro" "jira-ro provider or fullsend-jira-ro profile still in forge.jira"
-else
-  assert_pass "prioritize-jira-no-jira-ro"
-fi
-
-if jira_forge_has "${PRIORITIZE_HARNESS}" "(.env.sandbox // {}) | keys | .[]" "JIRA_TOKEN"; then
+if jira_overlay_has "${PRIORITIZE_HARNESS}" "(.env.sandbox // {}) | keys | .[]" "JIRA_TOKEN"; then
   assert_fail "prioritize-jira-token-not-in-sandbox" "JIRA_TOKEN found in sandbox env"
 else
   assert_pass "prioritize-jira-token-not-in-sandbox"
 fi
 
-if jira_forge_has "${PRIORITIZE_HARNESS}" "(.env.runner // {}) | keys | .[]" "JIRA_TOKEN"; then
+if jira_overlay_has "${PRIORITIZE_HARNESS}" "(.env.runner // {}) | keys | .[]" "JIRA_TOKEN"; then
   assert_pass "prioritize-jira-token-in-runner"
 else
   assert_fail "prioritize-jira-token-in-runner" "JIRA_TOKEN missing from runner env"
 fi
 
-got="$(jira_forge_field "${PRIORITIZE_HARNESS}" '.env.runner.JIRA_TOKEN // ""')"
-if [[ "${got}" == '${FULLSEND_JIRA_TOKEN}' ]]; then
-  assert_pass "prioritize-runner-JIRA_TOKEN-mapping"
-else
-  assert_fail "prioritize-runner-JIRA_TOKEN-mapping" "env.runner.JIRA_TOKEN is '${got}', want '\${FULLSEND_JIRA_TOKEN}'"
-fi
-got="$(jira_forge_field "${PRIORITIZE_HARNESS}" '.env.runner.JIRA_USER_EMAIL // ""')"
-if [[ "${got}" == '${FULLSEND_JIRA_EMAIL}' ]]; then
-  assert_pass "prioritize-runner-JIRA_USER_EMAIL-mapping"
-else
-  assert_fail "prioritize-runner-JIRA_USER_EMAIL-mapping" "env.runner.JIRA_USER_EMAIL is '${got}', want '\${FULLSEND_JIRA_EMAIL}'"
-fi
-for key in FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET; do
-  got="$(jira_forge_field "${PRIORITIZE_HARNESS}" ".env.runner.${key} // \"\"")"
-  if [[ "${got}" == "\${${key}}" ]]; then
-    assert_pass "prioritize-runner-${key}-mapping"
-  else
-    assert_fail "prioritize-runner-${key}-mapping" "env.runner.${key} is '${got}', want '\${${key}}'"
-  fi
-done
-got="$(jira_forge_field "${PRIORITIZE_HARNESS}" '.env.runner.FULLSEND_DIR // ""')"
-if [[ "${got}" == '${FULLSEND_DIR}' ]]; then
-  assert_pass "prioritize-runner-FULLSEND_DIR-mapping"
-else
-  assert_fail "prioritize-runner-FULLSEND_DIR-mapping" "env.runner.FULLSEND_DIR is '${got}', want '\${FULLSEND_DIR}'"
-fi
+check_runner_mapping "${PRIORITIZE_HARNESS}" prioritize JIRA_TOKEN '${FULLSEND_JIRA_TOKEN}'
+check_runner_mapping "${PRIORITIZE_HARNESS}" prioritize JIRA_USER_EMAIL '${FULLSEND_JIRA_EMAIL}'
+check_runner_mapping "${PRIORITIZE_HARNESS}" prioritize FULLSEND_JIRA_CLIENT_ID '${FULLSEND_JIRA_CLIENT_ID}'
+check_runner_mapping "${PRIORITIZE_HARNESS}" prioritize FULLSEND_JIRA_CLIENT_SECRET '${FULLSEND_JIRA_CLIENT_SECRET}'
+check_runner_mapping "${PRIORITIZE_HARNESS}" prioritize FULLSEND_DIR '${FULLSEND_DIR}'
 
-if jira_forge_has "${PRIORITIZE_HARNESS}" \
+if jira_overlay_has "${PRIORITIZE_HARNESS}" \
   "(.env.sandbox // {}) | to_entries | .[] | .key + \"=\" + .value" \
   "FULLSEND_JIRA_"; then
   assert_fail "prioritize-no-fullsend-jira-in-sandbox" "FULLSEND_JIRA_* referenced in env.sandbox"
@@ -492,7 +481,7 @@ if [ -f "${PRIORITIZE_ENV}" ]; then
     assert_fail "prioritize-jira-api-url-in-env-file" "env/jira/prioritize.env must export JIRA_API_URL"
   fi
   if grep -qF 'export JIRA_USER_EMAIL=' "${PRIORITIZE_ENV}" \
-    && ! jira_forge_has "${PRIORITIZE_HARNESS}" "(.env.sandbox // {}) | keys | .[]" "JIRA_USER_EMAIL"; then
+    && ! jira_overlay_has "${PRIORITIZE_HARNESS}" "(.env.sandbox // {}) | keys | .[]" "JIRA_USER_EMAIL"; then
     assert_pass "prioritize-jira-email-in-sandbox-host-file"
   else
     assert_fail "prioritize-jira-email-in-sandbox-host-file" "JIRA_USER_EMAIL must come from env/jira/prioritize.env, not env.sandbox"
@@ -501,7 +490,7 @@ else
   assert_fail "prioritize-env-file-no-token" "${PRIORITIZE_ENV} not found"
 fi
 
-if jira_forge_has "${PRIORITIZE_HARNESS}" \
+if jira_overlay_has "${PRIORITIZE_HARNESS}" \
   '((.env.runner // {}) + (.env.sandbox // {})) | to_entries | .[] | .key + "=" + .value' \
   "JIRA_API_URL"; then
   assert_fail "prioritize-jira-api-url-not-required" "JIRA_API_URL must not be referenced in env.runner/env.sandbox"
@@ -509,7 +498,7 @@ else
   assert_pass "prioritize-jira-api-url-not-required"
 fi
 
-if jira_forge_has "${PRIORITIZE_HARNESS}" "(.env.sandbox // {}) | keys | .[]" "JIRA_BASE_URL"; then
+if jira_overlay_has "${PRIORITIZE_HARNESS}" "(.env.sandbox // {}) | keys | .[]" "JIRA_BASE_URL"; then
   assert_pass "prioritize-jira-base-url-in-sandbox"
 else
   assert_fail "prioritize-jira-base-url-in-sandbox" "JIRA_BASE_URL missing from sandbox env"

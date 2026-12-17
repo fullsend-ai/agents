@@ -44,7 +44,7 @@ to focus on:
 
 | Label | Meaning |
 |-------|---------|
-| `ready-for-triage` | Applied to proposal issues so they enter the [triage](triage.md) pipeline automatically. |
+| `fs:triage:ready` | Applied to proposal issues so they enter the [triage](triage.md) pipeline automatically. |
 
 ## Configuration
 
@@ -64,7 +64,7 @@ See [Customizing with AGENTS.md](https://fullsend.sh/docs/guides/user/customizin
 | `RETRO_INFLIGHT_MAX_CANDIDATES` | Maximum distinct candidates inspected deeply across the whole retrospective, including linked work. Set the same value in runner and sandbox. | `"6"` | Integer from `1` to `12` |
 | `RETRO_JIRA_PROJECT` | Jira project key where proposal issues are filed when `FULLSEND_TRACKER=jira`. | none (required for Jira issue creation) | Jira project key (e.g. `"PROJ"`) |
 | `RETRO_JIRA_ISSUE_TYPE` | Issue type name for created Jira issues. | `"Task"` | e.g. `"Task"`, `"Improvement"` |
-| `RETRO_JIRA_LABELS` | Comma-separated Jira labels retro applies to created issues. Set empty to create issues without labels. | `"ready-for-triage"` | Label names of 1–64 characters from letters, digits, `.`, `_`, `:`, `/`, and `-`; `::` is rejected |
+| `RETRO_JIRA_LABELS` | Comma-separated Jira labels retro applies to created issues. Set empty to create issues without labels. | `"fs:triage:ready"` | Label names of 1–64 characters from letters, digits, `.`, `_`, `:`, `/`, and `-`; `::` is rejected |
 | `JIRA_TOKEN` | Jira API token. Required when `FULLSEND_TRACKER=jira` (except forge summary-only runs), unless using OAuth client credentials. | none | Secret string |
 | `FULLSEND_JIRA_CLIENT_ID` / `FULLSEND_JIRA_CLIENT_SECRET` | OAuth client credentials alternative to `JIRA_TOKEN`. They are passed to the `fullsend` CLI, which mints the access token and sends it through the configured Atlassian API gateway. | none | Secret credentials |
 | `FULLSEND_DIR` | The `.fullsend` directory itself (the directory that holds `config.yaml`). Every Jira operation runs as a `fullsend issues` command with this directory, which supplies the Jira connection and its `allowed_targets` policy. Required when `FULLSEND_TRACKER=jira` (except forge summary-only runs). | none | Directory path |
@@ -178,6 +178,15 @@ not an online eval measurement or an OTLP export. Existing measurement
 manifests and runtime metrics remain unchanged.
 
 ### Jira integration
+
+Retro now applies `fs:triage:ready` by default. Before upgrading, update Jira
+filters and automation to accept both `ready-for-triage` and `fs:triage:ready`.
+If a Jira consumer still requires the old name, set
+`RETRO_JIRA_LABELS=ready-for-triage` before upgrading. Remove the override
+after verifying the [deployed readers](https://github.com/fullsend-ai/fullsend/blob/main/docs/guides/user/migrating-agent-labels.md#upgrade-readers-before-writers)
+and testing both names in your JQL filters and automation. This setting
+affects only Retro on Jira. An explicit empty value still disables labels.
+Applying either queue label can start work.
 
 Retro can deliver findings and improvement proposals to Jira Cloud instead of GitHub/GitLab; the summary comment still goes to the originating PR/MR:
 
@@ -337,8 +346,8 @@ Cross-project issue creation in Jira is checked by the `fullsend` CLI against th
 ### Issue filing allowlist
 
 The post-script files proposals with `fullsend issues create` and applies
-`ready-for-triage` afterwards with `fullsend issues add-label`, so the label
-event dispatches triage for the new issue. On GitHub and GitLab the label is
+`fs:triage:ready` by default with `fullsend issues add-label`. The label
+event requests triage where supported. On GitHub and GitLab the label is
 passed with its dispatch `--description` and `--color`, which the CLI uses
 only when it creates a missing label. The CLI checks every destination
 against the effective `allowed_targets` policy of the tracker connection

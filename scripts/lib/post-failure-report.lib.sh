@@ -461,7 +461,7 @@ report_post_failure_to_issue() {
   # An external work item's comment can only reach Jira (see below), where
   # a label is how to ask for the code agent (fullsend ADR 0096).
   if [ "${EXTERNAL_WORK_ITEM:-false}" = "true" ]; then
-    retry_label="ready-to-code"
+    retry_label="fs:code:ready"
   fi
   # REPO_FULL_NAME is required by post-code.src.sh setup.
   # Reporting must not replace the original failure, even if rendering fails.
@@ -497,14 +497,14 @@ report_post_failure_to_issue() {
   if declare -F forge_post_issue_comment >/dev/null 2>&1; then
     if ! forge_retry_transient forge_post_issue_comment "${body}"; then
       gha_echo warning "Failed to post error comment to issue #${safe_issue_number}"
-      _post_failure_apply_failed_label "code-agent-failed" "issue" || true
+      _post_failure_apply_failed_label "fs:code:failed" "issue" || true
     fi
   else
     if ! forge_retry_transient gh issue comment "${ISSUE_NUMBER}" \
       --repo "${REPO_FULL_NAME}" \
       --body "${body}"; then
       gha_echo warning "Failed to post error comment to issue #${safe_issue_number}"
-      _post_failure_apply_failed_label "code-agent-failed" "issue" || true
+      _post_failure_apply_failed_label "fs:code:failed" "issue" || true
     fi
   fi
 }
@@ -534,14 +534,14 @@ report_post_failure_to_pr() {
   if declare -F forge_post_pr_comment >/dev/null 2>&1; then
     if ! forge_retry_transient forge_post_pr_comment "${PR_NUMBER}" "${body}"; then
       gha_echo warning "Failed to post error comment to PR #${safe_pr_number}"
-      _post_failure_apply_failed_label "fix-agent-failed" "pr" || true
+      _post_failure_apply_failed_label "fs:fix:failed" "pr" || true
     fi
   else
     if ! forge_retry_transient gh pr comment "${PR_NUMBER}" \
       --repo "${REPO_FULL_NAME}" \
       --body "${body}"; then
       gha_echo warning "Failed to post error comment to PR #${safe_pr_number}"
-      _post_failure_apply_failed_label "fix-agent-failed" "pr" || true
+      _post_failure_apply_failed_label "fs:fix:failed" "pr" || true
     fi
   fi
 }

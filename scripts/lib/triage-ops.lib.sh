@@ -114,6 +114,57 @@ tracker_remove_label() {
   _triage_label_change remove "$1"
 }
 
+# --- Label reads and reset (fullsend CLI) ---
+
+# tracker_list_issue_labels — print the triaged issue's labels, one per line,
+# in the order `fullsend issues get` lists them. Fails when they cannot be
+# read or the CLI returns no labels array.
+tracker_list_issue_labels() {
+  local issue
+  issue=$(issues_cli get --project "${REPO}" --number "$(_triage_cli_number)") || return 1
+  if ! jq -e '.labels | type == "array" and all(.[]; type == "string")' \
+      <<<"${issue}" > /dev/null 2>&1; then
+    echo "ERROR: fullsend issues get returned no labels for issue ${ISSUE_NUMBER}" >&2
+    return 1
+  fi
+  jq -r '.labels[]' <<<"${issue}"
+}
+
+# tracker_strip_labels LABEL... — remove each LABEL from the triaged issue, in
+# order. A refused or failed removal is reported and the remaining labels are
+# still removed; tracker_verify_labels_stripped decides whether the reset
+# succeeded.
+tracker_strip_labels() {
+  local label
+  for label in "$@"; do
+    tracker_remove_label "${label}" || true
+  done
+}
+
+# tracker_verify_labels_stripped LABEL... — fail when the triaged issue still
+# carries any LABEL (exact match), naming those labels in issue order, or when
+# its labels cannot be read.
+tracker_verify_labels_stripped() {
+  local current_labels current label remaining=""
+  current_labels=$(tracker_list_issue_labels) || {
+    echo "ERROR: cannot verify label state — fullsend issues get failed" >&2
+    return 1
+  }
+  while IFS= read -r current; do
+    [[ -z "${current}" ]] && continue
+    for label in "$@"; do
+      if [[ "${current}" == "${label}" ]]; then
+        remaining="${remaining:+${remaining}, }${current}"
+        break
+      fi
+    done
+  done <<< "${current_labels}"
+  if [[ -n "${remaining}" ]]; then
+    echo "ERROR: triage labels still present after reset: ${remaining}" >&2
+    return 1
+  fi
+}
+
 # --- Components (fullsend CLI) ---
 #
 # Only Jira has project components. The CLI's component commands exit with
@@ -196,28 +247,37 @@ tracker_create_issue() {
   printf '%s\n' "${response}"
 }
 
-# tracker_move_issue TARGET — move the triaged GitHub/GitLab issue to the
-# repository TARGET (owner/repo, or the full GitLab project path) with
+# tracker_move_issue TARGET — move the triaged issue to TARGET with
 # `fullsend issues move`, and print the CLI's JSON result, which carries the
-# destination's dest_number and dest_url. The CLI creates the destination,
-# closes the source with a cross-link, and resumes a partly finished move
-# from its marker. Returns ISSUES_CLI_DENIED_RC when the destination is
-# refused, non-zero otherwise on failure.
+# destination's dest_number and dest_url. TARGET is owner/repo, the full
+# GitLab project path, or a Jira project key. The CLI creates the
+# destination, closes the source with a cross-link, and resumes a partly
+# finished move from its marker. Returns ISSUES_CLI_DENIED_RC for a
+# refused move (either project on Jira), non-zero otherwise on failure.
 tracker_move_issue() {
-  local target="$1" response rc=0
-  response=$(issues_cli move --source "${REPO}#${ISSUE_NUMBER}" --target "${target}") || rc=$?
+  local target="$1" response rc=0 source
+  if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+    source="${ISSUE_NUMBER}"
+  else
+    source="${REPO}#${ISSUE_NUMBER}"
+  fi
+  response=$(issues_cli move --source "${source}" --target "${target}") || rc=$?
   if [[ ${rc} -ne 0 ]]; then
     return "${rc}"
   fi
-  if ! jq -e '(.dest_number | type == "number") and (.dest_url | type == "string" and length > 0)' \
+  # Require one result with a single-line link. Preserve URL encoding in
+  # the comment; only the Actions log needs _gha_sanitize.
+  if ! jq -se 'length == 1 and (.[0] |
+      (.dest_number | type == "number") and
+      (.dest_url | type == "string" and test("^https?://[^[:space:][:cntrl:]<>]+\\z")))' \
       <<<"${response}" > /dev/null 2>&1; then
-    echo "ERROR: fullsend issues move returned no destination number and URL for ${target}" >&2
+    echo "ERROR: fullsend issues move returned an invalid destination number or URL for $(_gha_sanitize "${target}")" >&2
     return 1
   fi
   printf '%s\n' "${response}"
 }
 
-# tracker_dispatch_triage TARGET NUMBER CREATED_URL — apply ready-for-triage
+# tracker_dispatch_triage TARGET NUMBER CREATED_URL — apply fs:triage:ready
 # to an issue this run created, so the dispatch shim picks it up:
 # issues.opened from a workflow-driven create may not start a new run, while
 # issues.labeled does. TARGET and NUMBER are the create's destination and the
@@ -228,13 +288,13 @@ tracker_dispatch_triage() {
   # A label missing from the target (e.g. after a cross-repo split) is
   # created with its dispatch description and color.
   issues_cli add-label --project "${target}" --number "${number}" \
-    --label "ready-for-triage" \
+    --label "fs:triage:ready" \
     --description "Triggers triage agent dispatch" --color "0E8A16" > /dev/null || rc=$?
   if [[ ${rc} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
-    echo "::warning::ready-for-triage was not added to $(_gha_sanitize "${created_url}"): refused by allowed_targets or the tracker" >&2
+    echo "::warning::fs:triage:ready was not added to $(_gha_sanitize "${created_url}"): refused by allowed_targets or the tracker" >&2
     return 1
   elif [[ ${rc} -ne 0 ]]; then
-    echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
+    echo "::warning::Failed to add fs:triage:ready label to $(_gha_sanitize "${created_url}")" >&2
     return 1
   fi
 }

@@ -1960,7 +1960,7 @@ report_post_failure_to_issue() {
   # An external work item's comment can only reach Jira (see below), where
   # a label is how to ask for the code agent (fullsend ADR 0096).
   if [ "${EXTERNAL_WORK_ITEM:-false}" = "true" ]; then
-    retry_label="ready-to-code"
+    retry_label="fs:code:ready"
   fi
   # REPO_FULL_NAME is required by post-code.src.sh setup.
   # Reporting must not replace the original failure, even if rendering fails.
@@ -1996,14 +1996,14 @@ report_post_failure_to_issue() {
   if declare -F forge_post_issue_comment >/dev/null 2>&1; then
     if ! forge_retry_transient forge_post_issue_comment "${body}"; then
       gha_echo warning "Failed to post error comment to issue #${safe_issue_number}"
-      _post_failure_apply_failed_label "code-agent-failed" "issue" || true
+      _post_failure_apply_failed_label "fs:code:failed" "issue" || true
     fi
   else
     if ! forge_retry_transient gh issue comment "${ISSUE_NUMBER}" \
       --repo "${REPO_FULL_NAME}" \
       --body "${body}"; then
       gha_echo warning "Failed to post error comment to issue #${safe_issue_number}"
-      _post_failure_apply_failed_label "code-agent-failed" "issue" || true
+      _post_failure_apply_failed_label "fs:code:failed" "issue" || true
     fi
   fi
 }
@@ -2033,14 +2033,14 @@ report_post_failure_to_pr() {
   if declare -F forge_post_pr_comment >/dev/null 2>&1; then
     if ! forge_retry_transient forge_post_pr_comment "${PR_NUMBER}" "${body}"; then
       gha_echo warning "Failed to post error comment to PR #${safe_pr_number}"
-      _post_failure_apply_failed_label "fix-agent-failed" "pr" || true
+      _post_failure_apply_failed_label "fs:fix:failed" "pr" || true
     fi
   else
     if ! forge_retry_transient gh pr comment "${PR_NUMBER}" \
       --repo "${REPO_FULL_NAME}" \
       --body "${body}"; then
       gha_echo warning "Failed to post error comment to PR #${safe_pr_number}"
-      _post_failure_apply_failed_label "fix-agent-failed" "pr" || true
+      _post_failure_apply_failed_label "fs:fix:failed" "pr" || true
     fi
   fi
 }
@@ -2772,15 +2772,15 @@ precommit_run_gate() {
     # Re-derive changed files after the amend.
     local _pg_new_changed=""
     if [ -n "${_pg_merge_base}" ]; then
-      _pg_new_changed="$(git diff --name-only "${_pg_merge_base}..HEAD")"
+      _pg_new_changed="$(git -c core.quotePath=false diff --name-only "${_pg_merge_base}..HEAD")"
     else
       if [ "${_pg_target_pinned}" = "true" ]; then
         # A pinned target leaves no reason to guess a narrower range.
-        _pg_new_changed="$(git diff --name-only "${_pg_target_rev}..HEAD" 2>/dev/null || true)"
+        _pg_new_changed="$(git -c core.quotePath=false diff --name-only "${_pg_target_rev}..HEAD" 2>/dev/null || true)"
       else
-        _pg_new_changed="$(git diff --name-only \
+        _pg_new_changed="$(git -c core.quotePath=false diff --name-only \
           "${_pg_target_rev}..HEAD" 2>/dev/null \
-          || git diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+          || git -c core.quotePath=false diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
       fi
     fi
 
@@ -3468,7 +3468,7 @@ if ! git merge-base --is-ancestor "${DIFF_BASE}" HEAD 2>/dev/null; then
   fi
 fi
 
-CHANGED_FILES="$(git diff --name-only "${DIFF_BASE}..HEAD" 2>/dev/null || true)"
+CHANGED_FILES="$(git -c core.quotePath=false diff --name-only "${DIFF_BASE}..HEAD" 2>/dev/null || true)"
 
 # A forge-conflict merge commit is a real, publishable change even when this
 # two-dot name-only diff is empty: for a merge commit, DIFF_BASE (still an
@@ -3501,14 +3501,14 @@ if [ "${NO_PUSH}" = "false" ]; then
   fetch_trusted_target_sha
   MERGE_BASE="$(git merge-base "${TRUSTED_TARGET_SHA}" HEAD 2>/dev/null)" || MERGE_BASE=""
   if [ -n "${MERGE_BASE}" ]; then
-    BRANCH_CHANGED_FILES="$(git diff --name-only "${MERGE_BASE}..HEAD")"
+    BRANCH_CHANGED_FILES="$(git -c core.quotePath=false diff --name-only "${MERGE_BASE}..HEAD")"
   else
     # Publishing widens to a tree diff for this state on purpose: there is
     # no trustworthy merge range here, so a too-small pre-commit list would
     # just skip checks. post-code fails closed for the same state — its
     # secret scan is the hard gate.
     gha_echo warning "Could not determine merge-base with ${TARGET_BRANCH} (${TRUSTED_TARGET_SHA}) — using the tree diff against it"
-    if ! BRANCH_CHANGED_FILES="$(git diff --name-only "${TRUSTED_TARGET_SHA}" HEAD 2>/dev/null)"; then
+    if ! BRANCH_CHANGED_FILES="$(git -c core.quotePath=false diff --name-only "${TRUSTED_TARGET_SHA}" HEAD 2>/dev/null)"; then
       post_fail_to_pr setup-error \
         "Could not compute the branch's changed files against ${TARGET_BRANCH} (${TRUSTED_TARGET_SHA})."
     fi
@@ -3516,11 +3516,11 @@ if [ "${NO_PUSH}" = "false" ]; then
 else
   MERGE_BASE="$(git merge-base "origin/${TARGET_BRANCH}" HEAD 2>/dev/null)" || MERGE_BASE=""
   if [ -n "${MERGE_BASE}" ]; then
-    BRANCH_CHANGED_FILES="$(git diff --name-only "${MERGE_BASE}..HEAD")"
+    BRANCH_CHANGED_FILES="$(git -c core.quotePath=false diff --name-only "${MERGE_BASE}..HEAD")"
   else
     gha_echo warning "Could not determine merge-base — trying origin/${TARGET_BRANCH}..HEAD"
-    BRANCH_CHANGED_FILES="$(git diff --name-only "origin/${TARGET_BRANCH}..HEAD" 2>/dev/null \
-      || git diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+    BRANCH_CHANGED_FILES="$(git -c core.quotePath=false diff --name-only "origin/${TARGET_BRANCH}..HEAD" 2>/dev/null \
+      || git -c core.quotePath=false diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
   fi
 fi
 
@@ -4540,9 +4540,9 @@ if [ "${ITERATION}" -ge "${WARN_THRESHOLD}" ] && is_bot_user "${TRIGGER_SOURCE}"
   else
     gha_echo warning "Fix iteration ${ITERATION} is approaching bot cap of ${BOT_CAP}"
   fi
-  forge_create_label "needs-human" "Agent loop needs human intervention" "D93F0B"
+  forge_create_label "fs:fix:needs-human" "Agent loop needs human intervention" "D93F0B"
   # shellcheck disable=SC2153
-  forge_add_pr_label "${PR_NUMBER}" "needs-human"
+  forge_add_pr_label "${PR_NUMBER}" "fs:fix:needs-human"
 fi
 
 # ---------------------------------------------------------------------------

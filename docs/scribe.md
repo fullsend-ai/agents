@@ -61,8 +61,20 @@ The scribe agent does not accept slash commands.
 ## Control labels
 
 Scribe does not consume or apply labels that gate agent behavior. It does
-apply a `meeting-notes` label (or agent-specified labels) to issues it
+apply a `fs:scribe:meeting-notes` label (or agent-specified labels) to issues it
 creates, for categorization only.
+
+Missing or null output labels use this default; an explicit empty list applies
+none. The host handles provenance separately from model-proposed contextual
+labels, which cannot modify reserved `fs:*` or legacy agent labels. For GitHub,
+create the canonical label definition in the target repository before rollout;
+the existing issue-creation fallback can otherwise create an issue without labels.
+A Jira allowlist that names either `meeting-notes` or `fs:scribe:meeting-notes`
+permits both spellings, so a legacy-only allowlist still applies the canonical
+provenance label. The result schema also defaults to
+`fs:scribe:meeting-notes`. Update JQL and deduplication filters to match
+both names before upgrading. Pinning the old allowlist does not change
+the spelling Scribe writes.
 
 ## Configuration
 
@@ -143,7 +155,7 @@ fullsend agent add .fullsend/scribe.yaml --name scribe --fullsend-dir .
 | `FULLSEND_TRACKER` | yes (Jira) | `jira`. Defaults to `FULLSEND_FORGE` |
 | `SCRIBE_JIRA_PROJECT` | yes (Jira) | Project key for backlog reads and new issues |
 | `SCRIBE_JIRA_ISSUE_TYPE` | no | Issue type for new issues (default: `Task`) |
-| `SCRIBE_JIRA_LABELS` | no | Comma-separated allowlist of labels scribe may apply to Jira issues (default: `meeting-notes`) |
+| `SCRIBE_JIRA_LABELS` | no | Comma-separated allowlist of labels scribe may apply to Jira issues (default: `fs:scribe:meeting-notes`) |
 | `SCRIBE_JIRA_ACCEPTANCE_FIELD` | no | Jira textarea field ID for Acceptance Criteria. When unset, criteria stay in the description. See [Opt-in Jira fields](#opt-in-jira-fields) |
 | `SCRIBE_JIRA_ACTIVITY_TYPE_FIELD` | no | Jira single-select field ID for Activity Type. When unset, no Activity Type is written. See [Opt-in Jira fields](#opt-in-jira-fields) |
 | `JIRA_BASE_URL` | yes (Jira) | `https://<site>.atlassian.net` (Jira Cloud only); used for links |
@@ -211,7 +223,7 @@ Behavior:
 - The same content gates and `SCRIBE_DRY_RUN` safety gate apply. The
   sensitive-content and suspicious-Unicode gates cover labels as well as
   the title and body. In Jira mode, agent-proposed labels are intersected with
-  an operator allowlist (`SCRIBE_JIRA_LABELS`, default `meeting-notes`),
+  an operator allowlist (`SCRIBE_JIRA_LABELS`, default `fs:scribe:meeting-notes`),
   validated against `^[A-Za-z0-9._:/-]{1,64}$` (single `:` and `/` are allowed, `::` is rejected), and capped at 10 labels before
   being added to created issues.
 

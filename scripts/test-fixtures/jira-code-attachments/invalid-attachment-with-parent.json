@@ -7,7 +7,7 @@
     "key": "FEAT-8",
     "fields": {
       "attachment": [
-        {"id": "321", "filename": "review.md", "size": 7, "mock_body": "review\n"}
+        {"id": "321", "filename": "review.md", "created": "2026-11-19T21:50:20.347+0000", "size": 7, "mock_body": "review\n"}
       ]
     }
   }

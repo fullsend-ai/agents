@@ -71,7 +71,7 @@ LABEL_GUARD_SH_LOADED=1
 LABEL_RESERVED_OR_LEGACY_RE='^(fs:|risk/|fullsend-fix-budget/)|^(ready-for-triage|ready-to-code|ready-for-review|skip-triage|needs-info|duplicate|blocked|triaged|question|not-planned|completed|pr-open|ready-for-merge|requires-manual-review|rejected|fullsend-no-fix|fullsend-fix|needs-human|code-agent-failed|fix-agent-failed|meeting-notes|bug|documentation|feature)$'
 
 label_has_edge_whitespace() {
-  [[ "$1" =~ ^[[:space:]]|[[:space:]]$ ]]
+  [[ "$1" =~ (^[[:space:]]|[[:space:]]$) ]]
 }
 
 label_has_double_colon() {
@@ -844,7 +844,7 @@ case "${FULLSEND_TRACKER}" in
 #                            Browse links always use JIRA_BASE_URL.
 #   SCRIBE_JIRA_ISSUE_TYPE — issue type name for created issues (default: "Task")
 #   SCRIBE_JIRA_LABELS     — comma-separated allowlist of labels that scribe may
-#                            apply to Jira issues (default: "meeting-notes")
+#                            apply to Jira issues (default: "fs:scribe:meeting-notes")
 #   SCRIBE_JIRA_ACCEPTANCE_FIELD / SCRIBE_JIRA_ACTIVITY_TYPE_FIELD
 #                          — opt-in Jira customfield_NNNNN IDs for issue creation
 #   SCRIBE_JIRA_MAX_PAGES  — maximum pages fetched per paginated Jira read
@@ -1194,7 +1194,7 @@ if [[ ! "${SCRIBE_JIRA_PROJECT}" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
   exit 1
 fi
 SCRIBE_JIRA_ISSUE_TYPE="${SCRIBE_JIRA_ISSUE_TYPE:-Task}"
-SCRIBE_JIRA_LABELS="${SCRIBE_JIRA_LABELS:-meeting-notes}"
+SCRIBE_JIRA_LABELS="${SCRIBE_JIRA_LABELS:-fs:scribe:meeting-notes}"
 SCRIBE_JIRA_ACCEPTANCE_FIELD="${SCRIBE_JIRA_ACCEPTANCE_FIELD:-}"
 SCRIBE_JIRA_ACTIVITY_TYPE_FIELD="${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD:-}"
 SCRIBE_JIRA_ACTIVITY_OPTIONS='[]'
@@ -1400,7 +1400,7 @@ forge_post_issue_comment() {
 
 # Filter labels for Jira without repairing invalid input:
 # 1. Accepts either a JSON array or a comma-separated list.
-# 2. Intersects with the operator allowlist SCRIBE_JIRA_LABELS (default: "meeting-notes").
+# 2. Intersects with the operator allowlist SCRIBE_JIRA_LABELS (default: "fs:scribe:meeting-notes").
 # 3. Allows single colons and slashes, but rejects double colons and whitespace.
 # 4. Caps at 10 labels and deduplicates while preserving order.
 _scribe_jira_filter_labels() {
@@ -1408,7 +1408,7 @@ _scribe_jira_filter_labels() {
   labels=$(scribe_filter_labels "$1" "${2:-}")
   jq -cn \
     --argjson labels "${labels}" \
-    --arg allowlist "${SCRIBE_JIRA_LABELS:-meeting-notes}" '
+    --arg allowlist "${SCRIBE_JIRA_LABELS:-fs:scribe:meeting-notes}" '
     def valid_label:
       test("^[A-Za-z0-9._:/-]{1,64}$") and (contains("::") | not);
     def parse_allowlist:

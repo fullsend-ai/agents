@@ -25,11 +25,14 @@
 #   RUNNER_TEMP                 — directory the issue images (GitHub) and the
 #                                 component data are staged in
 #   FULLSEND_DIR                — .fullsend directory for the `fullsend issues`
-#                                 component reads (see lib/issues-cli.lib.sh)
+#                                 label and component reads and label removals
+#                                 (see lib/issues-cli.lib.sh)
 #
-# IMPORTANT: Uses the labels API directly (DELETE /issues/{number}/labels/{name})
-# instead of gh issue edit. gh issue edit uses PATCH /issues/{number}
-# which fires issues.edited, re-triggering the triage dispatch in the shim workflow.
+# Labels are read with `fullsend issues get` and removed with `fullsend issues
+# remove-label` on every tracker. On GitHub the CLI removes a label with the
+# labels API (DELETE /issues/{number}/labels/{name}), not PATCH
+# /issues/{number}, which fires issues.edited and would re-trigger the triage
+# dispatch in the shim workflow.
 
 set -euo pipefail
 
@@ -51,6 +54,10 @@ source "${SCRIPT_DIR}/lib/triage-components.lib.sh"
 tracker_validate_issue_url
 echo "::notice::🔗 Triage target: $(_gha_sanitize "${ISSUE_URL}")"
 tracker_parse_issue_url
+# The triaged issue's repository is the source repository the CLI always
+# allows (lib/issues-cli.lib.sh).
+# shellcheck disable=SC2034 # read by issues_cli
+ISSUES_CLI_SOURCE_REPO="${REPO}"
 
 # Skip labels (#2076): skip-triage, or a label listed in TRIAGE_SKIP_LABELS,
 # keeps the issue with a planning process. Skip before the label reset so a
@@ -74,17 +81,17 @@ else
       # get a backslash; [ and < none, since its sanitizeDetail escapes them.
       SKIP_LABELS="$(sed 's/[\\`*_&]/\\&/g' <<< "${SKIP_LABELS}")"
       # Name every skip label: while one stays on the issue, adding
-      # ready-for-triage again does not triage it. The names go last,
+      # fs:triage:ready again does not triage it. The names go last,
       # because fullsend's status comment shortens a long reason.
       SKIP_NAMES=""
       while IFS= read -r label; do
         SKIP_NAMES+="${SKIP_NAMES:+, }'${label}'"
       done <<< "${SKIP_LABELS}"
       SKIP_WHAT="a skip label"
-      SKIP_HINT="to triage it, remove it (and ready-for-triage if present), then add ready-for-triage. Skip label: ${SKIP_NAMES}"
+      SKIP_HINT="to triage it, remove it (and fs:triage:ready if present), then add fs:triage:ready. Skip label: ${SKIP_NAMES}"
       if [[ "${SKIP_LABELS}" == *$'\n'* ]]; then
         SKIP_WHAT="skip labels"
-        SKIP_HINT="to triage it, remove all of them (and ready-for-triage if present), then add ready-for-triage. Skip labels: ${SKIP_NAMES}"
+        SKIP_HINT="to triage it, remove all of them (and fs:triage:ready if present), then add fs:triage:ready. Skip labels: ${SKIP_NAMES}"
       fi
     fi
     prescript_output "reason" "issue carries ${SKIP_WHAT}; ${SKIP_HINT}"
@@ -98,7 +105,7 @@ fi
 echo "Resetting triage labels on ${REPO}#${ISSUE_NUMBER}"
 
 TRIAGE_LABELS=(
-  needs-info ready-to-code duplicate feature question not-planned completed pr-open
+  needs-info ready-to-code not-planned completed pr-open
   fs:triage:needs-info fs:code:ready fs:triage:duplicate fs:triage:category/feature
   fs:triage:question fs:triage:not-planned fs:triage:completed fs:code:pr-open
 )
@@ -119,8 +126,4 @@ fi
 # components with the fullsend CLI on the runner, for harness/triage.yaml to
 # copy into the sandbox. The jira-components skill reads that file; the
 # sandbox has no tracker access for it. Never fails the run.
-# The triaged issue's repository is the source repository the CLI always
-# allows (lib/issues-cli.lib.sh).
-# shellcheck disable=SC2034 # read by issues_cli
-ISSUES_CLI_SOURCE_REPO="${REPO}"
 triage_stage_components

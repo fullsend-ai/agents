@@ -2,8 +2,9 @@
 # pre-triage-test.sh — Test pre-triage.sh with the Jira, GitLab, and GitHub
 # trackers.
 #
-# Uses mock curl and gh commands to capture calls without hitting Jira Cloud,
-# GitLab, or GitHub.
+# Uses mock fullsend, curl and gh commands to capture calls without hitting
+# Jira Cloud, GitLab, or GitHub. Labels are read and reset through the mock
+# fullsend CLI on every tracker.
 # Run from the repo root: bash scripts/pre-triage-test.sh
 
 set -euo pipefail
@@ -31,7 +32,7 @@ CURL_LOG="${TMPDIR}/curl-calls.log"
 MOCK_LABELS_FILE="${TMPDIR}/mock-labels.json"
 echo '[]' > "${MOCK_LABELS_FILE}"
 
-# Mock curl: record calls and return the labels currently on the issue.
+# Mock curl: record calls and answer the Jira token endpoint.
 printf '#!/usr/bin/env bash\necho "curl $*" >> %s\n' "${CURL_LOG}" > "${MOCK_BIN}/curl"
 cat >> "${MOCK_BIN}/curl" <<CURLMOCK
 
@@ -62,21 +63,29 @@ if [[ "\${URL}" == "https://auth.atlassian.com/oauth/token" ]]; then
   exit 0
 fi
 
-if [[ "\${URL}" =~ \\?fields=labels\$ ]] && [[ "\${METHOD}" == "GET" ]]; then
-  echo '{"fields":{"labels":'"\$(cat "${MOCK_LABELS_FILE}")"'}}'
-  exit 0
-fi
-
 exit 0
 CURLMOCK
 chmod +x "${MOCK_BIN}/curl"
 
-# Mock fullsend (#2350): pre-triage reads the components with `fullsend
-# issues list-components` and `fullsend issues get`. Each call is logged with
-# whether the Jira token came through the environment. GitHub and GitLab
-# exit 14 (no components), as the CLI does. On Jira, list-components prints
-# MOCK_FS_LIST and exits with MOCK_FS_LIST_RC; get prints MOCK_FS_GET and
-# exits with MOCK_FS_GET_RC.
+# Mock fullsend. Each call is logged to FS_LOG with the Jira credentials the
+# environment gave it (email-env, client-env, token-env; never the values of
+# secrets). Tests reset FS_LOG before every run.
+#
+# Labels (#2315): pre-triage reads the issue's labels with `fullsend issues
+# get` and removes each triage label with `fullsend issues remove-label`, on
+# every tracker. A `get` before any list-components call in the run is a
+# label read: it prints {"labels": <MOCK_LABELS_FILE>} and exits with
+# MOCK_FS_LABELS_RC. remove-label logs "<tracker> <project>#<number> <label>"
+# to LABEL_LOG, exits 12 (refused) for a label listed in MOCK_FS_DENY_LABELS
+# and 1 for one listed in MOCK_FS_FAIL_LABELS (one per line), and otherwise
+# succeeds. It does not change MOCK_LABELS_FILE, which holds the labels the
+# issue carries after the reset.
+#
+# Components (#2350): pre-triage reads the components with `fullsend issues
+# list-components` and then `fullsend issues get`. GitHub and GitLab exit 14
+# (no components), as the CLI does. On Jira, list-components prints
+# MOCK_FS_LIST and exits with MOCK_FS_LIST_RC; the get after it prints
+# MOCK_FS_GET and exits with MOCK_FS_GET_RC.
 # Exit 12 (denied) from the two reads is the contract of an upstream fullsend
 # change that is not released yet: the CLI checked (version 16a676b) exits 1
 # for a refused read. These tests prove how pre-triage classifies each
@@ -87,14 +96,45 @@ MOCK_FS_LIST="${TMPDIR}/mock-fs-list.json"
 MOCK_FS_LIST_RC="${TMPDIR}/mock-fs-list-rc"
 MOCK_FS_GET="${TMPDIR}/mock-fs-get.json"
 MOCK_FS_GET_RC="${TMPDIR}/mock-fs-get-rc"
+LABEL_LOG="${TMPDIR}/label-calls.log"
+MOCK_FS_LABELS_RC="${TMPDIR}/mock-fs-labels-rc"
+MOCK_FS_DENY_LABELS="${TMPDIR}/mock-fs-deny-labels"
+MOCK_FS_FAIL_LABELS="${TMPDIR}/mock-fs-fail-labels"
+echo 0 > "${MOCK_FS_LABELS_RC}"
+: > "${MOCK_FS_DENY_LABELS}"
+: > "${MOCK_FS_FAIL_LABELS}"
 cat > "${MOCK_BIN}/fullsend" <<FSMOCK
 #!/usr/bin/env bash
-printf 'fullsend %s token-env=%s\n' "\$*" "\${FULLSEND_JIRA_TOKEN:+set}" >> "${FS_LOG}"
-tracker="" prev=""
+components_read=false
+grep -q ' list-components ' "${FS_LOG}" 2>/dev/null && components_read=true
+printf 'fullsend %s email-env=%s client-env=%s token-env=%s\n' "\$*" \
+  "\${FULLSEND_JIRA_EMAIL-unset}" "\${FULLSEND_JIRA_CLIENT_ID:+set}" "\${FULLSEND_JIRA_TOKEN:+set}" >> "${FS_LOG}"
+tracker="" project="" number="" label="" prev=""
 for arg in "\$@"; do
-  [[ "\${prev}" == "--tracker" ]] && tracker="\${arg}"
+  case "\${prev}" in
+    --tracker) tracker="\${arg}" ;;
+    --project) project="\${arg}" ;;
+    --number) number="\${arg}" ;;
+    --label) label="\${arg}" ;;
+  esac
   prev="\${arg}"
 done
+if [[ "\$2" == "get" && "\${components_read}" == "false" ]]; then
+  jq -cn --argjson l "\$(cat "${MOCK_LABELS_FILE}")" '{number: 42, title: "t", labels: \$l}'
+  exit "\$(cat "${MOCK_FS_LABELS_RC}")"
+fi
+if [[ "\$2" == "remove-label" ]]; then
+  printf '%s %s#%s %s\n' "\${tracker}" "\${project}" "\${number}" "\${label}" >> "${LABEL_LOG}"
+  if grep -qxF -- "\${label}" "${MOCK_FS_DENY_LABELS}"; then
+    echo "Error: \${project} is not allowed: add it to allowed_targets" >&2
+    exit 12
+  fi
+  if grep -qxF -- "\${label}" "${MOCK_FS_FAIL_LABELS}"; then
+    echo "Error: remove-label \${label}: API returned 500" >&2
+    exit 1
+  fi
+  exit 0
+fi
 if [[ "\${tracker}" != "jira" ]]; then
   [[ "\$2" == "list-components" ]] && exit 14
   exit 1
@@ -106,6 +146,19 @@ esac
 exit 1
 FSMOCK
 chmod +x "${MOCK_BIN}/fullsend"
+
+# reset_logs — clear the call logs before a run.
+reset_logs() {
+  : > "${CURL_LOG}"
+  : > "${FS_LOG}"
+  : > "${LABEL_LOG}"
+}
+
+# no_component_read — the run read no components.
+no_component_read() { ! grep -q ' list-components ' "${FS_LOG}"; }
+
+# no_get_after_list — no `issues get` followed the components list.
+no_get_after_list() { ! sed -n '/ list-components /,$p' "${FS_LOG}" | grep -q 'issues get'; }
 
 # mock_fs_defaults — two project components, one of them on the issue.
 mock_fs_defaults() {
@@ -133,7 +186,7 @@ run_test() {
   local expect_failure="${4:-false}"
   local expect_no_mutation="${5:-false}"
 
-  : > "${CURL_LOG}"
+  reset_logs
   local exit_code=0
   (ISSUE_URL="${issue_url}" bash "${PRE_SCRIPT}") > "${TMPDIR}/stdout.log" 2>&1 || exit_code=$?
 
@@ -149,9 +202,9 @@ run_test() {
       FAILURES=$((FAILURES + 1))
       return
     fi
-    if [[ "${expect_no_mutation}" == "true" ]] && [[ -s "${CURL_LOG}" ]]; then
-      echo "FAIL: ${test_name} — expected no mutation but curl was called"
-      cat "${CURL_LOG}"
+    if [[ "${expect_no_mutation}" == "true" ]] && [[ -s "${CURL_LOG}" || -s "${FS_LOG}" ]]; then
+      echo "FAIL: ${test_name} — expected no mutation but curl or the fullsend CLI was called"
+      cat "${CURL_LOG}" "${FS_LOG}"
       FAILURES=$((FAILURES + 1))
       return
     fi
@@ -166,10 +219,10 @@ run_test() {
     return
   fi
 
-  if [[ -n "${expected_pattern}" ]] && ! grep -qF -- "${expected_pattern}" "${CURL_LOG}"; then
-    echo "FAIL: ${test_name} — expected curl call pattern '${expected_pattern}' not found"
-    echo "Actual curl calls:"
-    cat "${CURL_LOG}"
+  if [[ -n "${expected_pattern}" ]] && ! grep -qF -- "${expected_pattern}" "${CURL_LOG}" "${FS_LOG}"; then
+    echo "FAIL: ${test_name} — expected call pattern '${expected_pattern}' not found"
+    echo "Actual curl and fullsend calls:"
+    cat "${CURL_LOG}" "${FS_LOG}"
     FAILURES=$((FAILURES + 1))
     return
   fi
@@ -177,19 +230,27 @@ run_test() {
   echo "PASS: ${test_name}"
 }
 
-# Valid Jira issue URL: parses and strips each triage control label.
+# Valid Jira issue URL: parses and strips each triage control label through
+# the fullsend CLI, sending no REST request.
 echo '[]' > "${MOCK_LABELS_FILE}"
 run_test "jira-valid-url-resets-labels" \
   "https://test.atlassian.net/browse/TESTPROJ-42" \
-  '"remove":"needs-info"'
+  "fullsend issues remove-label --tracker jira --project TESTPROJ --number 42 --label needs-info"
+if grep -qF "/rest/api/" "${CURL_LOG}"; then
+  echo "FAIL: jira-label-reset-no-rest-call — curl sent a REST request"
+  cat "${CURL_LOG}"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: jira-label-reset-no-rest-call"
+fi
 
 run_test "jira-valid-url-resets-pr-open-label" \
   "https://test.atlassian.net/browse/TESTPROJ-42" \
-  '"remove":"pr-open"'
+  "--number 42 --label pr-open"
 
 run_test "jira-valid-url-resets-completed-label" \
   "https://test.atlassian.net/browse/TESTPROJ-42" \
-  '"remove":"completed"'
+  "--number 42 --label completed"
 
 # Malformed Jira issue URL: fails validation, performs no mutation.
 run_test "jira-malformed-url-fails" \
@@ -203,8 +264,8 @@ run_test "jira-disallowed-host-fails" \
   "is not in the allowed host list" \
   "true" "true"
 
-# A control label still present after stripping fails verification (mutation
-# is attempted, but the post-strip verification GET still reports it).
+# A control label still present after stripping fails verification (removal
+# is attempted, but the post-strip verification read still reports it).
 echo '["needs-info"]' > "${MOCK_LABELS_FILE}"
 run_test "jira-label-not-stripped-fails" \
   "https://test.atlassian.net/browse/TESTPROJ-42" \
@@ -227,9 +288,9 @@ run_test "jira-skip-label-read-malformed-response-fails" \
   "https://test.atlassian.net/browse/TESTPROJ-42" \
   "Cannot read the issue labels" \
   "true"
-if grep -qF -- "--request PUT" "${CURL_LOG}"; then
+if [[ -s "${LABEL_LOG}" ]]; then
   echo "FAIL: jira-skip-label-read-failure-no-mutation — labels changed after a failed read"
-  cat "${CURL_LOG}"
+  cat "${LABEL_LOG}"
   FAILURES=$((FAILURES + 1))
 else
   echo "PASS: jira-skip-label-read-failure-no-mutation"
@@ -247,7 +308,7 @@ PRESCRIPT_OUT="${TMPDIR}/prescript-output"
 # MUTATION_PATTERN).
 run_skip_test() {
   local test_name="$1" issue_url="$2" want="$3" mutation_pattern="$4"
-  : > "${CURL_LOG}"
+  reset_logs
   : > "${PRESCRIPT_OUT}"
   local exit_code=0
   (ISSUE_URL="${issue_url}" FULLSEND_PRESCRIPT_OUTPUT="${PRESCRIPT_OUT}" bash "${PRE_SCRIPT}") \
@@ -265,9 +326,9 @@ run_skip_test() {
       FAILURES=$((FAILURES + 1))
       return
     fi
-    if grep -qF -- "${mutation_pattern}" "${CURL_LOG}"; then
+    if grep -qF -- "${mutation_pattern}" "${CURL_LOG}" "${FS_LOG}"; then
       echo "FAIL: ${test_name} — skipped run changed labels"
-      cat "${CURL_LOG}"
+      cat "${CURL_LOG}" "${FS_LOG}"
       FAILURES=$((FAILURES + 1))
       return
     fi
@@ -278,9 +339,9 @@ run_skip_test() {
       FAILURES=$((FAILURES + 1))
       return
     fi
-    if ! grep -qF -- "${mutation_pattern}" "${CURL_LOG}"; then
+    if ! grep -qF -- "${mutation_pattern}" "${CURL_LOG}" "${FS_LOG}"; then
       echo "FAIL: ${test_name} — expected the label reset"
-      cat "${CURL_LOG}"
+      cat "${CURL_LOG}" "${FS_LOG}"
       FAILURES=$((FAILURES + 1))
       return
     fi
@@ -302,55 +363,55 @@ check_skip_reason() {
 JIRA_TEST_URL="https://test.atlassian.net/browse/TESTPROJ-42"
 
 echo '["skip-triage"]' > "${MOCK_LABELS_FILE}"
-run_skip_test "jira-skip-triage-label-skips" "${JIRA_TEST_URL}" skip "--request PUT"
+run_skip_test "jira-skip-triage-label-skips" "${JIRA_TEST_URL}" skip "remove-label"
 check_skip_reason "jira-skip-reason-asks-for-labels" \
-  "issue carries a skip label; to triage it, remove it (and ready-for-triage if present), then add ready-for-triage. Skip label: 'skip-triage'"
+  "issue carries a skip label; to triage it, remove it (and fs:triage:ready if present), then add fs:triage:ready. Skip label: 'skip-triage'"
 
 for skip_state in '["fs:triage:skip"]' '["skip-triage","fs:triage:skip"]'; do
   echo "${skip_state}" > "${MOCK_LABELS_FILE}"
-  run_skip_test "jira-canonical-or-mixed-skip-label-skips" "${JIRA_TEST_URL}" skip "--request PUT"
+  run_skip_test "jira-canonical-or-mixed-skip-label-skips" "${JIRA_TEST_URL}" skip "remove-label"
   export TRIAGE_SKIP_LABEL_OVERRIDE="true"
-  run_skip_test "jira-canonical-skip-command-override-runs" "${JIRA_TEST_URL}" run '"remove":"fs:triage:needs-info"'
+  run_skip_test "jira-canonical-skip-command-override-runs" "${JIRA_TEST_URL}" run "--label fs:triage:needs-info"
   unset TRIAGE_SKIP_LABEL_OVERRIDE
 done
 
 echo '["area/api","needs-design"]' > "${MOCK_LABELS_FILE}"
 export TRIAGE_SKIP_LABELS=" other-label , needs-design"
-run_skip_test "jira-configured-skip-label-skips" "${JIRA_TEST_URL}" skip "--request PUT"
+run_skip_test "jira-configured-skip-label-skips" "${JIRA_TEST_URL}" skip "remove-label"
 check_skip_reason "jira-configured-skip-reason-asks-for-labels" \
-  "issue carries a skip label; to triage it, remove it (and ready-for-triage if present), then add ready-for-triage. Skip label: 'needs-design'"
+  "issue carries a skip label; to triage it, remove it (and fs:triage:ready if present), then add fs:triage:ready. Skip label: 'needs-design'"
 unset TRIAGE_SKIP_LABELS
-run_skip_test "jira-unconfigured-label-runs" "${JIRA_TEST_URL}" run '"remove":"needs-info"'
+run_skip_test "jira-unconfigured-label-runs" "${JIRA_TEST_URL}" run "--label needs-info"
 
 # On Jira the reason names every skip label: removing only the first leaves
-# the issue skipped, so adding ready-for-triage again would start nothing.
-echo '["needs-design","area/api","skip-triage"]' > "${MOCK_LABELS_FILE}"
+# the issue skipped, so adding fs:triage:ready again would start nothing.
+echo '["needs-design","area/api","fs:triage:skip"]' > "${MOCK_LABELS_FILE}"
 export TRIAGE_SKIP_LABELS="needs-design"
-run_skip_test "jira-two-skip-labels-skip" "${JIRA_TEST_URL}" skip "--request PUT"
+run_skip_test "jira-two-skip-labels-skip" "${JIRA_TEST_URL}" skip "remove-label"
 check_skip_reason "jira-skip-reason-names-every-label" \
-  "issue carries skip labels; to triage it, remove all of them (and ready-for-triage if present), then add ready-for-triage. Skip labels: 'needs-design', 'skip-triage'"
+  "issue carries skip labels; to triage it, remove all of them (and fs:triage:ready if present), then add fs:triage:ready. Skip labels: 'needs-design', 'fs:triage:skip'"
 # The Jira reason names the labels as they are on the issue: the person
 # removes them by name, and nothing decodes the GitHub-log escaping.
 echo '["team::review","50%done"]' > "${MOCK_LABELS_FILE}"
 export TRIAGE_SKIP_LABELS="team::review,50%done"
-run_skip_test "jira-skip-labels-with-symbols-skip" "${JIRA_TEST_URL}" skip "--request PUT"
+run_skip_test "jira-skip-labels-with-symbols-skip" "${JIRA_TEST_URL}" skip "remove-label"
 check_skip_reason "jira-skip-reason-names-labels-as-set" \
-  "issue carries skip labels; to triage it, remove all of them (and ready-for-triage if present), then add ready-for-triage. Skip labels: 'team::review', '50%done'"
+  "issue carries skip labels; to triage it, remove all of them (and fs:triage:ready if present), then add fs:triage:ready. Skip labels: 'team::review', '50%done'"
 echo '["team::review"]' > "${MOCK_LABELS_FILE}"
-run_skip_test "jira-skip-label-with-symbols-skips" "${JIRA_TEST_URL}" skip "--request PUT"
+run_skip_test "jira-skip-label-with-symbols-skips" "${JIRA_TEST_URL}" skip "remove-label"
 check_skip_reason "jira-skip-reason-names-label-as-set" \
-  "issue carries a skip label; to triage it, remove it (and ready-for-triage if present), then add ready-for-triage. Skip label: 'team::review'"
+  "issue carries a skip label; to triage it, remove it (and fs:triage:ready if present), then add fs:triage:ready. Skip label: 'team::review'"
 # fullsend turns the reason from Markdown into Jira's ADF, so \ ` * _ & get
 # a backslash; [ and < none, since fullsend escapes them itself.
 printf '%s\n' '["_wip_","*urgent*","R&D","a\\b","a`b","[wip]","<x>"]' > "${MOCK_LABELS_FILE}"
 export TRIAGE_SKIP_LABELS='_wip_,*urgent*,R&D,a\b,a`b,[wip],<x>'
-run_skip_test "jira-skip-labels-with-markdown-skip" "${JIRA_TEST_URL}" skip "--request PUT"
+run_skip_test "jira-skip-labels-with-markdown-skip" "${JIRA_TEST_URL}" skip "remove-label"
 check_skip_reason "jira-skip-reason-escapes-markdown" \
-  "issue carries skip labels; to triage it, remove all of them (and ready-for-triage if present), then add ready-for-triage. Skip labels: '\\_wip\\_', '\\*urgent\\*', 'R\\&D', 'a\\\\b', 'a\\\`b', '[wip]', '<x>'"
+  "issue carries skip labels; to triage it, remove all of them (and fs:triage:ready if present), then add fs:triage:ready. Skip labels: '\\_wip\\_', '\\*urgent\\*', 'R\\&D', 'a\\\\b', 'a\\\`b', '[wip]', '<x>'"
 echo '["_wip_"]' > "${MOCK_LABELS_FILE}"
-run_skip_test "jira-skip-label-with-markdown-skips" "${JIRA_TEST_URL}" skip "--request PUT"
+run_skip_test "jira-skip-label-with-markdown-skips" "${JIRA_TEST_URL}" skip "remove-label"
 check_skip_reason "jira-skip-reason-escapes-markdown-label" \
-  "issue carries a skip label; to triage it, remove it (and ready-for-triage if present), then add ready-for-triage. Skip label: '\\_wip\\_'"
+  "issue carries a skip label; to triage it, remove it (and fs:triage:ready if present), then add fs:triage:ready. Skip label: '\\_wip\\_'"
 # Only the Jira reason gets the backslashes: the log line keeps the name.
 if grep -qF "::notice::Issue carries skip label '_wip_'" "${TMPDIR}/stdout.log"; then
   echo "PASS: jira-skip-notice-keeps-label"
@@ -360,60 +421,55 @@ else
   FAILURES=$((FAILURES + 1))
 fi
 # A skip label listed twice is still one label on the issue.
-echo '["skip-triage"]' > "${MOCK_LABELS_FILE}"
-export TRIAGE_SKIP_LABELS="skip-triage"
-run_skip_test "jira-repeated-skip-label-skips" "${JIRA_TEST_URL}" skip "--request PUT"
+echo '["fs:triage:skip"]' > "${MOCK_LABELS_FILE}"
+export TRIAGE_SKIP_LABELS="fs:triage:skip"
+run_skip_test "jira-repeated-skip-label-skips" "${JIRA_TEST_URL}" skip "remove-label"
 check_skip_reason "jira-skip-reason-names-repeated-label-once" \
-  "issue carries a skip label; to triage it, remove it (and ready-for-triage if present), then add ready-for-triage. Skip label: 'skip-triage'"
+  "issue carries a skip label; to triage it, remove it (and fs:triage:ready if present), then add fs:triage:ready. Skip label: 'fs:triage:skip'"
 unset TRIAGE_SKIP_LABELS
 
 echo '["skip-triage"]' > "${MOCK_LABELS_FILE}"
 export TRIAGE_SKIP_LABEL_OVERRIDE="true"
-run_skip_test "jira-fs-triage-override-runs" "${JIRA_TEST_URL}" run '"remove":"needs-info"'
+run_skip_test "jira-fs-triage-override-runs" "${JIRA_TEST_URL}" run "--label needs-info"
 unset TRIAGE_SKIP_LABEL_OVERRIDE
 
 # An empty TRIAGE_SKIP_LABELS entry must not match every label.
 echo '["bug"]' > "${MOCK_LABELS_FILE}"
 export TRIAGE_SKIP_LABELS=","
-run_skip_test "jira-empty-configured-label-runs" "${JIRA_TEST_URL}" run '"remove":"needs-info"'
+run_skip_test "jira-empty-configured-label-runs" "${JIRA_TEST_URL}" run "--label needs-info"
 unset TRIAGE_SKIP_LABELS
 
 echo '[]' > "${MOCK_LABELS_FILE}"
-run_skip_test "jira-no-skip-label-runs" "${JIRA_TEST_URL}" run '"remove":"needs-info"'
+run_skip_test "jira-no-skip-label-runs" "${JIRA_TEST_URL}" run "--label needs-info"
 
 # JIRA_BASE_URL with trailing slash should still match the parsed URL.
 export JIRA_BASE_URL="https://test.atlassian.net/"
 run_test "jira-base-url-trailing-slash-ok" \
   "https://test.atlassian.net/browse/TESTPROJ-42" \
-  '"remove":"needs-info"'
+  "--label needs-info"
 unset JIRA_BASE_URL
 
 # More than one trailing slash must normalise too.
 export JIRA_BASE_URL="https://test.atlassian.net//"
 run_test "jira-base-url-multiple-trailing-slashes-ok" \
   "https://test.atlassian.net/browse/TESTPROJ-42" \
-  '"remove":"needs-info"'
+  "--label needs-info"
 unset JIRA_BASE_URL
 
-# --- JIRA_API_URL routing (#1876) ---
-# Unset: REST calls fall back to the site URL (older fullsend releases).
-run_test "jira-api-url-unset-falls-back-to-site" \
+# --- JIRA_API_URL (#1876) ---
+# The label reads and reset go through the fullsend CLI, which takes the site
+# and API gateway from its config, so pre-triage sends no REST request with
+# JIRA_API_URL set either.
+export JIRA_API_URL="https://api.atlassian.com/ex/jira/11111111-2222-3333-4444-555555555555//"
+run_test "jira-api-url-labels-via-cli" \
   "https://test.atlassian.net/browse/TESTPROJ-42" \
-  "https://test.atlassian.net/rest/api/3/issue/TESTPROJ-42"
-
-# Set: REST calls go to the API gateway; trailing slashes are stripped so
-# the request URL has no double slash.
-JIRA_GATEWAY="https://api.atlassian.com/ex/jira/11111111-2222-3333-4444-555555555555"
-export JIRA_API_URL="${JIRA_GATEWAY}//"
-run_test "jira-api-url-routes-rest-calls" \
-  "https://test.atlassian.net/browse/TESTPROJ-42" \
-  "${JIRA_GATEWAY}/rest/api/3/issue/TESTPROJ-42"
-if grep -qF "atlassian.net/rest/api/3" "${CURL_LOG}"; then
-  echo "FAIL: jira-api-url-no-site-rest-calls — REST call sent to the site URL"
+  "fullsend issues remove-label --tracker jira --project TESTPROJ --number 42 --label needs-info"
+if grep -qF "/rest/api/" "${CURL_LOG}"; then
+  echo "FAIL: jira-api-url-no-rest-calls — curl sent a REST request"
   cat "${CURL_LOG}"
   FAILURES=$((FAILURES + 1))
 else
-  echo "PASS: jira-api-url-no-site-rest-calls"
+  echo "PASS: jira-api-url-no-rest-calls"
 fi
 
 # The credentials are sent to JIRA_API_URL, so a non-https value is refused
@@ -428,8 +484,8 @@ unset JIRA_API_URL
 # --- Jira credential guard tests (#876, #1900) ---
 # Verify that the source-time :? guard on JIRA_TOKEN rejects unset and empty
 # values before any API call is made. JIRA_USER_EMAIL is optional: with it
-# the REST calls use Basic auth, without it (unset, empty, or blank) Bearer
-# auth with the service-account token.
+# the CLI gets FULLSEND_JIRA_EMAIL for Basic auth, without it (unset, empty,
+# or blank) only the service-account token, for Bearer auth.
 
 unset JIRA_TOKEN
 run_test "jira-missing-token-fails" \
@@ -446,70 +502,58 @@ run_test "jira-empty-token-fails" \
 export JIRA_TOKEN="fake-jira-token"
 
 echo '[]' > "${MOCK_LABELS_FILE}"
-run_test "jira-email-uses-basic-auth" \
+run_test "jira-email-cli-gets-token-and-email" \
   "https://test.atlassian.net/browse/TESTPROJ-42" \
-  "--user triage@example.com:fake-jira-token"
-if grep -qF -- "--oauth2-bearer" "${CURL_LOG}"; then
-  echo "FAIL: jira-email-no-bearer-auth — Bearer auth sent alongside an email"
-  cat "${CURL_LOG}"
-  FAILURES=$((FAILURES + 1))
+  "--label needs-info"
+if grep -q 'issues remove-label .* email-env=triage@example.com client-env= token-env=set$' "${FS_LOG}" \
+  && ! grep -qF "fake-jira-token" "${FS_LOG}"; then
+  echo "PASS: jira-email-cli-env-not-argv"
 else
-  echo "PASS: jira-email-no-bearer-auth"
+  echo "FAIL: jira-email-cli-env-not-argv — CLI did not get the token and email through the environment"
+  cat "${FS_LOG}"
+  FAILURES=$((FAILURES + 1))
 fi
 
-# Unset, empty, and whitespace-only emails all mean "no email": Bearer auth,
-# never an empty-user Basic header.
+# Unset, empty, and whitespace-only emails all mean "no email": the CLI gets
+# the token and no FULLSEND_JIRA_EMAIL, even an inherited one.
 for email_case in unset empty blank; do
   case "${email_case}" in
     unset) unset JIRA_USER_EMAIL ;;
     empty) export JIRA_USER_EMAIL="" ;;
     blank) export JIRA_USER_EMAIL="  " ;;
   esac
-  run_test "jira-email-${email_case}-uses-bearer-auth" \
+  FULLSEND_JIRA_EMAIL="inherited@example.com" run_test "jira-email-${email_case}-cli-gets-token" \
     "https://test.atlassian.net/browse/TESTPROJ-42" \
-    "--oauth2-bearer fake-jira-token"
-  if grep -qF -- "--user" "${CURL_LOG}"; then
-    echo "FAIL: jira-email-${email_case}-no-basic-auth — Basic auth sent without an email"
-    cat "${CURL_LOG}"
-    FAILURES=$((FAILURES + 1))
+    "--label needs-info"
+  if grep -q 'issues remove-label .* email-env=unset client-env= token-env=set$' "${FS_LOG}" \
+    && ! grep -qF "inherited@example.com" "${FS_LOG}"; then
+    echo "PASS: jira-email-${email_case}-cli-no-email"
   else
-    echo "PASS: jira-email-${email_case}-no-basic-auth"
+    echo "FAIL: jira-email-${email_case}-cli-no-email — CLI got an email without a configured one"
+    cat "${FS_LOG}"
+    FAILURES=$((FAILURES + 1))
   fi
 done
 export JIRA_USER_EMAIL="triage@example.com"
 
-# Bearer mode uses the same JIRA_API_URL gateway path as Basic mode.
-unset JIRA_USER_EMAIL
-export JIRA_API_URL="https://api.atlassian.com/ex/jira/11111111-2222-3333-4444-555555555555"
-run_test "jira-bearer-routes-to-api-url" \
-  "https://test.atlassian.net/browse/TESTPROJ-42" \
-  "--oauth2-bearer fake-jira-token --fail --silent --show-error --connect-timeout 10 --max-time 30 --header Content-Type: application/json --request GET ${JIRA_API_URL}/rest/api/3/issue/TESTPROJ-42"
-if grep -qF "atlassian.net/rest/api/3" "${CURL_LOG}"; then
-  echo "FAIL: jira-bearer-no-site-rest-calls — REST call sent to the site URL"
-  cat "${CURL_LOG}"
-  FAILURES=$((FAILURES + 1))
-else
-  echo "PASS: jira-bearer-no-site-rest-calls"
-fi
-unset JIRA_API_URL
-export JIRA_USER_EMAIL="triage@example.com"
-
 # --- OAuth 2.0 client credentials (#1926) ---
-# With only the client credentials, REST calls send a minted, masked Bearer
-# token to JIRA_API_URL, and the secret reaches no command line or output.
+# With only the client credentials, the token minted at load time is masked,
+# the CLI gets the client variables and no token, and the secret reaches no
+# command line or output.
 JIRA_CLIENT_SECRET_VALUE="client-secret-DO-NOT-LEAK"
 export JIRA_TOKEN=""
 export FULLSEND_JIRA_CLIENT_ID="client-id-1"
 export FULLSEND_JIRA_CLIENT_SECRET="${JIRA_CLIENT_SECRET_VALUE}"
 export JIRA_API_URL="https://api.atlassian.com/ex/jira/11111111-2222-3333-4444-555555555555"
-run_test "jira-client-credentials-uses-minted-token" \
+run_test "jira-client-credentials-cli-gets-client-vars" \
   "https://test.atlassian.net/browse/TESTPROJ-42" \
-  "--oauth2-bearer minted-access-token --fail --silent --show-error --connect-timeout 10 --max-time 30 --header Content-Type: application/json --request GET ${JIRA_API_URL}/rest/api/3/issue/TESTPROJ-42"
-if grep -qF -- "--user" "${CURL_LOG}" \
+  "--label needs-info"
+if ! grep -q 'issues remove-label .* client-env=set token-env=$' "${FS_LOG}" \
+  || grep -qF "/rest/api/" "${CURL_LOG}" \
   || ! grep -qx "::add-mask::minted-access-token" "${TMPDIR}/stdout.log" \
-  || grep -qF "${JIRA_CLIENT_SECRET_VALUE}" "${CURL_LOG}" "${TMPDIR}/stdout.log"; then
+  || grep -qF "${JIRA_CLIENT_SECRET_VALUE}" "${CURL_LOG}" "${FS_LOG}" "${TMPDIR}/stdout.log"; then
   echo "FAIL: jira-client-credentials-masked-and-secret-hidden"
-  cat "${CURL_LOG}" "${TMPDIR}/stdout.log"
+  cat "${CURL_LOG}" "${FS_LOG}" "${TMPDIR}/stdout.log"
   FAILURES=$((FAILURES + 1))
 else
   echo "PASS: jira-client-credentials-masked-and-secret-hidden"
@@ -520,7 +564,7 @@ fi
 unset JIRA_TOKEN
 run_test "jira-client-credentials-token-unset" \
   "https://test.atlassian.net/browse/TESTPROJ-42" \
-  "--request GET ${JIRA_API_URL}/rest/api/3/issue/TESTPROJ-42"
+  "--label needs-info"
 export JIRA_TOKEN=""
 
 # A first mint inside a command substitution, with stdout redirected to a
@@ -601,8 +645,7 @@ COMP_FILE="${COMP_DIR}/components.json"
 # run_component_test NAME ISSUE_URL — run pre-triage; it must succeed.
 run_component_test() {
   local test_name="$1" issue_url="$2" exit_code=0
-  : > "${CURL_LOG}"
-  : > "${FS_LOG}"
+  reset_logs
   (ISSUE_URL="${issue_url}" bash "${PRE_SCRIPT}") > "${TMPDIR}/stdout.log" 2>&1 || exit_code=$?
   if [[ ${exit_code} -ne 0 ]]; then
     echo "FAIL: ${test_name} — exit code ${exit_code}"
@@ -626,6 +669,10 @@ check_component() {
 }
 
 components_are() { [[ "$(jq -c "$1" "${COMP_FILE}" 2>/dev/null)" == "$2" ]]; }
+
+# components_list_only CALL — the run listed the components with CALL and did
+# not read the issue's components after it.
+components_list_only() { grep -qF -- "$1" "${FS_LOG}" && no_get_after_list; }
 
 mock_fs_defaults
 if run_component_test "jira-components-staged" "${JIRA_TEST_URL}"; then
@@ -663,8 +710,7 @@ echo 12 > "${MOCK_FS_LIST_RC}"
 if run_component_test "jira-components-list-denied" "${JIRA_TEST_URL}"; then
   check_component "jira-components-list-denied-status" components_are '.' \
     '{"status":"denied","read":"available"}'
-  check_component "jira-components-list-denied-no-get" \
-    bash -c "! grep -q 'issues get' '${FS_LOG}'"
+  check_component "jira-components-list-denied-no-get" no_get_after_list
   check_component "jira-components-list-denied-warns" \
     grep -qF "::warning::Cannot read the available components" "${TMPDIR}/stdout.log"
 fi
@@ -771,13 +817,13 @@ export GITHUB_JOB="triage"
 saved_runner_temp="${RUNNER_TEMP}"
 unset RUNNER_TEMP
 if run_component_test "jira-components-no-runner-temp" "${JIRA_TEST_URL}"; then
-  check_component "jira-components-no-runner-temp-no-read" test ! -s "${FS_LOG}"
+  check_component "jira-components-no-runner-temp-no-read" no_component_read
 fi
 export RUNNER_TEMP="${saved_runner_temp}"
 rm -rf "${COMP_ROOT}"
 unset GITHUB_RUN_ID
 if run_component_test "jira-components-no-job-identifier" "${JIRA_TEST_URL}"; then
-  check_component "jira-components-no-job-identifier-no-read" test ! -s "${FS_LOG}"
+  check_component "jira-components-no-job-identifier-no-read" no_component_read
   check_component "jira-components-no-job-identifier-no-dir" test ! -e "${COMP_ROOT}"
 fi
 export GITHUB_RUN_ID="1001"
@@ -786,7 +832,7 @@ export GITHUB_RUN_ID="1001"
 echo '["skip-triage"]' > "${MOCK_LABELS_FILE}"
 rm -rf "${COMP_ROOT}"
 if run_component_test "jira-components-skipped-issue" "${JIRA_TEST_URL}"; then
-  check_component "jira-components-skipped-issue-no-read" test ! -s "${FS_LOG}"
+  check_component "jira-components-skipped-issue-no-read" no_component_read
 fi
 echo '[]' > "${MOCK_LABELS_FILE}"
 
@@ -828,23 +874,25 @@ check_component "jira-components-skill-no-rest" \
 # --- GitLab origin validation (#1732) ---
 # Self-managed GitLab on a non-default HTTPS port: the issue URL's scheme,
 # host, and port must match the trusted CI server origin before any token is
-# sent, and API requests must keep the port.
-
-printf '#!/usr/bin/env bash\necho "curl $*" >> %s\n' "${CURL_LOG}" > "${MOCK_BIN}/curl"
-cat >> "${MOCK_BIN}/curl" <<'CURLMOCK'
-echo '{"labels":[]}'
-exit 0
-CURLMOCK
-chmod +x "${MOCK_BIN}/curl"
+# sent. The labels are then read and reset through the fullsend CLI, with no
+# curl request.
 
 export FULLSEND_TRACKER="gitlab"
 export GITLAB_TOKEN="fake-gitlab-token"
 export CI_SERVER_URL="https://ce.example.test:34881"
 export CI_SERVER_HOST="ce.example.test"
+echo '[]' > "${MOCK_LABELS_FILE}"
 
 run_test "gitlab-custom-port-matching-origin-ok" \
   "https://ce.example.test:34881/group/project/-/issues/42" \
-  "https://ce.example.test:34881/api/v4/projects/group%2Fproject/issues/42"
+  "fullsend issues remove-label --tracker gitlab --project group/project --number 42 --label needs-info"
+if [[ -s "${CURL_LOG}" ]]; then
+  echo "FAIL: gitlab-label-reset-no-curl — curl was called"
+  cat "${CURL_LOG}"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: gitlab-label-reset-no-curl"
+fi
 
 run_test "gitlab-custom-port-mismatched-port-fails" \
   "https://ce.example.test:8443/group/project/-/issues/42" \
@@ -885,7 +933,7 @@ export CI_SERVER_URL="https://gitlab.com"
 export CI_SERVER_HOST="gitlab.com"
 run_test "gitlab-com-default-port-ok" \
   "https://gitlab.com/group/project/-/issues/42" \
-  "https://gitlab.com/api/v4/projects/group%2Fproject/issues/42"
+  "fullsend issues remove-label --tracker gitlab --project group/project --number 42 --label needs-info"
 
 run_test "gitlab-com-unexpected-port-fails" \
   "https://gitlab.com:8443/group/project/-/issues/42" \
@@ -895,37 +943,35 @@ run_test "gitlab-com-unexpected-port-fails" \
 unset CI_SERVER_URL
 run_test "gitlab-com-no-ci-server-url-ok" \
   "https://gitlab.com/group/project/-/issues/42" \
-  "https://gitlab.com/api/v4/projects/group%2Fproject/issues/42"
+  "fullsend issues remove-label --tracker gitlab --project group/project --number 42 --label needs-info"
 
 # GitLab has no components (#2350): the CLI reports them as unsupported, the
 # file says so, and the issue is not read.
 if run_component_test "gitlab-components-unsupported" "https://gitlab.com/group/project/-/issues/42"; then
   check_component "gitlab-components-unsupported-status" components_are '.' '{"status":"unsupported"}'
   check_component "gitlab-components-unsupported-list-only" \
-    bash -c "grep -qF 'fullsend issues list-components --tracker gitlab' '${FS_LOG}' && ! grep -q 'issues get' '${FS_LOG}'"
+    components_list_only "fullsend issues list-components --tracker gitlab"
 fi
 
 # A skip label on a GitLab issue (#2076) skips before any label change.
-printf '#!/usr/bin/env bash\necho "curl $*" >> %s\n' "${CURL_LOG}" > "${MOCK_BIN}/curl"
-cat >> "${MOCK_BIN}/curl" <<'CURLMOCK'
-echo '{"labels":["skip-triage"]}'
-exit 0
-CURLMOCK
+echo '["skip-triage"]' > "${MOCK_LABELS_FILE}"
 run_skip_test "gitlab-skip-triage-label-skips" \
-  "https://gitlab.com/group/project/-/issues/42" skip "remove_labels="
+  "https://gitlab.com/group/project/-/issues/42" skip "remove-label"
 check_skip_reason "gitlab-skip-reason-keeps-fs-triage" \
   "issue carries skip label 'skip-triage'; comment /fs-triage to triage it anyway"
 export TRIAGE_SKIP_LABEL_OVERRIDE="true"
 run_skip_test "gitlab-fs-triage-override-runs" \
-  "https://gitlab.com/group/project/-/issues/42" run "remove_labels=needs-info"
+  "https://gitlab.com/group/project/-/issues/42" run "--label needs-info"
 unset TRIAGE_SKIP_LABEL_OVERRIDE
+echo '[]' > "${MOCK_LABELS_FILE}"
 
 unset CI_SERVER_HOST GITLAB_TOKEN
 
 # --- GitHub host validation (#1865) ---
 # The issue URL must be on the GitHub host the run executes against
 # (GITHUB_SERVER_URL, default https://github.com), and REPO must parse as
-# owner/repo for it. Mock gh logs to the same calls log as mock curl.
+# owner/repo for it. Mock gh logs to the same calls log as mock curl. The
+# labels are read and reset through the fullsend CLI, not gh.
 
 printf '#!/usr/bin/env bash\necho "gh $*" >> %s\n' "${CURL_LOG}" > "${MOCK_BIN}/gh"
 cat >> "${MOCK_BIN}/gh" <<'GHMOCK'
@@ -943,12 +989,19 @@ export RUNNER_TEMP="${TMPDIR}/runner-temp"
 
 run_test "github-com-no-server-url-ok" \
   "https://github.com/test-org/test-repo/issues/42" \
-  "gh api repos/test-org/test-repo/issues/42/labels"
+  "fullsend issues remove-label --tracker github --project test-org/test-repo --number 42 --label needs-info"
+if grep -q '/labels' "${CURL_LOG}"; then
+  echo "FAIL: github-label-reset-no-gh-labels-call — gh called the labels API"
+  cat "${CURL_LOG}"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: github-label-reset-no-gh-labels-call"
+fi
 
 export GITHUB_SERVER_URL="https://ghe.example.com"
 run_test "github-custom-host-matching-url-ok" \
   "https://ghe.example.com/acme/widgets/issues/79" \
-  "gh api repos/acme/widgets/issues/79/labels"
+  "fullsend issues remove-label --tracker github --project acme/widgets --number 79 --label needs-info"
 
 run_test "github-custom-host-github-com-url-fails" \
   "https://github.com/acme/widgets/issues/79" \
@@ -974,7 +1027,7 @@ run_test "github-custom-host-extra-path-fails" \
 export GITHUB_SERVER_URL="https://ghe.example.com/"
 run_test "github-server-url-trailing-slash-ok" \
   "https://ghe.example.com/acme/widgets/issues/79" \
-  "gh api repos/acme/widgets/issues/79/labels"
+  "fullsend issues remove-label --tracker github --project acme/widgets --number 79 --label needs-info"
 
 # A non-HTTPS GITHUB_SERVER_URL fails closed.
 export GITHUB_SERVER_URL="http://ghe.example.com"
@@ -984,63 +1037,51 @@ run_test "github-non-https-server-url-fails" \
   "true" "true"
 unset GITHUB_SERVER_URL
 
-# Skip labels on a GitHub issue (#2076): the issue labels list (--jq
-# '.[].name') reports the labels in MOCK_GH_ISSUE_LABELS.
-MOCK_GH_ISSUE_LABELS="${TMPDIR}/mock-gh-issue-labels"
-printf '#!/usr/bin/env bash\necho "gh $*" >> %s\n' "${CURL_LOG}" > "${MOCK_BIN}/gh"
-cat >> "${MOCK_BIN}/gh" <<GHMOCK
-if [[ "\$2" == */issues/*/labels && "\$*" == *--paginate* ]]; then
-  cat "${MOCK_GH_ISSUE_LABELS}"
-  exit 0
-fi
-echo '[]'
-exit 0
-GHMOCK
-chmod +x "${MOCK_BIN}/gh"
-
-printf '%s\n' "kind/feature" "skip-triage" > "${MOCK_GH_ISSUE_LABELS}"
+# Skip labels on a GitHub issue (#2076): the mock `fullsend issues get`
+# reports the labels in MOCK_LABELS_FILE.
+echo '["kind/feature","skip-triage"]' > "${MOCK_LABELS_FILE}"
 run_skip_test "github-skip-triage-label-skips" \
-  "https://github.com/test-org/test-repo/issues/42" skip "-X DELETE"
+  "https://github.com/test-org/test-repo/issues/42" skip "remove-label"
 check_skip_reason "github-skip-reason-keeps-fs-triage" \
   "issue carries skip label 'skip-triage'; comment /fs-triage to triage it anyway"
 
 # With three skip labels the GitHub reason still names the first only.
-printf '%s\n' "needs-design" "on-hold" "skip-triage" > "${MOCK_GH_ISSUE_LABELS}"
+echo '["needs-design","on-hold","skip-triage"]' > "${MOCK_LABELS_FILE}"
 export TRIAGE_SKIP_LABELS="needs-design,on-hold"
 run_skip_test "github-three-skip-labels-skip" \
-  "https://github.com/test-org/test-repo/issues/42" skip "-X DELETE"
+  "https://github.com/test-org/test-repo/issues/42" skip "remove-label"
 check_skip_reason "github-skip-reason-names-first-label" \
   "issue carries skip label 'needs-design'; comment /fs-triage to triage it anyway"
 unset TRIAGE_SKIP_LABELS
 
-for skip_state in 'fs:triage:skip' $'skip-triage\nfs:triage:skip'; do
-  printf '%s\n' "${skip_state}" > "${MOCK_GH_ISSUE_LABELS}"
+for skip_state in '["fs:triage:skip"]' '["skip-triage","fs:triage:skip"]'; do
+  echo "${skip_state}" > "${MOCK_LABELS_FILE}"
   run_skip_test "github-canonical-or-mixed-skip-label-skips" \
-    "https://github.com/test-org/test-repo/issues/42" skip "-X DELETE"
+    "https://github.com/test-org/test-repo/issues/42" skip "remove-label"
   export TRIAGE_SKIP_LABEL_OVERRIDE="true"
   run_skip_test "github-canonical-skip-command-override-runs" \
-    "https://github.com/test-org/test-repo/issues/42" run "labels/fs%3Atriage%3Aneeds-info -X DELETE"
+    "https://github.com/test-org/test-repo/issues/42" run "--label fs:triage:needs-info"
   unset TRIAGE_SKIP_LABEL_OVERRIDE
 done
 
-printf '%s\n' "needs-design" > "${MOCK_GH_ISSUE_LABELS}"
+echo '["needs-design"]' > "${MOCK_LABELS_FILE}"
 export TRIAGE_SKIP_LABELS="needs-design"
 run_skip_test "github-configured-skip-label-skips" \
-  "https://github.com/test-org/test-repo/issues/42" skip "-X DELETE"
+  "https://github.com/test-org/test-repo/issues/42" skip "remove-label"
 export TRIAGE_SKIP_LABEL_OVERRIDE="true"
 run_skip_test "github-fs-triage-override-runs" \
-  "https://github.com/test-org/test-repo/issues/42" run "labels/needs-info -X DELETE"
+  "https://github.com/test-org/test-repo/issues/42" run "--label needs-info"
 unset TRIAGE_SKIP_LABELS TRIAGE_SKIP_LABEL_OVERRIDE
 
-printf '%s\n' "bug" > "${MOCK_GH_ISSUE_LABELS}"
+echo '["bug"]' > "${MOCK_LABELS_FILE}"
 run_skip_test "github-no-skip-label-runs" \
-  "https://github.com/test-org/test-repo/issues/42" run "labels/needs-info -X DELETE"
+  "https://github.com/test-org/test-repo/issues/42" run "--label needs-info"
 
 # GitHub has no components (#2350): an expected skip, not a failure.
 if run_component_test "github-components-unsupported" "https://github.com/test-org/test-repo/issues/42"; then
   check_component "github-components-unsupported-status" components_are '.' '{"status":"unsupported"}'
   check_component "github-components-unsupported-list-only" \
-    bash -c "grep -qF 'fullsend issues list-components --tracker github --project test-org/test-repo' '${FS_LOG}' && ! grep -q 'issues get' '${FS_LOG}'"
+    components_list_only "fullsend issues list-components --tracker github --project test-org/test-repo"
   check_component "github-components-unsupported-no-warning" \
     bash -c "! grep -q '::warning::Cannot read' '${TMPDIR}/stdout.log'"
 fi
@@ -1057,7 +1098,7 @@ MOCK_GH_ISSUE="${TMPDIR}/mock-gh-issue.json"
 MOCK_GH_COMMENTS="${TMPDIR}/mock-gh-comments.json"
 MOCK_GH_PERMS="${TMPDIR}/mock-gh-perms"
 mkdir -p "${MOCK_GH_PERMS}"
-printf '' > "${MOCK_GH_ISSUE_LABELS}"
+echo '[]' > "${MOCK_LABELS_FILE}"
 
 printf '#!/usr/bin/env bash\necho "gh $*" >> %s\n' "${CURL_LOG}" > "${MOCK_BIN}/gh"
 cat >> "${MOCK_BIN}/gh" <<GHMOCK
@@ -1069,9 +1110,6 @@ for arg in "\$@"; do
   prev="\${arg}"
 done
 case "\${endpoint}" in
-  */issues/*/labels|*/issues/*/labels/*)
-    [[ "\$*" == *--paginate* ]] && { cat "${MOCK_GH_ISSUE_LABELS}"; exit 0; }
-    echo '[]'; exit 0 ;;
   */issues/*/comments) cat "${MOCK_GH_COMMENTS}"; exit 0 ;;
   */issues/[0-9]*) cat "${MOCK_GH_ISSUE}"; exit 0 ;;
   */collaborators/*/permission)
@@ -1149,7 +1187,7 @@ jq -n --arg h "$(html a1.png diagram.svg)" '{user: {login: "alice"}, body_html: 
 # run_image_test NAME — run pre-triage on the GitHub issue; it must succeed.
 run_image_test() {
   local test_name="$1" exit_code=0
-  : > "${CURL_LOG}"
+  reset_logs
   (ISSUE_URL="https://github.com/test-org/test-repo/issues/42" bash "${PRE_SCRIPT}") \
     > "${TMPDIR}/stdout.log" 2>&1 || exit_code=$?
   if [[ ${exit_code} -ne 0 ]]; then
@@ -1248,6 +1286,184 @@ for slot in 1 2 3 4 5 6 7 8 9 10; do
 done
 
 unset GH_TOKEN
+
+# --- Label reset through the fullsend CLI, per tracker (#2315) ---
+# On every tracker pre-triage reads the issue's labels with `fullsend issues
+# get` and removes each triage label, in order, with `fullsend issues
+# remove-label`; the calls differ only in --tracker, --project and --number.
+# A refused or failed removal is reported and the reset goes on; the
+# verification read then decides the outcome. No label operation uses gh or
+# curl.
+EXPECTED_RESET_LABELS="needs-info ready-to-code not-planned completed pr-open fs:triage:needs-info fs:code:ready fs:triage:duplicate fs:triage:category/feature fs:triage:question fs:triage:not-planned fs:triage:completed fs:code:pr-open"
+
+# label_case_url TRACKER / label_case_target TRACKER — the test issue's URL
+# and the "<project>#<number>" the CLI must get for it.
+label_case_url() {
+  case "$1" in
+    github) echo "https://github.com/test-org/test-repo/issues/42" ;;
+    gitlab) echo "https://gitlab.com/group/project/-/issues/42" ;;
+    jira) echo "https://test.atlassian.net/browse/TESTPROJ-42" ;;
+  esac
+}
+label_case_target() {
+  case "$1" in
+    github) echo "test-org/test-repo#42" ;;
+    gitlab) echo "group/project#42" ;;
+    jira) echo "TESTPROJ#42" ;;
+  esac
+}
+
+# run_label_case TRACKER — run pre-triage on TRACKER's test issue with that
+# tracker's credentials and no RUNNER_TEMP (no images or components are
+# staged). Sets LABEL_CASE_RC.
+run_label_case() {
+  local tracker="$1"
+  reset_logs
+  LABEL_CASE_RC=0
+  (
+    unset RUNNER_TEMP CI_SERVER_URL GITHUB_SERVER_URL JIRA_API_URL FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET
+    ISSUE_URL="$(label_case_url "${tracker}")"
+    export FULLSEND_TRACKER="${tracker}" ISSUE_URL
+    export GH_TOKEN="fake-gh-token" GITLAB_TOKEN="fake-gitlab-token" CI_SERVER_HOST="gitlab.com"
+    export JIRA_TOKEN="fake-jira-token" JIRA_USER_EMAIL="triage@example.com"
+    bash "${PRE_SCRIPT}"
+  ) > "${TMPDIR}/stdout.log" 2>&1 || LABEL_CASE_RC=$?
+}
+
+# label_case_result NAME FAILURE — PASS when FAILURE is empty.
+label_case_result() {
+  if [[ -z "$2" ]]; then
+    echo "PASS: $1"
+  else
+    echo "FAIL: $1 — $2"
+    cat "${LABEL_LOG}" "${FS_LOG}" "${TMPDIR}/stdout.log"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+
+# removed_labels — the labels remove-label was called with, space-separated,
+# in call order.
+removed_labels() { cut -d' ' -f3- "${LABEL_LOG}" | paste -sd' ' -; }
+
+# label_calls_normalized — the label reads and removals, without the
+# tracker, project, number and credential fields.
+label_calls_normalized() {
+  grep -E '^fullsend issues (get|remove-label) ' "${FS_LOG}" \
+    | sed -E 's/ --tracker [^ ]+//; s/ --project [^ ]+//; s/ --number [^ ]+//; s/ email-env=.*$//'
+}
+
+for tracker in github gitlab jira; do
+  target="$(label_case_target "${tracker}")"
+
+  # Every triage label is removed, in order, from the triaged issue. Labels
+  # the issue lacks are removed without error (the CLI's no-op).
+  echo '[]' > "${MOCK_LABELS_FILE}"
+  run_label_case "${tracker}"
+  failure=""
+  if [[ ${LABEL_CASE_RC} -ne 0 ]]; then
+    failure="exit code ${LABEL_CASE_RC}"
+  elif [[ "$(removed_labels)" != "${EXPECTED_RESET_LABELS}" ]]; then
+    failure="labels not removed in order: $(removed_labels)"
+  elif grep -qvF "${tracker} ${target} " "${LABEL_LOG}"; then
+    failure="a removal targeted another tracker or issue"
+  elif grep -qE '/rest/api/|/api/v4/|/labels' "${CURL_LOG}"; then
+    failure="gh or curl was called for a label operation"
+  fi
+  label_case_result "${tracker}-label-reset-via-cli" "${failure}"
+  label_calls_normalized > "${TMPDIR}/label-calls-${tracker}"
+
+  # A refused removal of a label the issue lacks: a warning, the rest of the
+  # reset, and success.
+  echo '[]' > "${MOCK_LABELS_FILE}"
+  echo "not-planned" > "${MOCK_FS_DENY_LABELS}"
+  run_label_case "${tracker}"
+  failure=""
+  if [[ ${LABEL_CASE_RC} -ne 0 ]]; then
+    failure="exit code ${LABEL_CASE_RC}"
+  elif [[ "$(removed_labels)" != "${EXPECTED_RESET_LABELS}" ]]; then
+    failure="the reset stopped at the refused label"
+  elif ! grep -qF "::warning::Did not remove label 'not-planned'" "${TMPDIR}/stdout.log"; then
+    failure="the refusal was not reported"
+  fi
+  label_case_result "${tracker}-label-denied-absent-continues" "${failure}"
+
+  # A refused removal of a label the issue still carries fails the reset.
+  echo '["bug","not-planned"]' > "${MOCK_LABELS_FILE}"
+  run_label_case "${tracker}"
+  failure=""
+  if [[ ${LABEL_CASE_RC} -eq 0 ]]; then
+    failure="expected failure"
+  elif ! grep -qF "triage labels still present after reset: not-planned" "${TMPDIR}/stdout.log"; then
+    failure="the remaining label was not named"
+  fi
+  label_case_result "${tracker}-label-denied-present-fails" "${failure}"
+  : > "${MOCK_FS_DENY_LABELS}"
+
+  # A failed removal is reported and the rest of the reset still runs.
+  echo '[]' > "${MOCK_LABELS_FILE}"
+  echo "pr-open" > "${MOCK_FS_FAIL_LABELS}"
+  run_label_case "${tracker}"
+  failure=""
+  if [[ ${LABEL_CASE_RC} -ne 0 ]]; then
+    failure="exit code ${LABEL_CASE_RC}"
+  elif [[ "$(removed_labels)" != "${EXPECTED_RESET_LABELS}" ]]; then
+    failure="the reset stopped at the failed label"
+  elif ! grep -qF "failed to remove label 'pr-open'" "${TMPDIR}/stdout.log"; then
+    failure="the failure was not reported"
+  fi
+  label_case_result "${tracker}-label-remove-failure-continues" "${failure}"
+  : > "${MOCK_FS_FAIL_LABELS}"
+
+  # Labels left after the reset are named in the issue's order.
+  echo '["pr-open","bug","needs-info"]' > "${MOCK_LABELS_FILE}"
+  run_label_case "${tracker}"
+  failure=""
+  if [[ ${LABEL_CASE_RC} -eq 0 ]]; then
+    failure="expected failure"
+  elif ! grep -qF "triage labels still present after reset: pr-open, needs-info" "${TMPDIR}/stdout.log"; then
+    failure="the remaining labels were not named in issue order"
+  fi
+  label_case_result "${tracker}-remaining-labels-in-issue-order" "${failure}"
+
+  # Labels that cannot be read after the reset fail it.
+  echo '[]' > "${MOCK_LABELS_FILE}"
+  echo 1 > "${MOCK_FS_LABELS_RC}"
+  TRIAGE_SKIP_LABEL_OVERRIDE="true" run_label_case "${tracker}"
+  failure=""
+  if [[ ${LABEL_CASE_RC} -eq 0 ]]; then
+    failure="expected failure"
+  elif ! grep -qF "cannot verify label state" "${TMPDIR}/stdout.log"; then
+    failure="the read failure was not reported"
+  fi
+  label_case_result "${tracker}-label-verify-read-failure-fails" "${failure}"
+
+  # Labels that cannot be read for the skip check fail before any removal.
+  run_label_case "${tracker}"
+  failure=""
+  if [[ ${LABEL_CASE_RC} -eq 0 ]]; then
+    failure="expected failure"
+  elif ! grep -qF "Cannot read the issue labels" "${TMPDIR}/stdout.log"; then
+    failure="the read failure was not reported"
+  elif [[ -s "${LABEL_LOG}" ]]; then
+    failure="labels were removed after a failed read"
+  fi
+  label_case_result "${tracker}-skip-label-read-failure-no-removal" "${failure}"
+  echo 0 > "${MOCK_FS_LABELS_RC}"
+done
+
+# The label reads and removals are the same on every tracker apart from
+# --tracker, --project and --number.
+if cmp -s "${TMPDIR}/label-calls-github" "${TMPDIR}/label-calls-gitlab" \
+  && cmp -s "${TMPDIR}/label-calls-github" "${TMPDIR}/label-calls-jira" \
+  && [[ -s "${TMPDIR}/label-calls-github" ]]; then
+  echo "PASS: label-calls-same-across-trackers"
+else
+  echo "FAIL: label-calls-same-across-trackers"
+  diff "${TMPDIR}/label-calls-github" "${TMPDIR}/label-calls-gitlab"
+  diff "${TMPDIR}/label-calls-github" "${TMPDIR}/label-calls-jira"
+  FAILURES=$((FAILURES + 1))
+fi
+echo '[]' > "${MOCK_LABELS_FILE}"
 
 # --- Summary ---
 

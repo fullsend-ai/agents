@@ -133,9 +133,9 @@ else
   echo "PASS: create-pr-wrapped-in-transient-retry"
 fi
 
-if ! grep -q 'code-agent-failed' "${FAILURE_LIB_TARGET}"; then
+if ! grep -q 'fs:code:failed' "${FAILURE_LIB_TARGET}"; then
   echo "FAIL: post-failure-has-last-resort-label"
-  echo "  ${FAILURE_LIB_TARGET} missing code-agent-failed last-resort label"
+  echo "  ${FAILURE_LIB_TARGET} missing fs:code:failed last-resort label"
   FAILURES=$((FAILURES + 1))
 else
   echo "PASS: post-failure-has-last-resort-label"
@@ -5118,6 +5118,15 @@ for _jira_forge in github gitlab; do
   fi
 done
 
+run_jira_int "jira-underscore-project-key" github \
+  FULLSEND_WORK_ITEM_KEY=FOO_BAR-7 FULLSEND_WORK_ITEM_URL=https://test.atlassian.net/browse/FOO_BAR-7 \
+  ISSUE_URL=https://test.atlassian.net/browse/FOO_BAR-7
+if [[ ${JIRA_INT_RC} -ne 0 ]] || ! grep -qF -- "--project FOO_BAR --number 7" "${JIRA_INT_FULLSEND_LOG}"; then
+  jira_int_fail "jira-underscore-project-key" "Jira project or issue number lost"
+else
+  echo "PASS: jira-underscore-project-key"
+fi
+
 # An inconsistent Jira identity must stop before any push or PR/MR creation.
 for _jira_forge in github gitlab; do
   for _jira_bad_dest in \
@@ -5280,10 +5289,10 @@ fi
 # No-PR outcomes reach the Jira issue (#1953). A run that stops without a
 # feature branch writes the no-op reason, with the agent's no_pr_reason as
 # context, to its own sticky outcome comment, never to the PR-link comment.
-# It asks for the ready-to-code label, not /fs-code: on Jira a label is how
+# It asks for the fs:code:ready label, not /fs-code: on Jira a label is how
 # to ask for the code agent (fullsend ADR 0096).
 JIRA_NOOP_RESULT='{"target_branch":"main","no_pr_reason":"Stopped: the issue has no acceptance criteria."}'
-JIRA_RETRY_HINT='If appropriate, retry by adding the `ready-to-code` label again, removing it first if it is still on the issue.'
+JIRA_RETRY_HINT='If appropriate, retry by adding the `fs:code:ready` label again, removing it first if it is still on the issue.'
 for _jira_noop_forge in github gitlab; do
   JIRA_INT_NO_BRANCH=1 JIRA_INT_RESULT_JSON="${JIRA_NOOP_RESULT}" \
     run_jira_int "jira-noop-${_jira_noop_forge}" "${_jira_noop_forge}"
@@ -5303,7 +5312,7 @@ for _jira_noop_forge in github gitlab; do
     jira_int_fail "${_jira_noop_name}" "Jira comment lacks the no-op reason or agent context"
   elif ! grep -qF "${JIRA_RETRY_HINT}" "${JIRA_INT_FULLSEND_LOG}" \
        || grep -qF "/fs-code" "${JIRA_INT_FULLSEND_LOG}"; then
-    jira_int_fail "${_jira_noop_name}" "Jira comment does not ask for the ready-to-code label, or names /fs-code"
+    jira_int_fail "${_jira_noop_name}" "Jira comment does not ask for the fs:code:ready label, or names /fs-code"
   elif grep -qE "^gh (issue|pr) (comment|create)" "${JIRA_INT_FORGE_LOG}" \
        || grep -qE "/(notes|merge_requests)( |$)" "${JIRA_INT_FORGE_LOG}"; then
     jira_int_fail "${_jira_noop_name}" "wrote to the code host for a Jira no-op"
@@ -5471,7 +5480,7 @@ elif [ "$(grep -c "^fullsend issues post-comment" "${JIRA_INT_FULLSEND_LOG}")" -
   jira_int_fail "jira-post-failure-to-jira" "failure category and detail not written to Jira"
 elif ! grep -qF "Please check the workflow logs for full details. ${JIRA_RETRY_HINT}" "${JIRA_INT_FULLSEND_LOG}" \
      || grep -qF "/fs-code" "${JIRA_INT_FULLSEND_LOG}"; then
-  jira_int_fail "jira-post-failure-to-jira" "Jira comment does not ask for the ready-to-code label, or names /fs-code"
+  jira_int_fail "jira-post-failure-to-jira" "Jira comment does not ask for the fs:code:ready label, or names /fs-code"
 elif grep -q "^gh issue comment" "${JIRA_INT_FORGE_LOG}"; then
   jira_int_fail "jira-post-failure-to-jira" "commented on a GitHub issue for a Jira work item"
 else

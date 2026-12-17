@@ -469,9 +469,9 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
     # and any other failure as a failed creation.
     CREATE_RC=0
     if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
-      ISSUE_LABELS="${RETRO_JIRA_LABELS-ready-for-triage}"
+      ISSUE_LABELS="${RETRO_JIRA_LABELS-fs:triage:ready}"
     else
-      ISSUE_LABELS="ready-for-triage"
+      ISSUE_LABELS="fs:triage:ready"
     fi
     ISSUE_URL=$(forge_create_issue "${TARGET_REPO}" "${TITLE}" "${BODY}") || CREATE_RC=$?
     if [[ ${CREATE_RC} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
