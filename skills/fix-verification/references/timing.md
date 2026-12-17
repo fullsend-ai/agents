@@ -7,7 +7,8 @@ call is unset in the next — never carry the clock in a shell variable.
 Read `FULLSEND_ITERATION_DEADLINE` instead: the Unix time at which the
 runner kills this iteration, refreshed before every iteration. When it
 is unset or not a plain integer, fall back to a start-marker file measured against
-`TIMEOUT_SECONDS`.
+`TIMEOUT_SECONDS`; the marker and `TIMEOUT_SECONDS` are each used only if
+they are plain integers.
 
 Write the start marker at the very beginning:
 
@@ -22,14 +23,23 @@ check remaining time, computing everything inside the one Bash call:
 ```bash
 NOW=$(date +%s)
 REMAINING=""
-case "${FULLSEND_ITERATION_DEADLINE:-}" in
-  ""|*[!0-9]*) ;;
-  *) REMAINING=$((10#$FULLSEND_ITERATION_DEADLINE - NOW)) ;;
-esac
-if test -z "$REMAINING" && test -n "${TIMEOUT_SECONDS:-}" && test -s /sandbox/workspace/agent-start; then
-  AGENT_START=$(cat /sandbox/workspace/agent-start)
-  ELAPSED=$((NOW - AGENT_START))
-  REMAINING=$((TIMEOUT_SECONDS - ELAPSED))
+DEADLINE="${FULLSEND_ITERATION_DEADLINE:-}"
+if [[ "$DEADLINE" =~ ^[0-9]+$ ]]; then
+  DEADLINE="${DEADLINE#"${DEADLINE%%[!0]*}"}"
+  DEADLINE="${DEADLINE:-0}"
+  REMAINING=$((DEADLINE - NOW))
+fi
+if test -z "$REMAINING"; then
+  STARTED=$(cat /sandbox/workspace/agent-start 2>/dev/null || true)
+  BUDGET="${TIMEOUT_SECONDS:-}"
+  if [[ "$STARTED" =~ ^[0-9]+$ ]] && [[ "$BUDGET" =~ ^[0-9]+$ ]]; then
+    STARTED="${STARTED#"${STARTED%%[!0]*}"}"
+    STARTED="${STARTED:-0}"
+    BUDGET="${BUDGET#"${BUDGET%%[!0]*}"}"
+    BUDGET="${BUDGET:-0}"
+    ELAPSED=$((NOW - STARTED))
+    REMAINING=$((BUDGET - ELAPSED))
+  fi
 fi
 if test -n "$REMAINING"; then
   echo "::notice::Time check: ${REMAINING}s remaining"
@@ -67,14 +77,23 @@ the cost does not scale with the budget):
 RUN_FALLBACK=1
 NOW=$(date +%s)
 REMAINING=""
-case "${FULLSEND_ITERATION_DEADLINE:-}" in
-  ""|*[!0-9]*) ;;
-  *) REMAINING=$((10#$FULLSEND_ITERATION_DEADLINE - NOW)) ;;
-esac
-if test -z "$REMAINING" && test -n "${TIMEOUT_SECONDS:-}" && test -s /sandbox/workspace/agent-start; then
-  AGENT_START=$(cat /sandbox/workspace/agent-start)
-  ELAPSED=$((NOW - AGENT_START))
-  REMAINING=$((TIMEOUT_SECONDS - ELAPSED))
+DEADLINE="${FULLSEND_ITERATION_DEADLINE:-}"
+if [[ "$DEADLINE" =~ ^[0-9]+$ ]]; then
+  DEADLINE="${DEADLINE#"${DEADLINE%%[!0]*}"}"
+  DEADLINE="${DEADLINE:-0}"
+  REMAINING=$((DEADLINE - NOW))
+fi
+if test -z "$REMAINING"; then
+  STARTED=$(cat /sandbox/workspace/agent-start 2>/dev/null || true)
+  BUDGET="${TIMEOUT_SECONDS:-}"
+  if [[ "$STARTED" =~ ^[0-9]+$ ]] && [[ "$BUDGET" =~ ^[0-9]+$ ]]; then
+    STARTED="${STARTED#"${STARTED%%[!0]*}"}"
+    STARTED="${STARTED:-0}"
+    BUDGET="${BUDGET#"${BUDGET%%[!0]*}"}"
+    BUDGET="${BUDGET:-0}"
+    ELAPSED=$((NOW - STARTED))
+    REMAINING=$((BUDGET - ELAPSED))
+  fi
 fi
 if test -z "$REMAINING"; then
   echo "::notice::Fallback time check skipped: no deadline and no start marker — no floor applied"
@@ -85,8 +104,8 @@ else
 fi
 ```
 
-Run it as one Bash call: a `REMAINING` or `AGENT_START` from an earlier
-call is gone, and an unset `AGENT_START` reads as 0 in arithmetic.
+Run it as one Bash call: a `REMAINING` or `STARTED` from an earlier
+call is gone, and an unset variable reads as 0 in arithmetic.
 Print on every path.
 
 If `RUN_FALLBACK` is `0`: skip the fallback — `repo: local` hooks

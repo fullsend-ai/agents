@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 # skill-time-check-test.sh — Run the time-budget snippets documented in the
-# code-implementation skill and the fix-verification timing reference the way
-# the agent does: each in a fresh shell (env -i bash, like a separate Bash
-# tool call). Verify that a malformed FULLSEND_ITERATION_DEADLINE falls back
-# to the start marker instead of feeding a huge/negative arithmetic result
-# into the thresholds, and that the shell does not abort.
+# code-implementation and fix-verification timing references the way the
+# agent does: each in a fresh shell (env -i bash, like a separate Bash tool
+# call). Verify that a malformed FULLSEND_ITERATION_DEADLINE falls back to
+# the start marker instead of feeding a huge/negative arithmetic result into
+# the thresholds, that a malformed start marker or TIMEOUT_SECONDS is never
+# evaluated in arithmetic (no command execution, no abort), and that every
+# snippet works on its own in a fresh shell.
 #
 # Run from the repo root: bash scripts/skill-time-check-test.sh
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-CODE_SKILL="${REPO_ROOT}/skills/code-implementation/SKILL.md"
+CODE_REF="${REPO_ROOT}/skills/code-implementation/references/timing.md"
 TIMING_REF="${REPO_ROOT}/skills/fix-verification/references/timing.md"
 MARKER_PATH="/sandbox/workspace/agent-start"
 FAILURES=0
@@ -34,10 +36,10 @@ extract_block() {
   ' "$1"
 }
 
-CHECK_CODE="$(extract_block "${CODE_SKILL}" 'Time check: REMAINING=')"
+CHECK_CODE="$(extract_block "${CODE_REF}" 'Time check: ${REMAINING}s remaining')"
 CHECK_REF="$(extract_block "${TIMING_REF}" 'Time check: ${REMAINING}s remaining')"
 FALLBACK_REF="$(extract_block "${TIMING_REF}" 'RUN_FALLBACK=1')"
-FALLBACK_CODE="$(extract_block "${CODE_SKILL}" 'RUN_FALLBACK=1')"
+FALLBACK_CODE="$(extract_block "${CODE_REF}" 'RUN_FALLBACK=1')"
 
 for name in CHECK_CODE CHECK_REF FALLBACK_REF FALLBACK_CODE; do
   if [ -z "${!name}" ]; then
@@ -105,7 +107,7 @@ done
 # --- fallback floor: bad deadline uses the marker, not a negative result ----
 # 900s left -> proceed; 100s left (marker 900s old of 1000s) -> skip.
 echo "$((NOW - 900))" > "${TEST_TMPDIR}/old-marker"
-for pair in "ref:${FALLBACK_REF}" "code:${CHECK_CODE}"$'\n'"${FALLBACK_CODE}"; do
+for pair in "ref:${FALLBACK_REF}" "code:${FALLBACK_CODE}"; do
   label="${pair%%:*}"
   snippet="${pair#*:}"
   out="$(run_snippet "${MARKER}" "${snippet}" FULLSEND_ITERATION_DEADLINE=abc TIMEOUT_SECONDS=1000)"
@@ -119,6 +121,68 @@ for pair in "ref:${FALLBACK_REF}" "code:${CHECK_CODE}"$'\n'"${FALLBACK_CODE}"; d
     pass "fallback-${label}-bad-deadline-skips-below-floor"
   else
     fail "fallback-${label}-bad-deadline-skips-below-floor" "${out}"
+  fi
+done
+
+# --- malformed marker / TIMEOUT_SECONDS: never evaluated, never executed ----
+# Without the digit check, bash arithmetic evaluates the array subscript in
+# "a[$(touch SENTINEL)]" and runs the command. Each case must exit 0, leave
+# REMAINING unset (check) / skip the floor (fallback), and not create SENTINEL.
+SENTINEL="${TEST_TMPDIR}/pwned"
+bad_markers=(
+  'a[$(touch '"${SENTINEL}"')]'
+  '$(touch '"${SENTINEL}"')'
+  'abc'
+  '12abc'
+  '-5'
+  '1.5'
+  ' '
+  ''
+  $'123\n456'
+)
+for i in "${!bad_markers[@]}"; do
+  printf '%s\n' "${bad_markers[$i]}" > "${TEST_TMPDIR}/bad-marker"
+  for pair in "check-code:${CHECK_CODE}" "check-ref:${CHECK_REF}" "fallback-code:${FALLBACK_CODE}" "fallback-ref:${FALLBACK_REF}"; do
+    label="${pair%%:*}-bad-marker[${i}]"
+    out="$(run_snippet "${TEST_TMPDIR}/bad-marker" "${pair#*:}" TIMEOUT_SECONDS=1000)"
+    if [[ "${out}" == exit=0\ * ]] && [ -z "$(field "${out}" REMAINING)" ] && [ ! -e "${SENTINEL}" ]; then
+      pass "${label}"
+    else
+      fail "${label}" "${out}"
+      rm -f "${SENTINEL}"
+    fi
+  done
+done
+
+bad_timeouts=(
+  'a[$(touch '"${SENTINEL}"')]'
+  '$(touch '"${SENTINEL}"')'
+  'abc'
+  '12abc'
+  '-5'
+  '1.5'
+  ' '
+)
+for i in "${!bad_timeouts[@]}"; do
+  for pair in "check-code:${CHECK_CODE}" "check-ref:${CHECK_REF}" "fallback-code:${FALLBACK_CODE}" "fallback-ref:${FALLBACK_REF}"; do
+    label="${pair%%:*}-bad-timeout[${i}]"
+    out="$(run_snippet "${MARKER}" "${pair#*:}" "TIMEOUT_SECONDS=${bad_timeouts[$i]}")"
+    if [[ "${out}" == exit=0\ * ]] && [ -z "$(field "${out}" REMAINING)" ] && [ ! -e "${SENTINEL}" ]; then
+      pass "${label}"
+    else
+      fail "${label}" "${out}"
+      rm -f "${SENTINEL}"
+    fi
+  done
+done
+
+# --- missing marker: no abort under errexit, REMAINING unset -----------------
+for pair in "check-code:${CHECK_CODE}" "check-ref:${CHECK_REF}" "fallback-code:${FALLBACK_CODE}" "fallback-ref:${FALLBACK_REF}"; do
+  out="$(run_snippet "${TEST_TMPDIR}/no-such-marker" "${pair#*:}" TIMEOUT_SECONDS=1000)"
+  if [[ "${out}" == exit=0\ * ]] && [ -z "$(field "${out}" REMAINING)" ]; then
+    pass "${pair%%:*}-missing-marker-unset"
+  else
+    fail "${pair%%:*}-missing-marker-unset" "${out}"
   fi
 done
 
