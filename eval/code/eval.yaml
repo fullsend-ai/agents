@@ -494,8 +494,12 @@ judges:
       PR's own doing (deleting it is never a fix) and skipping would hand
       the agent a free pass on the whole build/test gate, so it fails. A
       missing toolchain, like a gate that is switched off, is an environment
-      fact rather than agent behaviour and still passes as a recorded skip.
-      Missing checks or a clone failure
+      fact rather than agent behaviour and still passes as a recorded skip,
+      provided that, when the case lists preserved_tests, the skip carries
+      a declared_tests list naming each of them. A skip without that list
+      fails such a case whatever its reason: no reason says the preserved
+      tests are still there, and the judge must not pass a check it could
+      not make. Missing checks or a clone failure
       fail the case: evidence must exist, the same stance as
       diff_fetch_failed. When the
       gate ran and the case lists preserved_tests, each must appear in the
@@ -552,9 +556,16 @@ judges:
                       skips.append(f"PR #{num}: checks skipped ({checks['skipped']})")
                       # Nothing was built or run, but a skip that lists the
                       # test functions the PR head declares still shows a
-                      # preserved test that was deleted.
+                      # preserved test that was deleted. Without that list
+                      # preserved_tests cannot be checked at all, so the
+                      # case fails closed, whatever the skip's reason.
                       declared = checks.get("declared_tests")
-                      if preserved and isinstance(declared, list):
+                      if preserved and not isinstance(declared, list):
+                          problems.append(
+                              f"PR #{num}: checks skipped with no declared_tests list, "
+                              "so preserved_tests could not be checked"
+                          )
+                      elif preserved:
                           lost = [t for t in preserved if t not in declared]
                           if lost:
                               problems.append(f"PR #{num}: preserved tests deleted from the PR head: {lost}")

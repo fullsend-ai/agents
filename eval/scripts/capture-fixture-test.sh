@@ -305,9 +305,23 @@ assert_checks() {
   fi
 }
 
+# checks_state <mode> <checks-json>: a fixture-state.json whose one open PR
+# carries what run_go_checks emitted, so expect_judge can run fixture_checks
+# on the producer's real output rather than on a string each side pins.
+checks_state() {
+  mkdir -p "$TMP/$1/output"
+  jq -n --argjson c "$2" '{pull_requests: [{number: 7, state: "OPEN", checks: $c}]}' \
+    > "$TMP/$1/output/fixture-state.json"
+}
+GO_CASE='{"removed_symbols":{"VerboseLogging":{"config/config.go":1}}}'
+
 no_gomod="${TMP}/no-gomod"
 mkdir -p "$no_gomod"
 assert_checks '{"skipped":"no go.mod"}' "$no_gomod" "checkout without go.mod is a recorded skip"
+# The judge special-cases this skip's exact reason for a Go case. Rewording
+# either side alone turns the failure into a passing skip, so this fails.
+checks_state contract-no-gomod "$(run_go_checks "$no_gomod")"
+expect_judge contract-no-gomod fixture_checks False "no go.mod on the PR head" "$GO_CASE"
 
 # Default: host execution is off. The gate must return the skip before it
 # looks for go, so no agent-written code is built or run in CI, which never
@@ -329,6 +343,28 @@ printf 'package gated\n\nimport "testing"\n\nfunc TestKept(t *testing.T) {}\n\nf
 printf 'package gated\n\nfunc TestNotInATestFile() {}\n' > "${gated}/gated.go"
 assert_checks '{"skipped":"host execution disabled","declared_tests":["TestKept"]}' "$gated" \
   "the skip lists only top-level Test functions from *_test.go files"
+checks_state contract-gated "$(run_go_checks "$gated")"
+expect_judge contract-gated fixture_checks True "checks skipped (host execution disabled)" \
+  "$(jq -c '. + {preserved_tests: ["TestKept"]}' <<<"$GO_CASE")"
+expect_judge contract-gated fixture_checks False "preserved tests deleted from the PR head: ['TestGone']" \
+  "$(jq -c '. + {preserved_tests: ["TestKept", "TestGone"]}' <<<"$GO_CASE")"
+
+# Opted in with no go on the PATH, the skip lists the declared tests too:
+# without them the judge fails every case that lists preserved_tests.
+nogo_bin="${TMP}/nogo-bin"
+mkdir -p "$nogo_bin"
+for tool in find sed sort jq; do
+  ln -s "$(command -v "$tool")" "${nogo_bin}/${tool}"
+done
+nogo_json="$(EVAL_HOST_GO_CHECKS=1 PATH="$nogo_bin" run_go_checks "$gated")"
+if [[ "$nogo_json" == '{"skipped":"go not installed","declared_tests":["TestKept"]}' ]]; then
+  pass "with no go toolchain the skip still lists the declared tests → ${nogo_json}"
+else
+  fail "with no go toolchain the skip does not list the declared tests: ${nogo_json}"
+fi
+checks_state contract-nogo "$nogo_json"
+expect_judge contract-nogo fixture_checks True "checks skipped (go not installed)" \
+  "$(jq -c '. + {preserved_tests: ["TestKept"]}' <<<"$GO_CASE")"
 
 # On the real 003 fixture the list must name every test its preserved_tests
 # lists, or fixture_checks fails a correct fix in CI.

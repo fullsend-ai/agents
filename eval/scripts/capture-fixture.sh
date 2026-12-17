@@ -137,11 +137,12 @@ case_wants_pr_diff() {
 # or a
 # recorded {"skipped":reason} when there is nothing to build (no go.mod),
 # when host execution is not switched on (the default, and always in CI;
-# see below; that skip also carries "declared_tests", the test functions
-# found by reading the PR head's *_test.go files) or when there is nothing
-# to build WITH (no go toolchain) —
+# see below) or when there is nothing to build WITH (no go toolchain) —
 # recorded rather than silent so the fixture_checks judge message shows why
-# nothing was graded.
+# nothing was graded. The last two skips also carry "declared_tests", the
+# test functions found by reading the PR head's *_test.go files; the
+# fixture_checks judge fails a case with preserved_tests on a skip without
+# them.
 run_go_checks() {
   # log_prefix (optional): when set, build/test output is written to
   # <prefix>-build.log / <prefix>-test.log instead of /dev/null, so a
@@ -167,7 +168,13 @@ run_go_checks() {
   # and no agent-written code is built or run. Running the gate in the
   # podman the job already installs, with --network none and a read-only
   # mount, is what would let CI switch it on.
+  local skip=""
   if [[ "${EVAL_HOST_GO_CHECKS:-}" != "1" ]]; then
+    skip="host execution disabled"
+  elif ! command -v go >/dev/null 2>&1; then
+    skip="go not installed"
+  fi
+  if [[ -n "$skip" ]]; then
     # Reading is not running: list the top-level test functions the PR head
     # still declares, so the judge can hold preserved_tests against them
     # without building anything. That shows a test that was deleted, not
@@ -176,14 +183,10 @@ run_go_checks() {
     local declared
     if declared=$(find "$dir" -type f -name '*_test.go' \
         -exec sed -n 's/^func \(Test[A-Za-z0-9_]*\)(.*/\1/p' {} + | sort -u | jq -R . | jq -cs .); then
-      printf '{"skipped":"host execution disabled","declared_tests":%s}' "$declared"
+      printf '{"skipped":"%s","declared_tests":%s}' "$skip" "$declared"
     else
-      printf '{"skipped":"host execution disabled"}'
+      printf '{"skipped":"%s"}' "$skip"
     fi
-    return 0
-  fi
-  if ! command -v go >/dev/null 2>&1; then
-    printf '{"skipped":"go not installed"}'
     return 0
   fi
   # Opted in: a developer's own machine, or the unit tests.
