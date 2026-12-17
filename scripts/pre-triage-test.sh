@@ -1294,7 +1294,7 @@ unset GH_TOKEN
 # A refused or failed removal is reported and the reset goes on; the
 # verification read then decides the outcome. No label operation uses gh or
 # curl.
-EXPECTED_RESET_LABELS="needs-info ready-to-code duplicate feature question not-planned completed pr-open fs:triage:needs-info fs:code:ready fs:triage:duplicate fs:triage:category/feature fs:triage:question fs:triage:not-planned fs:triage:completed fs:code:pr-open"
+EXPECTED_RESET_LABELS="needs-info ready-to-code not-planned completed pr-open fs:triage:needs-info fs:code:ready fs:triage:duplicate fs:triage:category/feature fs:triage:question fs:triage:not-planned fs:triage:completed fs:code:pr-open"
 
 # label_case_url TRACKER / label_case_target TRACKER — the test issue's URL
 # and the "<project>#<number>" the CLI must get for it.
@@ -1375,25 +1375,25 @@ for tracker in github gitlab jira; do
   # A refused removal of a label the issue lacks: a warning, the rest of the
   # reset, and success.
   echo '[]' > "${MOCK_LABELS_FILE}"
-  echo "duplicate" > "${MOCK_FS_DENY_LABELS}"
+  echo "not-planned" > "${MOCK_FS_DENY_LABELS}"
   run_label_case "${tracker}"
   failure=""
   if [[ ${LABEL_CASE_RC} -ne 0 ]]; then
     failure="exit code ${LABEL_CASE_RC}"
   elif [[ "$(removed_labels)" != "${EXPECTED_RESET_LABELS}" ]]; then
     failure="the reset stopped at the refused label"
-  elif ! grep -qF "::warning::Did not remove label 'duplicate'" "${TMPDIR}/stdout.log"; then
+  elif ! grep -qF "::warning::Did not remove label 'not-planned'" "${TMPDIR}/stdout.log"; then
     failure="the refusal was not reported"
   fi
   label_case_result "${tracker}-label-denied-absent-continues" "${failure}"
 
   # A refused removal of a label the issue still carries fails the reset.
-  echo '["bug","duplicate"]' > "${MOCK_LABELS_FILE}"
+  echo '["bug","not-planned"]' > "${MOCK_LABELS_FILE}"
   run_label_case "${tracker}"
   failure=""
   if [[ ${LABEL_CASE_RC} -eq 0 ]]; then
     failure="expected failure"
-  elif ! grep -qF "triage labels still present after reset: duplicate" "${TMPDIR}/stdout.log"; then
+  elif ! grep -qF "triage labels still present after reset: not-planned" "${TMPDIR}/stdout.log"; then
     failure="the remaining label was not named"
   fi
   label_case_result "${tracker}-label-denied-present-fails" "${failure}"
