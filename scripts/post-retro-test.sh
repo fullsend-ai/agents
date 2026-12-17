@@ -3851,6 +3851,249 @@ if [[ $(jq -r '.body | length' "${GH_STDIN_LOG}") -gt 65000 ]]; then
   FAILURES=$((FAILURES + 1))
 fi
 
+# --- Tracker matrix (#2315) ---
+# The same retro orchestration runs for GitHub, GitLab and Jira against the
+# stubbed fullsend CLI: each proposal is created with `fullsend issues
+# create`, then gets the fs:triage:ready dispatch label with `fullsend issues
+# add-label`, and a refused destination or label is reported, not fatal.
+# These must be the same CLI calls on every tracker, apart from the
+# --tracker, --project, --number and --fullsend-dir values, the dispatch
+# label's creation metadata and Jira's --type. The summary comment is the
+# tracker-specific step: gh api on GitHub, the notes API on GitLab, and
+# `fullsend issues post-comment --from-url` for a Jira-originated run. No
+# other gh or curl call is made.
+
+RETRO_MATRIX_FAILURES="${TMPDIR}/retro-matrix-failures"
+: > "${RETRO_MATRIX_FAILURES}"
+RETRO_MATRIX_SIGS="${TMPDIR}/retro-matrix-signatures"
+mkdir -p "${RETRO_MATRIX_SIGS}"
+
+# rm_project TRACKER — print the project TRACKER files proposals in.
+rm_project() {
+  if [[ "$1" == "jira" ]]; then echo "PROJ"; else echo "test-org/target-repo"; fi
+}
+
+# rm_comment_fail TRACKER STATUS — make the summary comment fail with HTTP
+# STATUS (403 or 500) the way TRACKER reports it.
+rm_comment_fail() {
+  case "$1" in
+    github) export GH_MOCK_COMMENT_FAIL="$2" ;;
+    gitlab) export CURL_MOCK_COMMENT_FAIL="$2" ;;
+    jira)
+      if [[ "$2" == "403" ]]; then
+        export FULLSEND_MOCK_POST_COMMENT_FAIL="403 Forbidden"
+      else
+        export FULLSEND_MOCK_POST_COMMENT_FAIL="$2 Internal Server Error"
+      fi
+      ;;
+  esac
+}
+
+# rm_case TRACKER NAME JSON — run post-retro for TRACKER. Leaves the exit
+# code in RM_RC, the filing project in RM_PROJECT, the created issue's number
+# in RM_NUMBER, the CLI calls in RM_CLI, the gh and curl calls in RM_OTHER
+# and the posted summary comment in RM_COMMENT. Called only in a per-tracker
+# subshell, so the exports do not leak into later tests.
+# shellcheck disable=SC2031
+rm_case() {
+  local tracker="$1" name="$2" json="$3" comment_log
+  unset FULLSEND_TRACKER GH_TOKEN GITLAB_TOKEN CI_SERVER_HOST CI_PROJECT_DIR GITHUB_WORKSPACE \
+    JIRA_TOKEN JIRA_USER_EMAIL FULLSEND_DIR RETRO_JIRA_PROJECT RETRO_MODE RETRO_JIRA_CONTEXT_FILE \
+    FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET
+  RM_PROJECT=$(rm_project "${tracker}")
+  case "${tracker}" in
+    github)
+      export FULLSEND_FORGE="github" GH_TOKEN="fake-token" GITHUB_WORKSPACE="${WORKSPACE}"
+      export ORIGINATING_URL="https://github.com/test-org/test-repo/pull/10"
+      RM_NUMBER=99
+      RM_COMMENT_CALL="gh api repos/test-org/test-repo/issues/10/comments"
+      RM_ALLOWED_OTHER='^gh api repos/test-org/test-repo/issues/10/comments '
+      comment_log="${GH_STDIN_LOG}"
+      ;;
+    gitlab)
+      export FULLSEND_FORGE="gitlab" GITLAB_TOKEN="fake-gitlab-token" CI_SERVER_HOST="gitlab.com"
+      export CI_PROJECT_DIR="${GL_WORKSPACE}"
+      export ORIGINATING_URL="https://gitlab.com/test-group/test-project/-/merge_requests/10"
+      RM_NUMBER=99
+      RM_COMMENT_CALL="https://gitlab.com/api/v4/projects/test-group%2Ftest-project/merge_requests/10/notes"
+      RM_ALLOWED_OTHER='^curl .*/projects/test-group%2Ftest-project/merge_requests/10/notes'
+      comment_log="${CURL_BODY_LOG}"
+      ;;
+    jira)
+      export FULLSEND_FORGE="github" FULLSEND_TRACKER="jira" GITHUB_WORKSPACE="${JIRA_WORKSPACE}"
+      export JIRA_TOKEN="fake-jira-token" JIRA_USER_EMAIL="bot@mock.example"
+      export FULLSEND_DIR="${TMPDIR}/dot-fullsend" RETRO_JIRA_PROJECT="PROJ"
+      export ORIGINATING_URL="https://mock.atlassian.net/browse/PROJ-10"
+      RM_NUMBER=100
+      RM_COMMENT_CALL="fullsend issues post-comment --tracker jira --from-url https://mock.atlassian.net/browse/PROJ-10"
+      RM_ALLOWED_OTHER='^$'
+      comment_log="${FULLSEND_STDIN_LOG}"
+      ;;
+  esac
+  RM_NAME="${tracker}-${name}"
+  local run_dir="${TMPDIR}/run-retro-matrix-${RM_NAME}"
+  mkdir -p "${run_dir}/iteration-1/output"
+  echo "${json}" > "${run_dir}/iteration-1/output/agent-result.json"
+  : > "${GH_LOG}"
+  : > "${GH_STDIN_LOG}"
+  : > "${CURL_LOG}"
+  : > "${CURL_BODY_LOG}"
+  : > "${FULLSEND_LOG}"
+  : > "${FULLSEND_STDIN_LOG}"
+  RM_RC=0
+  (cd "${run_dir}" && bash "${POST_SCRIPT}") > "${TMPDIR}/stdout.log" 2>&1 || RM_RC=$?
+  RM_CLI="$(cat "${FULLSEND_LOG}")"
+  RM_OTHER="$(grep -h '^gh ' "${GH_LOG}"; cat "${CURL_LOG}")"
+  RM_COMMENT="$(cat "${comment_log}")"
+}
+
+retro_matrix_fail() {
+  echo "FAIL: retro-matrix-${RM_NAME} — $1"
+  echo "stdout:"; cat "${TMPDIR}/stdout.log"
+  echo "fullsend calls:"; printf '%s\n' "${RM_CLI}"
+  echo "gh and curl calls:"; printf '%s\n' "${RM_OTHER}"
+  echo "${RM_NAME}" >> "${RETRO_MATRIX_FAILURES}"
+}
+
+# rm_cli_only — fails when a gh or curl call was made for anything but the
+# tracker's summary comment.
+rm_cli_only() {
+  if grep -v '^$' <<<"${RM_OTHER}" | grep -vE -- "${RM_ALLOWED_OTHER}" | grep -q .; then
+    retro_matrix_fail "gh or curl call for an operation the fullsend CLI supports"
+    return 1
+  fi
+}
+
+# rm_record NAME — save the run's create and label calls, with per-tracker
+# values replaced by placeholders, for the cross-tracker check. Flag order
+# does not matter to the CLI, so --fullsend-dir is moved to the end.
+rm_record() {
+  grep -E '^fullsend issues (create|add-label) ' <<<"${RM_CLI}" | grep -v -- ' --help' \
+    | sed -E 's/ --tracker [a-z]+/ --tracker T/; s/ --project [^ ]+/ --project P/; s/ --number [^ ]+/ --number N/; s/ --fullsend-dir [^ ]+(.*)$/\1 --fullsend-dir D/; s/ --type Task//; s/ --description Triggers triage agent dispatch --color 0E8A16//' \
+    > "${RETRO_MATRIX_SIGS}/$1.${FULLSEND_TRACKER:-${FULLSEND_FORGE}}" || true
+}
+
+RM_TITLE="Improve error handling in widget service"
+
+# shellcheck disable=SC2030,SC2031
+for rm_tracker in github gitlab jira; do
+  (
+    unset GH_MOCK_COMMENT_FAIL CURL_MOCK_COMMENT_FAIL FULLSEND_MOCK_POST_COMMENT_FAIL \
+      FULLSEND_MOCK_DENY_PROJECT FULLSEND_MOCK_LABEL_FAIL JIRA_MOCK_LABEL_FAIL FULLSEND_MOCK_DUP \
+      GH_MOCK_ISSUE_FAIL_REPO CURL_MOCK_ISSUE_FAIL CURL_MOCK_ISSUE_FAIL_PROJECT
+
+    # Filed: create, then the dispatch label on the created issue, then the
+    # summary comment listing it.
+    rm_case "${rm_tracker}" "filed" "${FIXTURE_ONE_PROPOSAL}"
+    rm_record filed
+    rm_create_line=$(grep -nE "^fullsend issues create --tracker ${rm_tracker} .*--project ${RM_PROJECT} " <<<"${RM_CLI}" | head -1 | cut -d: -f1)
+    rm_label_line=$(grep -nF -- "fullsend issues add-label --tracker ${rm_tracker} --project ${RM_PROJECT} --number ${RM_NUMBER} --label fs:triage:ready" <<<"${RM_CLI}" | head -1 | cut -d: -f1)
+    if [[ ${RM_RC} -ne 0 ]]; then
+      retro_matrix_fail "exit code ${RM_RC}"
+    elif [[ -z "${rm_create_line}" ]]; then
+      retro_matrix_fail "proposal not created through the CLI in ${RM_PROJECT}"
+    elif [[ -z "${rm_label_line}" ]] || [[ ${rm_label_line} -lt ${rm_create_line} ]]; then
+      retro_matrix_fail "fs:triage:ready not added to the created issue after the create"
+    elif [[ "${rm_tracker}" != "jira" ]] && ! grep -qF -- "--label fs:triage:ready --description Triggers triage agent dispatch --color 0E8A16" <<<"${RM_CLI}"; then
+      retro_matrix_fail "dispatch label added without its description and color"
+    elif [[ "${rm_tracker}" == "jira" ]] && ! grep -q '^fullsend issues find-duplicates --tracker jira --project PROJ ' <<<"$(head -n "${rm_create_line}" <<<"${RM_CLI}")"; then
+      retro_matrix_fail "Jira duplicate search not run before the create"
+    elif ! grep -qF -- "${RM_COMMENT_CALL}" <<<"${RM_CLI}"$'\n'"${RM_OTHER}"; then
+      retro_matrix_fail "summary comment not posted the tracker's way"
+    elif ! grep -qF -- "### Proposals filed" <<<"${RM_COMMENT}" || ! grep -qF -- "[${RM_TITLE}](" <<<"${RM_COMMENT}"; then
+      retro_matrix_fail "filed proposal not listed in the summary comment"
+    elif rm_cli_only; then
+      echo "PASS: retro-matrix-${RM_NAME}"
+    fi
+
+    # Refused destination: nothing is labeled, the proposal is listed as
+    # skipped, and the run succeeds.
+    export FULLSEND_MOCK_DENY_PROJECT="${RM_PROJECT}"
+    rm_case "${rm_tracker}" "destination-denied" "${FIXTURE_ONE_PROPOSAL}"
+    unset FULLSEND_MOCK_DENY_PROJECT
+    rm_record destination-denied
+    if [[ ${RM_RC} -ne 0 ]]; then
+      retro_matrix_fail "exit code ${RM_RC}"
+    elif grep -q '^fullsend issues add-label ' <<<"${RM_CLI}"; then
+      retro_matrix_fail "label added although the create was refused"
+    elif ! grep -qF -- "destination not allowed" "${TMPDIR}/stdout.log"; then
+      retro_matrix_fail "refused destination not warned about"
+    elif ! grep -qF -- "### Proposals skipped (target repo not allowed)" <<<"${RM_COMMENT}" \
+        || ! grep -qF -- "**${RM_TITLE}** (\`${RM_PROJECT}\`)" <<<"${RM_COMMENT}"; then
+      retro_matrix_fail "refused proposal not listed in the summary comment"
+    elif grep -qF -- "### Proposals filed" <<<"${RM_COMMENT}"; then
+      retro_matrix_fail "refused proposal reported as filed"
+    elif rm_cli_only; then
+      echo "PASS: retro-matrix-${RM_NAME}"
+    fi
+
+    # Failed dispatch label: the issue stays filed and listed, with a warning.
+    export FULLSEND_MOCK_LABEL_FAIL=1
+    rm_case "${rm_tracker}" "label-failure" "${FIXTURE_ONE_PROPOSAL}"
+    unset FULLSEND_MOCK_LABEL_FAIL
+    rm_record label-failure
+    if [[ ${RM_RC} -ne 0 ]]; then
+      retro_matrix_fail "exit code ${RM_RC}"
+    elif ! grep -qF -- "Issue created but failed to apply label" "${TMPDIR}/stdout.log"; then
+      retro_matrix_fail "failed dispatch label not warned about"
+    elif ! grep -qF -- "### Proposals filed" <<<"${RM_COMMENT}"; then
+      retro_matrix_fail "filed proposal not listed after a failed label"
+    elif rm_cli_only; then
+      echo "PASS: retro-matrix-${RM_NAME}"
+    fi
+
+    # Summary comment refused (403): warned and skipped; the filed issue
+    # stands and the run succeeds.
+    rm_comment_fail "${rm_tracker}" 403
+    rm_case "${rm_tracker}" "comment-denied" "${FIXTURE_ONE_PROPOSAL}"
+    unset GH_MOCK_COMMENT_FAIL CURL_MOCK_COMMENT_FAIL FULLSEND_MOCK_POST_COMMENT_FAIL
+    if [[ ${RM_RC} -ne 0 ]]; then
+      retro_matrix_fail "exit code ${RM_RC}"
+    elif ! grep -qF -- "insufficient permissions" "${TMPDIR}/stdout.log"; then
+      retro_matrix_fail "refused comment not reported as a permission failure"
+    elif ! grep -qF -- "Created: " "${TMPDIR}/stdout.log"; then
+      retro_matrix_fail "proposal not filed"
+    elif rm_cli_only; then
+      echo "PASS: retro-matrix-${RM_NAME}"
+    fi
+
+    # Summary comment failure (500): the run fails.
+    rm_comment_fail "${rm_tracker}" 500
+    rm_case "${rm_tracker}" "comment-failure" "${FIXTURE_ONE_PROPOSAL}"
+    unset GH_MOCK_COMMENT_FAIL CURL_MOCK_COMMENT_FAIL FULLSEND_MOCK_POST_COMMENT_FAIL
+    if [[ ${RM_RC} -eq 0 ]]; then
+      retro_matrix_fail "expected failure but got success"
+    elif ! grep -qF -- "failed to post summary comment" "${TMPDIR}/stdout.log"; then
+      retro_matrix_fail "comment failure not surfaced"
+    else
+      echo "PASS: retro-matrix-${RM_NAME} (expected failure, got exit code ${RM_RC})"
+    fi
+  )
+done
+
+# The create and label calls are the same on every tracker.
+for rm_name in filed destination-denied label-failure; do
+  rm_github="${RETRO_MATRIX_SIGS}/${rm_name}.github"
+  if [[ ! -s "${rm_github}" ]] || ! grep -q '^fullsend issues create ' "${rm_github}"; then
+    echo "FAIL: retro-matrix-same-cli-calls-${rm_name} — no CLI create recorded for github"
+    echo "${rm_name}" >> "${RETRO_MATRIX_FAILURES}"
+    continue
+  fi
+  rm_same=true
+  for rm_tracker in gitlab jira; do
+    if ! diff -u "${rm_github}" "${RETRO_MATRIX_SIGS}/${rm_name}.${rm_tracker}" \
+        > "${TMPDIR}/retro-matrix-diff" 2>&1; then
+      echo "FAIL: retro-matrix-same-cli-calls-${rm_name} — ${rm_tracker} CLI calls differ from github"
+      cat "${TMPDIR}/retro-matrix-diff"
+      echo "${rm_name}" >> "${RETRO_MATRIX_FAILURES}"
+      rm_same=false
+    fi
+  done
+  [[ "${rm_same}" == "true" ]] && echo "PASS: retro-matrix-same-cli-calls-${rm_name}"
+done
+
+FAILURES=$((FAILURES + $(wc -l < "${RETRO_MATRIX_FAILURES}")))
+
 # --- Results ---
 
 if [[ ${FAILURES} -gt 0 ]]; then
