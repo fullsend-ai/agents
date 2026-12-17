@@ -96,7 +96,7 @@ TARGET="$(normalize < "${AGENT}")"
 assert_contains "provisional result is written once the PR is known" \
   'As soon as the PR number and repo are known (`pr-review` step 1), write a provisional `failure` result'
 assert_contains "provisional result is not the end of the run" \
-  'overwrite it with the final result and run `fullsend-check-output` as the last actions of the run.'
+  'overwrite it with the final result by running `write-review-result.sh` (below), which also runs `fullsend-check-output`, as the last action of the run.'
 assert_contains "labels are decided before writing the result file" \
   'After deciding the review verdict and before writing the result file'
 assert_contains "label step never ends the run" \
