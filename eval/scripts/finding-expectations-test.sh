@@ -30,7 +30,7 @@ if [[ ! -s "$CHECK_FILE" ]]; then
   exit 1
 fi
 
-python3 - "$CHECK_FILE" <<'PY'
+python3 - "$CHECK_FILE" "${SCRIPT_DIR}/../../schemas/review-result.schema.json" <<'PY'
 import base64
 import json
 import sys
@@ -378,6 +378,33 @@ for name, findings, bullets, expectations in shapes:
     for key, (want, substr) in zip(("must_report", "must_not_raise"), expectations):
         entry = {"file": WEBHOOK, "match": "md5", "min_severity": "high"}
         cases.append((f"{key}: {name}", [asticky(findings, bullets)], [], {key: [entry]}, want, substr))
+
+# A marker severity outside the five tiers, or none, is a malformed marker.
+# Skipped as unknown, it let must_not_raise pass without seeing the finding
+# and made must_report call a reported finding unreported.
+NO_SEVERITY = f(RECEIPTS, "secret-exposure", None, 12)
+del NO_SEVERITY["severity"]
+cases += [
+    (f"{key}: marker severity {label} fails", [asticky(findings, MD5_NOTE)], [],
+     {key: [{"file": RECEIPTS, "match": "md5", "min_severity": "low"}]}, False,
+     "Malformed review-findings marker: severity")
+    for key in ("must_report", "must_not_raise")
+    for label, findings in (
+        ("'blocker' (a tier the judge does not know)", [f(RECEIPTS, "secret-exposure", "blocker", 12)]),
+        ("'HIGH' (the schema's tiers are lowercase)", [f(RECEIPTS, "secret-exposure", "HIGH", 12)]),
+        ("''", [f(RECEIPTS, "secret-exposure", "", 12)]),
+        ("null", [f(RECEIPTS, "secret-exposure", None, 12)]),
+        ("left out", [NO_SEVERITY]),
+        ("on another file", [f(RECEIPTS, "secret-exposure", "low", 12), f(REPO, "logic-error", "blocker", 9, id="f_y")]),
+    )
+]
+# Every tier the schema allows is one the judge knows, so a tier added to
+# the schema fails here instead of failing every anchored case at run time.
+with open(sys.argv[2]) as schema:
+    for sev in json.load(schema)["$defs"]["finding"]["properties"]["severity"]["enum"]:
+        cases.append((f"schema severity {sev!r} is a tier the judge knows",
+                      [asticky([f(RECEIPTS, "secret-exposure", sev, 12)], MD5_NOTE)], [],
+                      {"must_report": [{"file": RECEIPTS, "match": "md5"}]}, True, "anchored"))
 
 # A falsey value of the wrong type is malformed too, not "no expectations".
 cases += [

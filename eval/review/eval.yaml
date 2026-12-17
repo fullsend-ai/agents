@@ -101,7 +101,8 @@ dataset:
       case-insensitive; empty matches any finding on the file) satisfies a
       must_report entry and violates a must_not_raise entry. Severity,
       category and file come from the sticky's review-findings-v2 marker;
-      prior findings it records as resolved or dismissed do not count.
+      prior findings it records as resolved or dismissed do not count, and
+      a counted finding without one of the five severities fails the check.
       A sticky bullet is tied to a finding by file and category, and by
       line when several findings share those. When `match` is set and no
       bullet can be tied to such a finding, the entry fails as no_bullet
@@ -323,6 +324,13 @@ judges:
       }
       ledger = [f for f in posted if isinstance(f, dict)]
       posted = [f for f in ledger if f.get("id") not in closed]
+      # Severity is checked like the ground truth. The schema requires one
+      # of the five tiers on every finding, and pre-review rejects a marker
+      # with any other value or none. Ranked as unknown, the finding would
+      # be skipped and a must_not_raise entry would pass without seeing it.
+      untiered = [f for f in posted if str(f.get("severity")) not in severity_rank]
+      if untiered:
+          return False, f"Malformed review-findings marker: severity {untiered[0].get('severity')!r} of a finding on {untiered[0].get('file')} is not one of {list(severity_rank)}"
 
       def norm(path):
           path = str(path or "").strip()
@@ -398,7 +406,7 @@ judges:
           hits, unread = [], []
           for f in posted:
               if (norm(f.get("file")) != norm(file)
-                      or severity_rank.get(str(f.get("severity")).lower(), -1) < severity_rank[floor]):
+                      or severity_rank[f["severity"]] < severity_rank[floor]):
                   continue
               text = words(f)
               if mentions(pattern, "\n".join(text)):
