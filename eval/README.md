@@ -188,8 +188,9 @@ summaries that exist: a missing previous run is not an error.
 
 ### Linting cases
 
-Validate that all test cases have the required annotations before
-running:
+Validate that all test cases have the required annotations, and that a
+case whose `repo` is a symlink points at a directory, before running
+(`make script-test` runs `lint-cases.sh` over every agent):
 
 ```bash
 bash eval/lint-cases.sh <agent>
