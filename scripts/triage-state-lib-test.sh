@@ -66,6 +66,37 @@ else
   fail "state-compose-oversized-comment" "rc=$? (an argv limit would fail here): ${c_out:0:200}"
 fi
 
+# Lines inside a fenced code block render as code, inert on every tracker,
+# so a closed HTML comment and a balanced <details> fold quoted in one stay
+# as written instead of being escaped into &lt; visible text.
+fc_in=$'Example template:\n```\n<!-- x -->\n<details><summary>fold</summary>ok</details>\n```\nDone.'
+if fc_out="$(triage_state_compose '{"open_causes":[{"cause":"a cause","evidence":"e","verified":true}],"ruled_out":[]}' "${fc_in}" "${c_footer}" 2>&1)"; then
+  if [[ "${fc_out}" == *'<!-- x -->'* ]] \
+    && [[ "${fc_out}" == *'<details><summary>fold</summary>ok</details>'* ]] \
+    && [[ "${fc_out}" != *'&lt;!-- x'* ]] \
+    && [[ "${fc_out}" != *'&lt;details><summary>fold'* ]]; then
+    pass "state-compose-fenced-code-left-as-written"
+  else
+    fail "state-compose-fenced-code-left-as-written" "expected the fenced block unchanged: ${fc_out:0:300}"
+  fi
+else
+  fail "state-compose-fenced-code-left-as-written" "rc=$? (an argv limit would fail here): ${fc_out:0:200}"
+fi
+
+# An unclosed "<!--" or <details> opener outside a fence would hide or fold
+# the lists and "Next steps": every one of them is still escaped.
+fo_in=$'Analysis.\n<!-- note to self\n<details>\nstack trace'
+if fo_out="$(triage_state_compose '{"open_causes":[{"cause":"a cause","evidence":"e","verified":true}],"ruled_out":[]}' "${fo_in}" "${c_footer}" 2>&1)"; then
+  if [[ "${fo_out}" == *'&lt;!-- note to self'* ]] && [[ "${fo_out}" == *'&lt;details>'* ]] \
+    && [[ "${fo_out}" != *'<!-- note to self'* ]] && [[ "${fo_out}" != *'<details>'* ]]; then
+    pass "state-compose-unclosed-openers-still-escaped"
+  else
+    fail "state-compose-unclosed-openers-still-escaped" "expected the unclosed openers escaped: ${fo_out:0:300}"
+  fi
+else
+  fail "state-compose-unclosed-openers-still-escaped" "rc=$? (an argv limit would fail here): ${fo_out:0:200}"
+fi
+
 # A failed GET /myself in the Jira state lookup fails with its own error
 # naming the read:jira-user scope, not only the generic listing message.
 export JIRA_TOKEN="fake-jira-token"
@@ -154,6 +185,51 @@ else
   fail "state-other-candidates-at-schema-cap-stores" "expected the state to fit at the schema cap: ${oc_at_out:0:200}"
 fi
 rm -f "${oc_at_file}"
+
+# The schema's if-pattern accepts every whitespace spelling the post-script
+# folds (\s+ between the words, so validation bounds each at 4000
+# characters), and every spelling normalizes to the exact "Other open
+# candidates" name, so a double-spaced entry keeps its evidence whole too
+# instead of being cut like an ordinary cause.
+oc_ds_ev="$(jq -nr --argjson n 4000 '"s" * $n')"
+oc_open_ds="$(jq -cn --arg e "${oc_ds_ev}" \
+  '[range(0; 9) | {cause: "cause \(.)", evidence: "e", verified: true}] + [{cause: "Other  open candidates", evidence: $e, verified: false}]')"
+oc_ds_file="$(mktemp)"
+printf '%s\n' "$(sufficient_result "${oc_open_ds}")" > "${oc_ds_file}"
+if oc_ds_out="$(triage_state_json "${oc_ds_file}" 2>&1)"; then
+  if [[ "$(jq -r '.open_causes[] | select(.cause == "Other open candidates") | .evidence' <<<"${oc_ds_out}")" == "${oc_ds_ev}" ]]; then
+    pass "state-other-candidates-double-space-normalizes"
+  else
+    fail "state-other-candidates-double-space-normalizes" "expected the double-spaced entry to keep its evidence whole: ${oc_ds_out:0:200}"
+  fi
+else
+  fail "state-other-candidates-double-space-normalizes" "expected the state to fit with the double-spaced entry: ${oc_ds_out:0:200}"
+fi
+rm -f "${oc_ds_file}"
+
+# A state rich in backslashes stores whole: the cap measures the escaped
+# serialisation tojson writes (each \ of the text doubled once there,
+# never doubled again), so 8000 backslashes of "Other open candidates"
+# evidence — about 16100 characters of the serialisation, and the entry
+# whose evidence is never cut to 300 characters, so the fits measure is
+# what decides — is well inside the 30000-character cap and must not fire
+# the shrink path. The result file is fed straight to the state builder,
+# past the schema cap that would trim a validated one.
+bs_ev="$(jq -nr --argjson n 4000 '"\\\\" * $n')"
+bs_open="$(jq -cn --arg e "${bs_ev}" \
+  '[{cause: "Other open candidates", evidence: $e, verified: false}]')"
+bs_file="$(mktemp)"
+printf '%s\n' "$(sufficient_result "${bs_open}")" > "${bs_file}"
+if bs_out="$(triage_state_json "${bs_file}" 2>&1)"; then
+  if [[ "$(jq -r '.open_causes[0].evidence' <<<"${bs_out}")" == "${bs_ev}" ]]; then
+    pass "state-backslash-rich-evidence-stored-whole"
+  else
+    fail "state-backslash-rich-evidence-stored-whole" "expected the 8000-backslash evidence stored whole: ${bs_out:0:200}"
+  fi
+else
+  fail "state-backslash-rich-evidence-stored-whole" "expected the state to store: ${bs_out:0:200}"
+fi
+rm -f "${bs_file}"
 
 echo ""
 if [ ${FAILURES} -gt 0 ]; then

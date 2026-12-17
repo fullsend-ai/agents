@@ -167,6 +167,12 @@ run_test "plain-entry-evidence-over-other-cap-valid" \
   "$(other_candidates_result "${over_evidence}" "some other cause")" \
   "true"
 
+# The if-pattern accepts every whitespace spelling the post-script folds
+# (\s+ between the words), so the cap holds for a double-spaced entry too.
+run_test "other-candidates-double-space-over-cap-invalid" \
+  "$(other_candidates_result "${over_evidence}" "Other  open candidates")" \
+  "false"
+
 run_test "valid-duplicate" \
   '{"action":"duplicate","reasoning":"same as #10","duplicate_of":10,"comment":"Duplicate of #10."}' \
   "true"
