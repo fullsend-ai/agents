@@ -429,6 +429,14 @@ the run before both have happened.
 Schema validation failures trigger a harness retry iteration. The jq
 examples below show the exact JSON shape for each action.
 
+The body, findings, and label actions quote PR content (file names,
+titles, code), so they never go into the command itself. Write them
+first with your runtime's file-writing tool, not a shell heredoc,
+`echo`, or `printf`: the Markdown body to `/tmp/review-body.md`, the
+findings array to `/tmp/review-findings.json`, the `label_actions`
+object to `/tmp/review-labels.json`. Add `dispositions` or
+`risk_assessment` the same way (a JSON file and `--slurpfile`).
+
 For `approve` with no actionable findings, or for `comment`:
 
 ```bash
@@ -437,9 +445,9 @@ jq -n \
   --argjson pr_number <number> \
   --arg repo "<owner/repo>" \
   --arg head_sha "<sha>" \
-  --arg body "<markdown review comment>" \
+  --rawfile body /tmp/review-body.md \
   '{action: $action, pr_number: $pr_number, repo: $repo,
-    head_sha: $head_sha, body: $body}' \
+    head_sha: $head_sha, body: ($body | sub("\n+$"; ""))}' \
   > "$FULLSEND_OUTPUT_DIR/agent-result.json"
 ```
 
@@ -451,10 +459,10 @@ jq -n \
   --argjson pr_number <number> \
   --arg repo "<owner/repo>" \
   --arg head_sha "<sha>" \
-  --arg body "<markdown review comment>" \
-  --argjson findings '<findings array>' \
+  --rawfile body /tmp/review-body.md \
+  --slurpfile findings /tmp/review-findings.json \
   '{action: $action, pr_number: $pr_number, repo: $repo,
-    head_sha: $head_sha, body: $body, findings: $findings}' \
+    head_sha: $head_sha, body: ($body | sub("\n+$"; "")), findings: $findings[0]}' \
   > "$FULLSEND_OUTPUT_DIR/agent-result.json"
 ```
 
@@ -479,12 +487,15 @@ jq -n \
   --argjson pr_number <number> \
   --arg repo "<owner/repo>" \
   --arg head_sha "<sha>" \
-  --arg body "<markdown review comment>" \
-  --argjson label_actions '{"reason":"PR modifies API surface","actions":[{"action":"add","label":"area/api"}]}' \
+  --rawfile body /tmp/review-body.md \
+  --slurpfile label_actions /tmp/review-labels.json \
   '{action: $action, pr_number: $pr_number, repo: $repo,
-    head_sha: $head_sha, body: $body, label_actions: $label_actions}' \
+    head_sha: $head_sha, body: ($body | sub("\n+$"; "")), label_actions: $label_actions[0]}' \
   > "$FULLSEND_OUTPUT_DIR/agent-result.json"
 ```
+
+where `/tmp/review-labels.json` holds, for example,
+`{"reason":"PR modifies API surface","actions":[{"action":"add","label":"area/api"}]}`.
 
 After writing the file, validate it before exiting:
 

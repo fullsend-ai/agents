@@ -112,11 +112,11 @@ CHANGES=/sandbox/workspace/mr-changes.json; CURLRC=/tmp/pr-head.curlrc
 API="https://<GITLAB_HOST>/api/v4/projects/<REPO_ENCODED>/repository/files"
 mkdir -p "$PR_HEAD" "$WORK"; : > "$MANIFEST"; : > "$WORK/failed"; FETCH_START=$(date +%s)
 OLDMASK=$(umask); umask 077; printf 'header = "PRIVATE-TOKEN: %s"\nfail\nsilent\n' "$GITLAB_TOKEN" > "$CURLRC"; umask "$OLDMASK"
-jq -r '.changes[] | select(.deleted_file) | "removed \(.new_path)"' "$CHANGES" >> "$MANIFEST"
+jq -r '.changes[] | select(.deleted_file) | "removed \(.new_path | if test("[\\p{Cc}\\p{Zl}\\p{Zp}\\p{Cf}]") then @json else . end)"' "$CHANGES" >> "$MANIFEST"
 jq -r '.changes[] | select(.deleted_file | not) | .new_path
-  | select(test("\n") or startswith("/") or test("(^|/)\\.\\.(/|$)")) | "unsafe \(. | @json)"' "$CHANGES" >> "$MANIFEST"
+  | select(test("[\\p{Cc}\\p{Zl}\\p{Zp}\\p{Cf}]") or startswith("/") or test("(^|/)\\.\\.(/|$)")) | "unsafe \(. | @json)"' "$CHANGES" >> "$MANIFEST"
 jq -r '.changes[] | select(.deleted_file | not) | .new_path
-  | select((test("\n") or startswith("/") or test("(^|/)\\.\\.(/|$)")) | not) | "\(@uri) \(.)"' "$CHANGES" > "$WORK/files"
+  | select((test("[\\p{Cc}\\p{Zl}\\p{Zp}\\p{Cf}]") or startswith("/") or test("(^|/)\\.\\.(/|$)")) | not) | "\(@uri) \(.)"' "$CHANGES" > "$WORK/files"
 n=0
 while IFS=' ' read -r enc f; do
   mkdir -p "$PR_HEAD/$(dirname -- "$f")"
@@ -147,17 +147,55 @@ timed out — scrub the token: `: > /tmp/pr-head.curlrc`.
 # for why a stable path, not a mktemp variable, is used).
 OLDMASK=$(umask); umask 077; printf 'header = "PRIVATE-TOKEN: %s"\n' "${GITLAB_TOKEN}" > /tmp/gitlab-api.curlrc; umask "$OLDMASK"
 
-# Fetch linked issue metadata. Step 2b resolves bare `#N` and
-# same-repository issue URLs only.
-curl --fail --silent --show-error \
-  -K /tmp/gitlab-api.curlrc \
-  "https://<GITLAB_HOST>/api/v4/projects/<REPO_ENCODED>/issues/<issue-iid>" \
-  | jq '{title, description}'
-
-# Fetch issue notes (comments)
-curl --fail --silent --show-error \
-  -K /tmp/gitlab-api.curlrc \
-  "https://<GITLAB_HOST>/api/v4/projects/<REPO_ENCODED>/issues/<issue-iid>/notes"
+# Linked issues, written to issue-context.txt for the composer. Step 2b
+# resolves bare `#N` and same-repository issue URLs only and writes the
+# numbers to issue-numbers.txt. The -available / -incomplete files record the
+# fetch status; each response is staged in /tmp first so a failed request counts.
+issue_context=/sandbox/workspace/issue-context.txt; fetched=/tmp/issue-fetch.json
+notes=/tmp/issue-notes.json; headers=/tmp/issue-headers.txt
+: > "$issue_context"
+touch /sandbox/workspace/issue-numbers.txt
+ok=0; failed=0
+while IFS= read -r n || test -n "$n"; do
+  printf '%s' "$n" | grep -q '[^[:space:]]' || continue
+  printf '%s' "$n" | grep -Eqxz '[1-9][0-9]*' || { echo "skipping a non-numeric issue number" >&2; failed=$(( failed + 1 )); continue; }
+  if curl --fail --silent --show-error -K /tmp/gitlab-api.curlrc \
+      "https://<GITLAB_HOST>/api/v4/projects/<REPO_ENCODED>/issues/${n}" < /dev/null > "$fetched" \
+    && jq '{iid, title, description}' "$fetched" >> "$issue_context"; then
+    ok=$(( ok + 1 ))
+  else
+    failed=$(( failed + 1 )); echo "issue ${n}: fetch failed" >&2
+  fi
+  # Notes: follow x-next-page (digits only, at most 50 pages). A failed or
+  # capped page keeps the pages already fetched and marks the context incomplete.
+  page=1; pages=0; notes_ok=1; : > "$notes"
+  while test -n "$page"; do
+    if test "$pages" -ge 50; then
+      notes_ok=0; break
+    fi
+    if curl --fail --silent --show-error -K /tmp/gitlab-api.curlrc -D "$headers" \
+        "https://<GITLAB_HOST>/api/v4/projects/<REPO_ENCODED>/issues/${n}/notes?per_page=100&page=${page}" < /dev/null > "$fetched"; then
+      cat "$fetched" >> "$notes"; pages=$(( pages + 1 ))
+      page=$(tr -d '\r' < "$headers" | sed -n 's/^[Xx]-[Nn]ext-[Pp]age:[[:space:]]*//p' | tail -n 1)
+      if test -n "$page" && ! printf '%s' "$page" | grep -Eqxz '[1-9][0-9]*'; then
+        notes_ok=0; break
+      fi
+    else
+      notes_ok=0; break
+    fi
+  done
+  if test "$pages" -gt 0 && jq -s 'add // [] | map({author: .author.username, body})' "$notes" >> "$issue_context"; then
+    ok=$(( ok + 1 ))
+  else
+    notes_ok=0
+  fi
+  if test "$notes_ok" -ne 1; then
+    failed=$(( failed + 1 )); echo "issue ${n}: notes fetch failed or incomplete" >&2
+  fi
+done < /sandbox/workspace/issue-numbers.txt
+: > "$fetched"; : > "$notes"; : > "$headers"
+{ test "$ok" -gt 0 && echo true || echo false; } > /sandbox/workspace/issue-context-available
+{ test "$failed" -gt 0 && echo true || echo false; } > /sandbox/workspace/issue-context-incomplete
 
 : > /tmp/gitlab-api.curlrc
 ```

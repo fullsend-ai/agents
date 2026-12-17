@@ -305,7 +305,7 @@ should try a fundamentally different approach rather than repeating the same
 fix strategy.
 
 Bot-triggered runs (from the review agent) are capped at `ITERATION_CAP`
-(default: 5). When the iteration count approaches this cap, the `needs-human`
+(default: 5). When the iteration count approaches this cap, the `fs:fix:needs-human`
 label is added and the autonomous loop stops on the next attempt. A human can
 then direct the agent with `/fs-fix` commands up to `ITERATION_CAP_HUMAN`
 (default: 10) total iterations (bot + human combined). This ensures humans

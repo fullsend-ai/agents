@@ -8,6 +8,21 @@ Review-feedback specialist that reads review comments on open PRs, implements ta
 
 No additional setup is required beyond the standard fullsend configuration.
 
+### Label naming compatibility
+
+Default writers now emit canonical `fs:*` labels. The harness accepts
+`fs:fix:no-fix` alongside `fullsend-no-fix`, and `fs:fix:opt-in` alongside
+`fullsend-fix`, with the existing trigger and authorization rules. The stop
+label still affects only automatic fix runs; the opt-in label only enables
+the existing review-driven path for a human-authored PR.
+
+The pre- and post-scripts read both `fullsend-fix-budget/N` and
+`fs:fix:budget/N`. The smallest valid value below the configured bot cap wins
+across both spellings. These labels never increase the cap or change the
+human command budget. Updating agents alone does not update fullsend's
+built-in dispatch workflows; deploy compatible platform readers before
+switching writers.
+
 ## How it helps
 
 - Review feedback is addressed quickly — often before the reviewer checks back.
@@ -22,7 +37,7 @@ The fix agent runs automatically when the [review agent](review.md) submits a
 
 It can also be triggered manually with the `/fs-fix` command.
 
-The harness also declares a CEL `trigger:` for fullsend's harness dispatch, on GitHub and GitLab only: `/fs-fix` from a human on a same-repo PR/MR, or a "changes requested" review from a `*-review[bot]` reviewer on a same-repo PR that is bot-authored or labeled `fullsend-fix` and is not labeled `fullsend-no-fix`. It has no Jira path. Dispatch does not evaluate it for the built-in fix agent yet, so the routing above is what runs today.
+The harness also declares a CEL `trigger:` for fullsend's harness dispatch, on GitHub and GitLab only: `/fs-fix` from a human on a same-repo PR/MR, or a "changes requested" review from a `*-review[bot]` reviewer on a same-repo PR that is bot-authored or labeled `fs:fix:opt-in` and is not labeled `fs:fix:no-fix`. It has no Jira path. Dispatch does not evaluate it for the built-in fix agent yet, so the routing above is what runs today.
 
 ## Commands
 
@@ -51,18 +66,25 @@ command. The text gives you direct control over what to fix:
   contiguous fix-agent commits at HEAD and redo that work
   ([details](#squashing-or-redoing-fix-agent-commits))
 
-`/fs-fix-stop` adds the `fullsend-no-fix` label to the PR, preventing any
-further automatic fix runs. Manual `/fs-fix` commands still work.
-Remove the label or use `/fs-fix` to re-engage.
+`/fs-fix-stop` prevents further automatic fix runs on the PR. The installed
+Fullsend workflow chooses the label. Workflows predating
+[the writer migration](https://github.com/fullsend-ai/fullsend/pull/10565)
+apply `fullsend-no-fix`. Updated workflows apply `fs:fix:no-fix`.
+Either label stops automatic fixes. Remove both labels if present to
+resume automatic runs. Manual `/fs-fix` commands still work.
 
 ## Control labels
 
 | Label | Meaning |
 |-------|---------|
-| `fullsend-no-fix` | Prevents automatic fix runs on this PR. Applied by `/fs-fix-stop`. Manual `/fs-fix` commands are unaffected. |
-| `fullsend-fix-budget/N` | Lowers the automatic fix cap for this PR to `N` (a positive integer below `ITERATION_CAP`). Set by a maintainer; the review agent cannot add or remove it. A label that is not a positive integer, is oversized, or is not lower than `ITERATION_CAP` is ignored; with several valid labels the smallest `N` wins. `needs-human` and the stop message use the lowered cap. Manual `/fs-fix` commands are unchanged and keep `ITERATION_CAP_HUMAN`. |
-| `needs-human` | The fix agent is approaching its iteration cap and needs human direction. Applied automatically when an automatic fix iteration reaches the warning threshold. |
-| `fix-agent-failed` | Last-resort fallback applied to the PR when the post-fix script fails and cannot post a failure comment even after retrying transient forge errors. Does not trigger or block the agent — it exists purely so the failure stays discoverable when the forge outage also swallows the comment. |
+| `fs:fix:no-fix` (legacy `fullsend-no-fix`) | Applied by `/fs-fix-stop`. Either spelling prevents automatic fix runs on this PR. Manual `/fs-fix` commands are unaffected. |
+| `fs:fix:budget/N` | Lowers the automatic fix cap for this PR to `N` (a positive integer below `ITERATION_CAP`). Set by a maintainer; the review agent cannot add or remove it. A label that is not a positive integer, is oversized, or is not lower than `ITERATION_CAP` is ignored; with several valid labels the smallest `N` wins. `fs:fix:needs-human` and the stop message use the lowered cap. Manual `/fs-fix` commands are unchanged and keep `ITERATION_CAP_HUMAN`. |
+| `fs:fix:needs-human` | The fix agent is approaching its iteration cap and needs human direction. Applied automatically when an automatic fix iteration reaches the warning threshold. |
+| `fs:fix:failed` | Last-resort fallback applied to the PR when the post-fix script fails and cannot post a failure comment even after retrying transient forge errors. Does not trigger or block the agent — it exists purely so the failure stays discoverable when the forge outage also swallows the comment. |
+
+Before upgrading, update failure alerts to match either `fix-agent-failed`
+or `fs:fix:failed`. Test each spelling separately and count each PR
+only once if both labels are present. New failures use only `fs:fix:failed`.
 
 ## Configuration
 
@@ -407,12 +429,12 @@ instruction supports multi-line text (up to 10,000 bytes).
 The fix agent enforces iteration caps to prevent infinite review-fix loops:
 
 - **Automatic:** up to 5 iterations per PR (configurable). A maintainer can
-  lower this for a single PR with a `fullsend-fix-budget/N` label
+  lower this for a single PR with a `fs:fix:budget/N` label
   ([control labels](#control-labels)).
 - **Manual (`/fs-fix`):** up to 10 total iterations per PR (configurable), shared
   across automatic and manual triggers.
 - When an automatic run is approaching its cap, the agent applies the
-  `needs-human` label.
+  `fs:fix:needs-human` label.
 - Each `/fs-fix` comment cancels any in-flight fix run for the same PR and
   starts a new one.
 

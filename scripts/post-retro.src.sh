@@ -5,7 +5,12 @@
 # run output directory.
 #
 # Required env vars:
-#   ORIGINATING_URL — HTML URL of the originating PR or issue
+#   ORIGINATING_URL — HTML URL of the originating PR or issue. With
+#                     FULLSEND_TRACKER=jira, a URL that is not a GitHub or
+#                     GitLab one is the Jira issue's browse URL, passed whole
+#                     to `fullsend issues post-comment --from-url`, which
+#                     refuses a URL that is not on the Jira instance
+#                     configured under FULLSEND_DIR.
 #   FULLSEND_FORGE  — "github" or "gitlab"
 #
 # Optional env vars:
@@ -48,6 +53,14 @@ trap '_cleanup_retro_jira_context' EXIT
 forge_validate_originating_url
 forge_parse_originating_url
 
+# What logs and warnings call the originating item: owner/repo#N for a forge
+# run, the URL for a Jira-originated one (the CLI resolves its key).
+if [[ "${JIRA_ORIGINATING:-false}" == "true" ]]; then
+  ORIGIN_LABEL=$(_gha_sanitize "${ORIGINATING_URL}")
+else
+  ORIGIN_LABEL="${ORIGINATING_REPO}#${ORIGINATING_NUMBER}"
+fi
+
 forge_require_token
 forge_mask_token
 
@@ -88,7 +101,7 @@ if ! jq empty "${RESULT_FILE}" 2>/dev/null; then
   exit 1
 fi
 
-echo "Originating: ${ORIGINATING_REPO}#${ORIGINATING_NUMBER}"
+echo "Originating: ${ORIGIN_LABEL}"
 
 echo "Mode: ${RETRO_MODE}"
 
@@ -101,27 +114,6 @@ ISSUES_CLI_SOURCE_REPO="${ORIGINATING_REPO}"
 # File an issue for each proposal.
 PROPOSAL_COUNT=$(jq '.proposals | length' "${RESULT_FILE}")
 echo "Found ${PROPOSAL_COUNT} proposal(s)"
-
-# Resolve Jira REST routing and mint client-credentials tokens once, in this
-# shell, before the proposal loop. The REST calls run in command substitutions,
-# so doing this per call would exchange a new OAuth token and re-discover the
-# cloud ID for every request. Skipped when there is nothing to file, so a run
-# with no proposals makes no Jira calls at all.
-#
-# A failure here (for example a transient token-endpoint error) is not fatal to
-# the run: it marks every proposal as not filed and still posts the summary
-# comment, as the other Jira failures below do. Only issues_only exits non-zero,
-# and it does so through the usual proposal-failure path.
-JIRA_INIT_STATE="skipped"
-if [[ "${FULLSEND_TRACKER}" == "jira" ]] && [[ "${RETRO_MODE}" != "summary_only" ]] \
-  && [[ "${PROPOSAL_COUNT}" -gt 0 ]] && declare -f _retro_jira_init >/dev/null 2>&1; then
-  if _retro_jira_init; then
-    JIRA_INIT_STATE="ok"
-  else
-    JIRA_INIT_STATE="failed"
-    echo "::warning::cannot initialize Jira REST access (token mint or routing) — no proposals will be filed; the summary comment is still posted"
-  fi
-fi
 
 # Validate all proposals before filing any to avoid partial state.
 # Guard on PROPOSAL_COUNT > 0: `seq 0 $((PROPOSAL_COUNT - 1))` with
@@ -178,11 +170,11 @@ INFLIGHT_SUMMARY=$(cat retro-inflight-summary.md)
 UNVERIFIED_COUNT=$(jq '[.unverified[] | .count // 1] | add // 0' retro-inflight-report.json)
 SUPPRESSED_COUNT=$(jq '(.covered | length) + (.supporting_evidence | length)' retro-inflight-report.json)
 
-# Three-state: "unknown" until tracker_validate_create runs, then "ok" or
-# "failed". A failed check is not retried for the remaining proposals, so a
-# misconfigured project costs one CLI/createmeta probe per run, not one per
-# proposal.
-JIRA_CREATEMETA_STATE="unknown"
+# Three-state: "unknown" until tracker_validate_create checks the installed
+# fullsend CLI, then "ok" or "failed". A failed check is not retried for the
+# remaining proposals, so an outdated CLI costs one probe per run, not one
+# per proposal.
+JIRA_PREFLIGHT_STATE="unknown"
 
 # fullsend's `issues create --tracker jira` rejects a body over
 # jira.MaxMarkdownBytes (32 KiB, checked as len(body) > 32768) before it
@@ -418,30 +410,24 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
 
     # Jira rerun protection: skip if an issue with the same summary exists.
     if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
-      if [[ "${JIRA_INIT_STATE}" != "ok" ]]; then
-        FAILED_COUNT=$((FAILED_COUNT + 1))
-        echo "::warning::Jira REST access was not initialized — cannot create an issue for proposal[$i] (${SAFE_TITLE})"
-        FAILED_PROPOSALS="${FAILED_PROPOSALS}
-- **${TITLE}** (\`${RETRO_JIRA_PROJECT}\`)"
-        continue
-      fi
-      if [[ "${JIRA_CREATEMETA_STATE}" == "unknown" ]]; then
+      if [[ "${JIRA_PREFLIGHT_STATE}" == "unknown" ]]; then
         if tracker_validate_create; then
-          JIRA_CREATEMETA_STATE="ok"
+          JIRA_PREFLIGHT_STATE="ok"
         else
-          JIRA_CREATEMETA_STATE="failed"
+          JIRA_PREFLIGHT_STATE="failed"
         fi
       fi
-      if [[ "${JIRA_CREATEMETA_STATE}" != "ok" ]]; then
+      if [[ "${JIRA_PREFLIGHT_STATE}" != "ok" ]]; then
         FAILED_COUNT=$((FAILED_COUNT + 1))
-        echo "::warning::Jira project validation failed for ${RETRO_JIRA_PROJECT} — cannot create issues"
+        echo "::warning::fullsend CLI preflight failed for Jira project ${RETRO_JIRA_PROJECT} — cannot create issues"
         FAILED_PROPOSALS="${FAILED_PROPOSALS}
 - **${TITLE}** (\`${RETRO_JIRA_PROJECT}\`)"
         continue
       fi
 
       # An issue this run already filed (or already found) is the one case the
-      # duplicate search cannot see: /search/jql lags behind writes.
+      # duplicate search cannot see: the tracker's search index lags behind
+      # writes.
       if _retro_jira_title_seen "${TITLE}"; then
         EXISTING_COUNT=$((EXISTING_COUNT + 1))
         EXISTING_URL=$(_retro_jira_title_url "${TITLE}")
@@ -483,9 +469,9 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
     # and any other failure as a failed creation.
     CREATE_RC=0
     if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
-      ISSUE_LABELS="${RETRO_JIRA_LABELS-ready-for-triage}"
+      ISSUE_LABELS="${RETRO_JIRA_LABELS-fs:triage:ready}"
     else
-      ISSUE_LABELS="ready-for-triage"
+      ISSUE_LABELS="fs:triage:ready"
     fi
     ISSUE_URL=$(forge_create_issue "${TARGET_REPO}" "${TITLE}" "${BODY}") || CREATE_RC=$?
     if [[ ${CREATE_RC} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
@@ -507,11 +493,9 @@ if [[ "${PROPOSAL_COUNT}" -gt 0 ]]; then
       continue
     fi
 
-    # Labels are applied after the create, in this shell: the label event is
-    # what dispatches triage for the new issue, and Jira's edit-screen probe
-    # is cached for the remaining proposals only outside the create's
-    # subshell. A failed label update leaves the issue filed, so it is only
-    # a warning.
+    # Labels are applied after the create: the label event is what
+    # dispatches triage for the new issue. A failed label update leaves the
+    # issue filed, so it is only a warning.
     if ! tracker_apply_labels "${ISSUE_URL}" "${ISSUE_LABELS}" "${TARGET_REPO}"; then
       SAFE_URL=$(_gha_sanitize "${ISSUE_URL}")
       echo "::warning::Issue created but failed to apply label for proposal[$i] (${SAFE_TITLE}): ${SAFE_URL}"
@@ -590,7 +574,7 @@ if [[ "${RETRO_MODE}" != "issues_only" ]]; then
     fi
   fi
 
-  echo "Posting summary comment on ${ORIGINATING_REPO}#${ORIGINATING_NUMBER}"
+  echo "Posting summary comment on ${ORIGIN_LABEL}"
   # Note: we handle 401/403 inline rather than relying on github-api-csma.sh
   # because the intent is different. CSMA retries rate-limited requests; here
   # we want graceful degradation when the token permanently lacks permission
@@ -623,7 +607,7 @@ if [[ "${RETRO_MODE}" != "issues_only" ]]; then
       # Sanitize before interpolating into GHA workflow command to prevent
       # injecting ::set-output or ::save-state directives via crafted responses.
       SAFE_OUTPUT=$(_gha_sanitize "${COMMENT_OUTPUT}")
-      echo "::warning::Could not post summary comment to ${ORIGINATING_REPO}#${ORIGINATING_NUMBER}: insufficient permissions (${SAFE_OUTPUT}). Skipping."
+      echo "::warning::Could not post summary comment to ${ORIGIN_LABEL}: insufficient permissions (${SAFE_OUTPUT}). Skipping."
       if [[ $((SUPPRESSED_COUNT + UNVERIFIED_COUNT)) -gt 0 ]]; then
         echo "ERROR: findings were not published; inspect retro-summary.md and RETRO_INFLIGHT_REPORT in the run logs" >&2
         exit 1
@@ -631,7 +615,7 @@ if [[ "${RETRO_MODE}" != "issues_only" ]]; then
     else
       # Sanitize before echoing to prevent GHA workflow command injection.
       SAFE_OUTPUT=$(_gha_sanitize "${COMMENT_OUTPUT}")
-      echo "ERROR: failed to post summary comment on ${ORIGINATING_REPO}#${ORIGINATING_NUMBER}: ${SAFE_OUTPUT}"
+      echo "ERROR: failed to post summary comment on ${ORIGIN_LABEL}: ${SAFE_OUTPUT}"
       exit 1
     fi
   fi

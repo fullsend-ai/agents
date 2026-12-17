@@ -7,14 +7,14 @@ First-class agents for the [fullsend](https://github.com/fullsend-ai/fullsend) p
 | Agent | Description | Trigger | Runtimes |
 |-------|-------------|---------|----------|
 | **Triage** | Assesses issue sufficiency, searches for duplicates, applies control labels | New issues, `/fs-triage` | claude, pi |
-| **Code** | Implements fixes and features following repo conventions | `ready-to-code` label, `/fs-code` | claude, pi |
+| **Code** | Implements fixes and features following repo conventions | `fs:code:ready` label, `/fs-code` | claude, pi |
 | **Review** | Dispatches parallel sub-agents across the review dimensions the skill stages (correctness, security, user experience for UI changes, and more) | PR events, `/fs-review` | claude, pi, codex (experimental, [local runs only](docs/review.md#runtime-support)) |
 | **Fix** | Implements targeted fixes from review feedback | Review comments, `/fs-fix` | claude, pi |
 | **Prioritize** | Scores issues using the RICE framework | Schedule, `/fs-prioritize` | claude, pi |
 | **Retro** | Analyzes completed workflows and proposes improvements | PR close, `/fs-retro` | claude, pi, codex (experimental, [local runs only](docs/retro.md#runtime-support)) |
 | **Scribe** | Maps meeting notes to issue backlog updates and new issues | Schedule | claude, pi |
 
-On a Jira issue, comments do not start agents when your fullsend includes [fullsend-ai/fullsend#10095](https://github.com/fullsend-ai/fullsend/pull/10095) ([fullsend ADR 0096](https://github.com/fullsend-ai/fullsend/blob/main/docs/ADRs/0096-request-agents-on-jira-by-label-only.md)): add the `ready-for-triage` or `ready-to-code` label instead of commenting `/fs-triage` or `/fs-code`.
+On a Jira issue, comments do not start agents ([fullsend ADR 0096](https://github.com/fullsend-ai/fullsend/blob/main/docs/ADRs/0096-request-agents-on-jira-by-label-only.md)): add the `ready-for-triage` or `ready-to-code` label instead of commenting `/fs-triage` or `/fs-code`.
 
 Claude Code (`claude`) is the stable default every repo gets; `pi` is in its enablement (experimental) phase and is selected per repo with `runtime: pi`; `codex` is experimental, is selected with `runtime: codex`, and needs an OpenAI or `gateway/` model set for it, since every harness here names `opus` — see fullsend's [Runtimes](https://github.com/fullsend-ai/fullsend/blob/main/docs/runtimes.md). Every harness sets `effort: high` explicitly.
 

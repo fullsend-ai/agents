@@ -203,7 +203,7 @@ check_retry_line() {
   fi
 }
 
-JIRA_RETRY_HINT='If appropriate, retry by adding the `ready-to-code` label again, removing it first if it is still on the issue.'
+JIRA_RETRY_HINT='If appropriate, retry by adding the `fs:code:ready` label again, removing it first if it is still on the issue.'
 
 check_retry_line "failure-comment-forge-retry-line" \
   'Please check the workflow logs for full details and retry with `/fs-code` if appropriate.' \
@@ -219,11 +219,11 @@ check_retry_line "fix-failure-comment-forge-retry-line" \
 
 check_retry_line "failure-comment-label-retry-line" \
   "Please check the workflow logs for full details. ${JIRA_RETRY_HINT}" \
-  code 1 push-rejected "push failed" my-org/my-repo /fs-code ready-to-code
+  code 1 push-rejected "push failed" my-org/my-repo /fs-code fs:code:ready
 
 check_retry_line "failure-comment-uncommitted-work-label-retry-line" \
   "${JIRA_RETRY_HINT}" \
-  code 1 uncommitted-work "M  src/foo.go" my-org/my-repo /fs-code ready-to-code
+  code 1 uncommitted-work "M  src/foo.go" my-org/my-repo /fs-code fs:code:ready
 
 run_sanitize_test() {
   local test_name="$1"
@@ -280,6 +280,19 @@ run_sanitize_gha_log_test() {
 run_sanitize_gha_log_test "sanitize-gha-log-strips-workflow-commands" \
   $'::error::boom' \
   "::error::"
+
+run_sanitize_gha_log_test "sanitize-gha-log-reassembly-stays-inert" \
+  ':%0A:warning:%0A:x' \
+  "::warning::"
+
+run_sanitize_gha_log_test "sanitize-gha-log-strips-control-characters" \
+  "$(printf 'bad\x1b[31m\x01\rend')" \
+  $'\x1b'
+
+run_sanitize_gha_log_test "sanitize-gha-log-percent-neutralized" \
+  '100%0Acoverage' \
+  '%0A'
+
 
 run_categorize_push_test() {
   local test_name="$1"
@@ -667,9 +680,9 @@ MOCK
       rm -rf "${tmp}"
       return
     fi
-    if ! grep -q 'code-agent-failed' "${call_log}"; then
+    if ! grep -q 'fs:code:failed' "${call_log}"; then
       echo "FAIL: ${test_name}"
-      echo "  expected last-resort code-agent-failed label apply"
+      echo "  expected last-resort fs:code:failed label apply"
       echo "  calls:"
       cat "${call_log}"
       echo "  output: ${output}"
@@ -694,7 +707,7 @@ MOCK
       rm -rf "${tmp}"
       return
     fi
-    if grep -q 'code-agent-failed' "${call_log}"; then
+    if grep -q 'fs:code:failed' "${call_log}"; then
       echo "FAIL: ${test_name}"
       echo "  last-resort label applied even though comment succeeded"
       FAILURES=$((FAILURES + 1))
@@ -808,9 +821,9 @@ MOCK
     rm -rf "${tmp}"
     return
   fi
-  if ! grep -q 'fix-agent-failed' "${call_log}"; then
+  if ! grep -q 'fs:fix:failed' "${call_log}"; then
     echo "FAIL: ${test_name}"
-    echo "  expected last-resort fix-agent-failed label apply"
+    echo "  expected last-resort fs:fix:failed label apply"
     echo "  calls:"
     cat "${call_log}"
     FAILURES=$((FAILURES + 1))
@@ -1004,7 +1017,7 @@ MOCK
       export REPO_FULL_NAME="my-org/my-repo"
       export PR_NUMBER="7"
       export FORGE_TRANSIENT_RETRY_BASE_DELAY=0
-      PATH="${mock_bin}:${PATH}" _post_failure_apply_failed_label "fix-agent-failed" "pr"
+      PATH="${mock_bin}:${PATH}" _post_failure_apply_failed_label "fs:fix:failed" "pr"
     } 2>&1
   ) || rc=$?
 
@@ -1075,7 +1088,7 @@ MOCK
       export GITLAB_TOKEN="test-token"
       export PR_NUMBER="7"
       export FORGE_TRANSIENT_RETRY_BASE_DELAY=0
-      PATH="${mock_bin}:${PATH}" _post_failure_apply_failed_label "fix-agent-failed" "pr"
+      PATH="${mock_bin}:${PATH}" _post_failure_apply_failed_label "fs:fix:failed" "pr"
     } 2>&1
   ) || rc=$?
 
@@ -1140,7 +1153,7 @@ run_gitlab_issue_label_direct_api_test() {
       export REPO_ENCODED="group%2Fproject"
       export ISSUE_NUMBER="42"
       export FORGE_TRANSIENT_RETRY_BASE_DELAY=0
-      _post_failure_apply_failed_label "code-agent-failed" "issue"
+      _post_failure_apply_failed_label "fs:code:failed" "issue"
     } 2>&1
   ) || rc=$?
 
@@ -1263,7 +1276,7 @@ run_last_resort_warning_escapes_number_test() {
       _post_failure_add_label() { return 1; }
       export REPO_FULL_NAME="my-org/my-repo"
       export PR_NUMBER="${payload}"
-      _post_failure_apply_failed_label "fix-agent-failed" "pr"
+      _post_failure_apply_failed_label "fs:fix:failed" "pr"
     } 2>&1
   ) || rc=$?
 
@@ -1293,7 +1306,7 @@ run_last_resort_warning_escapes_number_test \
   "last-resort-warning-escapes-crafted-number"
 
 # External reporting works without a hook and keeps the fixed secret-scan
-# body, which asks for the ready-to-code label instead of /fs-code. A second
+# body, which asks for the fs:code:ready label instead of /fs-code. A second
 # report in the same process must not invoke the hook again.
 for hook_mode in absent success failure; do
   # The sourced reporter reads these globals and invokes the hook indirectly.
@@ -1376,7 +1389,7 @@ done
 
 # Even a hostile PATH present before library loading must not select filters.
 _filter_tmp="$(mktemp -d)"
-for _filter in sed awk tail cat grep; do
+for _filter in sed awk tail cat grep tr; do
   printf '#!/usr/bin/env bash\nprintf "untrusted filter invoked\\n" >> "%s"\nexit 99\n' \
     "${_filter_tmp}/invocations" > "${_filter_tmp}/${_filter}"
   chmod +x "${_filter_tmp}/${_filter}"

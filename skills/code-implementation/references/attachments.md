@@ -2,7 +2,8 @@
 
 Use this when the issue or its comments embed images that the change
 needs (e.g., product photos to add). Do not substitute placeholders for
-an image that was staged.
+an image that was staged. Jira work items stage documents instead; see
+[jira-attachments.md](jira-attachments.md).
 
 You never download images. Before the sandbox started, the pre-script
 checked each image's poster, downloaded the allowed images on the runner
