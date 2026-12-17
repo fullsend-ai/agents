@@ -27,6 +27,11 @@ Environment:
                            — GitHub: the finding-thread manifest pre-fix gave
                              the agent; used to tell which human replies the
                              agent read.
+    FIX_REVIEW_FINDINGS_MANIFEST
+                           — GitHub, bot-triggered runs: the open review
+                             findings pre-fix gave the agent. Each one the
+                             result has no action for is listed in the
+                             summary as unaddressed (issue #2424).
     FULLSEND_APP_SET       — optional app-set prefix whose -review bot is
                              also trusted as a finding-thread author.
 
@@ -1442,6 +1447,9 @@ THREAD_STATUS = {
         "no open review-bot thread carries this ID",
         "check whether the finding still applies; nothing was changed",
     ),
+    # A fixed or declined finding that never had a thread: this summary is its
+    # only reply, and nobody needs to act (issue #2424).
+    "no-thread": ("no review thread carries this ID; this summary reports the outcome", None),
     "ambiguous": (
         "more than one open review-bot thread carries this ID and their history does not show which is newest;"
         " none was changed",
@@ -1924,7 +1932,7 @@ def reconcile_finding_threads(
                 entry("incomplete", t)
             continue
         if not candidates:
-            entry("missing")
+            entry("no-thread" if disposition in ("fixed", "declined") else "missing")
             continue
         if not owned:
             entry("human-owned", candidates[0])
@@ -2082,6 +2090,65 @@ def render_finding_threads(entries, outdated_resolved):
     return "\n\n".join(sections)
 
 
+def load_review_findings(path):
+    """Open findings from the review-findings manifest pre-fix wrote.
+
+    Returns None when there is no manifest or it cannot be read, so an
+    unreadable review never reports findings as unaddressed.
+    """
+    if not path:
+        return None
+    try:
+        with open(path) as f:
+            manifest = json.load(f)
+    except (OSError, ValueError):
+        return None
+    findings = manifest.get("findings") if isinstance(manifest, dict) else None
+    if not isinstance(findings, list):
+        return None
+    return [
+        f
+        for f in findings
+        if isinstance(f, dict) and isinstance(f.get("id"), str) and FINDING_ID_RE.match(f["id"])
+    ]
+
+
+def unaddressed_findings(data, findings):
+    """Review findings that no action in the fix result names by finding_id."""
+    addressed = {
+        a.get("finding_id")
+        for a in data.get("actions") or []
+        if isinstance(a, dict) and a.get("disposition") in ("fixed", "declined", "needs_human")
+    }
+    return [f for f in findings if f["id"] not in addressed]
+
+
+def render_unaddressed(findings):
+    """Markdown for the PR summary; empty when every finding has an action."""
+    if not findings:
+        return ""
+
+    def span(text):
+        # A code span keeps review metadata from rendering as Markdown or HTML.
+        return "`" + _CONTROL_CHARS_RE.sub("", text).replace("`", "'") + "`"
+
+    items = []
+    for i, f in enumerate(findings, 1):
+        details = [span(f[key]) for key in ("severity", "category") if isinstance(f.get(key), str) and f[key]]
+        where = f.get("file")
+        if isinstance(where, str) and where:
+            line = f.get("line")
+            if isinstance(line, int) and not isinstance(line, bool):
+                where = f"{where}:{line}"
+            details.append(span(where))
+        detail = f" ({', '.join(details)})" if details else ""
+        items.append(
+            f"{i}. `{f['id']}`{detail}: the fix result has no action for this finding."
+            f" **Next step:** check whether it still applies, then fix it or {_RERUN}."
+        )
+    return f"**Unaddressed review findings ({len(items)}):**\n" + "\n".join(items)
+
+
 def main(argv=None):
     if argv is None:
         argv = sys.argv[1:]
@@ -2178,6 +2245,14 @@ def main(argv=None):
             threads_text = ""
         if threads_text:
             summary_body += "\n\n" + threads_text
+    # Review findings the result gave no action (issue #2424): post-fix sets
+    # the manifest only on bot-triggered GitHub runs.
+    review_findings = load_review_findings(os.environ.get("FIX_REVIEW_FINDINGS_MANIFEST", ""))
+    if review_findings is not None:
+        missing = unaddressed_findings(data, review_findings)
+        if missing:
+            print(f"::warning::{len(missing)} review finding(s) have no action in the fix result", file=sys.stderr)
+            summary_body += "\n\n" + render_unaddressed(missing)
     # Record the post-script's trailer strip so the rewrite is visible.
     signoff_note = ""
     try:

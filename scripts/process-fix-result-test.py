@@ -2891,11 +2891,101 @@ class TestFindingThreads(unittest.TestCase):
 
     def test_missing_thread_reported_with_pr_link(self):
         forge = FakeThreadsForge([_bot_thread("T1", "f_other", 1)])
-        self._run(_thread_result(_action("f_aaa", "fixed")), forge)
+        self._run(_thread_result(_action("f_aaa", "needs_human", "disagree")), forge)
         self.assertEqual((forge.replies, forge.resolved), ([], []))
         attention = self._attention(forge)
-        self.assertIn("`f_aaa` (fixed): no open review-bot thread carries this ID", attention)
+        self.assertIn("`f_aaa` (needs_human): no open review-bot thread carries this ID", attention)
         self.assertIn("(https://github.com/org/repo/pull/42)", attention)
+
+    def test_threadless_fixed_or_declined_finding_needs_no_attention(self):
+        # A finding that never had a thread (issue #2424): the summary is its
+        # only reply, so a settled disposition is not a call to act.
+        for disposition in ("fixed", "declined"):
+            with self.subTest(disposition=disposition):
+                forge = FakeThreadsForge([_bot_thread("T1", "f_other", 1)])
+                self._run(_thread_result(_action("f_aaa", disposition)), forge)
+                self.assertEqual((forge.replies, forge.resolved), ([], []))
+                self.assertEqual(self._attention(forge), "")
+                self.assertIn(
+                    f"- `f_aaa` ({disposition}): no review thread carries this ID; this summary reports the outcome",
+                    forge.summary,
+                )
+                self.assertNotIn("nothing was changed", forge.summary)
+
+    def _run_with_findings(self, data, findings, forge=None):
+        forge = forge or FakeThreadsForge([])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "review-findings.json")
+            with open(path, "w") as f:
+                f.write(findings if isinstance(findings, str) else json.dumps(findings))
+            rc, out = self._run(data, forge, env={"FIX_REVIEW_FINDINGS_MANIFEST": path})
+        return rc, out, forge
+
+    _FINDINGS = {
+        "findings": [
+            {"id": "f_threaded", "severity": "low", "category": "pattern-inconsistency",
+             "file": "src/host.tsx", "line": 678},
+            {"id": "f_threadless", "severity": "low", "category": "missing-test",
+             "file": "src/home.tsx", "line": None},
+        ]
+    }
+
+    def test_review_finding_without_action_listed_as_unaddressed(self):
+        forge = FakeThreadsForge([_bot_thread("T1", "f_threaded", 1)])
+        rc, out, forge = self._run_with_findings(
+            _thread_result(_action("f_threaded", "fixed")), self._FINDINGS, forge
+        )
+        self.assertEqual(rc, 0)
+        self.assertIn("1 review finding(s) have no action", out)
+        body = forge.summary
+        self.assertIn("**Unaddressed review findings (1):**", body)
+        self.assertIn(
+            "1. `f_threadless` (`low`, `missing-test`, `src/home.tsx`): the fix result has no action for this finding.",
+            body,
+        )
+        self.assertIn("**Next step:**", body)
+        self.assertNotIn("`f_threaded` (`low`", body)
+
+    def test_every_review_finding_with_action_lists_nothing(self):
+        # Any disposition counts, and a duplicate action is still an action.
+        data = _thread_result(
+            _action("f_threaded", "fixed"),
+            _action("f_threadless", "declined"),
+            _action("f_threadless", "declined"),
+        )
+        _, out, forge = self._run_with_findings(data, self._FINDINGS)
+        self.assertNotIn("Unaddressed review findings", forge.summary)
+        self.assertNotIn("have no action", out)
+
+    def test_needs_human_counts_as_an_action(self):
+        data = _thread_result(_action("f_threaded", "needs_human"), _action("f_threadless", "needs_human"))
+        _, _, forge = self._run_with_findings(data, self._FINDINGS)
+        self.assertNotIn("Unaddressed review findings", forge.summary)
+
+    def test_unaddressed_finding_shows_line_and_neutralizes_markup(self):
+        findings = {"findings": [
+            {"id": "f_x", "severity": "high", "category": "logic-error", "file": "a`<b>.sh", "line": 7},
+            {"id": "f_pr", "severity": "low", "category": "missing-doc", "file": None},
+        ]}
+        _, _, forge = self._run_with_findings(_thread_result(), findings)
+        self.assertIn("`f_x` (`high`, `logic-error`, `a'<b>.sh:7`)", forge.summary)
+        self.assertIn("2. `f_pr` (`low`, `missing-doc`):", forge.summary)
+
+    def test_unreadable_review_findings_report_nothing(self):
+        for findings in ("not json", {"findings": "nope"}, ["f_x"]):
+            with self.subTest(findings=findings):
+                _, _, forge = self._run_with_findings(_thread_result(), findings)
+                self.assertNotIn("Unaddressed review findings", forge.summary)
+
+    def test_findings_with_invalid_ids_are_ignored(self):
+        findings = {"findings": [{"id": "x_bad"}, {"id": 3}, "f_x", {"severity": "low"}]}
+        _, _, forge = self._run_with_findings(_thread_result(), findings)
+        self.assertNotIn("Unaddressed review findings", forge.summary)
+
+    def test_no_review_findings_manifest_reports_nothing(self):
+        forge = FakeThreadsForge([])
+        self._run(_thread_result(), forge)
+        self.assertNotIn("Unaddressed review findings", forge.summary)
 
     def test_ambiguous_match_left_open(self):
         # No first-comment times: the history cannot show which is newest.

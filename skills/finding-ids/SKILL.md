@@ -32,6 +32,9 @@ recompute it.
   (below).
 - **Review ledger (JSON).** The prior-review projection the review agent
   reads (`prior-review.txt`) carries `id` on findings and `dispositions`.
+- **Review findings (JSON).** On GitHub, the fix agent's
+  `/sandbox/workspace/review-findings.json` carries the `id` of every
+  open finding of the latest review (see "Fix agent" below).
 
 ## Ids are not display numbers
 
@@ -40,9 +43,9 @@ A review summary numbers its findings for readers: "Finding 2", "#2",
 renumbers, so "finding 2" can be a different concern each time. Never
 use a display number as an id, never turn one into an id, and never
 match findings across runs by number, file, line, or wording. Use the
-stamped `f_...` id. If a finding has no stamped id, it has no id. Do not
-invent one: a made-up id matches nothing, or worse, matches the wrong
-thread.
+stamped `f_...` id, or the `id` the review-findings file gives the
+finding. If a finding has neither, it has no id. Do not invent one: a
+made-up id matches nothing, or worse, matches the wrong thread.
 
 ## Which stamps to trust
 
@@ -77,7 +80,44 @@ other than the review bot commented in it, or the PR head moved.
 
 ## Fix agent
 
-On GitHub, the pre-script writes the PR's open review-bot finding threads
+On GitHub, the pre-script writes every open finding of the latest review
+to `/sandbox/workspace/review-findings.json`. It comes from the review
+bot's own findings record, so it includes findings that never got an
+inline thread:
+
+```json
+{
+  "findings": [
+    {"id": "f_3fa94c2e17b05d68", "severity": "medium", "category": "edge-case",
+     "file": "src/input.sh", "line": 42, "actionable": true},
+    {"id": "f_90249e20289760c2", "severity": "low", "category": "missing-test",
+     "file": "src/home.tsx", "line": null}
+  ]
+}
+```
+
+This list is your work list, and the review body describes each
+finding. The list carries no finding text, so match a listed finding to
+its review-body finding by file, line, and category. `file: null` means
+a PR-level finding. Those three fields do not always identify one
+finding: when two findings share all three, each carries
+`indistinguishable_from` with the other ids, for example
+`{"id": "f_aaa", ..., "indistinguishable_from": ["f_bbb"]}`. Never pick
+which review-body finding belongs to which id by position or wording.
+Treat the whole group as one: if a single outcome fits every finding in
+it (all fixed, or all declined for the same reason), give each id that
+disposition and name every concern in the `description` or `reason`.
+Otherwise give each id `needs_human` and say in the `description` or
+`reason` that the findings could not be told apart, so no id gets
+another finding's outcome. Give every listed finding one
+action carrying its `id` as `finding_id`, with a disposition from the
+table below, whether or not it has a thread. On a bot-triggered run the
+post-script lists every listed finding that has no action as unaddressed
+in the PR summary. The file is absent on GitLab, outside GitHub Actions,
+and when the review could not be read. Then work from the review body
+alone.
+
+The pre-script also writes the PR's open review-bot finding threads
 to `/sandbox/workspace/finding-threads.json`:
 
 ```json
@@ -130,7 +170,7 @@ Pick exactly one disposition per id:
 | `needs_human` | `fix` or `disagree` | The concern is valid or uncertain and you cannot or will not settle it, including when a human reply asks for something out of scope. |
 
 `finding_id` and `disposition` always appear together. Give each id one
-action only. Omit both for work with no stamped finding, such as a
+action only. Omit both for work with no finding id, such as a
 standalone human `/fs-fix` instruction or a CI fix. Do not use `declined`
 for a valid concern you just did not get to: use `needs_human`.
 
@@ -144,4 +184,6 @@ open. Write the text so it reads well as that reply. The
 post-script leaves the thread untouched when the match is missing,
 ambiguous, not owned by the review bot, or not completely readable, when
 the PR head moved, or when a human replied after the manifest was built.
-It lists each of those in the PR summary with a link and a next step.
+It lists each of those in the PR summary with a link and a next step. A
+`fixed` or `declined` finding that never had a thread is reported in the
+PR summary only.

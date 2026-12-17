@@ -120,12 +120,21 @@ Read the entire review carefully. Identify: (1) the reviewer's overall concern, 
 
 For each finding, record: `finding`, `path`, `description`, `related_findings`. Ignore `<details>` blocks (prior iterations). Other inline PR comments are not used; humans direct fixes via `/fs-fix`.
 
+If `/sandbox/workspace/review-findings.json` exists (GitHub), it lists
+every open finding of this review with its stable `finding_id`,
+including findings that have no inline thread. It is your work list.
+Give each listed finding one action with its `finding_id` and a
+disposition, as described in the `finding-ids` skill. A finding without
+a thread needs an action too. Add any listed finding that you cannot
+find in the review body to your action list.
+
 **Step 2d — Read the finding threads (GitHub, any trigger):**
 
 If `/sandbox/workspace/finding-threads.json` exists, read every thread in
 it, human replies included, as described in the `finding-ids` skill.
-Match each thread to a finding in your action list by its stable
-`finding_id`, never by display number. A thread with no matching
+Threads are where replies go, not the list of what to fix. Match each
+thread to a finding in your action list by its stable `finding_id`,
+never by display number. A thread with no matching
 review-body finding still needs an action. Record the `finding_id` on
 that action. Do not fetch review threads yourself.
 
