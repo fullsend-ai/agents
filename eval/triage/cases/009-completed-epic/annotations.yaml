@@ -5,14 +5,14 @@ state: closed
 
 labels:
   required:
-    - completed
+    - fs:triage:completed
   forbidden:
-    - not-planned
-    - ready-to-code
-    - needs-info
-    - triaged
-    - feature
-    - duplicate
+    - fs:triage:not-planned
+    - fs:code:ready
+    - fs:triage:needs-info
+    - fs:triage:triaged
+    - fs:triage:category/feature
+    - fs:triage:duplicate
 
 max_turns: 35
 max_cost_usd: 0.50

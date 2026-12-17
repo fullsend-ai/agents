@@ -135,15 +135,45 @@ curl_http_error=22       # CURLE_HTTP_RETURNED_ERROR
 curl_timed_out=28        # CURLE_OPERATION_TIMEDOUT
 curl_size_exceeded=63   # CURLE_FILESIZE_EXCEEDED
 
+# Sleep for a fixture's mock_delay_seconds, or time out the way curl would
+# when --max-time is no longer than the delay.
+mock_delay() {
+  local delay
+  delay="$(jq -r '.mock_delay_seconds // 0' <<< "$1")"
+  if [[ "${delay}" != 0 ]]; then
+    if [[ -n "${max_time}" ]] &&
+       awk -v limit="${max_time}" -v delay="${delay}" 'BEGIN { exit !(limit > 0 && limit <= delay) }'; then
+      sleep "${max_time}"
+      return "${curl_timed_out}"
+    fi
+    sleep "${delay}"
+  fi
+}
+
 attachment_response() {
   case "$1" in
+    */changelog\?*)
+      # mock_changelog: absent means one empty page (never edited), an array
+      # holds pages matched on startAt, and any other value fails.
+      local key="${1%/changelog\?*}" start="${1#*startAt=}" page
+      key="${key##*/}"
+      start="${start%%&*}"
+      page="$(jq -ce --arg key "${key}" --argjson start "${start}" '
+        .[$key] | objects | .mock_changelog
+        | if . == null then {startAt: 0, maxResults: 100, total: 0, isLast: true, values: []}
+          elif type == "array" then first(.[] | select(.startAt == $start))
+          else empty end
+      ' "${MOCK_ATTACHMENT_FIXTURE}")" || return "${curl_http_error}"
+      mock_delay "${page}" || return $?
+      printf '%s\n' "${page}"
+      ;;
     */issue/*)
       [[ ! -e "${MOCK_ATTACHMENT_STAGE_DIR}/stale" ]] || return "${curl_http_error}"
       local key="${1%%\?*}"
       jq -ce --arg key "${key##*/}" '.[$key]' "${MOCK_ATTACHMENT_FIXTURE}" || return "${curl_http_error}"
       ;;
     */attachment/content/*)
-      local id="${1##*/}" attachment pem_variant size delay
+      local id="${1##*/}" attachment pem_variant size
       id="${id%%\?*}"
       attachment="$(jq -ce --arg id "${id}" \
         '[.[].fields.attachment | arrays | .[] | select(.id == $id)][0]' "${MOCK_ATTACHMENT_FIXTURE}")" || return "${curl_http_error}"
@@ -162,15 +192,7 @@ attachment_response() {
          [[ "${max_file_size}" =~ ^[0-9]+$ ]] && (( size > max_file_size )); then
         return "${curl_size_exceeded}"
       fi
-      delay="$(jq -r '.mock_delay_seconds // 0' <<< "${attachment}")"
-      if [[ "${delay}" != 0 ]]; then
-        if [[ -n "${max_time}" ]] &&
-           awk -v limit="${max_time}" -v delay="${delay}" 'BEGIN { exit !(limit > 0 && limit <= delay) }'; then
-          sleep "${max_time}"
-          return "${curl_timed_out}"
-        fi
-        sleep "${delay}"
-      fi
+      mock_delay "${attachment}" || return $?
       # Decode directly to stdout: storing the decoded body in Bash would drop NUL bytes.
       # mock_body_hex supplies raw bytes JSON cannot carry (e.g. invalid UTF-8).
       body_hex="$(jq -r '.mock_body_hex // empty' <<< "${attachment}")"
@@ -217,7 +239,7 @@ for arg in "$@"; do
       printf '%s\n' "${MOCK_JIRA_CHILDREN:-{\"issues\":[]\}}"
       exit 0
       ;;
-    */rest/api/3/issue/PROJ-42\?fields=attachment,parent|*/rest/api/3/issue/*\?fields=attachment|*/rest/api/3/attachment/content/[0-9]*\?redirect=false)
+    */rest/api/3/issue/PROJ-42\?fields=attachment,parent|*/rest/api/3/issue/*\?fields=attachment|*/rest/api/3/attachment/content/[0-9]*\?redirect=false|*/rest/api/3/issue/*/changelog\?startAt=[0-9]*\&maxResults=100)
       [[ -n "${MOCK_ATTACHMENT_FIXTURE:-}" && "${method}" == GET ]] || exit "${curl_http_error}"
       [[ "${arg}" == "${MOCK_ATTACHMENT_BASE:-https://acme.atlassian.net}/rest/api/3/"* ]] || exit "${curl_http_error}"
       [[ " ${auth_args} " == *" ${MOCK_ATTACHMENT_AUTH:---user bot@acme.com:fake-jira-token} "* ]] || exit "${curl_http_error}"
@@ -480,6 +502,11 @@ run_test "valid-jira-github-succeeds" \
   0 \
   "Jira source:"
 
+run_test "jira-underscore-project-key" \
+  0 \
+  "project=FOO_BAR, key=FOO_BAR-7" \
+  "ISSUE_URL=https://acme.atlassian.net/browse/FOO_BAR-7"
+
 # Valid Jira→GitLab composition also works.
 run_test "valid-jira-gitlab-succeeds" \
   0 \
@@ -533,7 +560,7 @@ run_skip_test "human-pr-with-jira-url-skips" \
 if grep -qF -- "--marker <!-- fullsend:pre-code-jira-skip -->" "${FULLSEND_CALLS}" 2>/dev/null \
    && grep -qF -- "--number 42" "${FULLSEND_CALLS}" \
    && grep -qF "https://github.com/test-org/test-repo/pull/7" "${FULLSEND_CALLS}" \
-   && grep -qF "close every pull request listed above, then add the \`ready-to-code\` label again. If the label is still on the issue, remove it first." "${FULLSEND_CALLS}" \
+   && grep -qF "close every pull request listed above, then add the \`fs:code:ready\` label again. If the label is still on the issue, remove it first." "${FULLSEND_CALLS}" \
    && ! grep -qF "/fs-code" "${FULLSEND_CALLS}"; then
   echo "PASS: human-pr-skip-posts-sticky-jira-comment"
 else
@@ -668,7 +695,7 @@ run_skip_test "issue-with-children-skips" \
   "MOCK_JIRA_CHILDREN=${HAS_CHILDREN}"
 
 # On Jira the skip comment asks for the label on the child issues.
-if grep -qF "Add the \`ready-to-code\` label to the child issues instead. If a child already has it, remove it first." "${FULLSEND_CALLS}" \
+if grep -qF "Add the \`fs:code:ready\` label to the child issues instead. If a child already has it, remove it first." "${FULLSEND_CALLS}" \
    && ! grep -qF "/fs-code" "${FULLSEND_CALLS}"; then
   echo "PASS: child-issue-skip-comment-asks-for-child-labels"
 else
@@ -1076,6 +1103,7 @@ attachment_artifacts_exclude() {
   [[ "${status}" -eq 1 ]]
 }
 
+# KIND "changelog" selects changelog pages; any other KIND excludes them.
 attachment_requests() {
   local kind="$1"
   shift
@@ -1083,7 +1111,14 @@ attachment_requests() {
     if [[ -f "${CURL_ARGV_LOG}" ]]; then
       awk -v kind="${kind}" '{
         for (i = 1; i <= NF; i++) {
-          if ($i ~ ("^https://[^ ]*/rest/api/3/(" kind ")/")) {
+          if (kind == "changelog") {
+            pattern = "^https://[^ ]*/rest/api/3/issue/[^/ ]*/changelog[?]"
+          } else if ($i ~ "/changelog[?]") {
+            continue
+          } else {
+            pattern = "^https://[^ ]*/rest/api/3/(" kind ")/"
+          }
+          if ($i ~ pattern) {
             sub(/^.*\/rest\/api\/3/, "", $i)
             print $i
           }
@@ -1113,15 +1148,20 @@ MOCK_ATTACHMENT_ORDER=1'
 attachment_check epic-exit test "${RUN_EXIT}" -eq 0
 attachment_check before-tool-install grep -qx 'installer sees staged attachments' "${TMPDIR}/tool-calls.log"
 attachment_check epic-manifest attachment_manifest_matches '
-  def document($source; $key; $filename; $path; $size):
-    {source: $source, key: $key, filename: $filename, path: $path, size: $size, line_count: 2, duplicates_skipped: 0};
+  def document($source; $key; $filename; $path; $size; $created):
+    {source: $source, key: $key, filename: $filename, path: $path, size: $size, line_count: 2, duplicates_skipped: 0,
+     created: $created};
   .issue_key == "PROJ-42" and .parent_key == "RHAISTRAT-2064" and
+  .description_updated == null and .parent_description_updated == null and
   .unavailable == [] and .lookup_errors == [] and
   (.documents | sort_by(.path)) ==
     ([["design-101.md", "design-102.md", "design-103.md", "design-104.md"][] |
-      document("issue"; "PROJ-42"; .; "issue/\(.)"; 11)] +
-     [document("parent"; "RHAISTRAT-2064"; "RHAISTRAT-2064-review.md"; "parent/RHAISTRAT-2064/RHAISTRAT-2064-review.md"; 10)])
+      document("issue"; "PROJ-42"; .; "issue/\(.)"; 11; "2026-11-19T21:50:20.347Z")] +
+     [document("parent"; "RHAISTRAT-2064"; "RHAISTRAT-2064-review.md"; "parent/RHAISTRAT-2064/RHAISTRAT-2064-review.md"; 10;
+       "2026-11-10T10:00:00.000Z")])
 '
+attachment_check epic-changelog-one-hop attachment_requests changelog \
+  '/issue/PROJ-42/changelog?startAt=0&maxResults=100' '/issue/RHAISTRAT-2064/changelog?startAt=0&maxResults=100'
 attachment_check epic-members attachment_members issue/design-101.md issue/design-102.md \
   issue/design-103.md issue/design-104.md parent/RHAISTRAT-2064/RHAISTRAT-2064-review.md
 attachment_check epic-parent-content attachment_content parent/RHAISTRAT-2064/RHAISTRAT-2064-review.md $'review\nv1\n'
@@ -1158,7 +1198,8 @@ attachment_check formats-manifest attachment_manifest_matches '
   ([.documents[] | select(.source == "issue")] | length) == 5 and .lookup_errors == [] and
   [.documents[] | select(.source == "parent")] == [
     {source: "parent", key: "RHAISTRAT-4578", filename: "RHAISTRAT-4578-review.md",
-     path: "parent/RHAISTRAT-4578/RHAISTRAT-4578-review.md", size: 10, line_count: 1, duplicates_skipped: 2}
+     path: "parent/RHAISTRAT-4578/RHAISTRAT-4578-review.md", size: 10, line_count: 1, duplicates_skipped: 2,
+     created: "2026-11-18T10:00:00.000Z"}
   ] and
   (.unavailable | sort_by(.filename)) == [
     {source: "issue", key: "PROJ-42", filename: "binary.md", reason: "not text"},
@@ -1247,6 +1288,9 @@ attachment_check too-large-manifest attachment_manifest_matches '
   ]
 '
 attachment_check too-large-no-download attachment_requests attachment
+# Kept for the documented-manifest check below: description-edits has no
+# unavailable entry, so this run supplies that entry's key set.
+cp "${ATTACHMENT_MANIFEST}" "${TMPDIR}/unavailable-manifest.json"
 
 # Exercise byte accounting with real response bytes, without large fixtures.
 reset_attachment_stage
@@ -1342,6 +1386,97 @@ attachment_check deadline-keeps-own-classification attachment_manifest_matches '
 attachment_check deadline-no-download-after-expiry attachment_requests attachment \
   '/attachment/content/311?redirect=false' '/attachment/content/312?redirect=false'
 
+# Description edit times. The latest description edit is on changelog page 2
+# (a later labels change does not count), and timestamps are normalized to
+# UTC: offset-newer.md has the smaller raw string but is newer. The skill's
+# rule is strict: a document is presumed superseded only when its created
+# time is earlier than its own side's description edit, so same-time.md,
+# created at the same instant as the edit, is not.
+reset_attachment_stage
+run_attachment_case description-edits
+attachment_check description-edits-exit test "${RUN_EXIT}" -eq 0
+attachment_check description-edits-members attachment_members issue/older.md issue/same-time.md \
+  issue/offset-newer.md parent/FEAT-8/review.md
+attachment_check description-edits-manifest attachment_manifest_matches '
+  .description_updated == "2026-11-20T10:00:00.000Z" and
+  .parent_description_updated == "2026-11-10T00:00:00.000Z" and
+  .lookup_errors == [] and .unavailable == [] and
+  (.documents | sort_by(.path) | map([.path, .created])) == [
+    ["issue/offset-newer.md", "2026-11-20T11:30:00.000Z"],
+    ["issue/older.md", "2026-11-20T09:00:00.000Z"],
+    ["issue/same-time.md", "2026-11-20T10:00:00.000Z"],
+    ["parent/FEAT-8/review.md", "2026-11-15T00:00:00.000Z"]
+  ]
+'
+attachment_check description-edits-presumed-superseded attachment_manifest_matches '
+  . as $m
+  | [.documents[]
+     | select(.created < (if .source == "issue" then $m.description_updated else $m.parent_description_updated end))
+     | .path] == ["issue/older.md"]
+'
+attachment_check description-edits-changelog-pages attachment_requests changelog \
+  '/issue/PROJ-42/changelog?startAt=0&maxResults=100' '/issue/PROJ-42/changelog?startAt=2&maxResults=100' \
+  '/issue/FEAT-8/changelog?startAt=0&maxResults=100'
+attachment_check description-edits-no-warning test \
+  "$(grep -acF 'description changelog' "${TMPDIR}/stdout.log")" = 0
+
+# The example manifest in the skill reference must carry exactly the keys
+# the run produced: top level, a documents[] entry and an unavailable[]
+# entry (taken from the too-large run, the manifest above has none).
+documented_manifest_keys_match() {
+  local doc="${SCRIPT_DIR}/../skills/code-implementation/references/jira-attachments.md" example
+  example="${TMPDIR}/documented-manifest.json"
+  awk '/^## Manifest$/ {in_section = 1; next}
+       in_section && /^```json$/ {in_block = 1; next}
+       in_block && /^```$/ {exit}
+       in_block {print}' "${doc}" > "${example}" || return 1
+  jq -e . "${example}" > /dev/null || return 1
+  jq -en --slurpfile doc "${example}" --slurpfile run "${ATTACHMENT_MANIFEST}" \
+    --slurpfile unavailable "${TMPDIR}/unavailable-manifest.json" '
+    def keyset: keys | sort;
+    ($doc[0]) as $d | ($run[0]) as $r | ($unavailable[0]) as $u
+    | ($d | keyset) == ($r | keyset) and
+      ($d.documents | length) > 0 and ($r.documents | length) > 0 and
+      ($d.unavailable | length) > 0 and ($u.unavailable | length) > 0 and
+      all($d.documents[]; keyset == ($r.documents[0] | keyset)) and
+      all($r.documents[]; keyset == ($d.documents[0] | keyset)) and
+      all($d.unavailable[]; keyset == ($u.unavailable[0] | keyset)) and
+      all($u.unavailable[]; keyset == ($d.unavailable[0] | keyset))
+  ' > /dev/null
+}
+attachment_check description-edits-documented-manifest-keys documented_manifest_keys_match
+
+# A failed changelog lookup fails open: a warning and a null time for that
+# side only, no lookup error, and the documents still stage.
+reset_attachment_stage
+run_attachment_case changelog-failure
+attachment_check changelog-failure-exit test "${RUN_EXIT}" -eq 0
+attachment_check changelog-failure-members attachment_members issue/notes.md parent/FEAT-8/review.md
+attachment_check changelog-failure-manifest attachment_manifest_matches '
+  has("description_updated") and .description_updated == null and
+  .parent_description_updated == "2026-11-16T00:00:00.000Z" and
+  .lookup_errors == [] and .unavailable == [] and
+  (.documents | map(.created)) == ["2026-11-20T09:00:00.000Z", "2026-11-15T00:00:00.000Z"]
+'
+attachment_check changelog-failure-warning grep -Fxq \
+  '::warning::Could not stage Jira attachments (issue description changelog)' "${TMPDIR}/stdout.log"
+
+# The deadline expiring mid-walk leaves the time null even though page 1
+# held a description edit: a partial walk cannot tell the latest edit.
+reset_attachment_stage
+run_attachment_case changelog-deadline 'JIRA_CODE_ATTACHMENTS_DEADLINE_SECONDS=5'
+attachment_check changelog-deadline-exit test "${RUN_EXIT}" -eq 0
+attachment_check changelog-deadline-keeps-staged-file attachment_members issue/notes.md
+attachment_check changelog-deadline-manifest attachment_manifest_matches '
+  has("description_updated") and .description_updated == null and
+  .lookup_errors == [] and .unavailable == [] and
+  (.documents | map(.path)) == ["issue/notes.md"]
+'
+attachment_check changelog-deadline-mid-walk attachment_requests changelog \
+  '/issue/PROJ-42/changelog?startAt=0&maxResults=100' '/issue/PROJ-42/changelog?startAt=1&maxResults=100'
+attachment_check changelog-deadline-warning grep -Fxq \
+  '::warning::Could not stage Jira attachments (issue description changelog)' "${TMPDIR}/stdout.log"
+
 for source in issue parent; do
   reset_attachment_stage
   run_attachment_case "missing-${source}"
@@ -1369,6 +1504,15 @@ for shape in missing-attachment false-attachment non-array-attachment invalid-at
     expected_queries+=('/issue/FEAT-8?fields=attachment')
     attachment_check "${shape}-keeps-parent-file" attachment_content parent/FEAT-8/review.md $'review\n'
   fi
+  # Only a side with a staged document that has a created time has its
+  # changelog read: the parent-only run reads the parent's, no run reads
+  # the issue's.
+  expected_changelogs=()
+  if [[ "${shape}" == invalid-attachment-with-parent ]]; then
+    expected_changelogs+=('/issue/FEAT-8/changelog?startAt=0&maxResults=100')
+  fi
+  attachment_check "${shape}-changelog-requests" attachment_requests changelog \
+    ${expected_changelogs[@]+"${expected_changelogs[@]}"}
   attachment_check "${shape}-exit" test "${RUN_EXIT}" -eq 0
   attachment_check "${shape}-manifest" attachment_manifest_matches '
     (.documents | map([.source, .key, .filename])) == $files and .unavailable == [] and
@@ -1458,11 +1602,13 @@ if [[ ! -f "${ATTACHMENT_MANIFEST}" ]]; then
   cat "${TMPDIR}/stdout.log" >&2
 fi
 attachment_check empty-manifest attachment_manifest_matches '
-  . == {issue_key: "PROJ-42", parent_key: null, documents: [], unavailable: [], lookup_errors: []}
+  . == {issue_key: "PROJ-42", parent_key: null, description_updated: null, parent_description_updated: null,
+        documents: [], unavailable: [], lookup_errors: []}
 '
 attachment_check empty-valid-zero-member-archive attachment_members
 attachment_check empty-no-parent-query attachment_requests issue "${ATTACHMENT_ISSUE_QUERY}"
 attachment_check empty-no-download attachment_requests attachment
+attachment_check empty-no-changelog-request attachment_requests changelog
 attachment_check stale-file-removed test ! -e "${ATTACHMENT_DIR}/stale"
 attachment_check runner-temp-sibling-kept test -f "${ATTACHMENT_TEMP}/keep"
 

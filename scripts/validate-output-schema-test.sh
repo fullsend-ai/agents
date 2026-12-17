@@ -118,10 +118,26 @@ run_test "valid-move-jira-project-key" \
   '{"action":"move","reasoning":"the issue belongs to another Jira project","move_to":{"target":"OTHERPROJ"},"comment":"Moving this issue to the owning Jira project."}' \
   "true"
 
+run_test "valid-move-jira-underscore" \
+  '{"action":"move","reasoning":"the issue belongs to another Jira project","move_to":{"target":"FOO_BAR"},"comment":"Moving this issue to the owning Jira project."}' \
+  "true"
+
+run_test "invalid-move-jira-leading-underscore" \
+  '{"action":"move","reasoning":"the issue belongs to another Jira project","move_to":{"target":"_FOO"},"comment":"Moving this issue to the owning Jira project."}' \
+  "false"
+
 # --- Jira tracker shapes ---
 # duplicate_of is an integer on GitHub/GitLab but a full issue key on Jira.
 run_test "valid-jira-duplicate-key" \
   '{"action":"duplicate","reasoning":"same as PROJ-45","duplicate_of":"PROJ-45","comment":"Duplicate of PROJ-45."}' \
+  "true"
+
+run_test "valid-jira-duplicate-underscore" \
+  '{"action":"duplicate","reasoning":"same report","duplicate_of":"SRC_TEAM-10","comment":"Duplicate of SRC_TEAM-10."}' \
+  "true"
+
+run_test "valid-jira-prerequisite-underscore" \
+  '{"action":"prerequisites","reasoning":"blocked","prerequisites":{"existing":[{"url":"https://x.atlassian.net/browse/SRC_TEAM-10"}],"create":[]},"comment":"Waiting on the other team."}' \
   "true"
 
 # Jira prerequisite targets are bare project keys, not owner/name paths.

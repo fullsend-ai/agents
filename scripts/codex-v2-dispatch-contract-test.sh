@@ -241,7 +241,7 @@ cites '**Step 3c-1:**' "${SKILL}" '#### 3c-1. ' 4 "${TRIAGE}"
 cites '3c-1 item 6' "${SKILL}" '#### 3c-1. ' 6 'If the security-triage sub-agent fails'
 cites '3c-2' "${SKILL}" '#### 3c-2. ' '' 'If risk assessment fails'
 cites 'before step 3d' "${SKILL}" '#### 3d. ' '' 'assemble a context package'
-cites 'step 4 and its waves' "${SKILL}" '### 4. ' '' "Spawn each sub-agent with the prompt file's text"
+cites 'step 4 and its waves' "${SKILL}" '### 4. ' '' "Spawn each sub-agent with the dispatch file's fields"
 cites 'and its waves' "${SKILL}" '### 4. ' '' "${WAVES}"
 cites '**Step 4 waves:**' "${SKILL}" '### 4. ' '' "${WAVES}"
 cites 'every step 4 sub-agent' "${SKILL}" '### 4. ' '' "${WAVES}"

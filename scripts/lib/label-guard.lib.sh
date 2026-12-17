@@ -11,7 +11,7 @@ LABEL_GUARD_SH_LOADED=1
 LABEL_RESERVED_OR_LEGACY_RE='^(fs:|risk/|fullsend-fix-budget/)|^(ready-for-triage|ready-to-code|ready-for-review|skip-triage|needs-info|duplicate|blocked|triaged|question|not-planned|completed|pr-open|ready-for-merge|requires-manual-review|rejected|fullsend-no-fix|fullsend-fix|needs-human|code-agent-failed|fix-agent-failed|meeting-notes|bug|documentation|feature)$'
 
 label_has_edge_whitespace() {
-  [[ "$1" =~ ^[[:space:]]|[[:space:]]$ ]]
+  [[ "$1" =~ (^[[:space:]]|[[:space:]]$) ]]
 }
 
 label_has_double_colon() {
