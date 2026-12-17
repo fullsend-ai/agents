@@ -9,8 +9,8 @@ state: open
 
 labels:
   required:
-    - ready-to-code
-    - bug
+    - fs:code:ready
+    - fs:triage:category/bug
 
 # Checked by the cause_lists judge against the state marker of the run's
 # own comment.

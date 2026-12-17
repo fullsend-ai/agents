@@ -31,12 +31,15 @@ TRIAGE_STATE_SH_LOADED=1
 TRIAGE_STATE_READABLE_CAP=4000
 # Jira caps an entity property value at 32768 characters of JSON
 # (Atlassian's "Set comment property" reference). The state is measured as
-# JSON with every non-ASCII character escaped (\uXXXX, a surrogate pair for
-# characters outside the BMP), which is never shorter than its character
-# count, and kept under 30000, so it fits whether Jira counts the
-# characters sent or an escaped serialisation. Only non-ASCII text can come
-# near it. TRIAGE_STATE_MAX_CHARS may lower the cap (tests do), never raise
-# it.
+# its escaped JSON serialisation as tojson writes it: quotes and
+# backslashes already doubled there and control codepoints already \uXXXX,
+# so every ASCII character of the output counts once and never re-escapes
+# into a double count; a non-ASCII character counts as 6 and one outside
+# the BMP as 12 — their escaped form, the longest Jira may store — and it
+# is kept under 30000, so it fits whether Jira counts the characters sent
+# or an escaped serialisation. Text rich in non-ASCII characters can come
+# near it. TRIAGE_STATE_MAX_CHARS may lower the cap (tests do), never
+# raise it.
 if [[ "${TRIAGE_STATE_MAX_CHARS:-}" =~ ^[0-9]{1,9}$ ]] && (( 10#${TRIAGE_STATE_MAX_CHARS} <= 30000 )); then
   TRIAGE_STATE_MAX_CHARS=$((10#${TRIAGE_STATE_MAX_CHARS}))
 else
@@ -72,7 +75,7 @@ triage_state_json() {
   jq -c '
     def text($n):
       (if type == "string" then . else "" end)
-      | gsub("[\\r\\n\\t]+"; " ") | gsub("^ +| +$"; "")
+      | gsub("\\s+"; " ") | gsub("^ +| +$"; "")
       | if $n != null and length > $n then .[0:($n - 1)] + "…" else . end;
     def causes:
       (if type == "array" then . else [] end)
@@ -85,9 +88,16 @@ triage_state_json() {
     | {open_causes: ($s.open_causes | causes | .[0:10]),
        ruled_out: ($s.ruled_out | causes | if length > 25 then .[(length - 25):] else . end)}
     | if (.open_causes | length) == 0 then empty else . end
-    # The length as JSON with non-ASCII escaped: 6 characters for a BMP
-    # character, 12 for one outside it. jq slices whole characters, so a
-    # cut never splits one.
+    # The length as the escaped serialisation tojson writes it: a quote or
+    # backslash of the text is already doubled there and a control
+    # codepoint already \uXXXX, so every ASCII character of the output
+    # counts once and never re-escapes into a double count; a non-ASCII
+    # BMP character counts as 6 and one outside the BMP as 12, their
+    # escaped form, so it is never undercounted. On a raw string (the
+    # charcut cuts) quotes and backslashes count once where escaping
+    # doubles them, so a cut can stop short; the fits check on the whole
+    # state then decides, and it fails closed. jq slices whole characters,
+    # so a cut never splits one.
     | def esclen: explode | map(if . < 128 then 1 elif . < 65536 then 6 else 12 end) | add // 0;
       def fits: (tojson | esclen) <= $max_chars;
       def charcut($n): until(esclen <= $n; .[0:(length - 1)]);
@@ -138,12 +148,15 @@ triage_state_dropped() {
 # than "Next steps" are first held to TRIAGE_STATE_MAX_EXTRA_FOOTER
 # characters, so "Next steps" is never cut. The stored state always keeps
 # every entry. Every <summary> and <details> opener in the agent's comment,
-# the footers and the cause lists is escaped: this comment carries the
-# state, and step 2e reads a <details> block whose summary reads "Previous
-# run" as history, so no spelling of one may appear above the marker; and a
-# <details> left open would fold the lists and "Next steps" out of sight.
-# Every "<!--" is escaped too, so an HTML comment left open cannot hide
-# them either. None of this text holds a <details> block or an HTML
+# the footers and the cause lists is escaped, as is every "<!--": this
+# comment carries the state, and step 2e reads a <details> block whose
+# summary reads "Previous run" as history, so no spelling of one may appear
+# above the marker; a <details> left open would fold the lists and "Next
+# steps" out of sight, and an HTML comment left open would hide them.
+# Lines inside a fenced code block (``` or ~~~) are left as written: the
+# forges render as code there, inert on every tracker, and escaping them
+# would corrupt the quoted code the comment shows (and the code agent
+# reads). None of this text holds a <details> block or an HTML
 # comment of the post-script's own.
 triage_state_compose() {
   # The agent comment and the footer are read from temp files, never passed
@@ -157,8 +170,28 @@ triage_state_compose() {
   jq -rn --argjson state "$1" --rawfile agent_in "${agent_file}" --rawfile footer_raw "${footer_file}" \
     --argjson cap "${TRIAGE_STATE_READABLE_CAP}" \
     --argjson extra_max "${TRIAGE_STATE_MAX_EXTRA_FOOTER}" '
-    def nofold: gsub("(?i)<(?=(summary|details)\\b)"; "&lt;");
-    def safe: gsub("<!--"; "&lt;!--") | nofold;
+    # The escape for one line outside a fenced code block: every "<!--" and
+    # every <summary>/<details> opener (the marker, fold and hiding rules
+    # in the comment above).
+    def esc_line: gsub("<!--"; "&lt;!--") | gsub("(?i)<(?=(summary|details)\\b)"; "&lt;");
+    # safe applies esc_line to every line outside a fenced code block
+    # (``` or ~~~, up to three spaces in, closed by a run at least as long,
+    # as open_fence reads them) and leaves the lines inside one as written:
+    # there the openers render as code, inert on every tracker, and escaping
+    # them corrupts the quoted code.
+    def safe:
+      split("\n") as $ls
+      | (reduce $ls[] as $l
+          ({f: null, out: []};
+           . as $st
+           | (if $st.f != null then
+               (if ($l | test("^ {0,3}" + $st.f[0:1] + "{" + ($st.f | length | tostring) + ",}\\s*$"))
+                then null else $st.f end)
+             else
+               (($l | (capture("^ {0,3}(?<f>`{3,})[^`]*$") // capture("^ {0,3}(?<f>~{3,})")) | .f) // null)
+             end) as $nf
+           | {f: $nf, out: ($st.out + [($l | if $st.f == null then esc_line else . end)])})) as $esc
+      | ($esc.out | join("\n"));
     ($agent_in | safe) as $agent | ($footer_raw | safe) as $footer_in |
     def clip($n): if length > $n then .[0:($n - 1)] + "…" else . end;
     def line($full; $name_max):

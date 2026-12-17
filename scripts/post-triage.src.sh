@@ -752,6 +752,10 @@ ${FAILED_DISPATCHES}"
         MOVE_FAILURE_HINT+=" Run \`/fs-triage\` to retry; the move resumes where it stopped instead of opening a second issue."
       fi
       echo "ERROR: failed to move issue to '$(_gha_sanitize "${MOVE_TARGET}")' (fullsend issues move exited ${MOVE_RC})" >&2
+      # This early exit skips the neutralize the tail applies, so escape the
+      # agent text here: the comment is posted under the run-scoped sticky
+      # marker and passes every step 2e trust check.
+      COMMENT=$(triage_state_neutralize "${COMMENT}") || exit 1
       if ! tracker_post_comment "${COMMENT}
 
 **Move failed:** the move to \`${MOVE_TARGET}\` did not complete. ${MOVE_FAILURE_HINT}"; then

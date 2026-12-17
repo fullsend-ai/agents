@@ -239,7 +239,7 @@
         "verified": { "type": "boolean", "description": "True only when this run checked the evidence itself." }
       },
       "if": {
-        "properties": { "cause": { "pattern": "^[\\t\\r\\n ]*Other(?:[\\r\\n\\t]+| )open(?:[\\r\\n\\t]+| )candidates[\\t\\r\\n ]*$" } },
+        "properties": { "cause": { "pattern": "^\\s*Other\\s+open\\s+candidates\\s*$" } },
         "required": ["cause"]
       },
       "then": {
