@@ -194,13 +194,16 @@ fi
 # ---------------------------------------------------------------------------
 CODE_HARNESS="${REPO_ROOT}/harness/code.yaml"
 
-# CODE_ALLOWED_TARGET_BRANCHES is optional. Mapping it through env.runner
-# makes fullsend reject runs where the host does not define it, before the
-# post-script can safely fall back to the repository default branch.
-if yq -e '.env.runner | has("CODE_ALLOWED_TARGET_BRANCHES")' "${CODE_HARNESS}" >/dev/null; then
-  assert_fail "code-optional-target-branches-not-required" "CODE_ALLOWED_TARGET_BRANCHES must not be mapped through env.runner"
+# CODE_ALLOWED_TARGET_BRANCHES is optional. It is declared in env.runner as an
+# empty literal so a harness: block can override it (ADR 0162) while the
+# post-script still falls back to the repository default branch. A ${VAR}
+# passthrough would make fullsend reject runs where the host does not define it.
+code_allowed_branches="$(yq -r '.env.runner.CODE_ALLOWED_TARGET_BRANCHES // "<unset>"' "${CODE_HARNESS}")"
+if [[ "${code_allowed_branches}" == "" ]]; then
+  assert_pass "code-optional-target-branches-empty-literal"
 else
-  assert_pass "code-optional-target-branches-not-required"
+  assert_fail "code-optional-target-branches-empty-literal" \
+    "CODE_ALLOWED_TARGET_BRANCHES must be declared in env.runner as an empty literal, got: ${code_allowed_branches}"
 fi
 
 # when: must guard event.source so non-Jira runs skip instead of CEL-erroring.
