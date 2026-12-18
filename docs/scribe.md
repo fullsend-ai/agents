@@ -263,10 +263,10 @@ env:
   the separately emitted criteria (or the legacy `## Acceptance criteria`
   section) to that field as an Atlassian Document Format (ADF) list. Checked
   and unchecked markers remain visible as symbols, not interactive tasks.
-  Scribe keeps the checklist in the initial description and removes it only
-  in the same Jira edit that sets the field. The same sensitive-content,
-  suspicious-Unicode and 15,000-character gates apply. When unset, or on
-  GitHub/GitLab, criteria stay in the description.
+  Scribe also keeps the checklist in the description. It never rewrites the
+  description after creation, so it cannot overwrite a user or automation edit.
+  The same sensitive-content, suspicious-Unicode and 15,000-character gates
+  apply. When unset, or on GitHub/GitLab, criteria appear only in the description.
 - `SCRIBE_JIRA_ACTIVITY_TYPE_FIELD` targets a Jira single-select field. Scribe
   reads the configured project and issue type's create metadata before the
   agent runs and passes eligible option names, not IDs, in `activity_types`.
@@ -289,7 +289,10 @@ once and still attempts the edit, since an edit-only textarea can be valid.
 Each field is written independently after creation through `fullsend issues
 set-fields`, so Jira rejecting one cannot block the other or fail the run.
 Acceptance Criteria requires a Fullsend build with Jira `set-fields --field-file`
-support; both the textarea and description are sent in the same edit.
+support (fullsend#10631); Activity Type uses `set-fields --field`. If the
+installed CLI lacks a required flag, Scribe logs an upgrade warning and skips
+only the unsupported updates in live and dry runs. Issue creation still proceeds
+in live mode.
 Fullsend retries transient field edits; Scribe does not replay issue creation.
 Scribe skips field
 writes if the runner's Jira REST endpoint cannot be verified against the site
@@ -298,8 +301,8 @@ summary and Slack (when configured). Dry
 runs show the planned field routing without creating or updating issues.
 
 If Jira rejects the Acceptance Criteria edit, the checklist remains in the
-description. After correcting field configuration or permissions, move it
-manually; rerunning skips the existing issue as a duplicate.
+description. After correcting field configuration or permissions, copy it to
+the textarea manually; rerunning skips the existing issue as a duplicate.
 
 Meeting-derived content is sensitive. Run Jira-backed scribe in a private
 deployment and keep CI logs and artifacts private, including on dry-runs.

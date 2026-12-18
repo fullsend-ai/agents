@@ -1456,17 +1456,26 @@ tracker_set_fields() {
   _scribe_jira_fullsend set-fields --from-url "${url}" "$@" >/dev/null 2>&1
 }
 
-# Read back the ADF produced by Fullsend's Markdown converter. Remove only
-# the appended fallback heading and its single blockquote, leaving the rest
-# of the description in its original ADF rather than converting it again.
-tracker_description_without_fallback() {
-  # Jira and jq diagnostics may echo description content; callers warn without it.
-  _scribe_jira_api GET "/issue/$1?fields=description" 2>/dev/null | jq -ec '
-    .fields.description | select(.type == "doc" and (.content | length) > 2) |
-    select(.content[-2] | .type == "heading" and .attrs.level == 2 and
-      ([.content[].text] | join("") == "Acceptance criteria")) |
-    select(.content[-1].type == "blockquote") | .content |= .[:-2]
-  ' 2>/dev/null
+# Some older CLIs return parent help with exit code 0 for an unknown command.
+# Check the exact flag names before enabling either optional write.
+_scribe_jira_check_field_support() {
+  local help
+  [[ -n "${SCRIBE_JIRA_ACCEPTANCE_FIELD}${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}" ]] || return 0
+  if ! help=$(fullsend issues set-fields --help 2>/dev/null) ||
+      ! grep -qE '^[[:space:]]+fullsend issues set-fields([[:space:]]|$)' <<< "${help}"; then
+    echo "WARNING: Skipping Jira custom-field updates; upgrade Fullsend to a build with 'issues set-fields' (and --field-file for Acceptance Criteria)" >&2
+    SCRIBE_JIRA_ACCEPTANCE_FIELD=""
+    SCRIBE_JIRA_ACTIVITY_TYPE_FIELD=""
+    return 0
+  fi
+  if [[ -n "${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}" ]] && ! grep -qE '^[[:space:]]+--field[[:space:]]' <<< "${help}"; then
+    echo "WARNING: Skipping Jira Activity Type; upgrade Fullsend to a build with 'issues set-fields --field'" >&2
+    SCRIBE_JIRA_ACTIVITY_TYPE_FIELD=""
+  fi
+  if [[ -n "${SCRIBE_JIRA_ACCEPTANCE_FIELD}" ]] && ! grep -qE '^[[:space:]]+--field-file[[:space:]]' <<< "${help}"; then
+    echo "WARNING: Skipping Jira Acceptance Criteria; upgrade Fullsend to a build with 'issues set-fields --field-file' (fullsend#10631)" >&2
+    SCRIBE_JIRA_ACCEPTANCE_FIELD=""
+  fi
 }
 
 # Jira Cloud v3 textarea fields require ADF rather than the v2 string.
@@ -1636,6 +1645,7 @@ tracker_validate_create() {
     SCRIBE_JIRA_LABELS_AVAILABLE=false
     echo "WARNING: issue type '$(_gha_sanitize "${SCRIBE_JIRA_ISSUE_TYPE}")' in Jira project ${SCRIBE_JIRA_PROJECT} has no Labels field on its create screen; labels will be omitted" >&2
   fi
+  _scribe_jira_check_field_support
 }
 
 # Rerun protection: print the browse URL of an issue in the configured
@@ -2324,9 +2334,6 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
   AC_VALUE=""
   if [[ -n "${AC_FIELD}" && "${AC}" =~ [^[:space:]] ]]; then
     AC_VALUE=$(printf '%s' "${AC}" | tracker_acceptance_value)
-    # Append a distinct ADF block that can be removed in the same Jira edit
-    # that sets the custom field. If that edit fails, the checklist stays here.
-    FULL_BODY="${BANNER}${BODY_WITHOUT_AC}"$'\n\n## Acceptance criteria\n\n'"$(sed 's/^/> /' <<< "${AC}")"
   fi
   ACTIVITY_VALUE=""
   if [[ -n "${ACTIVITY_FIELD}" ]] && jq -e ".new_issues[${i}] | has(\"activity_type\")" "${RESULT_FILE}" >/dev/null; then
@@ -2388,16 +2395,10 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
         [[ -z "${AC_VALUE}" ]] || warn_jira_field "${ISSUE_KEY}" "${AC_FIELD}" "Jira site could not be verified"
         [[ -z "${ACTIVITY_VALUE}" ]] || warn_jira_field "${ISSUE_KEY}" "${ACTIVITY_FIELD}" "Jira site could not be verified"
       else
-        if [[ -n "${AC_VALUE}" ]]; then
-          if DESCRIPTION=$(tracker_description_without_fallback "${ISSUE_KEY}"); then
-            if ! tracker_set_fields "${ISSUE_URL}" \
-                --field-file "${AC_FIELD}="<(printf '%s' "${AC_VALUE}") \
-                --field-file "description="<(printf '%s' "${DESCRIPTION}"); then
-              warn_jira_field "${ISSUE_KEY}" "${AC_FIELD}" "field update failed"
-            fi
-          else
-            warn_jira_field "${ISSUE_KEY}" "${AC_FIELD}" "could not read description fallback"
-          fi
+        # Do not rewrite the description: a user or automation may have edited it.
+        if [[ -n "${AC_VALUE}" ]] && ! tracker_set_fields "${ISSUE_URL}" \
+            --field-file "${AC_FIELD}="<(printf '%s' "${AC_VALUE}"); then
+          warn_jira_field "${ISSUE_KEY}" "${AC_FIELD}" "field update failed"
         fi
         if [[ -n "${ACTIVITY_VALUE}" ]] && ! tracker_set_fields "${ISSUE_URL}" \
             --field "${ACTIVITY_FIELD}:string/select=${ACTIVITY_VALUE}"; then

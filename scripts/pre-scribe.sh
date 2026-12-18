@@ -1454,17 +1454,26 @@ tracker_set_fields() {
   _scribe_jira_fullsend set-fields --from-url "${url}" "$@" >/dev/null 2>&1
 }
 
-# Read back the ADF produced by Fullsend's Markdown converter. Remove only
-# the appended fallback heading and its single blockquote, leaving the rest
-# of the description in its original ADF rather than converting it again.
-tracker_description_without_fallback() {
-  # Jira and jq diagnostics may echo description content; callers warn without it.
-  _scribe_jira_api GET "/issue/$1?fields=description" 2>/dev/null | jq -ec '
-    .fields.description | select(.type == "doc" and (.content | length) > 2) |
-    select(.content[-2] | .type == "heading" and .attrs.level == 2 and
-      ([.content[].text] | join("") == "Acceptance criteria")) |
-    select(.content[-1].type == "blockquote") | .content |= .[:-2]
-  ' 2>/dev/null
+# Some older CLIs return parent help with exit code 0 for an unknown command.
+# Check the exact flag names before enabling either optional write.
+_scribe_jira_check_field_support() {
+  local help
+  [[ -n "${SCRIBE_JIRA_ACCEPTANCE_FIELD}${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}" ]] || return 0
+  if ! help=$(fullsend issues set-fields --help 2>/dev/null) ||
+      ! grep -qE '^[[:space:]]+fullsend issues set-fields([[:space:]]|$)' <<< "${help}"; then
+    echo "WARNING: Skipping Jira custom-field updates; upgrade Fullsend to a build with 'issues set-fields' (and --field-file for Acceptance Criteria)" >&2
+    SCRIBE_JIRA_ACCEPTANCE_FIELD=""
+    SCRIBE_JIRA_ACTIVITY_TYPE_FIELD=""
+    return 0
+  fi
+  if [[ -n "${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}" ]] && ! grep -qE '^[[:space:]]+--field[[:space:]]' <<< "${help}"; then
+    echo "WARNING: Skipping Jira Activity Type; upgrade Fullsend to a build with 'issues set-fields --field'" >&2
+    SCRIBE_JIRA_ACTIVITY_TYPE_FIELD=""
+  fi
+  if [[ -n "${SCRIBE_JIRA_ACCEPTANCE_FIELD}" ]] && ! grep -qE '^[[:space:]]+--field-file[[:space:]]' <<< "${help}"; then
+    echo "WARNING: Skipping Jira Acceptance Criteria; upgrade Fullsend to a build with 'issues set-fields --field-file' (fullsend#10631)" >&2
+    SCRIBE_JIRA_ACCEPTANCE_FIELD=""
+  fi
 }
 
 # Jira Cloud v3 textarea fields require ADF rather than the v2 string.
@@ -1634,6 +1643,7 @@ tracker_validate_create() {
     SCRIBE_JIRA_LABELS_AVAILABLE=false
     echo "WARNING: issue type '$(_gha_sanitize "${SCRIBE_JIRA_ISSUE_TYPE}")' in Jira project ${SCRIBE_JIRA_PROJECT} has no Labels field on its create screen; labels will be omitted" >&2
   fi
+  _scribe_jira_check_field_support
 }
 
 # Rerun protection: print the browse URL of an issue in the configured

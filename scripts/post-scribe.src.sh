@@ -605,9 +605,6 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
   AC_VALUE=""
   if [[ -n "${AC_FIELD}" && "${AC}" =~ [^[:space:]] ]]; then
     AC_VALUE=$(printf '%s' "${AC}" | tracker_acceptance_value)
-    # Append a distinct ADF block that can be removed in the same Jira edit
-    # that sets the custom field. If that edit fails, the checklist stays here.
-    FULL_BODY="${BANNER}${BODY_WITHOUT_AC}"$'\n\n## Acceptance criteria\n\n'"$(sed 's/^/> /' <<< "${AC}")"
   fi
   ACTIVITY_VALUE=""
   if [[ -n "${ACTIVITY_FIELD}" ]] && jq -e ".new_issues[${i}] | has(\"activity_type\")" "${RESULT_FILE}" >/dev/null; then
@@ -669,16 +666,10 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
         [[ -z "${AC_VALUE}" ]] || warn_jira_field "${ISSUE_KEY}" "${AC_FIELD}" "Jira site could not be verified"
         [[ -z "${ACTIVITY_VALUE}" ]] || warn_jira_field "${ISSUE_KEY}" "${ACTIVITY_FIELD}" "Jira site could not be verified"
       else
-        if [[ -n "${AC_VALUE}" ]]; then
-          if DESCRIPTION=$(tracker_description_without_fallback "${ISSUE_KEY}"); then
-            if ! tracker_set_fields "${ISSUE_URL}" \
-                --field-file "${AC_FIELD}="<(printf '%s' "${AC_VALUE}") \
-                --field-file "description="<(printf '%s' "${DESCRIPTION}"); then
-              warn_jira_field "${ISSUE_KEY}" "${AC_FIELD}" "field update failed"
-            fi
-          else
-            warn_jira_field "${ISSUE_KEY}" "${AC_FIELD}" "could not read description fallback"
-          fi
+        # Do not rewrite the description: a user or automation may have edited it.
+        if [[ -n "${AC_VALUE}" ]] && ! tracker_set_fields "${ISSUE_URL}" \
+            --field-file "${AC_FIELD}="<(printf '%s' "${AC_VALUE}"); then
+          warn_jira_field "${ISSUE_KEY}" "${AC_FIELD}" "field update failed"
         fi
         if [[ -n "${ACTIVITY_VALUE}" ]] && ! tracker_set_fields "${ISSUE_URL}" \
             --field "${ACTIVITY_FIELD}:string/select=${ACTIVITY_VALUE}"; then
