@@ -1813,8 +1813,8 @@ MOCKEOF
 }
 
 # A first mint inside a command substitution, with stdout redirected to a
-# file, sends its mask line to stderr. When the REST call then fails, the
-# error that echoes curl's stderr must not print the token.
+# file, sends its mask line to stderr. When the REST read fails, its
+# diagnostics must not print the token outside a mask line.
 test_jira_client_mint_then_curl_failure() {
   local test_name="jira/client-subshell-mint-curl-failure"
   local jira_bin="${TMPDIR}/jira-bin-mint-fail"
@@ -1848,9 +1848,9 @@ MOCKEOF
       set -euo pipefail
       _gha_sanitize() { printf "%s" "$1"; }
       source "$1/lib/jira-scribe-ops.lib.sh"
-      r="$(_scribe_jira_api_with_status GET /myself)" || true
+      r="$(_scribe_jira_api GET /myself)" || exit "$?"
     ' _ "${SCRIPT_DIR}" > "${TMPDIR}/mint-fail.out" 2> "${TMPDIR}/mint-fail.err" || rc=$?
-  if [[ ${rc} -ne 0 ]] || ! grep -qF "Jira API error: curl failed" "${TMPDIR}/mint-fail.err" \
+  if [[ ${rc} -ne 7 ]] || ! grep -qF "curl: (7) Failed to connect" "${TMPDIR}/mint-fail.err" \
     || grep -h "subshell-tok-xyz" "${TMPDIR}/mint-fail.out" "${TMPDIR}/mint-fail.err" | grep -qv '^::add-mask::'; then
     echo "FAIL: ${test_name} — the token was printed outside a mask line, or no curl error was reported (rc=${rc})"
     FAILURES=$((FAILURES + 1))

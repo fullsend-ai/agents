@@ -237,10 +237,10 @@ directory's `config.yaml` (`FULLSEND_DIR`).** `pre-scribe.sh` fails before
 the agent runs when `FULLSEND_DIR` is unset. The post-script validates CLI
 availability at preflight time (including dry-run) and fails with a clear
 error if the subcommand is missing.
-Labels are applied in a follow-up REST `PUT /issue/{key}` call because
-the CLI does not yet support a `--labels` flag; a label PUT failure is
-recorded in the run summary and Slack notification so operators can fix
-labels manually. The surrounding validation (createmeta checks, duplicate
+Labels are applied individually with `fullsend issues add-label` after
+creation. A failed label update is recorded in the run summary and Slack
+notification so operators can fix missing labels manually. The surrounding
+validation (createmeta checks, duplicate
 detection, content gates) remains in the post-script. This is not an
 adoption or fork of
 [konflux-ci/scribe4jira](https://github.com/konflux-ci/scribe4jira). It
@@ -286,9 +286,12 @@ or it has no enabled options with usable IDs. If Acceptance Criteria is on the
 create screen, Scribe checks that it's a textarea. If it's absent, Scribe warns
 once and still attempts the edit, since an edit-only textarea can be valid.
 
-Each field is written independently after creation, so Jira rejecting one
-cannot block the other or fail the run. Scribe retries transient edit failures
-without retrying issue creation. It skips field
+Each field is written independently after creation through `fullsend issues
+set-fields`, so Jira rejecting one cannot block the other or fail the run.
+Acceptance Criteria requires a Fullsend build with Jira `set-fields --field-file`
+support; both the textarea and description are sent in the same edit.
+Fullsend retries transient field edits; Scribe does not replay issue creation.
+Scribe skips field
 writes if the runner's Jira REST endpoint cannot be verified against the site
 in the URL returned by Fullsend. Field warnings appear in logs, the step
 summary and Slack (when configured). Dry

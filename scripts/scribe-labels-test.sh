@@ -37,9 +37,11 @@ for forge in github gitlab jira; do
     forge_normalize_labels '[]' fs:scribe:meeting-notes
     forge_normalize_labels '[]' fs:fix:off
     if [[ "${forge}" == jira ]]; then
-      fullsend() { cat >/dev/null; echo '{"key":"PROJ-1","url":"https://example.atlassian.net/browse/PROJ-1"}'; }
+      fullsend() {
+        if [[ "$2" == add-label ]]; then printf '%s\n' "$*" >>"${payload_log}"; return; fi
+        cat >/dev/null; echo '{"key":"PROJ-1","url":"https://example.atlassian.net/browse/PROJ-1"}'
+      }
       jira_auth_fullsend() { local cmd="$1"; shift 3; "${cmd}" "$@"; }
-      _scribe_jira_api_with_status() { printf '%s\n' "$*" >>"${payload_log}"; }
       printf 'Issue body' | tracker_create_issue org/repo Title "${attack}" meeting-notes >/dev/null
     elif [[ "${forge}" == github ]]; then
       gh() { printf '%s\n' "$*" >>"${payload_log}"; echo 'https://github.com/org/repo/issues/1'; }
@@ -60,7 +62,7 @@ for forge in github gitlab jira; do
   case "${forge}" in
     github) expected='--label meeting-notes,team:platform,area/api' ;;
     gitlab) expected='labels=meeting-notes,team:platform,area/api' ;;
-    jira) expected='"add": "meeting-notes"' ;;
+    jira) expected='--label meeting-notes' ;;
   esac
   if [[ "${payload}" != *"${expected}"* ]] || [[ "${payload}" == *fs:code:ready* || "${payload}" == *risk/low* || "${payload}" == *fullsend-no-fix* ]]; then
     echo "FAIL: ${forge}/write boundary: ${payload}"
@@ -113,12 +115,14 @@ payload_log=$(mktemp)
   export SCRIBE_JIRA_PROJECT="PROJ" FULLSEND_DIR="/unused" SCRIBE_JIRA_LABELS="meeting-notes,area/api"
   # shellcheck source=lib/jira-scribe-ops.lib.sh
   source "${SCRIPT_DIR}/lib/jira-scribe-ops.lib.sh"
-  fullsend() { cat >/dev/null; echo '{"key":"PROJ-1","url":"https://example.atlassian.net/browse/PROJ-1"}'; }
+  fullsend() {
+    if [[ "$2" == add-label ]]; then printf '%s\n' "$*" >>"${payload_log}"; return; fi
+    cat >/dev/null; echo '{"key":"PROJ-1","url":"https://example.atlassian.net/browse/PROJ-1"}'
+  }
   jira_auth_fullsend() { local cmd="$1"; shift 3; "${cmd}" "$@"; }
-  _scribe_jira_api_with_status() { printf '%s\n' "$*" >>"${payload_log}"; }
   printf 'Issue body' | tracker_create_issue org/repo Title '' fs:scribe:meeting-notes >/dev/null
 )
-if [[ "$(cat "${payload_log}")" == *'"add": "fs:scribe:meeting-notes"'* ]]; then
+if [[ "$(cat "${payload_log}")" == *'--label fs:scribe:meeting-notes'* ]]; then
   echo "PASS: jira/provenance label written when proposed labels are empty"
 else
   echo "FAIL: jira/provenance label written when proposed labels are empty: $(cat "${payload_log}")"

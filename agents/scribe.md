@@ -207,4 +207,4 @@ invent a label.
 - Do not use triple-backtick fenced code blocks in `summary`, `new_issues[].body`, or `new_issues[].acceptance_criteria` — the post-script rejects them. Reference config keys and identifiers inline (e.g. `` `SCRIBE_DRY_RUN` ``) instead.
 - The schema has NO `comment` field. For topics with `existing_issue`, put the FULL formatted comment (per the comment format section) directly into `summary`. The post-script posts `summary` as the issue comment body.
 - For omitted topics (non-empty `omit_reason`) and topics with `public_safe: false`, set `summary` to `null`. The post-script never posts these entries, so do not restate their content. Every other topic requires a non-empty string `summary`.
-- Only use properties defined in the example above. No extra fields — `additionalProperties: false` is enforced.
+- Only use properties defined in the result schema. The example is illustrative; optional `new_issues[].activity_type` is allowed when an eligible Jira option fits. No extra fields — `additionalProperties: false` is enforced.

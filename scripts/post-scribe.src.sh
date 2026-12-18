@@ -342,15 +342,6 @@ warn_jira_field() {
   JIRA_FIELD_WARNINGS+=("${message}")
 }
 
-write_jira_field() {
-  local key="$1" field="$2" value="$3" description="${4:-null}" payload
-  if ! payload=$(jq -ec --arg field "${field}" --slurpfile description <(printf '%s' "${description}") \
-    '{fields: ({($field): .} + (if $description[0] == null then {} else {description: $description[0]} end))}' <<< "${value}") ||
-    ! tracker_put_fields "${key}" "${payload}"; then
-    warn_jira_field "${key}" "${field}" "PUT failed"
-  fi
-}
-
 # ============================================================
 # Process comment topics (existing issues)
 # ============================================================
@@ -621,7 +612,7 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
   ACTIVITY_VALUE=""
   if [[ -n "${ACTIVITY_FIELD}" ]] && jq -e ".new_issues[${i}] | has(\"activity_type\")" "${RESULT_FILE}" >/dev/null; then
     if ACTIVITY_ID=$(tracker_activity_option_id "${RESULT_FILE}" "${i}"); then
-      ACTIVITY_VALUE=$(jq -cn --arg id "${ACTIVITY_ID}" '{id: $id}')
+      ACTIVITY_VALUE=$(jq -r --argjson index "${i}" '.new_issues[$index].activity_type' "${RESULT_FILE}")
     else
       warn_jira_field "proposal $((i + 1))" "${ACTIVITY_FIELD}" "empty or unmatched Activity Type"
     fi
@@ -680,12 +671,19 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
       else
         if [[ -n "${AC_VALUE}" ]]; then
           if DESCRIPTION=$(tracker_description_without_fallback "${ISSUE_KEY}"); then
-            write_jira_field "${ISSUE_KEY}" "${AC_FIELD}" "${AC_VALUE}" "${DESCRIPTION}"
+            if ! tracker_set_fields "${ISSUE_URL}" \
+                --field-file "${AC_FIELD}="<(printf '%s' "${AC_VALUE}") \
+                --field-file "description="<(printf '%s' "${DESCRIPTION}"); then
+              warn_jira_field "${ISSUE_KEY}" "${AC_FIELD}" "field update failed"
+            fi
           else
             warn_jira_field "${ISSUE_KEY}" "${AC_FIELD}" "could not read description fallback"
           fi
         fi
-        [[ -z "${ACTIVITY_VALUE}" ]] || write_jira_field "${ISSUE_KEY}" "${ACTIVITY_FIELD}" "${ACTIVITY_VALUE}"
+        if [[ -n "${ACTIVITY_VALUE}" ]] && ! tracker_set_fields "${ISSUE_URL}" \
+            --field "${ACTIVITY_FIELD}:string/select=${ACTIVITY_VALUE}"; then
+          warn_jira_field "${ISSUE_KEY}" "${ACTIVITY_FIELD}" "field update failed"
+        fi
       fi
     fi
   fi
@@ -771,7 +769,7 @@ echo "    Content gate: ${CONTENT_GATE_REJECTIONS}"
 echo "  New proposals reviewed: ${NEW_COUNT}"
 [[ "${SKIPPED_NEW_ISSUES}" -gt 0 ]] && echo "  Skipped new issues (mode): ${SKIPPED_NEW_ISSUES}"
 if [[ "${JIRA_LABEL_FAILURES}" -gt 0 ]]; then
-  echo "  Label failures: ${JIRA_LABEL_FAILURES} issue(s) created without labels: ${JIRA_LABEL_FAILURE_KEYS[*]}"
+  echo "  Label failures: ${JIRA_LABEL_FAILURES} issue(s) with incomplete label updates: ${JIRA_LABEL_FAILURE_KEYS[*]}"
 fi
 echo "=================================="
 
@@ -826,7 +824,7 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
   fi
 
   if [[ "${JIRA_LABEL_FAILURES}" -gt 0 ]]; then
-    echo "> :warning: **${JIRA_LABEL_FAILURES}** issue(s) created without labels (label PUT failed): ${JIRA_LABEL_FAILURE_KEYS[*]}"
+    echo "> :warning: **${JIRA_LABEL_FAILURES}** issue(s) with incomplete label updates: ${JIRA_LABEL_FAILURE_KEYS[*]}"
     echo ""
   fi
   if [[ ${#JIRA_FIELD_WARNINGS[@]} -gt 0 ]]; then

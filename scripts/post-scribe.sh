@@ -1223,41 +1223,6 @@ _scribe_jira_api() {
     "$@"
 }
 
-# Like _scribe_jira_api but captures the HTTP status code and returns the
-# response body even on error, so callers can log field-level rejection
-# reasons instead of a generic "failed" message.
-_scribe_jira_api_with_status() {
-  local method="$1"
-  shift
-  local endpoint="$1"
-  shift
-  local err_file raw http_code body
-  err_file=$(mktemp)
-  raw=$(jira_auth_curl "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
-    --silent --show-error \
-    --connect-timeout 10 --max-time 30 \
-    --header "Content-Type: application/json" \
-    --header "Accept: application/json" \
-    --request "${method}" \
-    --write-out '\n%{http_code}' \
-    "${SCRIBE_JIRA_API_BASE}/rest/api/3${endpoint}" \
-    "$@" 2>"${err_file}") || {
-    echo "Jira API error: curl failed — $(_gha_sanitize "$(grep -v '^::add-mask::' "${err_file}")")" >&2
-    rm -f "${err_file}"
-    return 1
-  }
-  rm -f "${err_file}"
-  http_code=$(printf '%s' "${raw}" | tail -1)
-  body=$(printf '%s' "${raw}" | sed '$d')
-  if [[ "${http_code}" -lt 200 || "${http_code}" -ge 300 ]]; then
-    local errors
-    errors=$(printf '%s' "${body}" | jq -r '(.errorMessages // []) + [(.errors // {} | to_entries[] | "\(.key): \(.value)")] | join("; ")' 2>/dev/null || echo "")
-    echo "Jira API error (HTTP ${http_code}): $(_gha_sanitize "${errors:-${body}}")" >&2
-    return 1
-  fi
-  printf '%s' "${body}"
-}
-
 # Escape a value for use inside a double-quoted JQL string literal.
 _scribe_jql_quote() {
   local val="$1"
@@ -1425,18 +1390,26 @@ _scribe_jira_filter_labels() {
   '
 }
 
-# Add labels to an existing Jira issue via the REST API. Labels can be
+# Add labels to an existing Jira issue via Fullsend. Labels can be
 # passed as a JSON array or a comma-separated list. Labels are filtered
 # through _scribe_jira_filter_labels (allowlist, format, count cap).
 _scribe_jira_add_labels() {
   local key="$1" labels="$2"
-  local labels_json ops
+  local labels_json label failed=0
   labels_json=$(_scribe_jira_filter_labels "${labels}" "${3:-}")
-  if [[ "$(printf '%s' "${labels_json}" | jq 'length')" -eq 0 ]]; then
-    return 0
-  fi
-  ops=$(printf '%s' "${labels_json}" | jq '{update:{labels:[.[] | {add:.}]}}')
-  _scribe_jira_api_with_status PUT "/issue/${key}" --data "${ops}" > /dev/null
+  while IFS= read -r label; do
+    # CLI diagnostics may echo tracker content; the caller reports failure.
+    _scribe_jira_fullsend add-label --project "${SCRIBE_JIRA_PROJECT}" \
+      --number "${key##*-}" --label "${label}" >/dev/null 2>&1 || failed=1
+  done < <(jq -r '.[]' <<< "${labels_json}")
+  return "${failed}"
+}
+
+_scribe_jira_fullsend() {
+  local operation="$1"
+  shift
+  jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
+    issues "${operation}" --tracker jira --fullsend-dir "${FULLSEND_DIR}" "$@"
 }
 
 # Shared jq predicate for decoded labels that can be presented to the model
@@ -1475,34 +1448,12 @@ tracker_activity_labels() {
   ' <<< "${SCRIBE_JIRA_ACTIVITY_OPTIONS}"
 }
 
-# Retry only these idempotent field assignments, never creates or label adds.
-# Keep response bodies and curl diagnostics out of logs (they may echo content).
-tracker_put_fields() {
-  local key="$1" payload="$2" attempt status rc
-  [[ "${key}" =~ ^${SCRIBE_JIRA_PROJECT}-[0-9]+$ ]] || return 1
-  for attempt in 1 2 3; do
-    rc=0
-    status=$(jira_auth_curl "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
-      --silent --connect-timeout 10 --max-time 30 \
-      --header 'Content-Type: application/json' --request PUT \
-      --output /dev/null --write-out '%{http_code}' \
-      --data-binary @- "${SCRIBE_JIRA_API_BASE}/rest/api/3/issue/${key}" \
-      <<< "${payload}" 2>/dev/null) || rc=$?
-    if [[ "${rc}" == 0 ]]; then
-      case "${status}" in
-        2[0-9][0-9]) return 0 ;;
-        408|429|500|502|503|504) ;;
-        *) return 1 ;;
-      esac
-    else
-      case "${rc}" in
-        5|6|7|18|28|52|55|56) ;;
-        *) return 1 ;;
-      esac
-    fi
-    [[ "${attempt}" != 3 ]] || return 1
-    sleep "${attempt}"
-  done
+tracker_set_fields() {
+  local url="$1"
+  shift
+  # Fullsend verifies the URL and retries idempotent Jira PUTs. Suppress
+  # diagnostics here because Jira can echo field values in its response.
+  _scribe_jira_fullsend set-fields --from-url "${url}" "$@" >/dev/null 2>&1
 }
 
 # Read back the ADF produced by Fullsend's Markdown converter. Remove only
@@ -1730,7 +1681,7 @@ tracker_find_existing_issue() {
 #
 # Delegates the actual POST to `fullsend issues create --tracker jira`,
 # which handles Markdown-to-ADF conversion and the Jira REST call.
-# Labels are added separately via the REST API because the CLI does not
+# Labels are added separately via `fullsend issues add-label` because create does not
 # support a --labels flag.
 tracker_create_issue() {
   local _repo="$1" title="$2" labels="$3"
@@ -1740,10 +1691,7 @@ tracker_create_issue() {
     echo "ERROR: tracker_create_issue: FULLSEND_DIR is not set; the fullsend CLI needs it for the tracker.jira settings" >&2
     return 1
   fi
-  response=$(printf '%s' "${body}" | jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
-    issues create \
-    --tracker jira \
-    --fullsend-dir "${FULLSEND_DIR}" \
+  response=$(printf '%s' "${body}" | _scribe_jira_fullsend create \
     --project "${SCRIBE_JIRA_PROJECT}" \
     --type "${SCRIBE_JIRA_ISSUE_TYPE}" \
     --title "${title}" \
@@ -1758,12 +1706,10 @@ tracker_create_issue() {
     return 1
   fi
   # tracker_validate_create sets SCRIBE_JIRA_LABELS_AVAILABLE=false when the
-  # create screen has no Labels field; sending it would fail every create.
+  # create screen has no Labels field.
   # Note: SCRIBE_JIRA_LABELS_AVAILABLE is validated against createmeta (create
-  # screen). The label PUT uses the edit screen, which usually agrees with the
-  # create screen for the Labels field but is not separately validated. If the
-  # edit screen differs, the PUT will fail and the issue is created without
-  # labels — surfaced in the step summary and Slack output below.
+  # screen). If a separate label edit fails, it is surfaced in the step
+  # summary and Slack output below.
   local label_failed=false rest_site="${SCRIBE_JIRA_API_BASE}" same_site=false
   # Only opt-in field edits require site verification. A synthesized browse
   # URL is useful for reporting but does not prove where the CLI created it.
@@ -1779,7 +1725,7 @@ tracker_create_issue() {
   fi
   if [[ "${SCRIBE_JIRA_LABELS_AVAILABLE:-true}" == "true" ]] && [[ -n "${labels}" || -n "${4:-}" ]]; then
     if ! _scribe_jira_add_labels "${key}" "${labels}" "${4:-}"; then
-      echo "WARNING: tracker_create_issue: failed to add labels to ${key} (issue created without labels)" >&2
+      echo "WARNING: tracker_create_issue: failed to add one or more labels to ${key}" >&2
       label_failed=true
     fi
   fi
@@ -2115,15 +2061,6 @@ warn_jira_field() {
   JIRA_FIELD_WARNINGS+=("${message}")
 }
 
-write_jira_field() {
-  local key="$1" field="$2" value="$3" description="${4:-null}" payload
-  if ! payload=$(jq -ec --arg field "${field}" --slurpfile description <(printf '%s' "${description}") \
-    '{fields: ({($field): .} + (if $description[0] == null then {} else {description: $description[0]} end))}' <<< "${value}") ||
-    ! tracker_put_fields "${key}" "${payload}"; then
-    warn_jira_field "${key}" "${field}" "PUT failed"
-  fi
-}
-
 # ============================================================
 # Process comment topics (existing issues)
 # ============================================================
@@ -2394,7 +2331,7 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
   ACTIVITY_VALUE=""
   if [[ -n "${ACTIVITY_FIELD}" ]] && jq -e ".new_issues[${i}] | has(\"activity_type\")" "${RESULT_FILE}" >/dev/null; then
     if ACTIVITY_ID=$(tracker_activity_option_id "${RESULT_FILE}" "${i}"); then
-      ACTIVITY_VALUE=$(jq -cn --arg id "${ACTIVITY_ID}" '{id: $id}')
+      ACTIVITY_VALUE=$(jq -r --argjson index "${i}" '.new_issues[$index].activity_type' "${RESULT_FILE}")
     else
       warn_jira_field "proposal $((i + 1))" "${ACTIVITY_FIELD}" "empty or unmatched Activity Type"
     fi
@@ -2453,12 +2390,19 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
       else
         if [[ -n "${AC_VALUE}" ]]; then
           if DESCRIPTION=$(tracker_description_without_fallback "${ISSUE_KEY}"); then
-            write_jira_field "${ISSUE_KEY}" "${AC_FIELD}" "${AC_VALUE}" "${DESCRIPTION}"
+            if ! tracker_set_fields "${ISSUE_URL}" \
+                --field-file "${AC_FIELD}="<(printf '%s' "${AC_VALUE}") \
+                --field-file "description="<(printf '%s' "${DESCRIPTION}"); then
+              warn_jira_field "${ISSUE_KEY}" "${AC_FIELD}" "field update failed"
+            fi
           else
             warn_jira_field "${ISSUE_KEY}" "${AC_FIELD}" "could not read description fallback"
           fi
         fi
-        [[ -z "${ACTIVITY_VALUE}" ]] || write_jira_field "${ISSUE_KEY}" "${ACTIVITY_FIELD}" "${ACTIVITY_VALUE}"
+        if [[ -n "${ACTIVITY_VALUE}" ]] && ! tracker_set_fields "${ISSUE_URL}" \
+            --field "${ACTIVITY_FIELD}:string/select=${ACTIVITY_VALUE}"; then
+          warn_jira_field "${ISSUE_KEY}" "${ACTIVITY_FIELD}" "field update failed"
+        fi
       fi
     fi
   fi
@@ -2544,7 +2488,7 @@ echo "    Content gate: ${CONTENT_GATE_REJECTIONS}"
 echo "  New proposals reviewed: ${NEW_COUNT}"
 [[ "${SKIPPED_NEW_ISSUES}" -gt 0 ]] && echo "  Skipped new issues (mode): ${SKIPPED_NEW_ISSUES}"
 if [[ "${JIRA_LABEL_FAILURES}" -gt 0 ]]; then
-  echo "  Label failures: ${JIRA_LABEL_FAILURES} issue(s) created without labels: ${JIRA_LABEL_FAILURE_KEYS[*]}"
+  echo "  Label failures: ${JIRA_LABEL_FAILURES} issue(s) with incomplete label updates: ${JIRA_LABEL_FAILURE_KEYS[*]}"
 fi
 echo "=================================="
 
@@ -2599,7 +2543,7 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
   fi
 
   if [[ "${JIRA_LABEL_FAILURES}" -gt 0 ]]; then
-    echo "> :warning: **${JIRA_LABEL_FAILURES}** issue(s) created without labels (label PUT failed): ${JIRA_LABEL_FAILURE_KEYS[*]}"
+    echo "> :warning: **${JIRA_LABEL_FAILURES}** issue(s) with incomplete label updates: ${JIRA_LABEL_FAILURE_KEYS[*]}"
     echo ""
   fi
   if [[ ${#JIRA_FIELD_WARNINGS[@]} -gt 0 ]]; then

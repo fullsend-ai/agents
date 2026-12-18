@@ -41,6 +41,7 @@ if [[ "\$1" == "issues" ]] && [[ "\$2" == "create" ]]; then
   fi
   # Read --body from stdin if present (consume it so pipe doesn't break)
   cat > "${ISSUE_BODY}"
+  : > "${TMPDIR}/jira-labels.jsonl"
   if [[ "\${JIRA_MOCK_NO_CREATE_URL:-}" == "1" ]]; then
     echo '{"number":100,"key":"PROJ-100"}'
   else
@@ -48,6 +49,46 @@ if [[ "\$1" == "issues" ]] && [[ "\$2" == "create" ]]; then
       '{number:100,key:"PROJ-100",url:(\$site + "/browse/PROJ-100")}'
   fi
   exit 0
+fi
+if [[ "\$2" == add-label || "\$2" == set-fields ]]; then
+  op="\$2"
+  shift 2
+  fields='{}'
+  while (( \$# > 0 )); do
+    case "\$1" in
+      --label)
+        jq -cn --arg label "\$2" '{add:\$label}' >> "${TMPDIR}/jira-labels.jsonl"
+        sed -i.bak '/^LABEL_PUT_DATA=/d' "${CURL_LOG}"
+        printf 'LABEL_PUT_DATA=%s\n' "\$(jq -cs '{update:{labels:.}}' "${TMPDIR}/jira-labels.jsonl")" >> "${CURL_LOG}"
+        [[ "\${JIRA_MOCK_LABEL_FAIL:-}" != 1 ]]
+        exit \$?
+        ;;
+      --field-file)
+        fields=\$(jq -ec --arg id "\${2%%=*}" --slurpfile doc "\${2#*=}" '. + {(\$id):\$doc[0]}' <<< "\${fields}") || exit 1
+        shift
+        ;;
+      --field)
+        key="\${2%%:*}"
+        value="\${2#*=}"
+        case "\${value}" in
+          'Future Sustainability') id=951 ;;
+          Uncategorized) id=952 ;;
+          *) exit 1 ;;
+        esac
+        fields=\$(jq -c --arg id "\${id}" --arg key "\${key}" '{(\$key):{id:\$id}}' <<< '{}')
+        shift
+        ;;
+    esac
+    shift
+  done
+  if [[ "\${op}" == set-fields ]]; then
+    printf 'CUSTOM_PUT_DATA=%s\n' "\$(jq -c '{fields:.}' <<< "\${fields}")" >> "${CURL_LOG}"
+    if [[ -n "\${JIRA_MOCK_CUSTOM_FAIL:-}" && "\${fields}" == *"\"\${JIRA_MOCK_CUSTOM_FAIL}\""* ]]; then
+      echo 'response content must not leak' >&2
+      exit 1
+    fi
+    exit 0
+  fi
 fi
 exit 1
 MOCKEOF
@@ -81,12 +122,6 @@ MOCKEOF
 chmod +x "${MOCK_BIN}/gh"
 
 # Retry tests verify backoff without waiting.
-cat > "${MOCK_BIN}/sleep" <<MOCKEOF
-#!/usr/bin/env bash
-if [[ -z "\${JIRA_MOCK_TRANSIENT:-}" ]]; then exec /bin/sleep "\$@"; fi
-echo "sleep \$*" >> "${CURL_LOG}"
-MOCKEOF
-chmod +x "${MOCK_BIN}/sleep"
 
 cat > "${MOCK_BIN}/curl" <<MOCKEOF
 #!/usr/bin/env bash
@@ -185,39 +220,8 @@ if [[ "\${URL}" == *"atlassian.net/rest/api/3"* ]]; then
       printf '%s' '{"fields":{"description":{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"Related notes"}]},{"type":"heading","attrs":{"level":2},"content":[{"type":"text","text":"Acceptance criteria"}]},{"type":"blockquote","content":[{"type":"paragraph","content":[{"type":"text","text":"Checklist fallback"}]}]}]}}}'
       ;;
     */issue/PROJ-*)
-      if [[ " \$* " == *' --data-binary @- '* ]]; then
-        DATA="\$(cat)"
-        printf 'CUSTOM_PUT_DATA=%s\n' "\$(jq -c . <<< "\${DATA}")" >> "${CURL_LOG}"
-        if [[ -n "\${JIRA_MOCK_CUSTOM_FAIL:-}" && "\${DATA}" == *"\"\${JIRA_MOCK_CUSTOM_FAIL}\""* ]]; then
-          echo 'response content must not leak' >&2
-          printf '400'
-        elif [[ "\${DATA}" == *'"customfield_10718"'* && -n "\${JIRA_MOCK_TRANSIENT:-}" ]]; then
-          ATTEMPT=\$(grep -c '^CUSTOM_PUT_DATA=.*"customfield_10718"' "${CURL_LOG}")
-          case "\${JIRA_MOCK_TRANSIENT}:\${ATTEMPT}" in
-            recover:1) exit 28 ;;
-            recover:2) printf '429' ;;
-            exhaust:*) printf '503' ;;
-            *) printf '204' ;;
-          esac
-        else
-          printf '204'
-        fi
-        exit 0
-      fi
-      # Label PUT on a created issue — log the payload for assertion.
-      # DATA may be multi-line (jq pretty-prints), so compact it for grep.
-      printf 'LABEL_PUT_DATA=%s\n' "\$(printf '%s' "\${DATA}" | tr -d '[:space:]')" >> "${CURL_LOG}"
-      if [[ "\${JIRA_MOCK_LABEL_FAIL:-}" == "1" ]]; then
-        # _scribe_jira_add_labels calls _scribe_jira_api_with_status, which
-        # calls curl without --fail. Simulate a failure by exiting non-zero
-        # so _scribe_jira_api_with_status enters its "curl failed" branch.
-        echo "Field labels does not exist" >&2
-        exit 1
-      fi
-      # _scribe_jira_api_with_status uses --write-out '\n%{http_code}' and
-      # parses the last line as the HTTP status code. The mock must emit a
-      # response body followed by the status code on the last line.
-      printf '\n204'
+      echo 'Jira issue mutations must use Fullsend' >&2
+      exit 22
       ;;
     *)
       exit 22
@@ -1473,7 +1477,7 @@ export SCRIBE_DRY_RUN="false"
 # is surfaced in the console summary.
 export JIRA_MOCK_LABEL_FAIL="1"
 run_test_stdout "jira/live-label-put-failure-surfaced" "${JIRA_NEW_ISSUE}" \
-  "Label failures: 1 issue(s) created without labels"
+  "Label failures: 1 issue(s) with incomplete label updates"
 if grep -qF "Created: https://mock.atlassian.net/browse/PROJ-100" "${TMPDIR}/stdout.log"; then
   echo "PASS: jira/label-put-failure-issue-still-created"
 else
@@ -1624,25 +1628,13 @@ JIRA_API_URL=https://mock-gateway.atlassian.net \
   run_test_stdout "jira/custom-fields-verified-gateway" "${JIRA_FIELDS_ISSUE}" 'Created: https://mock.atlassian.net/browse/PROJ-100'
 assert_fields_test "verified-gateway-writes-both-fields" test "$(grep -c '^CUSTOM_PUT_DATA=' "${CURL_LOG}")" -eq 2
 
-for transient in recover exhaust; do
-  JIRA_MOCK_TRANSIENT="${transient}" run_test_stdout "jira/retry-${transient}" "${JIRA_FIELDS_ISSUE}" 'Created:'
-  assert_fields_test "retry-${transient}-one-create" test "$(grep -c 'fullsend issues create --tracker' "${FULLSEND_LOG}")" -eq 1
-  assert_fields_test "retry-${transient}-replays-payload" test "$(grep '^CUSTOM_PUT_DATA=.*"customfield_10718"' "${CURL_LOG}" | sort | uniq -c | awk '{print $1}')" = 3
-  assert_fields_test "retry-${transient}-backs-off" grep -qFx 'sleep 2' "${CURL_LOG}"
-  assert_fields_test "retry-${transient}-activity-independent" test "$(grep -c '^CUSTOM_PUT_DATA=.*"customfield_10464"' "${CURL_LOG}")" -eq 1
-  if [[ "${transient}" == exhaust ]]; then
-    assert_fields_test "retry-exhaustion-warns" grep -qF 'customfield_10718 (PUT failed)' "${TMPDIR}/stdout.log"
-  else
-    assert_fields_test "retry-success-no-warning" test "$(grep -cF 'customfield_10718 (PUT failed)' "${TMPDIR}/stdout.log")" -eq 0
-  fi
-done
-
 for failed_field in customfield_10718 customfield_10464; do
   SUMMARY_FILE="${TMPDIR}/summary-${failed_field}.md"
   GITHUB_STEP_SUMMARY="${SUMMARY_FILE}" SCRIBE_SLACK_WEBHOOK_URL="https://hooks.slack.com/mock" \
     JIRA_MOCK_CUSTOM_FAIL="${failed_field}" run_test_stdout "jira/nonfatal-${failed_field}" "${JIRA_FIELDS_ISSUE}" "Created:"
-  assert_fields_test "summary-reports-${failed_field}" grep -qF "PROJ-100: ${failed_field} (PUT failed)" "${SUMMARY_FILE}"
-  assert_fields_test "slack-reports-${failed_field}" grep -qE "^SLACK_PAYLOAD=.*PROJ-100: ${failed_field} \(PUT failed\)" "${CURL_LOG}"
+  assert_fields_test "summary-reports-${failed_field}" grep -qF "PROJ-100: ${failed_field} (field update failed)" "${SUMMARY_FILE}"
+  assert_fields_test "slack-reports-${failed_field}" grep -qE "^SLACK_PAYLOAD=.*PROJ-100: ${failed_field} \(field update failed\)" "${CURL_LOG}"
+  assert_fields_test "one-create-after-${failed_field}-rejection" test "$(grep -c 'fullsend issues create --tracker' "${FULLSEND_LOG}")" -eq 1
   assert_fields_test "both-writes-attempted-after-${failed_field}-rejection" test "$(grep -c '^CUSTOM_PUT_DATA=' "${CURL_LOG}")" -eq 2
   assert_fields_test "no-response-leak-${failed_field}" test "$(grep -cF 'response content must not leak' "${TMPDIR}/stdout.log")" -eq 0
   assert_fields_test "create-checklist-survives-${failed_field}-rejection" grep -qF -- '> - [ ] Dark & light modes work' "${ISSUE_BODY}"
