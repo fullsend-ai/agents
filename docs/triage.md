@@ -86,7 +86,7 @@ These labels are managed by the triage agent based on its assessment of the issu
 | Label | Meaning |
 |-------|---------|
 | `fs:triage:needs-info` | The issue lacks sufficient information. The agent posted clarifying questions. |
-| `fs:code:ready` | The issue is fully specified and low-risk (bug, documentation, performance). Bug and documentation categories also receive their eponymous labels (`fs:triage:category/bug`, `fs:triage:category/documentation`) automatically. Triggers the [code agent](code.md) (on Jira, only when a person adds it; see [Ready-to-code promotion](#fs:code:ready-promotion)). This behavior is configurable via [Variables](#variables). Exception: `fs:triage:triaged` is applied instead when `requires_workflow_changes` is set, when `TRIAGE_AUTO_CODE` is `off`/`never`, or when `TRIAGE_AUTO_CODE` is `discretionary` and the agent withholds promotion. |
+| `fs:code:ready` | The issue is fully specified and low-risk (bug, documentation, performance). Bug and documentation categories also receive their eponymous labels (`fs:triage:category/bug`, `fs:triage:category/documentation`) automatically. Triggers the [code agent](code.md) (on Jira, whether the label that triage adds starts it depends on how the repository authorizes Jira labels; see [Ready-to-code promotion](#ready-to-code-promotion)). This behavior is configurable via [Variables](#variables). Exception: `fs:triage:triaged` is applied instead when `requires_workflow_changes` is set, when `TRIAGE_AUTO_CODE` is `off`/`never`, or when `TRIAGE_AUTO_CODE` is `discretionary` and the agent withholds promotion. |
 | `fs:triage:triaged` | The issue is fully specified but requires human prioritization before coding — a feature or other category, auto-promotion disabled, or a discretionary withhold. |
 | `fs:triage:duplicate` | The issue duplicates an existing open issue (closed issues are never duplicate targets). The agent identified the original and the issue is closed automatically. |
 | `fs:triage:blocked` | The issue depends on another issue or external condition. The agent identified the blocker. |
@@ -98,7 +98,7 @@ These labels are managed by the triage agent based on its assessment of the issu
 | `fs:triage:completed` | The work described in the issue is done (all child issues closed, addressing PRs/MRs merged, acceptance criteria met). The issue is closed with reason "completed". Distinct from `fs:triage:not-planned` (rejected) and from `in-progress` (open PR/MR still in flight). |
 | `fs:code:pr-open` | An open PR or merge request already addresses this issue. Applied either by the triage agent's `in-progress` action — used when a PR/MR *fixes* the issue, as opposed to `prerequisites`/`fs:triage:blocked` when a PR/MR must merely land first — or by the code agent's pre-check when it finds a human PR before dispatching. No automation clears this label when the linked PR/MR is closed without merging: nothing re-triages on PR/MR close, so the issue keeps `fs:code:pr-open` — and the in-progress comment stays on the issue — until triage runs again, via an issue edit or a manual `/fs-triage` (on Jira, the `fs:triage:ready` label). |
 
-The `split` action decomposes an issue that bundles multiple independent concerns into separate sub-issues. The agent creates one sub-issue per independent item (in the source repo by default, or in a cross-repo target the tracker connection's `allowed_targets` allows; see [Issue filing allowlist](#issue-filing-allowlist)), posts a comment listing the new sub-issues, cleans up stale labels (`fs:triage:blocked`, `fs:triage:needs-info`, `fs:code:ready`, `fs:code:pr-open`), and closes the original issue with reason "completed". Each sub-issue is then triaged independently. On Jira, neither the new sub-issue nor the `fs:triage:ready` label the post-script adds to it starts triage: fullsend's poller drops the events of bot accounts, its own included, before matching. The split comment asks a person to add the label to each sub-issue, removing it first if the sub-issue already has it.
+The `split` action decomposes an issue that bundles multiple independent concerns into separate sub-issues. The agent creates one sub-issue per independent item (in the source repo by default, or in a cross-repo target the tracker connection's `allowed_targets` allows; see [Issue filing allowlist](#issue-filing-allowlist)), posts a comment listing the new sub-issues, cleans up stale labels (`fs:triage:blocked`, `fs:triage:needs-info`, `fs:code:ready`, `fs:code:pr-open`), and closes the original issue with reason "completed". Each sub-issue is then triaged independently. On Jira, creating the sub-issue does not start triage, because fullsend's poller drops the events of bot accounts. The `fs:triage:ready` label that the post-script adds is an exception, and whether it starts triage depends on how the repository authorizes Jira labels (see fullsend's [Labels that bots add](https://github.com/fullsend-ai/fullsend/blob/main/docs/guides/user/jira-integration.md#labels-that-bots-add)). The split comment says so, and asks a person to remove the label and add it again on a sub-issue that still has it 30 minutes later and that triage has not commented on.
 
 The `move` action relocates an issue when all the work belongs in a different repository or Jira project on the same tracker. Set `move_to.target` to `owner/repo` on GitHub, the full project path on GitLab, or a Jira project key such as `FOO_BAR`. On Jira, triage uses related issues and comments to establish ownership. It must skip sub-tasks and issues with a security level because the CLI cannot move them.
 
@@ -313,10 +313,11 @@ and `env.sandbox` values, referenced from `.fullsend/config.yaml`.
 Use `discretionary` for workflows such as backlog grooming, where
 triage should still classify issues but must not flood the coding queue.
 
-On Jira, the `fs:code:ready` that triage adds starts nothing: fullsend's
-poller drops the events of bot accounts, its own included, before matching.
-To start the code agent there, a person removes the label and adds it back
-(see [Triggers](code.md#triggers)).
+On Jira, whether the `fs:code:ready` that triage adds starts the code agent
+depends on how the repository authorizes Jira labels (see fullsend's
+[Labels that bots add](https://github.com/fullsend-ai/fullsend/blob/main/docs/guides/user/jira-integration.md#labels-that-bots-add)).
+Where it does not, a person removes the label and adds it back (see
+[Triggers](code.md#triggers)).
 
 #### Skip labels
 
