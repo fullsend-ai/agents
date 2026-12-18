@@ -93,9 +93,24 @@ dataset:
       rejects every listed category. Categories are matched only in the
       current section of the review agent's sticky comment, not in its
       previous-run history, formal reviews or other comments.
+      findings.must_report and findings.must_not_raise anchor a finding to
+      the code: each entry is {file, match?, min_severity?, description?}.
+      A posted finding on that file at or above min_severity (default info
+      for must_report, high for must_not_raise) whose category or sticky
+      bullet text contains a `match` alternative ("a | b", whole words,
+      case-insensitive; empty matches any finding on the file) satisfies a
+      must_report entry and violates a must_not_raise entry. Severity,
+      category and file come from the sticky's review-findings-v2 marker;
+      prior findings it records as resolved or dismissed do not count, and
+      a counted finding without one of the five severities fails the check.
+      A sticky bullet is tied to a finding by file and category, and by
+      line when several findings share those. When `match` is set and no
+      bullet can be tied to such a finding, the entry fails as no_bullet
+      unless another finding settles it.
       review_expectations specifies which edits
       those findings must concern for the review_quality judge.
-    - repo/: Directory with the base repo contents (pushed to main before the PR).
+    - repo/: Directory (or symlink into ../../repos/) with the base repo
+      contents (pushed to main before the PR).
 
 outputs:
   - path: output
@@ -194,16 +209,51 @@ judges:
   - name: finding_expectations
     description: Required findings must appear and forbidden findings must not appear
     check: |
+      import base64
       import json
+      import re
       raw = outputs["files"].get("output/fixture-state.json")
       if not raw:
           return False, "fixture-state.json not found"
       state = json.loads(raw)
       expected = outputs.get("annotations", {}).get("findings", {})
+      # Ground truth of the wrong type must fail here. Used as it is, it
+      # raises further down, and a check that raises gives no verdict: the
+      # case is left out of the pass rate instead of failing.
+      if not isinstance(expected, dict):
+          return False, f"annotations.findings must be a mapping, got {type(expected).__name__} (leave the key out for no expectations)"
+      # A misspelled key (must_reports) would otherwise read as no expectations.
+      unknown = set(expected) - {"required", "required_any", "forbidden", "must_report", "must_not_raise"}
+      if unknown:
+          return False, f"Unknown findings keys: {sorted(map(str, unknown))}"
+      for key in ("required", "required_any", "forbidden"):
+          # A bare string would be read letter by letter and forbid nothing.
+          categories = expected.get(key, [])
+          if not isinstance(categories, list) or not all(isinstance(c, str) for c in categories):
+              return False, f"findings.{key} must be a list of strings"
       required = [finding.lower() for finding in expected.get("required", [])]
       required_any = [finding.lower() for finding in expected.get("required_any", [])]
       forbidden = [finding.lower() for finding in expected.get("forbidden", [])]
-      if not (required or required_any or forbidden):
+      # Anchored ground truth: a finding on a given file, at or above a
+      # severity, about a given thing. A malformed entry fails loudly
+      # instead of being skipped, so a typo can't make a case vacuous.
+      severity_rank = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+      anchored = []
+      for key, default_floor in (("must_report", "info"), ("must_not_raise", "high")):
+          entries = expected.get(key, [])
+          if not isinstance(entries, list):
+              return False, f"findings.{key} must be a list"
+          for i, entry in enumerate(entries):
+              if not isinstance(entry, dict):
+                  return False, f"Malformed findings.{key}[{i}]: {entry!r}"
+              floor = str(entry.get("min_severity", default_floor)).lower()
+              if (set(entry) - {"file", "match", "min_severity", "description"}
+                      or not isinstance(entry.get("file"), str) or not entry["file"].strip()
+                      or not isinstance(entry.get("match", ""), str)
+                      or floor not in severity_rank):
+                  return False, f"Malformed findings.{key}[{i}]: {entry!r}"
+              anchored.append((key, entry["file"].strip(), entry.get("match", ""), floor))
+      if not (required or required_any or forbidden or anchored):
           return True, "No finding expectations specified"
       # Only the evaluated run's write-up counts. fullsend post-review puts
       # the review in one sticky comment whose first line is its marker
@@ -228,7 +278,8 @@ judges:
           return False, f"Findings not attributable to this run: expected one review-agent sticky comment, found {len(stickies)}"
       # Edits keep earlier runs below the first history sentinel; only the
       # section above it is this run's (pre-review reads it the same way).
-      review_text = stickies[0].split("<!-- sticky:history-start -->", 1)[0].lower()
+      current = stickies[0].split("<!-- sticky:history-start -->", 1)[0]
+      review_text = current.lower()
       missing = [finding for finding in required if f"[{finding}]" not in review_text]
       missing_any = bool(required_any) and not any(
           f"[{finding}]" in review_text for finding in required_any
@@ -236,7 +287,150 @@ judges:
       present = [finding for finding in forbidden if f"[{finding}]" in review_text]
       if missing or missing_any or present:
           return False, f"Finding mismatch: missing={missing}, missing_any={required_any if missing_any else []}, forbidden_present={present}"
-      return True, f"Finding expectations met: required={required}, required_any={required_any}, forbidden={forbidden}"
+      met = f"Finding expectations met: required={required}, required_any={required_any}, forbidden={forbidden}"
+      if not anchored:
+          return True, met
+      # Severity, category and file come from the review-findings marker,
+      # which post-review builds from the findings JSON, not from prose. It
+      # is left out when a dimension sub-agent failed or the agent reported
+      # a failure; there is nothing to grade then, so abstain, as
+      # expected_review_action does. That judge finds and decodes the marker
+      # with the same lines, each check being a block of its own: a change
+      # to the marker format has to be made in both.
+      projections = [
+          line.rstrip("\r") for line in current.split("\n")
+          if line.startswith("<!-- fullsend:review-findings-v2:")
+      ]
+      if not projections:
+          return None, "Not scored: no review-findings marker in the current sticky section"
+      if len(projections) != 1:
+          return False, f"Expected one review-findings marker in the current sticky section, found {len(projections)}"
+      match = re.fullmatch(r"<!-- fullsend:review-findings-v2:([A-Za-z0-9+/]+={0,2}) -->", projections[0])
+      if not match:
+          return False, "Malformed review-findings marker"
+      try:
+          projection = json.loads(base64.b64decode(match.group(1), validate=True))
+      except ValueError as err:
+          return False, f"Could not decode the review-findings marker: {err}"
+      posted = projection.get("findings") if isinstance(projection, dict) else None
+      if not isinstance(posted, list):
+          return False, "The review-findings marker has no findings list"
+      # The marker is a ledger: on a re-review it also carries the prior
+      # findings that are now closed. Those are not this run's findings.
+      closed = {
+          d["id"] for d in projection.get("dispositions") or []
+          if isinstance(d, dict) and isinstance(d.get("id"), str)
+          and d.get("status") in ("resolved_by_change", "dismissed_by_human")
+      }
+      ledger = [f for f in posted if isinstance(f, dict)]
+      posted = [f for f in ledger if f.get("id") not in closed]
+      # Severity is checked like the ground truth. The schema requires one
+      # of the five tiers on every finding, and pre-review rejects a marker
+      # with any other value or none. Ranked as unknown, the finding would
+      # be skipped and a must_not_raise entry would pass without seeing it.
+      untiered = [f for f in posted if str(f.get("severity")) not in severity_rank]
+      if untiered:
+          return False, f"Malformed review-findings marker: severity {untiered[0].get('severity')!r} of a finding on {untiered[0].get('file')} is not one of {list(severity_rank)}"
+
+      def norm(path):
+          path = str(path or "").strip()
+          return path[2:] if path.startswith("./") else path
+
+      # The marker carries no description, so the words come from the
+      # sticky's "- **[category]** `file:line` — description" bullets and
+      # their Remediation lines (skills/pr-review/SKILL.md). The bullets are
+      # prose, so the shapes a review may also write are read too: bold
+      # tokens before the category, a `file:start-end` range, and text that
+      # wraps onto unindented lines. A bullet ends at a blank line, a
+      # heading or the next list item.
+      bullets, open_bullet = [], None
+      for line in current.split("\n"):
+          line = line.rstrip("\r")
+          head = re.match(r"\s*[-*]\s+(?:\*\*[^*\n]+\*\*\s*)*\*\*\[([^\]\n]+)\]\*\*\s*`([^`\n]+)`(.*)$", line)
+          if head:
+              loc = re.fullmatch(r"(.+?)(?::(\d+)(?:-(\d+))?)?", head.group(2).strip())
+              first = int(loc.group(2)) if loc.group(2) else None
+              last = int(loc.group(3)) if loc.group(3) else first
+              open_bullet = [head.group(1).strip().lower(), norm(loc.group(1)), first, last, head.group(3)]
+              bullets.append(open_bullet)
+          elif open_bullet and line.strip() and not re.match(r"#{1,6}\s|[-*+]\s|\d+[.)]\s", line):
+              open_bullet[4] += "\n" + line
+          else:
+              open_bullet = None
+
+      def group(finding):
+          return str(finding.get("category") or "").lower(), norm(finding.get("file"))
+
+      def holds(bullet, finding):
+          # A bullet's line or range holds the finding's line; a bullet
+          # with no line holds a finding with no line.
+          line_no = finding.get("line")
+          if not isinstance(line_no, (int, float)):
+              line_no = None
+          if bullet[2] is None or line_no is None:
+              return bullet[2] is None and line_no is None
+          return bullet[2] <= line_no <= bullet[3]
+
+      def words(finding):
+          # A bullet joins its finding on file + category; the line only
+          # picks among several. When no bullet holds the finding's line
+          # (the prose is a line off, or only one side has a line), the
+          # finding takes the bullets no other finding in the marker holds.
+          # When another finding of its file and category is without a
+          # bullet too, a bullet with a line is not guessed between them,
+          # so a sibling's words are not read as this finding's; a finding
+          # left without a bullet is no_bullet.
+          # ponytail: findings that share file, category and line share
+          # their text, and so do the ones without a bullet of their own
+          # when the spare bullets carry no line. Stamp the finding id on
+          # the bullet if that ever matters.
+          candidates = [b for b in bullets if (b[0], b[1]) == group(finding)]
+          mine = [b for b in candidates if holds(b, finding)]
+          if not mine:
+              others = [g for g in ledger if g is not finding and group(g) == group(finding)]
+              mine = [b for b in candidates if not any(holds(b, g) for g in others)]
+              if not all(any(holds(b, g) for b in candidates) for g in others):
+                  mine = [b for b in mine if b[2] is None]
+          return [group(finding)[0]] + [b[4] for b in mine]
+
+      def mentions(pattern, text):
+          # Whole words: "md5" matches "hashlib.md5" but not "md5sum".
+          alternatives = [a.strip() for a in pattern.split("|") if a.strip()]
+          return not alternatives or any(
+              re.search(r"(?<!\w)" + r"\s+".join(re.escape(t) for t in a.split()) + r"(?!\w)", text, re.I)
+              for a in alternatives
+          )
+
+      not_reported, raised, no_bullet = [], [], []
+      for key, file, pattern, floor in anchored:
+          hits, unread = [], []
+          for f in posted:
+              if (norm(f.get("file")) != norm(file)
+                      or severity_rank[f["severity"]] < severity_rank[floor]):
+                  continue
+              text = words(f)
+              if mentions(pattern, "\n".join(text)):
+                  hits.append(f)
+              elif len(text) == 1:
+                  # `match` is set, the category does not contain it, and no
+                  # bullet joined this finding: its words are unknown.
+                  unread.append(f)
+          label = f"{file} [{pattern or 'any finding'} >= {floor}]"
+          # An unread finding leaves the entry undecided unless another one
+          # hit. Fail it under its own name: a must_not_raise entry would
+          # otherwise pass with the false positive unread, and a must_report
+          # entry would blame the agent for a finding it did report.
+          if unread and not hits:
+              no_bullet.append(label)
+          elif key == "must_report" and not hits:
+              not_reported.append(label)
+          elif key == "must_not_raise" and hits:
+              raised.append(label)
+      if not_reported or raised or no_bullet:
+          summary = [f"{f.get('file')} {f.get('category')} {f.get('severity')}" for f in posted]
+          hint = "; no_bullet: a finding on that file has no sticky bullet that can be tied to it to read `match` from" if no_bullet else ""
+          return False, f"Anchored finding mismatch: not_reported={not_reported}, raised={raised}, no_bullet={no_bullet} (posted: {summary}){hint}"
+      return True, f"{met}; {len(anchored)} anchored finding expectation(s) met"
 
   - name: risk_label_present
     description: When risk_label_required is set, at least one canonical or legacy risk label must be present
@@ -311,7 +505,8 @@ judges:
       if len(stickies) != 1:
           return False, f"Action not attributable to this run: expected one review-agent sticky comment, found {len(stickies)}"
       # Edits keep earlier runs below the first history sentinel; only the
-      # section above it is this run's.
+      # section above it is this run's. finding_expectations finds and decodes
+      # the marker with the same lines: change both together.
       current = stickies[0].split("<!-- sticky:history-start -->", 1)[0]
       projections = [
           line.rstrip("\r") for line in current.split("\n")
