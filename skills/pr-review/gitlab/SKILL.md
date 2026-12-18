@@ -85,9 +85,17 @@ jq -r '.changes[].new_path' /sandbox/workspace/mr-changes.json
 
 ```bash
 # Per-file diffs from the changes payload, written to disk for the sub-agents
-# to Read; generated files dropped. An empty file is a tool failure.
-jq -r '.changes[] | select(.new_path | test("(^|/)(vendor|node_modules)/|(package-lock\\.json|go\\.sum|yarn\\.lock|\\.pb\\.go)$") | not)
-  | "### File: \(.new_path)\n\(.diff)"' /sandbox/workspace/mr-changes.json > /sandbox/workspace/pr-diff.txt
+# to Read. Nothing is dropped here: pr-review step 2c filters unreviewable
+# content (with the migrations exemption and the per-file disclosure).
+# An empty file is a tool failure.
+# `q` keeps a `### File:` heading on one line: a path holding a control
+# character, U+2028, U+2029, `"` or `\` is written as a JSON string with each
+# of them escaped (@json escapes U+0000 to U+001F; the loop escapes U+007F to
+# U+009F and the two separators). Any other path is written as it is.
+# The step 2c filter dequotes the JSON string.
+jq -r 'def q: (reduce (range(127; 160), 8232, 8233) as $n (@json; gsub([$n] | implode; "\\u" + ([4096, 256, 16, 1]
+    | map(($n / . | floor) % 16 | if . < 10 then . + 48 else . + 87 end) | implode)))) as $j | if $j[1:-1] == . then . else $j end;
+  .changes[] | "### File: \(.new_path | q)\n\(.diff)"' /sandbox/workspace/mr-changes.json > /sandbox/workspace/pr-diff.txt
 test -s /sandbox/workspace/pr-diff.txt || echo "EMPTY DIFF — produce a failure result (reason tool-failure)"
 ```
 

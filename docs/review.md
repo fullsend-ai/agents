@@ -444,7 +444,7 @@ The review agent follows the same pre-script / sandbox / post-script pipeline as
 
 1. **Pre-script** validates inputs and fetches PR metadata. It skips a push re-review of a cleanly approved PR whose changed file set is unchanged (see [Triggers](#triggers)). On a re-review, it also fetches current review-thread state, applies verified human dismissals to the prior-finding ledger, and discards the raw thread content before sandbox creation.
 2. **Sandbox** — the agent runs the `pr-review` orchestrator skill. The orchestrator runs a security-triage pre-pass for large PRs, then dispatches the specialized dimension sub-agents in parallel (plus the risk-assessment sub-agent when enabled), each covering a distinct review dimension (correctness, security, intent & coherence, style & conventions, docs currency, user experience, and optionally cross-repo contracts — whichever personas are staged; see [Add, replace or disable a review persona](#add-replace-or-disable-a-review-persona)). Sub-agents run concurrently and return structured findings; on codex, at most four run at once, and the orchestrator starts the next as each one ends. The orchestrator collects, deduplicates, and synthesizes findings across dimensions, runs PR-level checks (scope authorization, protected paths), and produces a structured JSON review result. The agent cannot push files, edit code, or push — it is strictly read-only.
-3. **Validation loop** — the output is checked against a schema. The review harness runs a single iteration (see [Time budget](#time-budget)), so a failed validation is not retried and the review is lost. Contract change: `finding.category` in `schemas/review-result.schema.json` is a closed enum (the dimension categories in `pr-review` `references/re-review.md` plus `protected-path`, `provenance-warning`, `scope-authorization-implicit`, `sub-agent-failure`), no longer any non-empty string. Anything that produces review results must emit only these categories. The `pr-review` orchestrator remaps stray dimensional categories in step 6b to limit this risk.
+3. **Validation loop** — the output is checked against a schema. The review harness runs a single iteration (see [Time budget](#time-budget)), so a failed validation is not retried and the review is lost. Contract change: `finding.category` in `schemas/review-result.schema.json` is a closed enum (the dimension categories in `pr-review` `references/re-review.md` plus `protected-path`, `provenance-warning`, `excluded-content`, `scope-authorization-implicit`, `sub-agent-failure`), no longer any non-empty string. Anything that produces review results must emit only these categories. The `pr-review` orchestrator remaps stray dimensional categories in step 6b to limit this risk.
 4. **Post-script** posts the review on the PR. On GitHub, it also resolves still-open review threads whose only comments are outdated inline comments authored by the review agent, so stale comments do not remain in the PR's unresolved-review state.
    On a re-review, on GitHub and GitLab, it also closes the thread of each prior finding this review settled. That means an effective `resolved_by_change` disposition with rationale and evidence, for an id this review does not report again, recorded in the written projection. `open` and `reclassified` findings keep their current thread open; only the older duplicate threads of `open` findings are resolved (see below).
    - **Matching:** a finding's threads are the ones whose first comment is a review-bot comment carrying exactly that id's `<!-- finding:f_... -->` stamp.
@@ -483,6 +483,43 @@ the normal review criteria. The review body identifies the excluded commits,
 dependency PR, and approved head. GitLab continues to review the full diff.
 An existing finding on dependency code remains open at its original severity
 until the finding is actually resolved; declaring the dependency does not clear it.
+
+### Excluded content
+
+Before any sub-agent reads the diff, the orchestrator strips content no
+model can usefully review: dependency lockfiles, `*.min.js` and `*.min.css`,
+`*.js.map` and `*.css.map`, anything under a directory named `vendor/`,
+`node_modules/` or `third_party/` at any depth, and generated files (a
+generated-looking path that also carries a generated-content marker). The
+three directory names match in lower case only, so `Vendor/` or
+`Third_Party/` is reviewed. Paths under `migrations/` or `migrate/`
+are never stripped. Neither is a file whose name holds a control character, a
+backslash or two consecutive spaces, or starts or ends with a space: its
+finding could not name it the way the forge does. The rules are in
+`skills/pr-review/scripts/filter-review-diff.sh`. If the filter fails, the
+review runs on the unfiltered diff.
+
+Each excluded file gets its own info-level `excluded-content` finding, kept at
+every severity threshold, so the file is named in the review even though its
+diff was not reviewed. Only the diffs leave an excluded file out: the lists of
+changed files and PR-head files that sub-agents get still name it, so a
+sub-agent can open it, and on a large PR the security triage sees the first
+lines of its patch. Protected-path checks still cover excluded files.
+
+This is a deliberate reduction in coverage. On a PR that mixes reviewed and
+excluded files, no dimension is given the diff of the excluded ones, security
+included, and the PR can still be approved. A lockfile entry that resolves
+outside the registry, a change under `vendor/`, hand-written code in a file
+named `*.min.js`, or hand-written code in a directory that is itself named
+`vendor/` (such as `app/models/vendor/`) is disclosed but not reviewed line by
+line. Treat an `excluded-content` finding as a file a human should look at.
+
+When every changed file is excluded, nothing was reviewed. The post-script
+never approves such a PR, on a first review or on a re-review: an approve
+becomes a comment with the `fs:review:manual-review` label. It does the same
+when an `excluded-content` finding names a path that is not in the PR's
+changed-file list, or two name the same file: it then cannot tell which files
+were reviewed.
 
 ## Time budget
 

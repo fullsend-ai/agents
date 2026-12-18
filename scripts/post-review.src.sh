@@ -495,8 +495,8 @@ fi
 # dropped, and a finding with no dimension is always kept. Runs after id
 # assignment so a row answering an open prior id keeps it; prior dispositions
 # are never touched. Orchestrator findings (protected-path, sub-agent-failure,
-# scope-authorization-implicit, provenance-warning) are exempt whatever their
-# dimension: the drop rewrites the same file UNFILTERED_RESULT_FILE points at,
+# scope-authorization-implicit, provenance-warning, excluded-content) are
+# exempt whatever their dimension: the drop rewrites the same file UNFILTERED_RESULT_FILE points at,
 # so dropping a protected-path finding would bypass the protected-path gate.
 # One ::warning:: names each dropped dimension with its count.
 # ---------------------------------------------------------------------------
@@ -519,7 +519,7 @@ if [[ -n "${STAGED_PERSONAS}" ]] && jq -e '.findings | type == "array"' "${RESUL
   CLEANUP_FILES+=("${DIMENSION_DROP_RESULT}")
   jq --argjson staged "${STAGED_PERSONAS}" --argjson prior "${PRIOR_LEDGER}" '
     def drop_exempt_category:
-      IN("protected-path", "sub-agent-failure", "scope-authorization-implicit", "provenance-warning");
+      IN("protected-path", "sub-agent-failure", "scope-authorization-implicit", "provenance-warning", "excluded-content");
     def keep:
       (.category | drop_exempt_category)
       or (.dimension | type) != "string"
@@ -658,8 +658,16 @@ if jq -e '.findings' "${RESULT_FILE}" >/dev/null 2>&1; then
   original_count=$(jq '.findings | length' "${RESULT_FILE}")
   FILTERED_RESULT=$(mktemp)
   CLEANUP_FILES+=("${FILTERED_RESULT}")
+  # The threshold is absolute: even actionable findings are filtered
+  # (#1046). provenance-warning and excluded-content are threshold-exempt
+  # process disclosures (see "Severity filtering" in agents/review.md) —
+  # dropping them here would undo the exemption the agent honors. The
+  # exemption covers only their normal info severity: a higher-severity
+  # finding that happens to use these categories is a real finding and
+  # filters (and blocks) like any other.
   jq --argjson rank "$threshold_rank" '
     .findings |= [.[] | select(
+      ((.category == "provenance-warning" or .category == "excluded-content") and .severity == "info") or
       (if .severity == "info" then 0
        elif .severity == "low" then 1
        elif .severity == "medium" then 2
@@ -669,6 +677,10 @@ if jq -e '.findings' "${RESULT_FILE}" >/dev/null 2>&1; then
     )]
   ' "${RESULT_FILE}" > "${FILTERED_RESULT}"
   filtered_count=$(jq '.findings | length' "${FILTERED_RESULT}")
+  # Findings that can justify a blocking verdict — the exempt info-level
+  # disclosures above cannot, but a higher-severity finding in those
+  # categories can.
+  blocking_count=$(jq '[.findings[] | select(((.category == "provenance-warning" or .category == "excluded-content") and .severity == "info") | not)] | length' "${FILTERED_RESULT}")
 
   if [ "${filtered_count}" -lt "${original_count}" ]; then
     echo "Severity filter (threshold=${EFFECTIVE_FINDING_SEVERITY_THRESHOLD}): kept ${filtered_count}/${original_count} findings"
@@ -682,7 +694,9 @@ if jq -e '.findings' "${RESULT_FILE}" >/dev/null 2>&1; then
     # would push descriptions and remediations through a single jq argv slot.
     # A row with no id keeps a null entry so it still counts as withheld.
     THRESHOLD_HIDDEN_IDS="$(jq -c --argjson rank "$threshold_rank" '
-      [ .findings[] | select(
+      [ .findings[]
+        | select(((.category == "provenance-warning" or .category == "excluded-content") and .severity == "info") | not)
+        | select(
           (if .severity == "info" then 0
            elif .severity == "low" then 1
            elif .severity == "medium" then 2
@@ -693,29 +707,36 @@ if jq -e '.findings' "${RESULT_FILE}" >/dev/null 2>&1; then
     ' "${RESULT_FILE}")"
 
     RESULT_FILE="${FILTERED_RESULT}"
-
-    # If filtering removed all findings, delete the empty findings array
-    # (minItems: 1 in the schema). For request-changes/reject, also
-    # downgrade to comment — zero findings with a blocking verdict is
-    # semantically wrong. The threshold is absolute: even actionable
-    # findings are filtered (#1046). Use "comment" (not "approve") so
-    # the PR gets requires-manual-review, not ready-for-merge.
-    if [ "${filtered_count}" -eq 0 ]; then
+    # Re-review promotion (below) treats a blocking verdict the filter
+    # emptied of blocking findings as filtered to zero; the exempt
+    # disclosures left behind do not change that.
+    if [ "${blocking_count}" -eq 0 ]; then
       REREVIEW_FILTERED_TO_ZERO=true
       REREVIEW_FILTER_ORIGINAL_ACTION=$(jq -r '.action' "${FILTERED_RESULT}")
-      DOWNGRADE_RESULT=$(mktemp)
-      CLEANUP_FILES+=("${DOWNGRADE_RESULT}")
-      if [ "${REREVIEW_FILTER_ORIGINAL_ACTION}" = "request-changes" ] || [ "${REREVIEW_FILTER_ORIGINAL_ACTION}" = "reject" ]; then
-        echo "All findings removed by severity filter — downgrading '${REREVIEW_FILTER_ORIGINAL_ACTION}' to 'comment'"
-        jq 'del(.findings) | .action = "comment"' "${FILTERED_RESULT}" > "${DOWNGRADE_RESULT}"
-      else
-        jq 'del(.findings)' "${FILTERED_RESULT}" > "${DOWNGRADE_RESULT}"
-      fi
-      RESULT_FILE="${DOWNGRADE_RESULT}"
     fi
-
   else
     rm -f "${FILTERED_RESULT}"
+  fi
+
+  # A blocking verdict with no blocking finding is semantically wrong:
+  # downgrade request-changes/reject to comment. Use "comment" (not
+  # "approve") so the PR gets fs:review:manual-review, not
+  # fs:review:ready-for-merge. An entirely empty findings array is deleted
+  # (minItems: 1 in the schema); a disclosure-only array is kept — the
+  # disclosures must still reach the review. An approve is left alone
+  # here: whether its excluded-content disclosures cover the whole PR is
+  # decided by the all-excluded hold below, against the changed-file list.
+  if [ "${blocking_count}" -eq 0 ]; then
+    original_action=$(jq -r '.action' "${RESULT_FILE}")
+    DOWNGRADE_RESULT=$(mktemp)
+    CLEANUP_FILES+=("${DOWNGRADE_RESULT}")
+    if [ "${original_action}" = "request-changes" ] || [ "${original_action}" = "reject" ]; then
+      echo "No blocking findings after severity filter — downgrading '${original_action}' to 'comment'"
+      jq 'if (.findings | length) == 0 then del(.findings) else . end | .action = "comment"' "${RESULT_FILE}" > "${DOWNGRADE_RESULT}"
+    else
+      jq 'if (.findings | length) == 0 then del(.findings) else . end' "${RESULT_FILE}" > "${DOWNGRADE_RESULT}"
+    fi
+    RESULT_FILE="${DOWNGRADE_RESULT}"
   fi
 fi
 
@@ -923,6 +944,59 @@ if [ "${ACTION}" = "approve" ]; then
       RESULT_FILE="${MODIFIED_RESULT}"
       DOWNGRADED=true
     fi
+  fi
+
+  # All-excluded hold: when excluded-content disclosures name every changed
+  # file, pr-review step 2c stripped the whole diff and nothing was
+  # reviewed, so the agent must not approve. Running here covers a direct
+  # approve and a re-review promotion candidate alike, and DOWNGRADED
+  # keeps the promotion below from undoing it. A PR with at least one
+  # reviewed file keeps its approve: its disclosures name what was not
+  # reviewed. The test is the changed-file list, not "only disclosure
+  # findings": that also matched every clean PR that touches a lockfile,
+  # and missed an all-excluded PR that carries any other finding.
+  #
+  # The disclosures must also match the list one to one. One that names
+  # no changed file, or two that name the same file, leave unlisted
+  # entries that look reviewed when they are not: a path written in
+  # another form than the forge's (a tab as \t), a filename with a
+  # newline that PR_FILES splits in two, a path cut short at the
+  # summary's separator. filter-review-diff.sh keeps such files in the
+  # review, so this is the fail-closed backstop: the script cannot tell
+  # what was reviewed, and holds.
+  EXCLUDED_HOLD=none
+  if [[ "${REREVIEW_SAFETY_CHECK_READY}" = "true" ]]; then
+    EXCLUDED_HOLD=$(jq -r --arg files "${PR_FILES}" '
+      [.findings[]? | select(.category == "excluded-content") | .file] as $excluded
+      | ($files | split("\n") | map(select(length > 0))) as $changed
+      | if ($excluded | length) == 0 then "none"
+        elif ($excluded - $changed | length) > 0
+          or ($excluded | unique | length) < ($excluded | length) then "unmatched"
+        elif ($changed - $excluded | length) == 0 then "all"
+        else "none" end
+    ' "${UNFILTERED_RESULT_FILE}")
+  fi
+  if [[ "${EXCLUDED_HOLD}" != "none" ]]; then
+    EXCLUDED_NOTICE=$'\n\n---\n\n'
+    if [[ "${EXCLUDED_HOLD}" = "all" ]]; then
+      echo "Every changed file is excluded from review — downgrading approve to comment"
+      EXCLUDED_NOTICE+=$'> **Nothing was reviewed** — every file this PR changes was excluded from\n'
+      EXCLUDED_NOTICE+=$'> review (see the `excluded-content` findings), so the review agent cannot\n'
+      EXCLUDED_NOTICE+=$'> approve it. A human reviewer must approve this PR.\n'
+    else
+      echo "Excluded-content findings do not match the changed files — downgrading approve to comment"
+      EXCLUDED_NOTICE+=$'> **Excluded files could not be matched** — an `excluded-content` finding\n'
+      EXCLUDED_NOTICE+=$'> names a path that is not in this PR\'s changed-file list, or two name the\n'
+      EXCLUDED_NOTICE+=$'> same file, so the review agent cannot tell which files were reviewed and\n'
+      EXCLUDED_NOTICE+=$'> cannot approve it. A human reviewer must approve this PR.\n'
+    fi
+    EXCLUDED_RESULT=$(mktemp)
+    CLEANUP_FILES+=("${EXCLUDED_RESULT}")
+    jq --arg notice "${EXCLUDED_NOTICE}" \
+      '.action = "comment" | .body = ((.body // "") + $notice)' \
+      "${RESULT_FILE}" > "${EXCLUDED_RESULT}"
+    RESULT_FILE="${EXCLUDED_RESULT}"
+    DOWNGRADED=true
   fi
 fi
 
@@ -1627,7 +1701,7 @@ PRIOR_FINDINGS_PROJECTION="$(jq -c --slurpfile unfiltered "${UNFILTERED_RESULT_F
     (test("(^/|/$|//|(^|/)\\.\\.?(/|$)|[\\\\\\r\\n<>])") | not);
   def non_dimensional_category:
     type == "string" and IN(
-      "protected-path", "provenance-warning", "scope-authorization-implicit"
+      "protected-path", "provenance-warning", "excluded-content", "scope-authorization-implicit"
     );
   def challenger_failure:
     .category == "sub-agent-failure" and

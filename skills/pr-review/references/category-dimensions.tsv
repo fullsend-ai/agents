@@ -77,5 +77,6 @@ cross-repo-contracts	backward-incompatible
 user-experience	uxd-evaluate-code-heuristics
 -	protected-path
 -	provenance-warning
+-	excluded-content
 -	scope-authorization-implicit
 -	sub-agent-failure

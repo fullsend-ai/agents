@@ -145,6 +145,7 @@ filter_findings_json() {
   echo "$result_json" | jq --argjson rank "$threshold_rank" '
     if .findings then
       .findings |= [.[] | select(
+        ((.category == "provenance-warning" or .category == "excluded-content") and .severity == "info") or
         (if .severity == "info" then 0
          elif .severity == "low" then 1
          elif .severity == "medium" then 2
@@ -221,18 +222,22 @@ filter_and_downgrade() {
 
   local filtered
   filtered="$(filter_findings_json "$result_json" "$threshold")"
-  local count
-  count="$(echo "$filtered" | jq 'if .findings then (.findings | length) else -1 end')"
+  # Findings that can justify a blocking verdict — the exempt info-level
+  # disclosures (provenance-warning, excluded-content) cannot, but a
+  # higher-severity finding in those categories can.
+  local blocking
+  blocking="$(echo "$filtered" | jq 'if .findings then ([.findings[] | select(((.category == "provenance-warning" or .category == "excluded-content") and .severity == "info") | not)] | length) else -1 end')"
 
-  if [ "$count" -eq 0 ]; then
+  if [ "$blocking" -eq 0 ]; then
     local action
     action="$(echo "$filtered" | jq -r '.action')"
     if [ "$action" = "request-changes" ] || [ "$action" = "reject" ]; then
-      echo "$filtered" | jq 'del(.findings) | .action = "comment"'
+      echo "$filtered" | jq 'if (.findings | length) == 0 then del(.findings) else . end | .action = "comment"'
       return
     fi
-    # For approve/comment, just remove the empty findings array
-    echo "$filtered" | jq 'del(.findings)'
+    # For approve/comment, just remove an empty findings array;
+    # disclosure-only arrays are kept.
+    echo "$filtered" | jq 'if (.findings | length) == 0 then del(.findings) else . end'
     return
   fi
   echo "$filtered"
@@ -299,6 +304,82 @@ APPROVE_ALL_INFO='{"action":"approve","body":"LGTM","head_sha":"abcdef0123456789
 ]}'
 run_downgrade_test "approve-all-filtered-removes-findings" \
   "$APPROVE_ALL_INFO" "low" "approve" "false"
+
+# --- Threshold-exempt process disclosures ---
+
+# info-level disclosures survive every threshold; the info style finding
+# next to them is still dropped
+DISCLOSURES_PLUS_INFO='{"action":"comment","findings":[
+  {"severity":"info","category":"excluded-content","file":"package-lock.json","description":"not reviewed"},
+  {"severity":"info","category":"provenance-warning","file":"N/A","description":"prior review discarded"},
+  {"severity":"info","category":"style","file":"b.go","description":"y"}
+]}'
+
+run_filter_test "disclosures-survive-threshold-low" \
+  "$DISCLOSURES_PLUS_INFO" "low" "2"
+
+run_filter_test "disclosures-survive-threshold-critical" \
+  "$DISCLOSURES_PLUS_INFO" "critical" "2"
+
+# Disclosure-only findings must not sustain a blocking verdict: action is
+# downgraded to comment but the disclosures are KEPT in the findings array
+DISCLOSURE_ONLY_RC='{"action":"request-changes","findings":[
+  {"severity":"info","category":"excluded-content","file":"package-lock.json","description":"not reviewed"}
+]}'
+
+run_downgrade_test "disclosure-only-request-changes-downgrades-keeps-findings" \
+  "$DISCLOSURE_ONLY_RC" "low" "comment" "true"
+
+DISCLOSURE_ONLY_REJECT='{"action":"reject","findings":[
+  {"severity":"info","category":"provenance-warning","file":"N/A","description":"prior review discarded"}
+]}'
+
+run_downgrade_test "disclosure-only-reject-downgrades-keeps-findings" \
+  "$DISCLOSURE_ONLY_REJECT" "low" "comment" "true"
+
+# The filter stage leaves an approve alone and keeps its disclosures. Whether
+# an excluded-content approve is held depends on the changed-file list (the
+# all-excluded hold), which the real-script tests below cover.
+DISCLOSURE_ONLY_APPROVE='{"action":"approve","findings":[
+  {"severity":"info","category":"excluded-content","file":"package-lock.json","description":"not reviewed"}
+]}'
+
+run_downgrade_test "disclosure-only-approve-keeps-approve-and-findings" \
+  "$DISCLOSURE_ONLY_APPROVE" "low" "approve" "true"
+
+# A provenance-warning is a disclosure about prior context, not about
+# unreviewed content: it keeps the approve too (and stays visible).
+PROVENANCE_ONLY_APPROVE='{"action":"approve","findings":[
+  {"severity":"info","category":"provenance-warning","file":"N/A","description":"prior review discarded"}
+]}'
+
+run_downgrade_test "provenance-only-approve-stays-approve" \
+  "$PROVENANCE_ONLY_APPROVE" "low" "approve" "true"
+
+# A disclosure plus a real above-threshold finding → no downgrade
+DISCLOSURE_PLUS_BLOCKING='{"action":"request-changes","findings":[
+  {"severity":"info","category":"excluded-content","file":"package-lock.json","description":"not reviewed"},
+  {"severity":"high","category":"security","file":"d.go","description":"w"}
+]}'
+
+run_downgrade_test "disclosure-plus-blocking-no-downgrade" \
+  "$DISCLOSURE_PLUS_BLOCKING" "low" "request-changes" "true"
+
+# The exemption is category AND info severity: a high-severity finding
+# in a disclosure category is a real finding — it filters by rank (so
+# threshold=critical drops it) and it sustains a blocking verdict.
+HIGH_EXCLUDED_CONTENT='{"action":"request-changes","findings":[
+  {"severity":"high","category":"excluded-content","file":"x.go","description":"real problem"}
+]}'
+
+run_filter_test "high-severity-disclosure-category-survives-low" \
+  "$HIGH_EXCLUDED_CONTENT" "low" "1"
+
+run_filter_test "high-severity-disclosure-category-not-exempt-at-critical" \
+  "$HIGH_EXCLUDED_CONTENT" "critical" "0"
+
+run_downgrade_test "high-severity-disclosure-category-blocks" \
+  "$HIGH_EXCLUDED_CONTENT" "low" "request-changes" "true"
 
 # ---------------------------------------------------------------------------
 # Severity-threshold downgrade tests with actionable findings: the severity
@@ -1522,20 +1603,93 @@ run_label_test_with_env_stdout() {
 
 run_label_test_with_env_stdout "severity-filter-downgrade-log-message" \
   '{"action":"request-changes","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Issues found","findings":[{"severity":"low","category":"style","file":"a.go","description":"minor"}]}' \
-  "All findings removed by severity filter" \
+  "No blocking findings after severity filter" \
   "REVIEW_FINDING_SEVERITY_THRESHOLD" "medium"
 
 # Actionable low findings below threshold → downgraded (threshold is absolute)
 run_label_test_with_env_stdout "severity-filter-actionable-still-downgrades" \
   '{"action":"request-changes","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Issues found","findings":[{"severity":"low","category":"naming-convention","file":"a.go","description":"rename type","remediation":"rename FooBar to fooBar","actionable":true}]}' \
-  "All findings removed by severity filter" \
+  "No blocking findings after severity filter" \
   "REVIEW_FINDING_SEVERITY_THRESHOLD" "medium"
 
 # Non-actionable low findings below threshold → downgraded
 run_label_test_with_env_stdout "severity-filter-non-actionable-downgrades" \
   '{"action":"request-changes","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Issues found","findings":[{"severity":"low","category":"style","file":"a.go","description":"minor","actionable":false}]}' \
-  "All findings removed by severity filter" \
+  "No blocking findings after severity filter" \
   "REVIEW_FINDING_SEVERITY_THRESHOLD" "medium"
+
+# --- All-excluded hold (the real script) ---
+# An approve is held only when excluded-content disclosures name every
+# changed file: then nothing was reviewed. MOCK_PR_FILES is the changed-file
+# list post-review fetches.
+ALL_EXCLUDED_APPROVE='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Nothing reviewed","findings":[{"severity":"info","category":"excluded-content","file":"package-lock.json","description":"Excluded from line-by-line review (lockfile, +10/-2 lines)."}]}'
+
+run_label_test_with_env_stdout "all-excluded-approve-downgrades" \
+  "${ALL_EXCLUDED_APPROVE}" \
+  "Every changed file is excluded from review — downgrading approve to comment" \
+  "MOCK_PR_FILES" "package-lock.json"
+
+run_label_test_with_env_stdout "all-excluded-approve-requires-manual-review" \
+  "${ALL_EXCLUDED_APPROVE}" \
+  "applying fs:review:manual-review label" \
+  "MOCK_PR_FILES" "package-lock.json"
+
+# A clean PR that also regenerates a lockfile was reviewed: the approve stands.
+run_label_test_with_env_stdout "mixed-excluded-approve-stays-ready-for-merge" \
+  "${ALL_EXCLUDED_APPROVE}" \
+  "applying fs:review:ready-for-merge label" \
+  "MOCK_PR_FILES" $'src/main.go\npackage-lock.json'
+
+# The hold does not depend on what else the review found: a kept low finding
+# next to the disclosure changes neither outcome.
+EXCLUDED_PLUS_LOW_APPROVE="$(jq -c '.findings += [{"severity":"low","category":"scope-creep","file":"N/A","description":"minor"}]' <<< "${ALL_EXCLUDED_APPROVE}")"
+
+run_label_test_with_env_stdout "mixed-excluded-approve-with-low-finding-stays-ready-for-merge" \
+  "${EXCLUDED_PLUS_LOW_APPROVE}" \
+  "applying fs:review:ready-for-merge label" \
+  "MOCK_PR_FILES" $'src/main.go\npackage-lock.json'
+
+run_label_test_with_env_stdout "all-excluded-approve-with-low-finding-requires-manual-review" \
+  "${EXCLUDED_PLUS_LOW_APPROVE}" \
+  "applying fs:review:manual-review label" \
+  "MOCK_PR_FILES" "package-lock.json"
+
+# The disclosures must match the changed-file list one to one, or the
+# entries left over look reviewed when nothing was. Each of these PRs has
+# only excluded files and used to be approved:
+#  - a tab in the name: the disclosure carries it as the two characters \t,
+#    the forge returns the raw byte;
+#  - a newline in the name: the forge's list splits it over two lines;
+#  - a name cut at the summary's two-space separator, next to a real file of
+#    that shorter name: two disclosures name one file.
+TAB_EXCLUDED_APPROVE="$(jq -c '.findings[0].file = "vendor/we\\tird.js"' <<< "${ALL_EXCLUDED_APPROVE}")"
+
+run_label_test_with_env_stdout "excluded-tab-filename-unmatched-downgrades" \
+  "${TAB_EXCLUDED_APPROVE}" \
+  "Excluded-content findings do not match the changed files — downgrading approve to comment" \
+  "MOCK_PR_FILES" $'vendor/we\tird.js'
+
+run_label_test_with_env_stdout "excluded-tab-filename-unmatched-requires-manual-review" \
+  "${TAB_EXCLUDED_APPROVE}" \
+  "applying fs:review:manual-review label" \
+  "MOCK_PR_FILES" $'vendor/we\tird.js'
+
+run_label_test_with_env_stdout "excluded-newline-filename-unmatched-requires-manual-review" \
+  "$(jq -c '.findings[0].file = "vendor/a\\nb.js"' <<< "${ALL_EXCLUDED_APPROVE}")" \
+  "applying fs:review:manual-review label" \
+  "MOCK_PR_FILES" $'vendor/a\nb.js'
+
+run_label_test_with_env_stdout "excluded-duplicate-disclosures-require-manual-review" \
+  "$(jq -c '.findings[0].file = "vendor/a" | .findings += [.findings[0]]' <<< "${ALL_EXCLUDED_APPROVE}")" \
+  "applying fs:review:manual-review label" \
+  "MOCK_PR_FILES" $'vendor/a\nvendor/a  +1/-1  evil'
+
+# Fail closed on a mixed PR too: the script cannot tell which changed file
+# the unmatched disclosure stands for.
+run_label_test_with_env_stdout "mixed-excluded-unmatched-requires-manual-review" \
+  "${TAB_EXCLUDED_APPROVE}" \
+  "applying fs:review:manual-review label" \
+  "MOCK_PR_FILES" $'src/main.go\nvendor/we\tird.js'
 
 # --- Severity-threshold sanitization tests ---
 # Invalid REVIEW_FINDING_SEVERITY_THRESHOLD values are echoed into a GHA
@@ -2681,6 +2835,31 @@ run_rereview_gate_case "rereview-promotion-rejects-protected-path-finding" \
   "Automatic re-review approval unavailable" \
   "" \
   "info"
+
+# The all-excluded hold survives re-review promotion: a blocking verdict the
+# threshold empties must not come back as approve when every changed file was
+# excluded. With a reviewed file in the PR the promotion goes ahead.
+EXCLUDED_REREVIEW="$(jq -c '.action="request-changes" | .findings=[{severity:"info",category:"excluded-content",file:"package-lock.json",description:"not reviewed"},{severity:"low",category:"scope-creep",file:"N/A",description:"minor"}]' <<< "${BASE_REVIEW}")"
+
+run_rereview_gate_case "rereview-promotion-held-when-every-file-excluded" \
+  "${EXCLUDED_REREVIEW}" \
+  '{"version":2,"action":"request-changes","findings":[]}' \
+  "comment" \
+  "Nothing was reviewed" \
+  "No findings at or above the effective blocking threshold remain open" \
+  "medium" \
+  "__inherit__" \
+  "package-lock.json"
+
+run_rereview_gate_case "rereview-promotion-allowed-when-some-files-reviewed" \
+  "${EXCLUDED_REREVIEW}" \
+  '{"version":2,"action":"request-changes","findings":[]}' \
+  "approve" \
+  "No findings at or above the effective blocking threshold remain open" \
+  "Nothing was reviewed" \
+  "medium" \
+  "__inherit__" \
+  $'src/main.go\npackage-lock.json'
 
 run_rereview_gate_case "rereview-promotion-respects-risk-gate" \
   "$(jq -c '.action="request-changes" | .findings=[{severity:"low",category:"style",file:"src/main.go",line:1,description:"minor"}] | .risk_assessment={score:5,level:"high",rationale:"high risk"}' <<< "${BASE_REVIEW}")" \
