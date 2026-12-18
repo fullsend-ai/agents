@@ -47,6 +47,8 @@ source "${SCRIPT_DIR}/lib/review-ops.lib.sh"
 source "${SCRIPT_DIR}/lib/label-guard.lib.sh"
 # shellcheck source=lib/review-categories.lib.sh
 source "${SCRIPT_DIR}/lib/review-categories.lib.sh"
+# shellcheck source=lib/review-protected-paths.lib.sh
+source "${SCRIPT_DIR}/lib/review-protected-paths.lib.sh"
 
 forge_validate_pr_url
 forge_parse_pr_url
@@ -796,11 +798,12 @@ fi
 
 if [ "${ACTION}" = "approve" ]; then
   REREVIEW_SAFETY_CHECK_READY=true
-  REVIEW_ACTIVE_PROTECTED_PATHS=()
+  # Same resolver pre-review uses for the list it stages for the agent.
+  resolve_review_protected_paths
   # harness/review.yaml always sets REVIEW_PROTECTED_PATHS (with a default,
   # overridable per-repo via harness composition), so an unset value here
   # indicates a genuine misconfiguration rather than an intentional opt-out.
-  if [[ "${REVIEW_PROTECTED_PATHS+set}" != "set" ]]; then
+  if [[ "${REVIEW_PROTECTED_PATHS_STATUS}" = "unset" ]]; then
     if [[ "${REREVIEW_SAFETY_CANDIDATE}" = "true" ]]; then
       fail_rereview_safety_check "REVIEW_PROTECTED_PATHS is not set" true
       REREVIEW_SAFETY_CHECK_READY=false
@@ -810,30 +813,23 @@ if [ "${ACTION}" = "approve" ]; then
     fi
   fi
 
-  if [[ "${REREVIEW_SAFETY_CHECK_READY}" = "true" && -z "${REVIEW_PROTECTED_PATHS:-}" ]]; then
+  if [[ "${REREVIEW_SAFETY_CHECK_READY}" = "true" && "${REVIEW_PROTECTED_PATHS_STATUS}" = "disabled" ]]; then
     # Explicitly empty — operator has opted out of protected-path
     # enforcement for this repo. Distinct from comma-noise below, which
     # is treated as a likely misconfiguration rather than an intentional
     # opt-out.
     echo "::notice::REVIEW_PROTECTED_PATHS is explicitly empty — protected-path enforcement disabled"
-    REVIEW_ACTIVE_PROTECTED_PATHS=()
   elif [[ "${REREVIEW_SAFETY_CHECK_READY}" = "true" ]]; then
-    IFS=',' read -ra REVIEW_ACTIVE_PROTECTED_PATHS <<< "${REVIEW_PROTECTED_PATHS}"
-    # Trim leading/trailing whitespace and drop empty entries.
-    trimmed=()
-    for entry in "${REVIEW_ACTIVE_PROTECTED_PATHS[@]}"; do
-      entry="$(echo "${entry}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-      [[ -n "${entry}" ]] && trimmed+=("${entry}")
-    done
-    REVIEW_ACTIVE_PROTECTED_PATHS=()
-    [[ ${#trimmed[@]} -gt 0 ]] && REVIEW_ACTIVE_PROTECTED_PATHS=("${trimmed[@]}")
-    unset trimmed entry
-    if [[ ${#REVIEW_ACTIVE_PROTECTED_PATHS[@]} -eq 0 ]]; then
-      # Sanitize before interpolating into a workflow command.
-      sanitized_paths="${REVIEW_PROTECTED_PATHS//$'\n'/}"
-      sanitized_paths="${sanitized_paths//$'\r'/}"
-      sanitized_paths="${sanitized_paths//%/}"
-      sanitized_paths="${sanitized_paths//:/}"
+    if [[ "${REVIEW_PROTECTED_PATHS_STATUS}" = "invalid" ]]; then
+      # Sanitize before interpolating into a workflow command, in the SH-010
+      # order: strip control characters, neutralize '::', then percent-encode
+      # '%'. Stripping first matters: a control character left between two
+      # colons would reassemble '::' once removed later. LC_ALL=C keeps the
+      # [:print:] class byte-stable (ASCII 0x20-0x7E).
+      sanitized_paths="$(printf '%s' "${REVIEW_PROTECTED_PATHS}" \
+        | LC_ALL=C tr -dc '[:print:]' \
+        | sed 's/::/ _ /g' \
+        | sed 's/%/%25/g')"
       invalid_paths_message="REVIEW_PROTECTED_PATHS=\"${sanitized_paths}\" contains no valid path entries after trimming"
       unset sanitized_paths
       if [[ "${REREVIEW_SAFETY_CANDIDATE}" = "true" ]]; then
