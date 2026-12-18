@@ -89,6 +89,11 @@ env:
   runner:
     CODE_JIRA_STARTED_TRANSITION: "off"
     CODE_JIRA_PR_READY_TRANSITION: "off"
+    # Branches the agent may target (comma-separated, or "*" for any).
+    # Empty means only the repo's default branch. A literal, not a
+    # ${VAR} passthrough: a passthrough fails the run when the host leaves
+    # it unset. Declared so a harness: block can override it (ADR 0162).
+    CODE_ALLOWED_TARGET_BRANCHES: ""
     TARGET_REPO_DIR: "${TARGET_REPO_DIR}"
     PUSH_TOKEN: "${PUSH_TOKEN}"
     PUSH_TOKEN_SOURCE: "${PUSH_TOKEN_SOURCE}"
