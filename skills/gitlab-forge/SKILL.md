@@ -96,6 +96,12 @@ curl -K /tmp/gitlab-api.curlrc \
 curl -K /tmp/gitlab-api.curlrc \
   "https://<GITLAB_HOST>/api/v4/projects/<REPO_ENCODED>/issues/<ISSUE_NUMBER>/notes?per_page=100&sort=asc"
 
+# Notes are paginated, oldest first: an issue with more than 100 notes has
+# several pages. Repeat the call with &page=2, &page=3, ... until a page
+# returns fewer than 100 notes; the newest notes are on the last page.
+curl -K /tmp/gitlab-api.curlrc \
+  "https://<GITLAB_HOST>/api/v4/projects/<REPO_ENCODED>/issues/<ISSUE_NUMBER>/notes?per_page=100&sort=asc&page=2"
+
 # List open issues
 curl -K /tmp/gitlab-api.curlrc \
   "https://<GITLAB_HOST>/api/v4/projects/<REPO_ENCODED>/issues?state=opened&per_page=100"
