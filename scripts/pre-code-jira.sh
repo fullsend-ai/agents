@@ -2416,10 +2416,13 @@ if (( _jira_creds_set )); then
 # shellcheck shell=bash
 # jira-triage-ops.lib.sh — Jira Cloud tracker operations for triage scripts.
 #
-# Bundled into pre-triage.sh and post-triage.sh via triage-ops.lib.sh.
-# Transitions use curl against the Jira Cloud REST API v3. Issue creation,
-# comments, label reads and changes, and component changes go through the
-# fullsend CLI (triage-ops.lib.sh).
+# Bundled into pre-triage.sh, post-triage.sh, and pre-code-jira.sh.
+# Read-only status/transition pre-flight checks use curl against the Jira
+# Cloud REST API v3. Issue creation, comments, label reads and changes, and
+# component changes go through the fullsend CLI (triage-ops.lib.sh), and
+# close transitions shell out to `fullsend issues transition --tracker jira`
+# (Fullsend v0.56.1+) so triage and core fullsend share one transition and
+# resolution policy.
 #
 # Jira Cloud only (v1): the issue host must match *.atlassian.net. Jira
 # Server/Data Center is not supported.
@@ -2461,11 +2464,12 @@ if (( _jira_creds_set )); then
 # `fullsend` shell-outs in triage-ops.lib.sh.
 #
 # Optional env vars:
+#   JIRA_COMPLETED_TRANSITION   — transition name for the "completed" action
+#                                 (no default; falls back to
+#                                 JIRA_SPLIT_TRANSITION when unset)
 #   JIRA_DUPLICATE_TRANSITION   — transition name for the "duplicate" action
 #   JIRA_NOT_PLANNED_TRANSITION — transition name for the "not planned" action
-#   JIRA_SPLIT_TRANSITION       — transition name for the "split" and
-#                                 "completed" actions (both close with
-#                                 GitHub reason "completed")
+#   JIRA_SPLIT_TRANSITION       — transition name for the "split" action
 #   JIRA_CREATE_ISSUE_TYPE      — issue type name for cross-project issue
 #                                 creation (default: "Task")
 
@@ -2784,6 +2788,104 @@ jira_auth_fullsend() {
   fi
 }
 # END bundled: lib/jira-auth.lib.sh
+# shellcheck source=issues-cli.lib.sh
+# BEGIN bundled: lib/issues-cli.lib.sh
+# shellcheck shell=bash
+# issues-cli.lib.sh — Issue reads, duplicate search, creation, label and
+# component changes through the fullsend CLI.
+#
+# Bundled into the triage and retro scripts. The `fullsend issues create`,
+# `add-label` and `remove-label` commands check the destination against the
+# effective allowed_targets policy at the point of the write: a
+# connections.<name> entry or the legacy tracker.<provider> block, layered
+# over config.base.yaml. The scripts do not read that policy themselves.
+#
+# A destination the policy or the tracker refuses exits with
+# ISSUES_CLI_DENIED_RC (12). `add-label --only-if-exists` exits with
+# ISSUES_CLI_SKIPPED_RC (13) when the tracker does not know the label and
+# leaves the issue unchanged. Otherwise `add-label` creates a missing label,
+# with --color and --description when given; an existing label's metadata
+# is never changed. The component commands (`list-components`,
+# `add-component`, `remove-component`) exit with ISSUES_CLI_UNSUPPORTED_RC
+# (14) on a tracker without components (GitHub, GitLab) and send no
+# request. `find-duplicates` exits with ISSUES_CLI_INCOMPLETE_RC (15) when it
+# found no match but could not finish the search, so the absence of a match
+# proves nothing. Every other failure (validation, credentials, API,
+# transport) exits with status 1.
+#
+# Expected globals:
+#   FULLSEND_TRACKER       — github, gitlab, or jira
+#   ISSUES_CLI_SOURCE_REPO — GitHub/GitLab repository the run is for. The CLI
+#                            always allows its source repository, which it
+#                            reads from GITHUB_REPOSITORY or CI_PROJECT_PATH.
+#                            Agent jobs run in the .fullsend config
+#                            repository, so those name that repository; each
+#                            call sets them to this value instead.
+#
+# Optional env vars:
+#   FULLSEND_DIR           — .fullsend directory holding config.yaml
+#   JIRA_TOKEN, JIRA_USER_EMAIL — Jira credentials (see jira-auth.lib.sh)
+
+[[ -n "${ISSUES_CLI_SH_LOADED:-}" ]] && return 0
+ISSUES_CLI_SH_LOADED=1
+
+# shellcheck disable=SC2034 # read by the scripts that source this file
+ISSUES_CLI_DENIED_RC=12
+# shellcheck disable=SC2034 # read by the scripts that source this file
+ISSUES_CLI_SKIPPED_RC=13
+# shellcheck disable=SC2034 # read by the scripts that source this file
+ISSUES_CLI_UNSUPPORTED_RC=14
+# shellcheck disable=SC2034 # read by the scripts that source this file
+ISSUES_CLI_INCOMPLETE_RC=15
+
+# Print the directory to pass as --fullsend-dir: FULLSEND_DIR when set,
+# otherwise the config checkout in the CI workspace (the workspace itself for
+# an org config repository, its .fullsend/ directory for a per-repo config).
+# Prints nothing when no config is found; the CLI then allows only the source
+# repository.
+issues_cli_fullsend_dir() {
+  if [[ -n "${FULLSEND_DIR:-}" ]]; then
+    printf '%s\n' "${FULLSEND_DIR}"
+    return 0
+  fi
+  local workspace="${GITHUB_WORKSPACE:-${CI_PROJECT_DIR:-/tmp}}" dir
+  for dir in "${workspace}" "${workspace}/.fullsend"; do
+    if [[ -f "${dir}/config.yaml" || -f "${dir}/config.base.yaml" ]]; then
+      printf '%s\n' "${dir}"
+      return 0
+    fi
+  done
+}
+
+# issues_cli SUBCOMMAND [ARGS...] — run `fullsend issues SUBCOMMAND` against
+# FULLSEND_TRACKER and return its exit status. Tokens come from the
+# environment (GH_TOKEN, GITLAB_TOKEN, or the Jira credentials), never argv.
+issues_cli() {
+  local subcommand="$1"
+  shift
+  local args=(issues "${subcommand}" --tracker "${FULLSEND_TRACKER}" "$@")
+  local dir
+  dir=$(issues_cli_fullsend_dir)
+  if [[ -n "${dir}" ]]; then
+    args+=(--fullsend-dir "${dir}")
+  fi
+  case "${FULLSEND_TRACKER}" in
+    jira)
+      jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" "${args[@]}"
+      ;;
+    github)
+      GITHUB_REPOSITORY="${ISSUES_CLI_SOURCE_REPO:-${GITHUB_REPOSITORY:-}}" fullsend "${args[@]}"
+      ;;
+    gitlab)
+      CI_PROJECT_PATH="${ISSUES_CLI_SOURCE_REPO:-${CI_PROJECT_PATH:-}}" fullsend "${args[@]}"
+      ;;
+    *)
+      echo "ERROR: issues_cli: unsupported tracker '${FULLSEND_TRACKER}'" >&2
+      return 1
+      ;;
+  esac
+}
+# END bundled: lib/issues-cli.lib.sh
 jira_auth_select "${JIRA_TOKEN:-}" FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET || exit 1
 if [[ "${JIRA_AUTH_MODE}" == "none" ]]; then
   echo "ERROR: JIRA_TOKEN must be set, or FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET" >&2
@@ -2911,6 +3013,36 @@ tracker_parse_issue_url() {
   JIRA_ISSUE_NUM="${ISSUE_NUMBER##*-}"
 }
 
+# Execute a Jira workflow transition through the fullsend CLI (v0.56.1+),
+# which reads the Jira site and API gateway from tracker.jira (or
+# connections.jira) in --fullsend-dir and shares the upstream transition
+# and resolution policy.
+_JIRA_TRANSITION_CLI_SUPPORTED=""
+_jira_transition() {
+  _jira_require_vars || return 1
+  # Preflight: verify once that the installed fullsend binary provides
+  # `issues transition` (introduced in v0.56.1 / fullsend#9437) so older
+  # deployments fail with an actionable upgrade message. Cobra exits 0 and
+  # prints parent `fullsend issues [command]` help for unknown subcommands
+  # when `fullsend issues` exists (v0.56.0), so verify the subcommand usage
+  # line and flags rather than relying on exit code alone.
+  if [[ -z "${_JIRA_TRANSITION_CLI_SUPPORTED:-}" ]]; then
+    local help_out=""
+    if help_out=$(fullsend issues transition --help 2>&1) \
+      && grep -Eq '^[[:space:]]*fullsend issues transition([[:space:]]|$)' <<< "${help_out}" \
+      && grep -Eq '^[[:space:]]+--transition([=[:space:]]|$)' <<< "${help_out}" \
+      && grep -Eq '^[[:space:]]+--state([=[:space:]]|$)' <<< "${help_out}"; then
+      _JIRA_TRANSITION_CLI_SUPPORTED="yes"
+    else
+      _JIRA_TRANSITION_CLI_SUPPORTED="no"
+    fi
+  fi
+  if [[ "${_JIRA_TRANSITION_CLI_SUPPORTED}" != "yes" ]]; then
+    echo "ERROR: 'fullsend issues transition' is not available — Jira close requires fullsend v0.56.1+ (fullsend#9437); upgrade the fullsend CLI" >&2
+    return 1
+  fi
+  FULLSEND_TRACKER=jira issues_cli transition --project "${REPO}" --number "${JIRA_ISSUE_NUM}" "$@"
+}
 # --- Issues ---
 
 tracker_close_issue() {
@@ -2919,7 +3051,8 @@ tracker_close_issue() {
   case "${reason}" in
     duplicate) transition_var="JIRA_DUPLICATE_TRANSITION" ;;
     "not planned") transition_var="JIRA_NOT_PLANNED_TRANSITION" ;;
-    completed) transition_var="JIRA_SPLIT_TRANSITION" ;;
+    completed) transition_var="JIRA_COMPLETED_TRANSITION" ;;
+    split) transition_var="JIRA_SPLIT_TRANSITION" ;;
     *)
       echo "ERROR: unknown close reason '${reason}' — no Jira transition mapping" >&2
       return 1
@@ -2927,9 +3060,28 @@ tracker_close_issue() {
   esac
 
   local transition_name="${!transition_var:-}"
+  if [[ -z "${transition_name}" && "${reason}" == "completed" && -n "${JIRA_SPLIT_TRANSITION:-}" ]]; then
+    transition_var="JIRA_SPLIT_TRANSITION"
+    transition_name="${JIRA_SPLIT_TRANSITION}"
+    echo "NOTICE: JIRA_COMPLETED_TRANSITION is not set; falling back to JIRA_SPLIT_TRANSITION ('$(_gha_sanitize "${transition_name}")')"
+  fi
+
   if [[ -z "${transition_name}" ]]; then
     echo "ERROR: ${transition_var} is not set — cannot close issue ${ISSUE_NUMBER} via Jira transition for reason '${reason}'" >&2
     return 1
+  fi
+
+  # Idempotency pre-flight: skip when the issue is already in the configured
+  # terminal status (matching the configured transition name directly).
+  local current_status_json current_category="" current_status_name=""
+  current_status_json=$(_jira_api GET "/issue/${ISSUE_NUMBER}?fields=status" 2>/dev/null) || true
+  if [[ -n "${current_status_json}" ]]; then
+    current_category=$(echo "${current_status_json}" | jq -r '.fields.status.statusCategory.key // empty' 2>/dev/null) || current_category=""
+    current_status_name=$(echo "${current_status_json}" | jq -r '.fields.status.name // empty' 2>/dev/null) || current_status_name=""
+    if [[ "${current_category}" == "done" && -n "${current_status_name}" && "${current_status_name,,}" == "${transition_name,,}" ]]; then
+      echo "Issue ${ISSUE_NUMBER} is already in status '$(_gha_sanitize "${current_status_name}")' (${current_category}); skipping transition for reason '${reason}'"
+      return 0
+    fi
   fi
 
   local transitions
@@ -2937,19 +3089,53 @@ tracker_close_issue() {
     echo "ERROR: failed to list transitions for issue ${ISSUE_NUMBER}" >&2
     return 1
   }
-  local transition_id
-  transition_id=$(echo "${transitions}" | jq -r --arg name "${transition_name}" \
-    '[.transitions[] | select(.name == $name)][0].id // empty')
-  if [[ -z "${transition_id}" ]]; then
-    echo "ERROR: transition '${transition_name}' (from ${transition_var}) is not available on issue ${ISSUE_NUMBER}" >&2
+  local matching_count target_status_name=""
+  matching_count=$(echo "${transitions}" | jq -r --arg name "${transition_name}" \
+    'if (type == "object" and (.transitions | type) == "array") then [.transitions[] | select(.name == $name)] | length else error("expected transitions array") end' 2>/dev/null) || {
+    echo "ERROR: unexpected transitions response for issue ${ISSUE_NUMBER}" >&2
+    return 1
+  }
+  if [[ ! "${matching_count}" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: unexpected transitions response for issue ${ISSUE_NUMBER}" >&2
     return 1
   fi
 
-  if ! _jira_api POST "/issue/${ISSUE_NUMBER}/transitions" \
-    --data "$(jq -cn --arg id "${transition_id}" '{transition:{id:$id}}')" > /dev/null; then
-    echo "ERROR: failed to transition issue ${ISSUE_NUMBER} via '${transition_name}'" >&2
-    return 1
+  if [[ "${matching_count}" -eq 1 && "${current_category:-}" == "done" && -n "${current_status_name:-}" ]]; then
+    target_status_name=$(echo "${transitions}" | jq -r --arg name "${transition_name}" \
+      '[.transitions[] | select(.name == $name)][0].to.name // empty' 2>/dev/null) || target_status_name=""
+    if [[ -n "${target_status_name}" && "${target_status_name,,}" == "${current_status_name,,}" ]]; then
+      echo "Issue ${ISSUE_NUMBER} is already in target status '$(_gha_sanitize "${current_status_name}")' (done); skipping transition for reason '${reason}'"
+      return 0
+    fi
   fi
+
+  if [[ "${matching_count}" -gt 0 ]]; then
+    if ! _jira_transition --transition "${transition_name}"; then
+      echo "ERROR: failed to transition issue ${ISSUE_NUMBER} via '$(_gha_sanitize "${transition_name}")'" >&2
+      return 1
+    fi
+    return 0
+  fi
+
+  # Fall back to `--state closed` only when the transition name came from the
+  # un-overridden harness default (JIRA_SPLIT_TRANSITION="Obsolete" in
+  # harness/triage.yaml, including when `completed` fell back to it because
+  # JIRA_COMPLETED_TRANSITION was unset). Any operator-configured transition
+  # name that Jira does not offer fails loudly below.
+  local default_split_transition="Obsolete"
+  if [[ ( "${reason}" == "completed" || "${reason}" == "split" ) \
+    && "${transition_var}" == "JIRA_SPLIT_TRANSITION" \
+    && "${transition_name}" == "${default_split_transition}" ]]; then
+    echo "::warning::Transition '$(_gha_sanitize "${transition_name}")' (from ${transition_var}) is not available on issue ${ISSUE_NUMBER}; falling back to 'fullsend issues transition --state closed'"
+    if ! _jira_transition --state closed; then
+      echo "ERROR: failed to close issue ${ISSUE_NUMBER} via 'fullsend issues transition --state closed'" >&2
+      return 1
+    fi
+    return 0
+  fi
+
+  echo "ERROR: transition '$(_gha_sanitize "${transition_name}")' (from ${transition_var}) is not available on issue ${ISSUE_NUMBER}" >&2
+  return 1
 }
 # END bundled: lib/jira-triage-ops.lib.sh
   (( _jira_load_xtrace )) && set -x
