@@ -119,6 +119,8 @@ forge_get_pr_info() {
     '{state: $state, isDraft: $isDraft}'
 }
 
+# Prints each changed path once, a rename's old path included, as the GitHub
+# implementation does. old_path differs from new_path only for a rename.
 forge_get_pr_files() {
   local response
   response=$(_gitlab_api GET "/projects/${REPO_ENCODED}/merge_requests/${PR_NUMBER}/changes" 2>/dev/null) || return
@@ -126,7 +128,7 @@ forge_get_pr_files() {
     echo "::warning::MR has too many changes — file list may be truncated (overflow)" >&2
     return 1
   fi
-  echo "${response}" | jq -r '.changes[]?.new_path // empty' | sort -u
+  echo "${response}" | jq -r '.changes[]? | (.new_path, .old_path) // empty' | sort -u
 }
 
 # GitLab dispatch reviews an MR when it opens and on /fs-review notes, not

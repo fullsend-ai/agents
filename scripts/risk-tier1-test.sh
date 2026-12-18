@@ -276,6 +276,76 @@ AUTHOR_IS_FIRST_TIME=true"
 
 e2e_pagination_test
 
+# agents#1227: a valid-but-empty file array must fail closed (all UNKNOWN),
+# not report a PR with zero protected/security paths.
+e2e_empty_file_list_test() {
+  local tmpdir
+  tmpdir=$(mktemp -d)
+  trap 'rm -rf "${tmpdir}"' RETURN
+  cat > "${tmpdir}/gh" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  *pulls/7/files*) echo '[]' ;;
+  *) echo "gh stub: unhandled: $*" >&2; exit 1 ;;
+esac
+STUB
+  chmod +x "${tmpdir}/gh"
+  local actual expected
+  actual=$(PATH="${tmpdir}:${PATH}" PR_NUMBER=7 REPO_FULL_NAME="test-org/test-repo" main 2>/dev/null)
+  expected="FILES_CHANGED=UNKNOWN
+LINES_CHANGED=UNKNOWN
+BLAST_RADIUS=UNKNOWN
+PROTECTED_PATH_COUNT=UNKNOWN
+SECURITY_SENSITIVE_COUNT=UNKNOWN
+CI_WORKFLOW_CHANGED=UNKNOWN
+DEPENDENCY_FILES_CHANGED=UNKNOWN
+TEST_FILE_RATIO=UNKNOWN
+AUTHOR_IS_BOT=UNKNOWN
+AUTHOR_IS_FIRST_TIME=UNKNOWN"
+  run_test "e2e-empty-file-list-fails-closed" "${actual}" "${expected}"
+}
+
+e2e_empty_file_list_test
+
+# A renamed file counts for the two path signals under its old path as well
+# as its new one, and counts once. The size and test-ratio signals keep
+# counting files, not paths.
+e2e_rename_test() {
+  local tmpdir
+  tmpdir=$(mktemp -d)
+  trap 'rm -rf "${tmpdir}"' RETURN
+  # Five files: moved out of auth/, renamed inside auth/, moved out of
+  # scripts/ (protected), deleted in rbac/, and a renamed test file.
+  cat > "${tmpdir}/gh" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  *pulls/8/files*) echo '[
+    {"filename":"legacy/policy.go","previous_filename":"internal/auth/policy.go","status":"renamed","additions":0,"deletions":0},
+    {"filename":"internal/auth/b.go","previous_filename":"internal/auth/a.go","status":"renamed","additions":1,"deletions":1},
+    {"filename":"docs/old-deploy.sh","previous_filename":"scripts/deploy.sh","status":"renamed","additions":0,"deletions":0},
+    {"filename":"internal/rbac/roles.go","status":"removed","additions":0,"deletions":12},
+    {"filename":"src/new_test.go","previous_filename":"src/old_test.go","status":"renamed","additions":0,"deletions":0}]' ;;
+  *) echo "gh stub: unhandled: $*" >&2; exit 1 ;;
+esac
+STUB
+  chmod +x "${tmpdir}/gh"
+  local actual expected
+  actual=$(PATH="${tmpdir}:${PATH}" PR_NUMBER=8 REPO_FULL_NAME="test-org/test-repo" main 2>/dev/null)
+  expected="FILES_CHANGED=5
+LINES_CHANGED=14
+BLAST_RADIUS=medium
+PROTECTED_PATH_COUNT=1
+SECURITY_SENSITIVE_COUNT=3
+CI_WORKFLOW_CHANGED=false
+DEPENDENCY_FILES_CHANGED=none
+TEST_FILE_RATIO=0.20
+AUTHOR_IS_BOT=UNKNOWN
+AUTHOR_IS_FIRST_TIME=UNKNOWN"
+  run_test "e2e-rename-old-path-counts-once" "${actual}" "${expected}"
+}
+
+e2e_rename_test
+
 # ---------------------------------------------------------------------------
 # PROTECTED_PATHS drift: hardcoded fallback must match harness/review.yaml
 # ---------------------------------------------------------------------------

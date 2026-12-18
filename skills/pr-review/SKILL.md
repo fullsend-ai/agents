@@ -509,7 +509,7 @@ be absent from the result JSON.
 
    ```
    <!-- fullsend:risk-assessment -->
-   **Risk Assessment: <level> (<score>/5)**
+   **Risk Assessment: <level> (<score>/5)**[ · degraded: <reason>]
 
    <details>
    <summary>Details</summary>
@@ -520,9 +520,9 @@ be absent from the result JSON.
    ```
 
    Parse these into `prior_risk_score`, `prior_risk_level`, and
-   `prior_risk_rationale`. If no prior risk comment exists (first
-   review or comment was deleted), skip — the sub-agent will operate
-   without anchoring.
+   `prior_risk_rationale`. If no prior risk comment exists, or its
+   header line ends in `· degraded: <reason>` (a fallback score is not
+   an anchor), skip — the sub-agent operates without anchoring.
 
 4. Compose the spawn prompt with the composer script (`scripts/compose-subagent-prompt.sh`,
    invoked exactly as step 4 items 1–2 document — same output files,
@@ -541,17 +541,25 @@ be absent from the result JSON.
    (persona `risk-assessment`). Nothing in step 4 consumes its output
    (it only goes into `agent-result.json`, step 7).
 
-6. Parse the risk assessment output. The sub-agent returns a JSON
-   object with `score`, `level`, `rationale`, and optional signal
-   arrays.
-
-7. Store the `risk_assessment` object for inclusion in
+6. Store the sub-agent's JSON as `risk_assessment` for
    `agent-result.json` (step 7).
 
-**Failure fallback:** If risk assessment fails, log an info note and
-proceed without a score. When enabled with a threshold other than `6`,
-missing or degraded risk assessment forces `comment`; threshold `6`
-disables this gate. Do not record a finding.
+**Failure fallback:** If risk assessment fails (timeout, parse error,
+empty response, `score` not 1–5), score Tier 1 alone. On Pi, replace
+`CLAUDE_CONFIG_DIR` with `PI_CODING_AGENT_DIR`; on Codex, with
+`CODEX_HOME`:
+
+```bash
+TIER1_FILE="$(mktemp /tmp/risk-tier1.XXXXXX.input)"
+bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-tier1.sh" > "${TIER1_FILE}" &&
+  bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-score.sh" --tier1 "${TIER1_FILE}"
+```
+
+On exit 0, store the printed JSON as `risk_assessment`, adding
+`degraded: "tier1-only"` and rationale "Risk sub-agent unavailable;
+tier-1 metadata only."; otherwise omit `risk_assessment`. Log an info
+note; record no finding. Missing or degraded forces `comment` unless
+the threshold is `6`.
 
 #### 3d. Prepare context packages
 
