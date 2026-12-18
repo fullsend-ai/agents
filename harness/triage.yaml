@@ -31,11 +31,13 @@ slug: fullsend-ai-triage
 # triaging again once the gate recognizes fullsend bots
 # (fullsend-ai/fullsend#8329); post-triage already avoids issue edits for the
 # same reason. The expression is forge-neutral, so a Jira poller that
-# dispatches triage matches the same events, but only a person's: the
-# poller drops the events of bot accounts, its own included, before
-# matching, so the ready-for-triage that post-triage adds to a sub-issue
-# starts nothing on Jira (#2437). The poller also drops Jira comments
-# (fullsend ADR 0096).
+# dispatches triage matches the same events. The poller drops the events of
+# bot accounts before matching, except label additions by its own account
+# or by an account that the repo's jira entry lists by account ID, so
+# whether the label that post-triage adds to a sub-issue starts triage on
+# Jira depends on how the repo authorizes Jira labels (fullsend ADR 0172;
+# "Labels that bots add" in docs/guides/user/jira-integration.md in
+# fullsend). The poller also drops Jira comments (fullsend ADR 0096).
 # The skip-triage label (#2076) blocks the automatic paths; only a human
 # /fs-triage overrides it, and on Jira there is none once comments are
 # dropped: a person removes every skip label, then adds ready-for-triage.
