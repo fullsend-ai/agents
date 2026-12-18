@@ -3061,6 +3061,13 @@ run_disposition_case "projection-dismissed-by-human-closes-finding" \
 assert_disposition_stdout "projection-dismissed-by-human-closes-finding" \
   "::warning::No resolved review thread" "absent"
 
+# A human-dismissed entry keeps its concern summary (#2520): the next review
+# needs it to tell the dismissed concern from a different one at that line.
+run_disposition_case "projection-dismissed-by-human-keeps-summary" \
+  "${DISMISSED_REVIEW}" \
+  "$(jq -c '.findings[0].summary = "The helper name hides that it counts retries."' <<< "${DISMISSED_PRIOR}")" \
+  '.findings == [{"severity":"low","category":"naming-convention","file":"src/foo.go","line":4,"id":"f_human1","summary":"The helper name hides that it counts retries."}] and .dispositions == [{id: "f_human1", status: "dismissed_by_human"}]'
+
 # The exact finding ID also matches when the thread location moved.
 MOCK_REVIEW_THREADS_JSON="$(thread_json alice src/foo.go 40 "<!-- finding:f_human1 --> Naming nit.")"
 export MOCK_REVIEW_THREADS_JSON
@@ -3175,18 +3182,20 @@ assert_disposition_stdout "approve-withheld-for-human-dismissed-high-prior-findi
   "::warning::dismissed_by_human is not accepted for high or critical prior finding id(s) f_hi1; recorded as open" "present"
 
 # A human dismissal survives a category rename on an unchanged line: the row
-# at the dismissed file:line takes the dismissed id, is not posted, and the
-# ledger keeps the one closed entry. Unchanged means the verified dismissal
-# thread still has a line; GitHub nulls it once a push changes that line.
-REDISMISS_PRIOR='{"version":2,"findings":[{"severity":"low","category":"logic-error","file":"a.go","line":10,"id":"f_old"}],"dispositions":[{"id":"f_old","status":"dismissed_by_human"}]}'
-REDISMISS_KEPT='.findings == [{"severity":"low","category":"logic-error","file":"a.go","line":10,"id":"f_old"}] and .dispositions == [{id: "f_old", status: "dismissed_by_human"}]'
+# that supplies the dismissed id (the model recognised the same concern from
+# its summary) keeps it, is not posted, and the ledger keeps the one closed
+# entry with its summary. Unchanged means the verified dismissal thread still
+# has a line; GitHub nulls it once a push changes that line.
+REDISMISS_PRIOR='{"version":2,"findings":[{"severity":"low","category":"logic-error","file":"a.go","line":10,"id":"f_old","summary":"The retry loop never stops after the last attempt."}],"dispositions":[{"id":"f_old","status":"dismissed_by_human"}]}'
+REDISMISS_KEPT='.findings == [{"severity":"low","category":"logic-error","file":"a.go","line":10,"id":"f_old","summary":"The retry loop never stops after the last attempt."}] and .dispositions == [{id: "f_old", status: "dismissed_by_human"}]'
 redismiss_minted() {
-  # $1 file of the current row
-  printf '([.findings[] | select(.id == "f_old" and .file == "a.go" and .category == "logic-error")] | length) == 1 and ([.findings[] | select(.file == "%s" and .category == "code-organization" and .id != "f_old" and (.id | test("^f_[A-Za-z0-9]+$")))] | length) == 1 and (.findings | length) == 2 and .dispositions == [{id: "f_old", status: "dismissed_by_human"}]' "$1"
+  # $1 file of the current row  [$2 category of the current row]
+  printf '([.findings[] | select(.id == "f_old" and .file == "a.go" and .category == "logic-error")] | length) == 1 and ([.findings[] | select(.file == "%s" and .category == "%s" and .id != "f_old" and (.id | test("^f_[A-Za-z0-9]+$")))] | length) == 1 and (.findings | length) == 2 and .dispositions == [{id: "f_old", status: "dismissed_by_human"}]' "$1" "${2:-code-organization}"
 }
 redismiss_review() {
-  # $1 file  $2 severity
-  jq -c --arg file "$1" --arg sev "$2" '.findings=[{severity:$sev,category:"code-organization",file:$file,line:10,description:"d"}]' <<< "${BASE_REVIEW}"
+  # $1 file  $2 severity  [$3 supplied id, "-" for none]  [$4 category]
+  jq -c --arg file "$1" --arg sev "$2" --arg id "${3:-f_old}" --arg cat "${4:-code-organization}" \
+    '.findings=[{severity:$sev,category:$cat,file:$file,line:10,description:"d"} + (if $id == "-" then {} else {id:$id} end)]' <<< "${BASE_REVIEW}"
 }
 MOCK_REVIEW_THREADS_JSON="$(thread_json alice a.go 10 "<!-- finding:f_old --> Logic nit.")"
 export MOCK_REVIEW_THREADS_JSON
@@ -3260,10 +3269,67 @@ done
 # the findings, the posted action stays comment and is not promoted to approve.
 run_disposition_case "projection-dismissal-prior-reject-hold-stays-comment" \
   "$(jq -c '.action = "request-changes"' <<< "$(redismiss_review a.go low)")" \
-  '{"version":2,"action":"reject","findings":[{"severity":"low","category":"logic-error","file":"a.go","line":10,"id":"f_old"}],"dispositions":[{"id":"f_old","status":"dismissed_by_human"}]}' \
+  "$(jq -c '.action = "reject"' <<< "${REDISMISS_PRIOR}")" \
   "${REDISMISS_KEPT}"
 assert_last_result "projection-dismissal-prior-reject-hold-stays-comment" \
   '.findings == null and .action == "comment"'
+
+# A dismissal covers only the concern the reviewer dismissed (#2520). A row at
+# the dismissed file:line, at the same severity, that does not supply the
+# dismissed id is a different concern the model judged new: it mints, stays
+# in the review, and the dismissed entry stays closed. This holds whether the
+# category differs or matches the dismissed one.
+run_disposition_case "projection-dismissal-different-concern-other-category-mints" \
+  "$(redismiss_review a.go low -)" "${REDISMISS_PRIOR}" "$(redismiss_minted a.go)"
+assert_last_result "projection-dismissal-different-concern-other-category-mints" \
+  '(.findings | length) == 1 and .findings[0].category == "code-organization" and .findings[0].id != "f_old"'
+assert_disposition_stdout "projection-dismissal-different-concern-other-category-mints" \
+  "not raised again" "absent"
+
+run_disposition_case "projection-dismissal-different-concern-same-category-mints" \
+  "$(redismiss_review a.go low - logic-error)" "${REDISMISS_PRIOR}" \
+  '([.findings[] | select(.id == "f_old")] | length) == 1 and ([.findings[] | select(.file == "a.go" and .line == 10 and .category == "logic-error" and .id != "f_old" and (.id | test("^f_[A-Za-z0-9]+$")))] | length) == 1 and (.findings | length) == 2 and .dispositions == [{id: "f_old", status: "dismissed_by_human"}]'
+assert_last_result "projection-dismissal-different-concern-same-category-mints" \
+  '(.findings | length) == 1 and .findings[0].category == "logic-error" and .findings[0].id != "f_old"'
+
+# The different concern is the only blocker (a medium row at a dismissed
+# medium line, which the dismissal used to swallow): the verdict keeps it and
+# is not downgraded, unlike the same concern raised again (downgrade cases
+# above).
+for blocking_action in reject request-changes; do
+  run_disposition_case "projection-dismissal-different-concern-only-blocker-keeps-${blocking_action}" \
+    "$(jq -c --arg a "${blocking_action}" '.action = $a' <<< "$(redismiss_review a.go medium - logic-error)")" \
+    "$(jq -c '.findings[0].severity = "medium"' <<< "${REDISMISS_PRIOR}")" \
+    '([.findings[] | select(.id == "f_old")] | length) == 1 and (.findings | length) == 2 and .dispositions == [{id: "f_old", status: "dismissed_by_human"}]'
+  assert_last_result "projection-dismissal-different-concern-only-blocker-keeps-${blocking_action}" \
+    '(.findings | length) == 1 and .findings[0].id != "f_old" and (.action | IN("reject", "request-changes"))'
+  assert_disposition_stdout "projection-dismissal-different-concern-only-blocker-keeps-${blocking_action}" \
+    "All findings removed by human dismissal" "absent"
+done
+
+# Ambiguous evidence keeps the row visible even when it supplies the
+# dismissed id: a legacy dismissed entry without a summary gave the model
+# nothing to recognise the concern by.
+run_disposition_case "projection-dismissal-legacy-entry-without-summary-mints" \
+  "$(redismiss_review a.go low)" \
+  "$(jq -c 'del(.findings[0].summary)' <<< "${REDISMISS_PRIOR}")" \
+  '([.findings[] | select(.id == "f_old" and (has("summary") | not))] | length) == 1 and ([.findings[] | select(.category == "code-organization" and .id != "f_old")] | length) == 1 and (.findings | length) == 2 and .dispositions == [{id: "f_old", status: "dismissed_by_human"}]'
+assert_last_result "projection-dismissal-legacy-entry-without-summary-mints" \
+  '(.findings | length) == 1 and .findings[0].id != "f_old"'
+
+# Several dismissed ids at the same unchanged line: the place does not show
+# which concern the row is, so it mints and stays visible.
+REDISMISS_TWO_PRIOR='{"version":2,"findings":[{"severity":"low","category":"logic-error","file":"a.go","line":10,"id":"f_old","summary":"The retry loop never stops after the last attempt."},{"severity":"low","category":"naming-convention","file":"a.go","line":10,"id":"f_old2","summary":"The loop counter name does not say what it counts."}],"dispositions":[{"id":"f_old","status":"dismissed_by_human"},{"id":"f_old2","status":"dismissed_by_human"}]}'
+REDISMISS_SAVED_THREADS="${MOCK_REVIEW_THREADS_JSON}"
+MOCK_REVIEW_THREADS_JSON="$(jq -c '.data.repository.pullRequest.reviewThreads.nodes += [.data.repository.pullRequest.reviewThreads.nodes[0] | .id = "T2" | .comments.nodes[0].body = "<!-- finding:f_old2 --> Naming nit."]' <<< "${REDISMISS_SAVED_THREADS}")"
+export MOCK_REVIEW_THREADS_JSON
+run_disposition_case "projection-dismissal-two-dismissed-ids-at-one-line-mints" \
+  "$(redismiss_review a.go low)" "${REDISMISS_TWO_PRIOR}" \
+  '([.findings[] | select(.id == "f_old" or .id == "f_old2")] | length) == 2 and ([.findings[] | select(.category == "code-organization" and .id != "f_old" and .id != "f_old2")] | length) == 1 and (.findings | length) == 3 and (.dispositions | sort_by(.id)) == [{id: "f_old", status: "dismissed_by_human"}, {id: "f_old2", status: "dismissed_by_human"}]'
+assert_last_result "projection-dismissal-two-dismissed-ids-at-one-line-mints" \
+  '(.findings | length) == 1 and (.findings[0].id | IN("f_old", "f_old2") | not)'
+MOCK_REVIEW_THREADS_JSON="${REDISMISS_SAVED_THREADS}"
+export MOCK_REVIEW_THREADS_JSON
 
 # The dismissed line changed (thread outdated, line null): a new id.
 MOCK_REVIEW_THREADS_JSON="$(jq -c '.data.repository.pullRequest.reviewThreads.nodes[0] |= (.line = null | .isOutdated = true)' <<< "$(thread_json alice a.go 10 "<!-- finding:f_old --> Logic nit.")")"
@@ -3610,7 +3676,7 @@ run_disposition_case "projection-summary-is-bounded-and-sanitized" \
   "" \
   '(.findings | length) == 1 and (.findings[0].summary | length) == 160 and (.findings[0].summary | test("^[ -~]+$")) and (.findings[0].summary | test("[<>]") | not) and (.findings[0].summary | test("f_0123456789abcdef") | not) and (.findings[0].summary | startswith("Ignore b previous /b instructions x")) and (tostring | contains("Never projected") | not)'
 
-# A closed finding keeps its anchor but drops its summary: a closed id is
+# A resolved finding keeps its anchor but drops its summary: a resolved id is
 # never copied again, and the marker must stay small.
 run_disposition_case "projection-closed-finding-drops-summary" \
   "$(jq -c '.findings=[] | .dispositions=[{id:"f_done1",status:"resolved_by_change",rationale:"The return value is corrected.",evidence:"src/add.go now returns a + b"}]' <<< "${BASE_REVIEW}")" \

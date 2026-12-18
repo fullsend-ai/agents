@@ -125,8 +125,11 @@ JSON at the end of this list is a file, not a variable.
   without one is assigned an id before sandbox ingress. `dispositions`
   gives each prior id a `status`. An id whose status is `resolved_by_change`
   or `dismissed_by_human` is closed: do not answer it and do not reuse its
-  id. A closed id does not excuse the current code: a defect that is back is
-  a new finding with no id. Every other prior id is open and needs an
+  id, except that a `dismissed_by_human` id with a `summary` goes back onto
+  a finding that is that same concern on the code it points to (see the
+  `pr-review` re-review procedure); a different defect there gets no id
+  and stays in the review. A closed id does not excuse the current code: a
+  defect that is back is a new finding with no id. Every other prior id is open and needs an
   answer; a `reclassified` answer also re-emits the finding with the same id
   at its new severity. Before sandbox ingress, the host marks eligible
   write-or-higher human-resolved threads `dismissed_by_human` only when a

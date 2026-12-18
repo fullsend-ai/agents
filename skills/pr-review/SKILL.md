@@ -792,7 +792,7 @@ of findings in the standard format:
   "description": "<explanation>",
   "remediation": "<fix, required for critical/high>",
   "actionable": true|false,
-  "id": "<open prior id, else omit>"
+  "id": "<open prior id, or a human-dismissed id of the same concern, else omit>"
 }
 ```
 
