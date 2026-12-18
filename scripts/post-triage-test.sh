@@ -1641,9 +1641,9 @@ run_test "split-appends-sub-issue-links" \
   "${SPLIT_FIXTURE}" \
   "Split into:"
 
-# Only a Jira split comment asks for the label on every sub-issue
-# (#2437; the GitLab and Jira tests are below).
-SPLIT_JIRA_NOTE='These issues are not triaged on their own: add the `fs:triage:ready` label to each; if an issue already has it, remove it first.'
+# Only a Jira split comment says what the label on each sub-issue does
+# (#2527; the GitLab and Jira tests are below).
+SPLIT_JIRA_NOTE='Where labels that triage adds can start triage (see [Labels that bots add](https://github.com/fullsend-ai/fullsend/blob/main/docs/guides/user/jira-integration.md#labels-that-bots-add) in the fullsend guide), the `fs:triage:ready` label that triage adds to a new issue starts triage there within a few minutes and comes off the issue as the run starts. If a new issue still has the label 30 minutes later and triage has not commented on it, remove the label and add it again.'
 run_test_no_pattern "split-comment-has-no-jira-triage-note" \
   "${SPLIT_FIXTURE}" \
   "${SPLIT_JIRA_NOTE}"
@@ -2882,18 +2882,20 @@ run_jira_test_stdout "jira-split-dispatch-logged" \
   '{"action":"split","reasoning":"bundles two independent features","sub_issues":[{"title":"Feature A","body":"Do A"},{"title":"Feature B","body":"Do B"}],"comment":"Splitting into two sub-issues."}' \
   "Dispatching triage for sub-issue:"
 
-# Jira split: every dispatch worked, but the poller ignores fullsend's own
-# events, so the comment asks a person to add the label (#2437).
-run_jira_test "jira-split-asks-for-label-on-every-sub-issue" \
+# Jira split: every dispatch worked, and the comment says when the label
+# that triage added starts triage, and when to add it again (#2527).
+run_jira_test "jira-split-note-says-what-the-label-does" \
   '{"action":"split","reasoning":"bundles two independent features","sub_issues":[{"title":"Feature A","body":"Do A"},{"title":"Feature B","body":"Do B"}],"comment":"Splitting into two sub-issues."}' \
   "${SPLIT_JIRA_NOTE}"
 
 # Jira split: a failed triage dispatch asks for the ready-for-triage label,
-# since on Jira a label is how to ask for triage (fullsend ADR 0096).
+# since on Jira a label is how to ask for triage (fullsend ADR 0096), but
+# only on issues that triage has not commented on, as a failed dispatch may
+# still have added the label (#2527).
 echo "2" > "${TMPDIR}/mock-dispatch-fail-remaining"
 run_jira_test "jira-split-dispatch-failure-asks-for-label" \
   '{"action":"split","reasoning":"bundles two independent features","sub_issues":[{"title":"Feature A","body":"Do A"},{"title":"Feature B","body":"Do B"}],"comment":"Splitting into two sub-issues."}' \
-  '**Triage dispatch failed** (add the `fs:triage:ready` label to these issues; if an issue already has it, remove it first):'
+  '**Triage dispatch failed** (add the `fs:triage:ready` label to each of these issues that triage has not commented on):'
 rm -f "${TMPDIR}/mock-dispatch-fail-remaining"
 if grep -qF -- "/fs-triage" "${GH_LOG}"; then
   echo "FAIL: jira-split-dispatch-failure-omits-fs-triage — /fs-triage found in Jira comment"
@@ -2902,8 +2904,8 @@ if grep -qF -- "/fs-triage" "${GH_LOG}"; then
 else
   echo "PASS: jira-split-dispatch-failure-omits-fs-triage"
 fi
-# A failed dispatch keeps the note, which asks for the label on every
-# sub-issue (#2437).
+# A failed dispatch keeps the note, which says what to do with a label
+# still on a sub-issue (#2527).
 if ! grep -qF -- "${SPLIT_JIRA_NOTE}" "${GH_LOG}"; then
   echo "FAIL: jira-split-dispatch-failure-keeps-note — Jira triage note missing"
   cat "${GH_LOG}"
@@ -3233,30 +3235,67 @@ run_jira_test "jira-sufficient-feature-gets-triaged" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Add dark mode","severity":"medium","category":"feature","problem":"No dark mode","root_cause_hypothesis":"Not implemented","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Add theme toggle","proposed_test_case":"test_dark_mode"},"comment":"## Triage Summary\n\nThis is a feature."}' \
   'fullsend-label-add TESTPROJ#42 [fs:triage:triaged]'
 
-# Jira: the sufficient footer asks for the fs:code:ready label instead of
-# /fs-code, also when triage promoted the issue, because the poller ignores
-# the label triage adds (fullsend ADR 0096).
+# Jira: the sufficient footer names no /fs-code (fullsend ADR 0096). When
+# triage promoted the issue, it says when the fs:code:ready that triage
+# added starts the code agent, and asks for the label again only if it is
+# still on the issue 30 minutes later, with no earlier code run going in
+# the last 30 minutes and no comment from the code agent since the triage
+# comment (#2527).
+# Otherwise it asks for the label.
+JIRA_PROMOTED_STEP='- Triage added the `fs:code:ready` label. Where labels that triage adds can start the code agent (see [Labels that bots add](https://github.com/fullsend-ai/fullsend/blob/main/docs/guides/user/jira-integration.md#labels-that-bots-add) in the fullsend guide), the code agent starts within a few minutes, and the label comes off the issue as the run starts.'
+JIRA_PROMOTED_RETRY='- If the issue still has the label 30 minutes later, the code agent has not commented since this comment, and no earlier code run is still going or ended less than 30 minutes ago ([check whether it has ended](https://github.com/fullsend-ai/fullsend/blob/main/docs/guides/user/jira-integration.md#check-whether-a-code-run-has-ended); run-status comments from triage do not count), remove the label and add it again to have the code agent open a pull request for this issue. If there is such a run, wait until 30 minutes after it ends: on a GitLab target, a code run that this label asked for waits for it, with the label still on.'
 JIRA_NEXT_STEP='- Add the `fs:code:ready` label to have the code agent open a pull request for this issue. If the issue already has the label, remove it and add it again.'
-# check_jira_footer NAME LABEL — the last Jira run applied LABEL, and its
-# comment names no /fs-code and claims no dispatch.
+# check_jira_footer NAME LABEL LINE — the last Jira run asked the CLI to add
+# LABEL, and its comment has LINE, names no /fs-code and claims no dispatch.
 check_jira_footer() {
   if ! grep -qF -- "fullsend-label-add TESTPROJ#42 [$2]" "${GH_LOG}" \
+     || ! grep -qF -- "$3" "${GH_LOG}" \
      || grep -qF -- "/fs-code" "${GH_LOG}" || grep -qF -- "was dispatched" "${GH_LOG}"; then
-    echo "FAIL: $1 — expected the $2 label, and no /fs-code or dispatch claim"
+    echo "FAIL: $1 — expected the $2 label and the footer line, and no /fs-code or dispatch claim"
     cat "${GH_LOG}"
     FAILURES=$((FAILURES + 1))
   else
     echo "PASS: $1"
   fi
 }
-run_jira_test "jira-promoted-footer-asks-for-label" \
+run_jira_test "jira-promoted-footer-says-label-added" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Fix crash","severity":"high","category":"bug","problem":"Crash","root_cause_hypothesis":"Buffer overflow","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Fix buffer","proposed_test_case":"test_crash"},"comment":"## Triage Summary\n\nReady."}' \
-  "${JIRA_NEXT_STEP}"
-check_jira_footer "jira-promoted-footer-omits-fs-code" "fs:code:ready"
+  "${JIRA_PROMOTED_STEP}"
+check_jira_footer "jira-promoted-footer-omits-fs-code" "fs:code:ready" "${JIRA_PROMOTED_RETRY}"
+if grep -qF -- 'If the issue already has the label' "${GH_LOG}"; then
+  echo "FAIL: jira-promoted-footer-drops-plain-ask — the ask to add the label at once is still there"
+  cat "${GH_LOG}"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: jira-promoted-footer-drops-plain-ask"
+fi
 run_jira_test "jira-triaged-footer-asks-for-label" \
   '{"action":"sufficient","reasoning":"all clear","clarity_scores":{"symptom":0.9,"cause":0.85,"reproduction":0.9,"impact":0.8,"overall":0.87},"triage_summary":{"title":"Add dark mode","severity":"medium","category":"feature","problem":"No dark mode","root_cause_hypothesis":"Not implemented","reproduction_steps":["step 1"],"environment":"Linux","impact":"All users","recommended_fix":"Add theme toggle","proposed_test_case":"test_dark_mode"},"comment":"## Triage Summary\n\nThis is a feature."}' \
   "${JIRA_NEXT_STEP}"
-check_jira_footer "jira-triaged-footer-omits-fs-code" "fs:triage:triaged"
+check_jira_footer "jira-triaged-footer-omits-fs-code" "fs:triage:triaged" "${JIRA_NEXT_STEP}"
+# A refused fs:code:ready is not on the issue, so the footer asks for the
+# label and does not say that triage added it (#2527).
+printf '%s\n' "fs:code:ready" > "${MOCK_CLI_DENY_LABELS}"
+run_jira_test "jira-denied-ready-to-code-asks-for-label" \
+  "${AUTO_CODE_BUG_FIXTURE}" \
+  "${JIRA_NEXT_STEP}"
+rm -f "${MOCK_CLI_DENY_LABELS}"
+if ! grep -qF -- '`fs:code:ready` (add)' "${GH_LOG}" || grep -qF -- "Triage added" "${GH_LOG}"; then
+  echo "FAIL: jira-denied-ready-to-code-not-announced — expected the refusal listed and no claim that triage added the label"
+  cat "${GH_LOG}"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: jira-denied-ready-to-code-not-announced"
+fi
+# A skip label that label_actions adds withholds promotion (#2076), and the
+# footer then asks for the label (#2527).
+touch "${MOCK_ISSUE_LABELS_PERSIST}"
+TRIAGE_SKIP_LABELS=needs-design run_jira_test "jira-skip-label-footer-asks-for-label" \
+  "${SKIP_VIA_LABEL_ACTIONS_FIXTURE}" \
+  "${JIRA_NEXT_STEP}"
+check_jira_footer "jira-skip-label-footer-omits-fs-code" "fs:triage:triaged" "${JIRA_NEXT_STEP}"
+rm -f "${MOCK_ISSUE_LABELS_PERSIST}"
+: > "${MOCK_ISSUE_LABELS_FILE}"
 
 # Jira in-progress action posts a sticky comment via fullsend.
 run_jira_test "jira-in-progress-posts-sticky-comment" \
