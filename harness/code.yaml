@@ -35,9 +35,13 @@ slug: fullsend-ai-coder
 # the ready-to-code label added to a work item, by a human or a bot (triage
 # applies it on promotion). Work items come from GitHub issues, GitLab
 # issues or Jira, so a Jira poller that dispatches code matches the same
-# label events, but only a person's: the poller drops the events of bot
-# accounts, its own included, before matching, so triage's promotion starts
-# nothing on Jira. The poller also drops Jira comments (fullsend ADR 0096).
+# label events. The poller drops the events of bot accounts before
+# matching, except label additions by its own account or by an account
+# that the repo's jira entry lists by account ID, so whether triage's
+# promotion starts code on Jira depends on how the repo authorizes Jira
+# labels (fullsend ADR 0172; "Labels that bots add" in
+# docs/guides/user/jira-integration.md in fullsend).
+# The poller also drops Jira comments (fullsend ADR 0096).
 # A GitHub PR comment arrives as a work_item with
 # entity.linked_change_proposal set, and a GitLab MR note as a
 # change_proposal; neither matches, as /fs-code is for issues only.
