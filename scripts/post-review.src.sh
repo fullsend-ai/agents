@@ -2034,7 +2034,7 @@ elif [ "${OUTCOME_LABEL}" = "fs:review:rejected" ]; then
   fi
   forge_add_label_edit "fs:review:rejected"
 elif [ "${ACTION}" = "request-changes" ]; then
-  echo "Request-changes disposition — no outcome label (fix agent triggers on event)"
+  echo "Request-changes disposition — no outcome label (PR/MR is eligible for the fix agent, subject to the forge's fix gate)"
 fi
 
 # ---------------------------------------------------------------------------
