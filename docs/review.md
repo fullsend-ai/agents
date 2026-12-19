@@ -150,17 +150,26 @@ request-changes verdict does. Eligibility differs by forge:
   `fullsend-fix` spelling is also accepted; when GitLab has resolved
   the author's project role, a non-coder author must also have at
   least Developer (write) access), and `fs:fix:no-fix` (legacy
-  `fullsend-no-fix` also accepted) still blocks the run.
+  `fullsend-no-fix` also accepted) still blocks the run. The
+  eligibility gate needs a fullsend release carrying
+  [fullsend#10329](https://github.com/fullsend-ai/fullsend/pull/10329);
+  on builds without it — the pinned build and stable v0.59.0
+  included — only the legacy `fullsend-no-fix` label is enforced
+  (the `fs:fix:no-fix` spelling is not recognized there), so a
+  rejected human-authored MR can still start a fix run there.
 
 With the close enabled the loop does not continue: the review
 pre-script skips closed PRs, so a fix push cannot start another review
 round. With the PR left open, the fix agent can iterate on the
-rejected approach until the iteration cap. Add the `fs:fix:no-fix`
-label to prevent fix runs on a rejected-but-open PR; `/fs-fix-stop`
-applies it for you on both forges. On GitLab, applying the label
-proactively is recommended when running with `false` for an MR that
-passes the fix gate above. On GitHub the
-routing event is `pull_request_review`; on GitLab, the review posts as
+rejected approach until the iteration cap. Add the no-fix label to
+prevent fix runs on a rejected-but-open PR — `fs:fix:no-fix`, or
+`fullsend-no-fix` on builds without the gate above, the only
+spelling those builds enforce; `/fs-fix-stop` applies the right
+one for you on both forges. On GitLab, applying the label
+proactively is recommended when running with `false` — for every
+rejected same-repo MR until the fullsend build enforces the gate
+above, and for an MR that passes that gate once it does. On GitHub
+the routing event is `pull_request_review`; on GitLab, the review posts as
 a note on the MR and the MR-note event routes instead. The close
 toggle itself applies to both forges.
 
