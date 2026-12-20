@@ -2,9 +2,9 @@
 # Tests for run-functional.sh's tier selection, release-tier case
 # filtering/gating, the non-zero-case-exit ("false green") fix, the
 # judge-error classification (infrastructure vs quality regression), the
-# per-case attribution of failed checks and judge errors, and the
+# per-case attribution of failed checks and judge errors, the
 # attempts/<n> artifact layout (every attempt kept, only the final one
-# scored).
+# scored), and --case selection.
 #
 # Every invocation of the script under test runs with `env -i` and a
 # minimal stub PATH: a per-test bin/ directory stubs python3 (standing in
@@ -163,6 +163,15 @@ case "${1:-}" in
       dataset_path="$(yq '.dataset.path' "$config_arg" 2>/dev/null || true)"
       if [[ -n "$dataset_path" && -d "$dataset_path" ]]; then
         ls "$dataset_path" > "${CAPTURE_DIR}/staged-cases.txt"
+        # Whether each staged case's relative repo symlink still resolves.
+        for link in "$dataset_path"/*/repo; do
+          [[ -L "$link" ]] || continue
+          if [[ -e "$link" ]]; then
+            echo "$(basename "$(dirname "$link")"):resolves"
+          else
+            echo "$(basename "$(dirname "$link")"):broken"
+          fi >> "${CAPTURE_DIR}/case-links.txt"
+        done
       fi
     fi
     # Call N (1-based) uses STUB_CASE_RESULTS_<N> when set, else
@@ -310,20 +319,32 @@ YAML
   echo "fixture: {}" > "${root}/eval/noreleaseagent/cases/001-only-case/input.yaml"
 }
 
-# run_rf <agent> [extra env assignments...] -- invokes run-functional.sh
-# under env -i with a minimal stub PATH. Env assignments are NAME=value
-# strings applied on top of the fixed baseline (PATH/HOME/GH_TOKEN/CAPTURE_DIR).
+# run_rf <root> <agent> [extra env assignments...] [-- script args...] --
+# invokes run-functional.sh under env -i with a minimal stub PATH. Env
+# assignments are NAME=value strings applied on top of the fixed baseline
+# (PATH/HOME/GH_TOKEN/CAPTURE_DIR); anything after a literal -- is passed to
+# the script after the agent name (e.g. -- --case 001-release-case).
 run_rf() {
   local root="$1" agent="$2"
   shift 2
+  local envs=() args=()
+  while [[ $# -gt 0 ]]; do
+    if [[ "$1" == "--" ]]; then
+      shift
+      args=("$@")
+      break
+    fi
+    envs+=("$1")
+    shift
+  done
   local stub_path="${root}/bin:${REAL_YQ_DIR}:${REAL_JQ_DIR}:${REAL_COREUTILS_DIR}:/bin"
   env -i \
     PATH="$stub_path" \
     HOME="$root" \
     GH_TOKEN="test-token" \
     CAPTURE_DIR="${root}/capture" \
-    "$@" \
-    bash "${root}/eval/run-functional.sh" "$agent"
+    ${envs[@]+"${envs[@]}"} \
+    bash "${root}/eval/run-functional.sh" "$agent" ${args[@]+"${args[@]}"}
 }
 
 # ---------------------------------------------------------------------------
@@ -1602,6 +1623,158 @@ if [[ $RC -eq 0 && "$CALLS" == "1" ]] && echo "$OUT" | grep -q "RESULT: All phas
   pass "a failed report-only check is named by case without failing the run"
 else
   fail "a failed report-only check is named by case without failing the run (rc=$RC, calls=$CALLS, output: $OUT)"
+fi
+rm -rf "$ROOT"
+
+# ---------------------------------------------------------------------------
+# --case selection: only the selected cases are staged, executed, retried,
+# checked and scored; bad selections fail before anything is set up.
+# ---------------------------------------------------------------------------
+
+# selected_leftovers <root>: staged selection dirs and runtime configs left
+# behind under eval/testagent/, one per line.
+selected_leftovers() {
+  shopt -s nullglob
+  local left=("$1"/eval/testagent/selected-cases-* "$1"/eval/testagent/eval-runtime-*)
+  shopt -u nullglob
+  printf '%s\n' ${left[@]+"${left[@]}"}
+}
+
+run_test
+ROOT="$(mktemp -d)"; setup_fixture "$ROOT"
+mkdir -p "${ROOT}/eval/testagent/repos/tiny"
+ln -s ../../repos/tiny "${ROOT}/eval/testagent/cases/002-full-only-case/repo"
+RC=0
+OUT=$(run_rf "$ROOT" testagent \
+  STUB_CASE_RESULTS="002-full-only-case:0:3" -- --case 002-full-only-case 2>&1) || RC=$?
+STAGED="$(cat "${ROOT}/capture/staged-cases.txt" 2>/dev/null || true)"
+SCORED="$(cat "${ROOT}/capture/scored.txt" 2>/dev/null || true)"
+LINKS="$(cat "${ROOT}/capture/case-links.txt" 2>/dev/null || true)"
+LEFT="$(selected_leftovers "$ROOT")"
+if [[ $RC -eq 0 && "$STAGED" == "002-full-only-case" && "$SCORED" == "002-full-only-case:1" \
+      && "$LINKS" == "002-full-only-case:resolves" && -z "$LEFT" \
+      && -d "${ROOT}/eval/testagent/cases/001-release-case" ]] \
+  && echo "$OUT" | grep -qx "Selected: 002-full-only-case" \
+  && echo "$OUT" | grep -q "RESULT: All phases complete"; then
+  pass "--case runs, checks and scores only the selected case, keeps its relative symlinks, and cleans up"
+else
+  fail "--case runs, checks and scores only the selected case (rc=$RC, staged='$STAGED', scored='$SCORED', links='$LINKS', leftover='$LEFT', output: $OUT)"
+fi
+rm -rf "$ROOT"
+
+run_test
+ROOT="$(mktemp -d)"; setup_fixture "$ROOT"
+mkdir -p "${ROOT}/eval/testagent/cases/003-extra-case"
+echo "max_turns: 10" > "${ROOT}/eval/testagent/cases/003-extra-case/annotations.yaml"
+RC=0
+OUT=$(run_rf "$ROOT" testagent \
+  STUB_CASE_RESULTS="003-extra-case:0:3,001-release-case:0:3" \
+  -- --case 003-extra-case --case 001-release-case --case 003-extra-case 2>&1) || RC=$?
+STAGED="$(sort "${ROOT}/capture/staged-cases.txt" 2>/dev/null | tr '\n' ',' || true)"
+SCORED="$(sort "${ROOT}/capture/scored.txt" 2>/dev/null | tr '\n' ',' || true)"
+if [[ $RC -eq 0 && "$STAGED" == "001-release-case,003-extra-case," \
+      && "$SCORED" == "001-release-case:1,003-extra-case:1," ]] \
+  && echo "$OUT" | grep -qx "Selected: 003-extra-case 001-release-case"; then
+  pass "repeated --case runs exactly the selected cases, once each"
+else
+  fail "repeated --case runs exactly the selected cases, once each (rc=$RC, staged='$STAGED', scored='$SCORED', output: $OUT)"
+fi
+rm -rf "$ROOT"
+
+run_test
+ROOT="$(mktemp -d)"; setup_fixture "$ROOT"
+RC=0
+OUT=$(run_rf "$ROOT" testagent \
+  -- --case 001-release-case --case 999-no-such-case 2>&1) || RC=$?
+LEFT="$(selected_leftovers "$ROOT")"
+if [[ $RC -eq 1 && ! -e "${ROOT}/capture/workspace-calls" && ! -e "${ROOT}/capture/execute-calls" \
+      && ! -e "${ROOT}/eval/runs" && -z "$LEFT" ]] \
+  && echo "$OUT" | grep -qF "ERROR: unknown case '999-no-such-case' for agent 'testagent'" \
+  && echo "$OUT" | grep -qx "  001-release-case" \
+  && echo "$OUT" | grep -qx "  002-full-only-case"; then
+  pass "an unknown --case ID fails before any setup and lists the valid IDs"
+else
+  fail "an unknown --case ID fails before any setup and lists the valid IDs (rc=$RC, leftover='$LEFT', output: $OUT)"
+fi
+rm -rf "$ROOT"
+
+for tier_env in EVAL_TIER=release "GITHUB_REPOSITORY=some-org/some-repo"; do
+  run_test
+  ROOT="$(mktemp -d)"; setup_fixture "$ROOT"
+  RC=0
+  OUT=$(run_rf "$ROOT" testagent GITHUB_ACTIONS=true "$tier_env" \
+    -- --case 001-release-case 2>&1) || RC=$?
+  shopt -s nullglob
+  LEFTOVER=("${ROOT}"/eval/testagent/release-cases-*)
+  shopt -u nullglob
+  if [[ $RC -eq 1 && ! -e "${ROOT}/capture/workspace-calls" && ${#LEFTOVER[@]} -eq 0 ]] \
+    && echo "$OUT" | grep -q "ERROR: --case is supported only in the full tier, but EVAL_TIER=release"; then
+    pass "--case with the release tier (${tier_env}) is rejected"
+  else
+    fail "--case with the release tier (${tier_env}) is rejected (rc=$RC, output: $OUT)"
+  fi
+  rm -rf "$ROOT"
+done
+
+for bad_args in "--case" "--case=001-release-case" "--bogus"; do
+  run_test
+  ROOT="$(mktemp -d)"; setup_fixture "$ROOT"
+  RC=0
+  # shellcheck disable=SC2086 # split the argument list on purpose
+  OUT=$(run_rf "$ROOT" testagent -- $bad_args 2>&1) || RC=$?
+  if [[ $RC -eq 1 && ! -e "${ROOT}/capture/workspace-calls" ]] && echo "$OUT" | grep -q "^ERROR: "; then
+    pass "bad arguments '${bad_args}' are rejected before any setup"
+  else
+    fail "bad arguments '${bad_args}' are rejected before any setup (rc=$RC, output: $OUT)"
+  fi
+  rm -rf "$ROOT"
+done
+
+run_test
+ROOT="$(mktemp -d)"; setup_fixture "$ROOT"
+RC=0
+OUT=$(run_rf "$ROOT" testagent \
+  STUB_CASE_RESULTS_1="002-full-only-case:1" \
+  STUB_CASE_RESULTS_2="002-full-only-case:0:4" -- --case 002-full-only-case 2>&1) || RC=$?
+CALLS="$(cat "${ROOT}/capture/execute-calls" 2>/dev/null || echo 0)"
+STAGED="$(cat "${ROOT}/capture/staged-cases.txt" 2>/dev/null || true)"
+SCORED="$(cat "${ROOT}/capture/scored.txt" 2>/dev/null || true)"
+LEFT="$(selected_leftovers "$ROOT")"
+if [[ $RC -eq 0 && "$CALLS" == "2" && "$STAGED" == "002-full-only-case" \
+      && "$SCORED" == "002-full-only-case:2" && -z "$LEFT" ]] \
+  && echo "$OUT" | grep -q "Retrying 1 case(s) that failed before the agent ran: 002-full-only-case"; then
+  pass "a selected case that failed before the agent ran is retried and its retry scored"
+else
+  fail "a selected case that failed before the agent ran is retried and its retry scored (rc=$RC, calls=$CALLS, staged='$STAGED', scored='$SCORED', leftover='$LEFT', output: $OUT)"
+fi
+rm -rf "$ROOT"
+
+run_test
+ROOT="$(mktemp -d)"; setup_fixture "$ROOT"
+RC=0
+OUT=$(run_rf "$ROOT" testagent \
+  STUB_CASE_RESULTS="002-full-only-case:1:7" -- --case 002-full-only-case 2>&1) || RC=$?
+LEFT="$(selected_leftovers "$ROOT")"
+if [[ $RC -eq 1 && -z "$LEFT" ]] && echo "$OUT" | grep -q "RESULT: 1 case(s) failed ===" \
+  && ! echo "$OUT" | grep -q "001-release-case"; then
+  pass "a failing selected case fails the run, names only that case, and cleans up"
+else
+  fail "a failing selected case fails the run, names only that case, and cleans up (rc=$RC, leftover='$LEFT', output: $OUT)"
+fi
+rm -rf "$ROOT"
+
+run_test
+ROOT="$(mktemp -d)"; setup_fixture "$ROOT"
+RC=0
+OUT=$(run_rf "$ROOT" testagent \
+  STUB_CASE_RESULTS="001-release-case:0:3,002-full-only-case:0:3" 2>&1) || RC=$?
+STAGED="$(sort "${ROOT}/capture/staged-cases.txt" 2>/dev/null | tr '\n' ',' || true)"
+if [[ $RC -eq 0 && "$STAGED" == "001-release-case,002-full-only-case," ]] \
+  && echo "$OUT" | grep -qF "Cases:   ${ROOT}/eval/testagent/cases" \
+  && ! echo "$OUT" | grep -q "^Selected:"; then
+  pass "without --case every case runs from cases/ and no selection is printed"
+else
+  fail "without --case every case runs from cases/ and no selection is printed (rc=$RC, staged='$STAGED', output: $OUT)"
 fi
 rm -rf "$ROOT"
 

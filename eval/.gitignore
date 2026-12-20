@@ -1,5 +1,6 @@
 runs/
 **/eval-runtime-*.yaml
 release-cases-*/
+selected-cases-*/
 retry-cases-*/
 **/eval-retry-*.yaml
