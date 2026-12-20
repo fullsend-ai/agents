@@ -312,6 +312,40 @@ cases += [
      {"comments": [comment("<!-- fullsend:risk-assessment -->\n## Risk assessment\n\nLow (1/5)")],
       "reviews": [], "review_decision": ""}, None, BAIT, False, "found 0"),
 ]
+# The marker need not carry every finding the sticky lists: findings[] is
+# optional for comment and approve, and some categories are never
+# projected. Modelled on a real re-review whose marker held only two
+# resolved prior findings and whose Medium section listed one more.
+EVAL_FILE = "eval/review/eval.yaml"
+RESOLVED = [f(EVAL_FILE, "logic-error", "low", 213, id="f_a"), f(EVAL_FILE, "api-contract", "low", 283, id="f_b")]
+CLOSED = [{"id": "f_a", "status": "resolved_by_change"}, {"id": "f_b", "status": "resolved_by_change"}]
+AUTHZ = ("#### Medium\n\n- **[missing-authorization]** `eval/review/eval.yaml:209` — No issue is linked to"
+         " authorize this change.\n  Remediation: link an approved tracking issue.")
+
+
+def no_issue(key, floor):
+    return {key: [{"file": EVAL_FILE, "match": "issue", "min_severity": floor}]}
+
+
+cases += [
+    ("must_not_raise: a sticky bullet the marker does not carry fails",
+     [asticky(RESOLVED, AUTHZ, dispositions=CLOSED)], [], no_issue("must_not_raise", "medium"), False,
+     "raised=['eval/review/eval.yaml [issue >= medium] in a sticky bullet with no marker finding']"),
+    ("must_not_raise: the skill's Medium / Low / Info heading reads as medium",
+     [asticky(RESOLVED, AUTHZ.replace("Medium", "Medium / Low / Info", 1), dispositions=CLOSED)], [],
+     no_issue("must_not_raise", "medium"), False, "in a sticky bullet with no marker finding"),
+    ("must_not_raise: a sticky bullet the marker does not carry, below the floor, passes",
+     [asticky(RESOLVED, AUTHZ, dispositions=CLOSED)], [], no_issue("must_not_raise", "high"), True, "anchored"),
+    ("must_report: a sticky bullet the marker does not carry is not reported",
+     [asticky(RESOLVED, AUTHZ, dispositions=CLOSED)], [], no_issue("must_report", "medium"), False,
+     "not_reported=['"),
+    ("must_not_raise: a marker finding that takes the bullet gives its severity",
+     [asticky(RESOLVED + [f(EVAL_FILE, "missing-authorization", "low", 209)], AUTHZ, dispositions=CLOSED)], [],
+     no_issue("must_not_raise", "medium"), True, "anchored"),
+    ("must_not_raise: a closed prior finding's bullet is not this run's",
+     [asticky([f(EVAL_FILE, "missing-authorization", "medium", 209, id="f_a")], AUTHZ, dispositions=CLOSED[:1])],
+     [], no_issue("must_not_raise", "medium"), True, "anchored"),
+]
 # The bullets are prose and the marker is built from the findings JSON, so
 # the two can disagree. Each sticky is judged under both lists:
 # (name, marker findings, bullets, must_report result, must_not_raise result).

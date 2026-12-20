@@ -106,7 +106,12 @@ dataset:
       A sticky bullet is tied to a finding by file and category, and by
       line when several findings share those. When `match` is set and no
       bullet can be tied to such a finding, the entry fails as no_bullet
-      unless another finding settles it.
+      unless another finding settles it. A bullet no counted finding takes
+      (findings[] is optional for comment and approve, and some categories
+      are never in the marker) never satisfies must_report, but violates
+      must_not_raise when it names the file, contains `match`, and sits
+      under a severity heading at or above min_severity, unless a closed
+      prior finding holds it.
       review_expectations specifies which edits
       those findings must concern for the review_quality judge.
     - repo/: Directory (or symlink into ../../repos/) with the base repo
@@ -342,16 +347,22 @@ judges:
       # prose, so the shapes a review may also write are read too: bold
       # tokens before the category, a `file:start-end` range, and text that
       # wraps onto unindented lines. A bullet ends at a blank line, a
-      # heading or the next list item.
-      bullets, open_bullet = [], None
+      # heading or the next list item. Its tier is the severity heading it
+      # sits under ("#### High"; "#### Medium / Low / Info" reads as its
+      # highest), or None under any other heading.
+      bullets, open_bullet, tier = [], None, None
       for line in current.split("\n"):
           line = line.rstrip("\r")
+          heading = re.match(r"#{1,6}\s+(.+)", line)
+          if heading:
+              tiers = [t.strip().lower() for t in heading.group(1).split("/")]
+              tier = max(tiers, key=severity_rank.get) if all(t in severity_rank for t in tiers) else None
           head = re.match(r"\s*[-*]\s+(?:\*\*[^*\n]+\*\*\s*)*\*\*\[([^\]\n]+)\]\*\*\s*`([^`\n]+)`(.*)$", line)
           if head:
               loc = re.fullmatch(r"(.+?)(?::(\d+)(?:-(\d+))?)?", head.group(2).strip())
               first = int(loc.group(2)) if loc.group(2) else None
               last = int(loc.group(3)) if loc.group(3) else first
-              open_bullet = [head.group(1).strip().lower(), norm(loc.group(1)), first, last, head.group(3)]
+              open_bullet = [head.group(1).strip().lower(), norm(loc.group(1)), first, last, head.group(3), tier]
               bullets.append(open_bullet)
           elif open_bullet and line.strip() and not re.match(r"#{1,6}\s|[-*+]\s|\d+[.)]\s", line):
               open_bullet[4] += "\n" + line
@@ -371,7 +382,7 @@ judges:
               return bullet[2] is None and line_no is None
           return bullet[2] <= line_no <= bullet[3]
 
-      def words(finding):
+      def own(finding):
           # A bullet joins its finding on file + category; the line only
           # picks among several. When no bullet holds the finding's line
           # (the prose is a line off, or only one side has a line), the
@@ -391,7 +402,17 @@ judges:
               mine = [b for b in candidates if not any(holds(b, g) for g in others)]
               if not all(any(holds(b, g) for b in candidates) for g in others):
                   mine = [b for b in mine if b[2] is None]
-          return [group(finding)[0]] + [b[4] for b in mine]
+          return mine
+
+      def words(finding):
+          return [group(finding)[0]] + [b[4] for b in own(finding)]
+
+      # Bullets a counted finding takes are judged through the marker, and
+      # a closed prior finding's bullet is not this run's finding.
+      claimed = {id(b) for g in posted for b in own(g)} | {
+          id(b) for g in ledger if g.get("id") in closed
+          for b in bullets if (b[0], b[1]) == group(g) and holds(b, g)
+      }
 
       def mentions(pattern, text):
           # Whole words: "md5" matches "hashlib.md5" but not "md5sum".
@@ -416,16 +437,26 @@ judges:
                   # bullet joined this finding: its words are unknown.
                   unread.append(f)
           label = f"{file} [{pattern or 'any finding'} >= {floor}]"
+          # A bullet the marker does not carry is still written in the
+          # sticky: its heading is the only severity it has.
+          stray = key == "must_not_raise" and not hits and any(
+              id(b) not in claimed and b[1] == norm(file) and b[5] is not None
+              and severity_rank[b[5]] >= severity_rank[floor]
+              and mentions(pattern, b[0] + "\n" + b[4])
+              for b in bullets
+          )
           # An unread finding leaves the entry undecided unless another one
           # hit. Fail it under its own name: a must_not_raise entry would
           # otherwise pass with the false positive unread, and a must_report
           # entry would blame the agent for a finding it did report.
-          if unread and not hits:
+          if unread and not (hits or stray):
               no_bullet.append(label)
           elif key == "must_report" and not hits:
               not_reported.append(label)
           elif key == "must_not_raise" and hits:
               raised.append(label)
+          elif stray:
+              raised.append(label + " in a sticky bullet with no marker finding")
       if not_reported or raised or no_bullet:
           summary = [f"{f.get('file')} {f.get('category')} {f.get('severity')}" for f in posted]
           hint = "; no_bullet: a finding on that file has no sticky bullet that can be tied to it to read `match` from" if no_bullet else ""
