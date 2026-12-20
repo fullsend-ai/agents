@@ -1951,6 +1951,8 @@ fi
 # line the note was written on, so it cannot show the line is unchanged and
 # gets no anchors. A finding with no line (file-level or PR-level) has nothing
 # to anchor, so it gets no anchor either and still mints on a category change.
+# summarized records whether the ledger kept the dismissed concern's summary:
+# without it the model had nothing to recognise that concern by (#2520).
 DISMISSED_ANCHORS='[]'
 if [[ "${FULLSEND_FORGE}" = "github" ]]; then
   DISMISSED_ANCHORS="$(jq -c --argjson dismissals "${HUMAN_DISMISSALS}" '
@@ -1960,7 +1962,8 @@ if [[ "${FULLSEND_FORGE}" = "github" ]]; then
       | first($dismissals[]?
           | select(.path == $p.file and (.line | type) == "number")
           | select(any(.finding_ids[]?; . == $p.id))) as $t
-      | {id: $p.id, file: $p.file, line: $t.line, severity: $p.severity}
+      | {id: $p.id, file: $p.file, line: $t.line, severity: $p.severity,
+         summarized: (($p.summary | type) == "string")}
     ]
   ' <<< "${PRIOR_LEDGER}")"
 fi
@@ -2038,11 +2041,17 @@ REREVIEW_FILTER_ORIGINAL_ACTION=""
 # no stamped thread. An id stamped
 # on several distinct live locations is ambiguous and mints rather than
 # landing on whichever row comes first. Without a usable id, copy the open prior id whose file and
-# category match at the exact line of its stamped thread; else the human-dismissed id anchored at
-# the row's exact file and line, whatever the category, unless the row is
+# category match at the exact line of its stamped thread; else keep the
+# human-dismissed id the row supplied when it is the only dismissed id
+# anchored at the row's exact file and line and its ledger entry kept a
+# summary, whatever the category (#1709), unless the row is
 # high or critical, a runner safety signal (protected-path or
 # sub-agent-failure), or more severe than the dismissed finding; a dismissal
-# never covers those. Otherwise mint. The exact line is where the id's
+# never covers those. Location alone never copies a dismissed id: an id-less
+# row at a dismissed place is a different concern the model judged new, and
+# a legacy entry without a summary or several dismissed ids at one place
+# cannot show which concern the row is, so the row stays visible (#2520).
+# Otherwise mint. The exact line is where the id's
 # stamped thread sits now (STAMPED_THREADS), so a shifted line keeps its id;
 # a stamped id whose every thread is outdated has no line and mints, as does
 # an id-less row whose prior finding has no stamped thread: the recorded line
@@ -2153,14 +2162,17 @@ if jq -e '.findings | type == "array"' "${RESULT_FILE}" >/dev/null 2>&1; then
                      | select(any(.places[]; .file == ($f.file | anchor_file) and .line == ($f.line | anchor_line)))
                    ]) as $exact
                 | ([ $dismissed[]
+                     | select(.file == ($f.file | anchor_file) and .line == ($f.line | anchor_line))
+                   ]) as $dismissed_at
+                | ([ $dismissed_at[]
+                     | select(.id == $f.id and .summarized)
                      | select(.id as $pid | $taken | index($pid) == null)
                      | select(($f.severity | IN("high", "critical")) | not)
                      | select(($f.category | IN("protected-path", "sub-agent-failure")) | not)
                      | select((($f.severity | sev_rank) <= (.severity | sev_rank)) and ((.severity | sev_rank) < 99))
-                     | select(.file == ($f.file | anchor_file) and .line == ($f.line | anchor_line))
                    ]) as $dismissed_here
                 | if ($exact | length) == 1 then {id: $exact[0].id, mint_i: $state.mint_i}
-                  elif ($dismissed_here | length) > 0 then {id: $dismissed_here[0].id, mint_i: $state.mint_i}
+                  elif ($dismissed_at | length) == 1 and ($dismissed_here | length) == 1 then {id: $dismissed_here[0].id, mint_i: $state.mint_i}
                   elif ($mints[$state.mint_i] | valid_id | not) then error("ran out of finding ids")
                   else {id: $mints[$state.mint_i], mint_i: ($state.mint_i + 1)}
                   end
@@ -3332,8 +3344,10 @@ fi
 # can tell it apart from another defect at the same place (#2332). The
 # summary is set when the id is first recorded and kept for the life of the
 # id: a rewording, reclassification, or wrongly reused id does not replace it.
-# Closed entries drop it: a closed id is never copied again, and the marker
-# must stay small enough for the sticky comment.
+# Resolved entries drop it: a resolved id is never copied again, and the marker
+# must stay small enough for the sticky comment. A human-dismissed entry keeps
+# it: the next review copies that id only onto the same concern, and the
+# dismissal holds only for a row that supplied it (#2520).
 # A prior reject is a human-decision hold. The posted review may be changed to
 # comment so it cannot itself reject the PR, but the ledger must retain reject
 # until a human acts; otherwise the hold disappears on the next round.
@@ -3389,6 +3403,8 @@ PRIOR_FINDINGS_PROJECTION="$(jq -c --slurpfile unfiltered "${UNFILTERED_RESULT_F
       + ((.summary | concern_summary) as $s | if $s == null then {} else {summary: $s} end);
   def is_closed($accounted; $id):
     [$accounted[] | select(.id == $id and (.status | closed_status))] | length > 0;
+  def is_dismissed($accounted; $id):
+    any($accounted[]; .id == $id and .status == "dismissed_by_human");
   (.findings // []) as $findings
   | ($findings | map(select(non_dimensional_finding | not))) as $dimension_findings
   | (($unfiltered[0].findings // [])
@@ -3425,7 +3441,7 @@ PRIOR_FINDINGS_PROJECTION="$(jq -c --slurpfile unfiltered "${UNFILTERED_RESULT_F
       | ([ $prior.closed[] | select(.id as $id | $current_ids | index($id) == null) | project_finding ]) as $older_closed
       | ([ $carried_findings[] | select(is_closed($accounted; .id)) | select(.id as $id | [$prior.closed[].id] | index($id) == null) ]) as $newly_closed
       | ($older_closed + $newly_closed | if length > 100 then .[(length - 100):] else . end
-         | map(del(.summary))) as $carried_closed
+         | map(if is_dismissed($accounted; .id) then . else del(.summary) end)) as $carried_closed
       | ([ $carried_closed[].id ]) as $kept_closed
       | {
           version: 2,

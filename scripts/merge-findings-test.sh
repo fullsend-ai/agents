@@ -112,8 +112,15 @@ f="$(fixture ids '[
   {"severity":"low","category":"logic-error","file":"a.go","line":6,"description":"prior two","id":"f_bbb"},
   {"severity":"low","category":"logic-error","file":"a.go","line":7,"description":"new"}]')"
 run_merge "correctness=${f}"
-check "distinct-prior-ids-never-merge" '[["f_aaa","prior one"],["f_bbb","prior two"]]' "$(out '[.[] | [.id, .description]]')"
-check "id-less-finding-joins-highest-ranked-id" '[{"kept":{"dimension":"correctness","severity":"high","category":"logic-error","file":"a.go","line":5},"merged":[{"dimension":"correctness","severity":"low","category":"logic-error","file":"a.go","line":7}]}]' "$(report '.merges')"
+check "distinct-prior-ids-and-new-concerns-stay-separate" '[["f_aaa","prior one"],["f_bbb","prior two"],[null,"new"]]' "$(out '[.[] | [.id, .description]]')"
+check "id-less-finding-never-inherits-a-prior-id" '[]' "$(report '.merges')"
+
+f="$(fixture same-id '[
+  {"severity":"low","category":"logic-error","file":"a.go","line":5,"description":"prior","id":"f_aaa"},
+  {"severity":"medium","category":"logic-error","file":"a.go","line":6,"description":"same prior","id":"f_aaa"},
+  {"severity":"high","category":"logic-error","file":"a.go","line":7,"description":"new"}]')"
+run_merge "correctness=${f}"
+check "same-id-still-merges-when-new-concern-ranks-first" '[["f_aaa","same prior"],[null,"new"]]' "$(out '[.[] | [.id, .description]]')"
 
 f="$(fixture null-optional '[{"severity":"low","category":"logic-error","file":"a.go","line":null,"remediation":null,"actionable":null,"id":null,"description":"a"}]')"
 run_merge "correctness=${f}"
