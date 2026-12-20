@@ -119,6 +119,40 @@ The code agent follows a three-phase pipeline: pre-script, sandbox execution, po
 
 This separation ensures the agent never has direct write access to the repository.
 
+### Recovering work when the post-script fails
+
+If the post-script fails before the branch is pushed, for example when the
+push is rejected because the changes touch `.github/workflows/` or the run
+was killed before committing, the agent's work would otherwise be lost with
+the runner. The post-script snapshots it first: commits, staged and modified
+files, and untracked files, excluding agent working directories. It writes a
+binary-safe patch against the starting commit to `recovery/agent-work.patch`
+(with a `README.md`) in the run's output directory. Saving the patch there is
+separate from its availability in uploaded artifacts: it can be downloaded from
+the workflow run only when the artifact policy uploads the full output
+(`artifacts.content: all`). With `artifacts.content: metadata` or `none` the
+patch is still written to the run output directory but is not uploaded, and it
+is discarded with the runner. The failure comment says so. Fullsend's artifact
+policy is unchanged. The failure comment lists the starting commit, the
+changed and untracked paths, and the commands to apply the patch. For a
+workflow-permission rejection it also explains that the pull request must be
+opened manually, or the workflow changes removed before retrying. The starting
+commit is the merge base with the verified remote target, or the pinned
+target tip for unrelated histories. If the target cannot be verified, the
+comment reports recovery as unavailable. The sandbox's local tracking refs
+cannot select the recovery base. The recovery files are never written through a symlinked
+recovery directory or destination file.
+
+The patch is secret-scanned with the same built-in-rules text scan used for
+PR descriptions before it is written. If that scan finds a possible secret
+or cannot run, the failure was itself a secret-scan block, or the changes
+include binary files (which the text scan cannot inspect), the patch is
+withheld: nothing is written, and the comment reports only the changed paths
+and the reason. The path lists get the same scan; if it finds a possible
+secret in a path or cannot run, the lists are replaced by counts. No recovery files are written on a successful run, when the
+branch was already pushed, or when there are no changes. A process killed
+before the post-script runs is not covered.
+
 When the fix belongs in another repository, the agent reports the upstream
 repository, file, and required change without making a commit or restructuring
 this repository. The agent also sets `no_pr_reason` to a short explanation
