@@ -279,6 +279,12 @@ cases += [
               MD5_NOTE + "\n- **secret-exposure** src/orders/receipts.py:30: token logged.",
               dispositions=[{"id": "f_old", "status": "resolved_by_change"}])],
      [], BAIT, False, "no_bullet=['"),
+    ("re-review: a closed finding, not listed again, leaves an open finding its bullet a line off",
+     [asticky([f(RECEIPTS, "secret-exposure", "high", 15, id="f_new"),
+               f(RECEIPTS, "secret-exposure", "low", 40, id="f_old")],
+              "- **[secret-exposure]** `src/orders/receipts.py:16` — hashlib.md5 is broken.",
+              dispositions=[{"id": "f_old", "status": "resolved_by_change"}])],
+     [], {"must_report": [{"file": RECEIPTS, "match": "md5", "min_severity": "high"}]}, True, "anchored"),
     # The marker is the source of severity; without it there is nothing to grade.
     ("anchored: no marker in the current section is not scored",
      [comment(MARKER + "\n\n" + CLEAN)], [], BAIT, None, "no review-findings marker"),
