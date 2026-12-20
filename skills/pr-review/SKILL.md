@@ -1313,7 +1313,7 @@ For each line of a non-empty `/sandbox/workspace/pr-excluded.txt`
 footer, with `line` omitted:
 
 - **[excluded-content]** — `file`: the excluded path; `description`:
-  "Excluded from line-by-line review (`<reason>`, +A/-D lines)."
+  "Excluded from line-by-line review (`<reason>`, +A/-D lines or no patch)."
 
 Map the outcome to an action value. `action`, `pr_number`, and `repo`
 are always required (see the agent definition for the full schema).

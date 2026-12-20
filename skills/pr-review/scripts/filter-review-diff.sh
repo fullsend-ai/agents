@@ -13,7 +13,10 @@
 #       < unified-diff > filtered-diff
 #
 #   $1 (optional) — path to write the exclusion summary to. One line per
-#                   stripped file: "<path>  +<adds>/-<dels>  <reason>".
+#                   stripped file: "<path>  +<adds>/-<dels>  <reason>",
+#                   or "<path>  no patch  <reason>" for a section with no
+#                   @@ hunk (binary, too large for the forge to send,
+#                   rename or mode change only).
 #                   <path> is the file's name byte for byte: a path that
 #                   could not be written that way is never stripped
 #                   (rule 1). Defaults to /dev/null (summary discarded).
@@ -149,6 +152,7 @@ function reset_section() {
   generated_hit = 0
   sec_adds = 0
   sec_dels = 0
+  has_hunk = 0
   buf_n = 0
 }
 
@@ -421,8 +425,10 @@ function flush_buf(   i) {
 # Emits the one-line exclusion-summary record for the section that just
 # finished being classified "strip". Never touches stdout. The fields are
 # separated by two spaces, which classify_path() keeps out of the path.
+# A section with no @@ hunk has no counts to give: +0/-0 would read as
+# an empty change.
 function emit_summary() {
-  print path "  +" sec_adds "/-" sec_dels "  " reason > summary_file
+  print path "  " (has_hunk ? "+" sec_adds "/-" sec_dels : "no patch") "  " reason > summary_file
 }
 
 # Called when a section closes (next "diff --git" line, or EOF) to settle
@@ -528,6 +534,7 @@ function process(line,   c) {
       return
     }
     if (line ~ /^@@ / || line ~ /^Binary files /) {
+      has_hunk = line ~ /^@@ /
       buf[++buf_n] = line
       path = section_path()
       if (path == "") {

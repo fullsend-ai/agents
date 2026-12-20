@@ -337,17 +337,19 @@ printf '%s\n' "${NORMAL_DIFF}" > "${TMPDIR}/stale.in"
 run_test "stale-summary-truncated" "" "$(cat "${TMPDIR}/stale.summary")"
 
 # --- 10. Binary and mode-only sections have no ---/+++ headers; the
-#         path must come from the `diff --git` header itself. ---
+#         path must come from the `diff --git` header itself. With no
+#         @@ hunk there are no line counts: the summary says "no patch",
+#         not +0/-0. ---
 
 printf '%s\n' "${BINARY_VENDORED}" > "${TMPDIR}/binary.in"
 BINARY_OUT=$("${FILTER}" "${TMPDIR}/binary.summary" < "${TMPDIR}/binary.in")
 run_test "binary-vendored-stdout-empty" "" "${BINARY_OUT}"
-run_test_contains "binary-vendored-in-summary" "vendor/blob.bin" "$(cat "${TMPDIR}/binary.summary")"
+run_test "binary-vendored-summary" "vendor/blob.bin  no patch  vendored" "$(cat "${TMPDIR}/binary.summary")"
 
 printf '%s\n' "${MODE_ONLY_VENDORED}" > "${TMPDIR}/mode-only.in"
 MODE_ONLY_OUT=$("${FILTER}" "${TMPDIR}/mode-only.summary" < "${TMPDIR}/mode-only.in")
 run_test "mode-only-vendored-stdout-empty" "" "${MODE_ONLY_OUT}"
-run_test_contains "mode-only-vendored-in-summary" "vendor/tool.sh" "$(cat "${TMPDIR}/mode-only.summary")"
+run_test "mode-only-vendored-summary" "vendor/tool.sh  no patch  vendored" "$(cat "${TMPDIR}/mode-only.summary")"
 
 # --- 11. Git-quoted paths are dequoted before classification. ---
 
@@ -718,7 +720,7 @@ else
   FAILURES=$((FAILURES + 1))
 fi
 run_test "perfile-shape-summary" "package-lock.json  +1/-1  lockfile
-vendor/blob.bin  +0/-0  vendored" "$(cat "${TMPDIR}/perfile.summary")"
+vendor/blob.bin  no patch  vendored" "$(cat "${TMPDIR}/perfile.summary")"
 
 # A lone per-file lockfile section is stripped to nothing, exit 0, and
 # fully disclosed — the all-excluded case SKILL.md step 2c must not
