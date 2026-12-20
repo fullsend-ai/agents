@@ -4958,6 +4958,18 @@ run_risk_comment_test "risk-bad-degraded-no-markup" \
   "${RISK_BAD_DEGRADED}" \
   "<b>" \
   "absent"
+# jq -r prints null and true as slug-shaped words, so a reason that is not
+# a string must be replaced too.
+RISK_NULL_DEGRADED='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"LGTM","risk_assessment":{"score":2,"level":"moderate","rationale":"Partial.","degraded":null}}'
+RISK_TRUE_DEGRADED='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"LGTM","risk_assessment":{"score":2,"level":"moderate","rationale":"Partial.","degraded":true}}'
+run_risk_comment_test "risk-null-degraded-header-line" \
+  "${RISK_NULL_DEGRADED}" \
+  "**Risk Assessment: moderate (2/5)** · degraded: unspecified" \
+  "line"
+run_risk_comment_test "risk-true-degraded-header-line" \
+  "${RISK_TRUE_DEGRADED}" \
+  "**Risk Assessment: moderate (2/5)** · degraded: unspecified" \
+  "line"
 # The verdict gate's notice in the review body follows the same rule: a
 # plain slug is shown, anything else is replaced.
 # shellcheck disable=SC2031 # set here for the helper's subshell, unset below
@@ -4967,6 +4979,9 @@ run_body_test "risk-degraded-notice-shows-slug" \
   "> (tier1-only). A human reviewer must evaluate this PR."
 run_body_test "risk-bad-degraded-notice-unspecified" \
   "${RISK_BAD_DEGRADED}" \
+  "> (unspecified). A human reviewer must evaluate this PR."
+run_body_test "risk-null-degraded-notice-unspecified" \
+  "${RISK_NULL_DEGRADED}" \
   "> (unspecified). A human reviewer must evaluate this PR."
 unset REVIEW_RISK_ASSESSMENT_ENABLED
 

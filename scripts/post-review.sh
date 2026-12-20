@@ -2819,7 +2819,7 @@ if [ "${REVIEW_RISK_ASSESSMENT_ENABLED_RAW}" = "true" ]; then
       elif [ "${RISK_HAS_DEGRADED}" = "true" ]; then
         # Same rule as the label and the sticky header below: the reason is
         # the sub-agent's text, so it is shown only when it is a plain slug.
-        RISK_DEGRADED_REASON=$(jq -r '.risk_assessment.degraded' "${RESULT_FILE}")
+        RISK_DEGRADED_REASON=$(jq -r '.risk_assessment.degraded | strings' "${RESULT_FILE}")
         [[ "${RISK_DEGRADED_REASON}" =~ ^[a-z0-9-]{1,32}$ ]] || RISK_DEGRADED_REASON="unspecified"
         RISK_STATUS="degraded"
         RISK_NOTICE=$'\n\n---\n\n'
@@ -3040,7 +3040,7 @@ if [[ "${HAS_RISK}" == "true" ]]; then
   if [[ "${TIER2_DEEPEN_FAILED:-false}" == "true" ]]; then
     RISK_DEGRADED="tier2-deepen-failed"
   elif jq -e '.risk_assessment | has("degraded")' "${RESULT_FILE}" >/dev/null 2>&1; then
-    RISK_DEGRADED=$(jq -r '.risk_assessment.degraded' "${RESULT_FILE}")
+    RISK_DEGRADED=$(jq -r '.risk_assessment.degraded | strings' "${RESULT_FILE}")
     [[ "${RISK_DEGRADED}" =~ ^[a-z0-9-]{1,32}$ ]] || RISK_DEGRADED="unspecified"
   fi
 
