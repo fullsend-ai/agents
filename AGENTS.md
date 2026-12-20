@@ -90,5 +90,22 @@ Do not flag these standard fields as code-organization concerns.
 A literal value in a harness `env.runner`/`env.sandbox` block (e.g. `REVIEW_FINDING_SEVERITY_THRESHOLD: "low"` in [`harness/review.yaml`](harness/review.yaml)) is the intended shape for a static agent-behavior-tuning default per fullsend [ADR 0080](https://github.com/fullsend-ai/fullsend/blob/main/docs/ADRs/0080-config-yaml-vs-agent-env-var-scope.md) and [ADR 0081](https://github.com/fullsend-ai/fullsend/blob/main/docs/ADRs/0081-reserve-workflow-env-for-infra-plumbing.md). The only supported override path is extending via `base:` composition.
 
 - **Do not** turn static defaults into `${VAR}` passthrough (harness env blocks resolve `${VAR}` as host-variable expansion, not shell defaulting — it changes semantics, and it will fail when the referenced host variable is unset or when unsupported defaulting syntax like `${VAR:-default}` is used) or into a CI workflow `env:` block. (Workflow env is reserved for infra plumbing, with the sole ADR 0081 exception of values computed at CI runtime from `github.event.*`, matrix vars, or non-static secrets.)
-- **Computed runtime values** (such as branch lists, tokens, and PR/issue numbers including `REVIEW_TOKEN`, `PR_NUMBER`, and `PR_URL` in `forge.<platform>.env.runner` blocks, and `REPO_FULL_NAME` at top-level `env.runner` when identical across forges) must remain `${VAR}` passthrough. `CODE_ALLOWED_TARGET_BRANCHES` is an exception: it is optional and read directly by `post-code.sh` when supplied, so do not map it through [`harness/code.yaml`](harness/code.yaml)'s `env.runner`.
+- **Computed runtime values** (such as branch lists, tokens, and PR/issue numbers including `REVIEW_TOKEN`, `PR_NUMBER`, and `PR_URL` in `forge.<platform>.env.runner` blocks, and `REPO_FULL_NAME` at top-level `env.runner` when identical across forges) must remain `${VAR}` passthrough. `CODE_ALLOWED_TARGET_BRANCHES` is an exception: it is an optional per-repo setting, declared in [`harness/code.yaml`](harness/code.yaml)'s `env.runner` as an empty literal (`""`, meaning only the repo's default branch) so a `harness:` block can override it. Do not turn it into a `${CODE_ALLOWED_TARGET_BRANCHES}` passthrough, which fails runs where the host leaves it unset.
 - **When reviewing PRs:** Do not flag static literal defaults as hardcoded mistakes, but do flag regressions that replace computed passthrough values with literals.
+
+## 9. GitHub bot-token permission lookups are unreliable: attempt the operation
+
+Permission introspection with a bot token on GitHub is unreliable for any operation, not only thread resolution. Examples are a review thread's `viewerCanResolve`, `viewerPermission`, `viewerCanUpdate`, and similar `viewerCan*` fields, and permission or collaborator endpoints. A lookup can return false (or fail) for an operation the token is able to perform. The actual API response to the attempted operation is authoritative.
+
+- **Attempt the operation**, then act on its result. **Do not** skip a requested operation, or tell anyone it cannot be done, only because a permission lookup returned false.
+- **Do not** add or keep a permission-lookup preflight in front of an operation the code or an agent was asked to perform. Only a failed attempt shows that the operation cannot be done.
+- **Report the actual outcome** of the attempted operation, not a capability inferred from a lookup. When an operation fails, give a working link to the affected resource and the next step.
+- **Do not** ask the PR author or anyone else to post a closing comment as a workaround.
+- **When reviewing PRs:** Flag changes that bring back a permission-lookup preflight in front of a requested operation, or guidance that treats a false lookup as proof an operation will fail.
+
+### Example: review thread replies and resolves
+
+The review and fix post-scripts own thread replies and resolves (see `scripts/lib/review-ops.lib.sh`, `scripts/lib/github-review-ops.lib.sh`, and `scripts/process-fix-result.py`). When a validated fix disposition, or a review finding resolved by a change, calls for a reply or resolve, they attempt the mutation and the API response decides the outcome.
+
+- Report the post-script's per-thread outcome. When a reply or resolve fails, give a working link to the exact thread and the next step: close the thread manually, or rerun the fix agent with instructions (`/fs-fix <instructions>`).
+- Closing the thread manually is enough. Nobody needs to post a closing comment.

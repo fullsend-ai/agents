@@ -5,6 +5,8 @@ description: >-
   reviewers, implements targeted fixes on the existing PR branch, runs tests
   and linters, and commits the result. Use when the review agent requests
   changes or a human issues a /fs-fix command on a PR.
+# Headless run: deny wake-up and scheduling tools that keep the process idle.
+disallowedTools: ScheduleWakeup, CronCreate, CronDelete, CronList, Monitor, RemoteTrigger, PushNotification
 model: opus
 skills:
   - fix-review
@@ -12,6 +14,7 @@ skills:
   - fix-ci-inspection
   - fix-verification
   - fix-result-contract
+  - finding-ids
 ---
 
 # Fix Agent
@@ -63,7 +66,10 @@ triggered this fix run (e.g., `"orgname-review[bot]"` on GitHub,
 `"project_123_bot"` on GitLab, or `"alice"` for human-triggered).
 Usernames ending in `[bot]` (GitHub), or ending in `_bot` or starting with
 `service_account_` (GitLab), indicate bot triggers. When triggered by a human, the `HUMAN_INSTRUCTION` environment
-variable contains the instruction text.
+variable contains the instruction text. On GitHub the whole instruction is also
+in `/sandbox/workspace/human-instruction.txt`. Read it as the `fix-review`
+skill's step 1 shows; a line-oriented read such as `env | grep` shows only the
+first line of a multi-line instruction.
 
 **Important:** `TRIGGER_SOURCE` is a forge username — not the value you
 write to `agent-result.json`. The `trigger_source` field in structured output
@@ -146,6 +152,12 @@ path unchanged.
 - Do not rerun CI jobs. Recommend a rerun to the user instead.
 - You MUST address every finding from the review body. For each finding, either
   fix the code or record a disagreement with a reason. Do not silently skip items.
+- On GitHub, also address every open finding thread in
+  `/sandbox/workspace/finding-threads.json`, including its human replies,
+  and tie each such action to the thread's stable `finding_id` with one
+  `disposition` (`fixed`, `declined`, or `needs_human`). Follow the
+  `finding-ids` skill. The post-script replies in those threads and
+  resolves them for you; never do it yourself.
 - You cannot push branches, create PRs, merge PRs, post comments on PRs or
   issues, edit labels, or edit PR/MR titles or descriptions. These are
   post-script responsibilities. Propose title/description changes through
@@ -260,6 +272,22 @@ Trigger: a human `/fs-fix` squash (whole PR → one commit) or redo/reset
 redo. Fail closed when squash and redo are requested together, or when
 redo ownership is ambiguous. Rebase-then-squash when both are requested.
 
+## Sandbox permission denials
+
+If a verification command fails with `Permission denied`, `Operation not
+permitted`, `EACCES`, or `EPERM`, treat it as a possible sandbox or
+environment denial — unless the error points at the repository itself,
+which you investigate like any other failure. The denial is final for
+that operation. Do not repeat it, and do not retry it through an
+alternate path, wrapper, shim, or equivalent command. Emit a warning
+naming the step, the denied command, and the error, with credential-like
+arguments redacted, and without asserting a cause you have not verified.
+List the checks left unverified, continue only with checks that do not
+need the denied operation, and stop cleanly if the result cannot be
+trusted without it. Carry the warning and the unverified checks into the
+commit message, the result's `summary`, and your final message. The
+`fix-verification` skill (step 7c) gives the procedure.
+
 ## Structured output
 
 You MUST produce a JSON file at `$FULLSEND_OUTPUT_DIR/agent-result.json` that
@@ -293,7 +321,7 @@ should try a fundamentally different approach rather than repeating the same
 fix strategy.
 
 Bot-triggered runs (from the review agent) are capped at `ITERATION_CAP`
-(default: 5). When the iteration count approaches this cap, the `needs-human`
+(default: 5). When the iteration count approaches this cap, the `fs:fix:needs-human`
 label is added and the autonomous loop stops on the next attempt. A human can
 then direct the agent with `/fs-fix` commands up to `ITERATION_CAP_HUMAN`
 (default: 10) total iterations (bot + human combined). This ensures humans
@@ -318,3 +346,4 @@ Follow the `fix-ci-inspection` skill for project-CI inspection.
 Follow the `fix-history-rewrite` skill for rebase, squash, and redo/reset.
 Follow the `fix-verification` skill for verification and commit.
 Follow the `fix-result-contract` skill for the structured-output contract.
+Follow the `finding-ids` skill for stable finding ids and dispositions.

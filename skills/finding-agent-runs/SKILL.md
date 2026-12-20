@@ -14,7 +14,8 @@ forge-specific finding-agent-runs skill for CLI recipes (GitHub or GitLab).
 ## Setup
 
 ```bash
-ORG=$(echo "${REPO_FULL_NAME:-}" | cut -d/ -f1)
+ORG="${REPO_FULL_NAME:-}"
+ORG="${ORG%%/*}"
 DISPATCH_REPO="${ORG}/.fullsend"
 ```
 
@@ -30,7 +31,7 @@ Match by timestamp against the `/fs-triage` comment, then confirm dispatch succe
 
 ### Code dispatch
 
-Code dispatches from issue events when `ready-to-code` is applied.
+Code dispatches from issue events when `fs:code:ready` or legacy `ready-to-code` is applied.
 Confirm `dispatch-code completed/success` in the jobs list.
 
 ### Find the actual agent run

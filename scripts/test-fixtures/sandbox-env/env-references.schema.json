@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fullsend.ai/normative/sandbox-env/v1/env-references.schema.json",
+  "title": "Sandbox env references (test fixture)",
+  "description": "Trimmed copy of the shape of fullsend's env-references.schema.json for skill-env-contract-test.sh.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["runtime", "variables"],
+  "properties": {
+    "runtime": {"$ref": "#/$defs/runtime"},
+    "variables": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/env_name"}
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"runtime": {"const": "portable"}}, "required": ["runtime"]},
+      "then": {
+        "properties": {
+          "variables": {
+            "items": {
+              "anyOf": [
+                {"$ref": "#/$defs/always"},
+                {"allOf": [{"$ref": "#/$defs/conditional"}, {"not": {"enum": ["TIRITH_REQUIRED"]}}]},
+                {"$ref": "#/$defs/harness_delivered"}
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {"properties": {"runtime": {"const": "claude"}}, "required": ["runtime"]},
+      "then": {
+        "properties": {
+          "variables": {
+            "items": {
+              "anyOf": [
+                {"$ref": "#/$defs/always"},
+                {"$ref": "#/$defs/conditional"},
+                {"$ref": "#/$defs/harness_delivered"},
+                {"$ref": "#/$defs/runtime_claude"}
+              ]
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "env_name": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+    "runtime": {"enum": ["portable", "claude"]},
+    "always": {"enum": ["FULLSEND_LEGACY_DIR", "FULLSEND_OUTPUT_DIR", "PATH"]},
+    "conditional": {
+      "oneOf": [
+        {"const": "FULLSEND_SLUG", "description": "the harness sets a slug"},
+        {"const": "TIRITH_REQUIRED", "description": "only some bootstraps append hook env"}
+      ]
+    },
+    "runtime_claude": {"enum": ["CLAUDE_CONFIG_DIR"]},
+    "harness_delivered": {
+      "oneOf": [
+        {"const": "GOOGLE_APPLICATION_CREDENTIALS", "description": "env/gcp-vertex.env host file"}
+      ]
+    },
+    "reserved": {"enum": ["FULLSEND_OUTPUT_DIR", "PATH"]},
+    "deprecated": {"enum": ["FULLSEND_LEGACY_DIR"]}
+  }
+}

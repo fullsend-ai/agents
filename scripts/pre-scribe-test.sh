@@ -8,6 +8,12 @@
 
 set -euo pipefail
 
+# GitHub Actions sets GITHUB_ACTIONS=true in every step, and the Jira
+# client-credentials cases assert that a minted token is masked with the
+# GHA-only ::add-mask:: command. Set it explicitly so those assertions do not
+# depend on the caller's environment.
+export GITHUB_ACTIONS="${GITHUB_ACTIONS:-true}"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=test-lib.sh
 source "${SCRIPT_DIR}/test-lib.sh"
@@ -936,6 +942,115 @@ MOCKEOF
   echo "PASS: ${test_name}"
 }
 
+# ::add-mask:: only on GitHub Actions (#2058): other CI systems print the
+# workflow command verbatim, which would put each token in the job log.
+# Runs through the Drive token mint; the Drive search fails afterwards.
+run_mask_test() {
+  local test_name="$1"
+  local gha="$2"
+  local gh_tok="gh-tok-2058-distinct"
+  local gitlab_tok="gitlab-tok-2058-distinct"
+  local jira_tok="jira-tok-2058-distinct"
+  local sa_email="mask-2058-sa@example.iam.gserviceaccount.com"
+  local access_tok="drive-tok-2058-distinct"
+  local runner_temp="${TMPDIR}/runner-${test_name//\//-}"
+  local bin="${TMPDIR}/bin-${test_name//\//-}"
+  mkdir -p "${runner_temp}" "${bin}"
+
+  local sa_key="${bin}/sa-key.json"
+  local priv_key="${bin}/priv.key"
+  openssl genrsa 2048 > "${priv_key}" 2>/dev/null
+  local priv_key_json
+  priv_key_json=$(awk '{printf "%s\\n", $0}' "${priv_key}")
+  cat > "${sa_key}" <<EOF
+{
+  "client_email": "${sa_email}",
+  "private_key": "${priv_key_json}"
+}
+EOF
+
+  cat > "${bin}/curl" <<MOCKEOF
+#!/usr/bin/env bash
+URL=""
+OUT_FILE=""
+PREV=""
+for arg in "\$@"; do
+  [[ "\${arg}" == https://* ]] && URL="\${arg}"
+  [[ "\${PREV}" == "-o" ]] && OUT_FILE="\${arg}"
+  PREV="\${arg}"
+done
+if [[ "\${URL}" == *oauth2.googleapis.com/token* ]]; then
+  echo '{"access_token":"${access_tok}"}'; exit 0
+elif [[ "\${URL}" == *googleapis.com/drive/v3/files* ]]; then
+  if [[ -n "\${OUT_FILE}" ]]; then echo '{"error":{"code":403,"message":"denied"}}' > "\${OUT_FILE}"; echo "403"; else echo '{"error":{}}'; fi
+  exit 0
+fi
+exit 0
+MOCKEOF
+  chmod +x "${bin}/curl"
+
+  cat > "${bin}/gh" <<'MOCKEOF'
+#!/usr/bin/env bash
+if [[ "$*" == *"/git/trees"* ]]; then echo '{"tree":[]}'; else echo '[]'; fi
+exit 0
+MOCKEOF
+  chmod +x "${bin}/gh"
+
+  local out
+  out=$(
+    if [[ -n "${gha}" ]]; then
+      export GITHUB_ACTIONS="${gha}"
+    else
+      unset GITHUB_ACTIONS
+    fi
+    PATH="${bin}:${PATH}" \
+    RUNNER_TEMP="${runner_temp}" \
+    FULLSEND_FORGE="github" \
+    SCRIBE_REPO="mock-org/mock-repo" \
+    SCRIBE_SEARCH_QUERY="test query" \
+    GOOGLE_APPLICATION_CREDENTIALS="${sa_key}" \
+    GH_TOKEN="${gh_tok}" \
+    GITLAB_TOKEN="${gitlab_tok}" \
+    JIRA_TOKEN="${jira_tok}" \
+    bash "${PRE_SCRIPT}" 2>&1
+  ) || true
+
+  if [[ "${out}" != *"Obtained Drive-scoped access token"* ]]; then
+    echo "FAIL: ${test_name} — run did not reach the Drive token mint"
+    echo "${out}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  local secret
+  if [[ "${gha}" == "true" ]]; then
+    for secret in "${gh_tok}" "${gitlab_tok}" "${jira_tok}" "${sa_email}" "${access_tok}"; do
+      if ! grep -qxF "::add-mask::${secret}" <<< "${out}"; then
+        echo "FAIL: ${test_name} — missing ::add-mask:: for '${secret}'"
+        echo "${out}"
+        FAILURES=$((FAILURES + 1))
+        return
+      fi
+    done
+    # The JWT assertion is minted in the run, so match its shape.
+    if ! grep -qE '^::add-mask::[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$' <<< "${out}"; then
+      echo "FAIL: ${test_name} — missing ::add-mask:: for the JWT assertion"
+      echo "${out}"
+      FAILURES=$((FAILURES + 1))
+      return
+    fi
+  elif grep -qF -e "${gh_tok}" -e "${gitlab_tok}" -e "${jira_tok}" -e "${sa_email}" \
+       -e "${access_tok}" -e "::add-mask::" <<< "${out}"; then
+    echo "FAIL: ${test_name} — token or ::add-mask:: printed outside GitHub Actions"
+    grep -nF -e "${gh_tok}" -e "${gitlab_tok}" -e "${jira_tok}" -e "${sa_email}" \
+      -e "${access_tok}" -e "::add-mask::" <<< "${out}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  echo "PASS: ${test_name}"
+}
+
 test_meeting_doc_names_persisted() {
   local test_name="meeting-doc-names-persisted"
   local runner_temp="${TMPDIR}/runner-doc-names"
@@ -1553,6 +1668,157 @@ MOCKEOF
   echo "PASS: ${test_name}"
 }
 
+# OAuth 2.0 client credentials (#1926). Scribe runs are not Jira-sourced, so
+# `fullsend run` does not set JIRA_API_URL: without it pre-scribe.sh fails
+# before any network call. With it, backlog reads send a minted Bearer
+# token to the gateway, and the secret reaches no argv and no output.
+test_jira_client_credentials() {
+  local test_name="jira/client-credentials"
+  local runner_temp="${TMPDIR}/runner-jira-client"
+  local jira_bin="${TMPDIR}/jira-bin-client"
+  local call_log="${TMPDIR}/jira-client-calls.log"
+  local secret="client-secret-DO-NOT-LEAK"
+  local gateway="https://api.atlassian.com/ex/jira/cloud-1"
+  mkdir -p "${runner_temp}" "${jira_bin}"
+  : > "${call_log}"
+
+  cat > "${jira_bin}/curl" <<MOCKEOF
+#!/usr/bin/env bash
+echo "curl \$*" >> "${call_log}"
+for arg in "\$@"; do
+  if [[ "\${arg}" == "https://auth.atlassian.com/oauth/token" ]]; then
+    cat > /dev/null
+    printf '{"access_token":"minted-access-token","expires_in":3600}\n200'
+    exit 0
+  fi
+done
+echo '{"issues":[],"isLast":true}'
+MOCKEOF
+  cat > "${jira_bin}/gh" <<MOCKEOF
+#!/usr/bin/env bash
+echo "gh \$*" >> "${call_log}"
+exit 0
+MOCKEOF
+  chmod +x "${jira_bin}/curl" "${jira_bin}/gh"
+
+  local out rc=0
+  out=$(
+    PATH="${jira_bin}:${PATH}" \
+    RUNNER_TEMP="${runner_temp}" \
+    FULLSEND_FORGE="github" \
+    FULLSEND_TRACKER="jira" \
+    SCRIBE_REPO="mock-org/mock-repo" \
+    SCRIBE_SEARCH_QUERY="test query" \
+    GOOGLE_APPLICATION_CREDENTIALS="${TMPDIR}/missing-sa-key.json" \
+    GH_TOKEN="fake-gh-token" \
+    JIRA_BASE_URL="https://mock.atlassian.net" \
+    JIRA_TOKEN="" \
+    FULLSEND_JIRA_CLIENT_ID="client-id-1" \
+    FULLSEND_JIRA_CLIENT_SECRET="${secret}" \
+    JIRA_API_URL="" \
+    SCRIBE_JIRA_PROJECT="PROJ" \
+    FULLSEND_DIR="${TMPDIR}/dot-fullsend" \
+    bash "${PRE_SCRIPT}" 2>&1
+  ) || rc=$?
+  if [[ ${rc} -eq 0 || "${out}" != *"JIRA_API_URL (the Atlassian API gateway URL) must be set"* ]]; then
+    echo "FAIL: ${test_name} — expected a JIRA_API_URL error without it, got rc=${rc}: ${out}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  if ! assert_eq "${test_name}: no network calls without JIRA_API_URL" "" "$(cat "${call_log}")"; then return; fi
+
+  if ! out=$(
+    PATH="${jira_bin}:${PATH}" GITHUB_ACTIONS="true" \
+    JIRA_BASE_URL="https://mock.atlassian.net" JIRA_API_URL="${gateway}" JIRA_TOKEN="" \
+    FULLSEND_JIRA_CLIENT_ID="client-id-1" FULLSEND_JIRA_CLIENT_SECRET="${secret}" \
+    SCRIBE_JIRA_PROJECT="PROJ" bash -c '
+      set -euo pipefail
+      _gha_sanitize() { printf "%s" "$1"; }
+      source "$1/lib/jira-scribe-ops.lib.sh"
+      forge_fetch_open_issues_raw "unused" "$2"
+    ' _ "${SCRIPT_DIR}" "${TMPDIR}/jira-client-raw.json" 2>&1
+  ); then
+    echo "FAIL: ${test_name} — fetch with client credentials failed: ${out}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  if [[ "${out}" != *"::add-mask::minted-access-token"* ]] \
+    || ! grep -F -- "--oauth2-bearer minted-access-token" "${call_log}" | grep -qF "${gateway}/rest/api/3/search/jql" \
+    || grep -qF "${secret}" "${call_log}" || [[ "${out}" == *"${secret}"* ]]; then
+    echo "FAIL: ${test_name} — expected a masked minted Bearer token to JIRA_API_URL and no secret in argv or output"
+    cat "${call_log}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  # The documented setup maps only the client variables, so JIRA_TOKEN is
+  # unset, not empty, under set -u.
+  if ! out=$(
+    env -u JIRA_TOKEN PATH="${jira_bin}:${PATH}" \
+    JIRA_BASE_URL="https://mock.atlassian.net" JIRA_API_URL="${gateway}" \
+    FULLSEND_JIRA_CLIENT_ID="client-id-1" FULLSEND_JIRA_CLIENT_SECRET="${secret}" \
+    SCRIBE_JIRA_PROJECT="PROJ" bash -c '
+      set -euo pipefail
+      _gha_sanitize() { printf "%s" "$1"; }
+      source "$1/lib/jira-scribe-ops.lib.sh"
+      forge_fetch_open_issues_raw "unused" "$2"
+    ' _ "${SCRIPT_DIR}" "${TMPDIR}/jira-client-raw-unset.json" 2>&1
+  ); then
+    echo "FAIL: ${test_name} — fetch with JIRA_TOKEN unset failed: ${out}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  echo "PASS: ${test_name}"
+}
+
+# A first mint inside a command substitution, with stdout redirected to a
+# file, sends its mask line to stderr. When the REST call then fails, the
+# error that echoes curl's stderr must not print the token.
+test_jira_client_mint_then_curl_failure() {
+  local test_name="jira/client-subshell-mint-curl-failure"
+  local jira_bin="${TMPDIR}/jira-bin-mint-fail"
+  local state="${TMPDIR}/jira-mint-fail-count"
+  mkdir -p "${jira_bin}"
+  rm -f "${state}"
+
+  # The first token request (at load) is refused; later ones succeed. REST
+  # calls fail like a dropped connection.
+  cat > "${jira_bin}/curl" <<MOCKEOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  if [[ "\${arg}" == "https://auth.atlassian.com/oauth/token" ]]; then
+    cat > /dev/null
+    n=0; [[ -f "${state}" ]] && n="\$(cat "${state}")"
+    printf '%s' "\$((n + 1))" > "${state}"
+    if [[ "\${n}" -eq 0 ]]; then printf '{}\n401'; else printf '{"access_token":"subshell-tok-xyz","expires_in":3600}\n200'; fi
+    exit 0
+  fi
+done
+echo "curl: (7) Failed to connect" >&2
+exit 7
+MOCKEOF
+  chmod +x "${jira_bin}/curl"
+
+  local rc=0
+  env -u JIRA_TOKEN PATH="${jira_bin}:${PATH}" GITHUB_ACTIONS="true" \
+    JIRA_BASE_URL="https://mock.atlassian.net" JIRA_API_URL="https://api.atlassian.com/ex/jira/cloud-1" \
+    FULLSEND_JIRA_CLIENT_ID="client-id-1" FULLSEND_JIRA_CLIENT_SECRET="mint-fail-secret" \
+    SCRIBE_JIRA_PROJECT="PROJ" bash -c '
+      set -euo pipefail
+      _gha_sanitize() { printf "%s" "$1"; }
+      source "$1/lib/jira-scribe-ops.lib.sh"
+      r="$(_scribe_jira_api_with_status GET /myself)" || true
+    ' _ "${SCRIPT_DIR}" > "${TMPDIR}/mint-fail.out" 2> "${TMPDIR}/mint-fail.err" || rc=$?
+  if [[ ${rc} -ne 0 ]] || ! grep -qF "Jira API error: curl failed" "${TMPDIR}/mint-fail.err" \
+    || grep -h "subshell-tok-xyz" "${TMPDIR}/mint-fail.out" "${TMPDIR}/mint-fail.err" | grep -qv '^::add-mask::'; then
+    echo "FAIL: ${test_name} — the token was printed outside a mask line, or no curl error was reported (rc=${rc})"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  echo "PASS: ${test_name}"
+}
+
 # --- Run tests ---
 
 # GitHub tests
@@ -1579,7 +1845,12 @@ test_jira_closed_issues
 test_jira_closed_issues_failure_fallback
 test_jira_api_url_routing
 test_jira_missing_fullsend_dir_fails_preflight
+test_jira_client_credentials
+test_jira_client_mint_then_curl_failure
 test_stale_meta_cleared_on_failed_search
+run_mask_test "mask-skipped-outside-gha" ""
+run_mask_test "mask-skipped-gha-false" "false"
+run_mask_test "mask-printed-on-gha" "true"
 test_meeting_doc_names_persisted
 test_log_doc_names_sanitized
 test_log_doc_names_no_command_injection

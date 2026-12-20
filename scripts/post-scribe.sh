@@ -18,6 +18,8 @@
 # SCRIBE_JIRA_PROJECT; comments are not supported. See
 # lib/jira-scribe-ops.lib.sh for the JIRA_* variables and FULLSEND_DIR.
 # JIRA_USER_EMAIL is optional: unset or empty selects Bearer auth.
+# FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET can replace
+# JIRA_TOKEN; they need JIRA_API_URL.
 #
 # Optional env vars:
 #   SCRIBE_MODE              — "all" (default), "comments_only", "new_issues_only"
@@ -46,6 +48,78 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 [[ -n "${SCRIBE_OPS_SH_LOADED:-}" ]] && return 0
 SCRIBE_OPS_SH_LOADED=1
+
+# Source before the forge branches so bundle deduplication cannot leave the
+# shared validation functions inside only the GitHub branch.
+# shellcheck source=scribe-labels.lib.sh
+# BEGIN bundled: lib/scribe-labels.lib.sh
+# shellcheck shell=bash
+# Scribe's host-selected provenance is separate from model-proposed labels.
+
+[[ -n "${SCRIBE_LABELS_SH_LOADED:-}" ]] && return 0
+SCRIBE_LABELS_SH_LOADED=1
+
+# shellcheck source=label-guard.lib.sh
+# BEGIN bundled: lib/label-guard.lib.sh
+# shellcheck shell=bash
+# Shared boundary for model-proposed contextual labels. Deterministic agent
+# writers apply their own labels outside this boundary.
+
+[[ -n "${LABEL_GUARD_SH_LOADED:-}" ]] && return 0
+LABEL_GUARD_SH_LOADED=1
+
+# Keep one inventory for shell callers and JSON label arrays. Prefixes reserve
+# the whole namespace, including unknown fs: owners and malformed budgets.
+LABEL_RESERVED_OR_LEGACY_RE='^(fs:|risk/|fullsend-fix-budget/)|^(ready-for-triage|ready-to-code|ready-for-review|skip-triage|needs-info|duplicate|blocked|triaged|question|not-planned|completed|pr-open|ready-for-merge|requires-manual-review|rejected|fullsend-no-fix|fullsend-fix|needs-human|code-agent-failed|fix-agent-failed|meeting-notes|bug|documentation|feature)$'
+
+label_has_edge_whitespace() {
+  [[ "$1" =~ (^[[:space:]]|[[:space:]]$) ]]
+}
+
+label_has_double_colon() {
+  [[ "$1" == *::* ]]
+}
+
+label_is_reserved_or_legacy_control() {
+  local label="${1,,}"
+  [[ "${label}" =~ ${LABEL_RESERVED_OR_LEGACY_RE} ]]
+}
+
+# Accept a JSON array; preserve names verbatim until after validation. In
+# particular, neither commas nor newlines in one label may become two labels,
+# and double quotes are rejected so a quoted "fs:..." cannot slip the ^fs:
+# reserved check.
+label_filter_untrusted_json() {
+  jq -c --arg reserved "${LABEL_RESERVED_OR_LEGACY_RE}" '
+    [ .[]? | select(type == "string")
+      | select(test("^\\s|\\s$") | not)
+      | select(contains("::") | not)
+      | select(ascii_downcase | test($reserved) | not)
+      | select(length > 0 and (test("[,\"\\x00-\\x1f\\x7f]") | not))
+    ]
+  ' <<<"$1"
+}
+# END bundled: lib/label-guard.lib.sh
+
+# Return a JSON array. The second argument is supplied only by the post-script,
+# never read from a proposed label list. Both spellings support staged rollout.
+scribe_filter_labels() {
+  local raw="$1" provenance="${2:-}" labels
+  labels=$(jq -cn --arg raw "${raw}" '
+    ($raw | try fromjson catch $raw) |
+    if type == "array" then . elif type == "string" then split(",") else [] end
+  ')
+  labels=$(label_filter_untrusted_json "${labels}")
+  case "${provenance}" in
+    meeting-notes|fs:scribe:meeting-notes) ;;
+    *) provenance="" ;;
+  esac
+  jq -c --arg provenance "${provenance}" '
+    (if $provenance == "" then . else [$provenance] + . end) |
+    reduce .[] as $item ([]; if index($item) then . else . + [$item] end)
+  ' <<<"${labels}"
+}
+# END bundled: lib/scribe-labels.lib.sh
 
 _gha_sanitize() { printf '%s' "$1" | tr -d '\n\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g; s/%/%25/g; s/::/%3A%3A/g'; }
 
@@ -262,6 +336,47 @@ case "${FULLSEND_FORGE:-}" in
 [[ -n "${GITHUB_SCRIBE_OPS_SH_LOADED:-}" ]] && return 0
 GITHUB_SCRIBE_OPS_SH_LOADED=1
 
+# shellcheck source=github-host.lib.sh
+# BEGIN bundled: lib/github-host.lib.sh
+# shellcheck shell=bash
+# github-host.lib.sh — Shared GitHub host handling for GitHub ops.
+#
+# Derives the GitHub origin the run executes against from GITHUB_SERVER_URL,
+# a GitHub Actions default variable (https://github.com on github.com, the
+# instance URL on GitHub Enterprise Server). Defaults to https://github.com
+# when unset. Issue/PR URL validation, URL parsing and generated links use
+# this origin instead of a hard-coded github.com.
+#
+# Sourced by the github-*-ops.lib.sh files and inlined by the bundler.
+
+[[ -n "${GITHUB_HOST_SH_LOADED:-}" ]] && return 0
+GITHUB_HOST_SH_LOADED=1
+
+# Prints the GitHub origin (https://host[:port]) without a trailing slash.
+# Fails closed when GITHUB_SERVER_URL is not an HTTPS origin.
+_github_server_url() {
+  local origin="${GITHUB_SERVER_URL:-https://github.com}"
+  origin="${origin%/}"
+  if [[ ! "${origin}" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?$ ]]; then
+    echo "ERROR: GITHUB_SERVER_URL is not an HTTPS origin (https://host[:port]): $(printf '%s' "${origin}" | tr -d '\n\r')" >&2
+    return 1
+  fi
+  printf '%s\n' "${origin}"
+}
+
+# Prints the remainder of a URL after "<origin>/" when the URL is on the
+# GitHub origin; fails (printing nothing) when it is on another host.
+_github_url_path() {
+  local url="$1" base
+  base="$(_github_server_url)/" || return 1
+  [[ "${url}" == "${base}"* ]] || return 1
+  printf '%s\n' "${url#"${base}"}"
+}
+# END bundled: lib/github-host.lib.sh
+
+# shellcheck source=scribe-labels.lib.sh
+# (already bundled: lib/scribe-labels.lib.sh)
+
 # --- Pre-script: repo context ---
 
 # Fetch all open items from the issues endpoint (paginated). GitHub's REST
@@ -337,6 +452,7 @@ forge_post_issue_comment() {
 # issue URL. Falls back to label-less creation if labels don't exist.
 forge_create_issue() {
   local repo="$1" title="$2" labels="$3"
+  labels=$(forge_normalize_labels "${labels}" "${4:-}")
   local url body_file
   body_file=$(mktemp)
   cat > "${body_file}"
@@ -353,14 +469,14 @@ forge_create_issue() {
 
 # Return the base URL for linking to issues.
 forge_issue_url_base() {
-  local repo="$1"
-  echo "https://github.com/${repo}/issues"
+  local repo="$1" server
+  server=$(_github_server_url) || return 1
+  echo "${server}/${repo}/issues"
 }
 
 # Normalize labels for display and creation. Returns comma-separated string.
 forge_normalize_labels() {
-  local labels="$1"
-  printf '%s' "${labels}"
+  scribe_filter_labels "$1" "${2:-}" | jq -r 'join(",")'
 }
 
 # Return the CI run URL for notifications.
@@ -457,6 +573,9 @@ _validate_gitlab_origin() {
   fi
 }
 # END bundled: lib/gitlab-host-validation.lib.sh
+
+# shellcheck source=scribe-labels.lib.sh
+# (already bundled: lib/scribe-labels.lib.sh)
 
 _gitlab_api() {
   local method="$1"
@@ -616,6 +735,7 @@ forge_post_issue_comment() {
 # issue web URL.
 forge_create_issue() {
   local repo="$1" title="$2" labels="$3"
+  labels=$(forge_normalize_labels "${labels}" "${4:-}")
   local repo_encoded body_file
   repo_encoded=$(printf '%s' "${repo}" | jq -sRr @uri)
   body_file=$(mktemp)
@@ -647,8 +767,7 @@ forge_issue_url_base() {
 
 # Normalize labels for display and creation. Returns comma-separated string.
 forge_normalize_labels() {
-  local labels="$1"
-  printf '%s' "${labels}"
+  scribe_filter_labels "$1" "${2:-}" | jq -r 'join(",")'
 }
 
 # Return the CI run/job URL for notifications.
@@ -701,7 +820,12 @@ case "${FULLSEND_TRACKER}" in
 #
 # Expected env vars:
 #   JIRA_BASE_URL          — Jira Cloud base URL (https://<site>.atlassian.net)
-#   JIRA_TOKEN             — Jira API token
+#   JIRA_TOKEN             — Jira API token. Or, instead of it:
+#   FULLSEND_JIRA_CLIENT_ID, FULLSEND_JIRA_CLIENT_SECRET
+#                          — service-account OAuth 2.0 client credentials.
+#                            REST calls then use an access token minted on
+#                            the runner and need JIRA_API_URL. Setting both
+#                            modes fails.
 #   FULLSEND_DIR           — .fullsend directory whose config.yaml holds
 #                            tracker.jira, for `fullsend issues create`
 #   SCRIBE_JIRA_PROJECT    — Jira project key that backlog reads and new
@@ -716,10 +840,13 @@ case "${FULLSEND_TRACKER}" in
 #                            gateway https://api.atlassian.com/ex/jira/<cloudId>
 #                            that `fullsend run` resolves and exports. Falls
 #                            back to JIRA_BASE_URL when unset (older fullsend
-#                            releases). Browse links always use JIRA_BASE_URL.
+#                            releases). Required with client credentials:
+#                            scribe runs are not Jira-sourced, so `fullsend
+#                            run` does not set it and the operator must.
+#                            Browse links always use JIRA_BASE_URL.
 #   SCRIBE_JIRA_ISSUE_TYPE — issue type name for created issues (default: "Task")
 #   SCRIBE_JIRA_LABELS     — comma-separated allowlist of labels that scribe may
-#                            apply to Jira issues (default: "meeting-notes")
+#                            apply to Jira issues (default: "fs:scribe:meeting-notes")
 #   SCRIBE_JIRA_MAX_PAGES  — maximum pages fetched per paginated Jira read
 #                            (default: 50)
 
@@ -727,21 +854,23 @@ case "${FULLSEND_TRACKER}" in
 JIRA_SCRIBE_OPS_SH_LOADED=1
 
 # JIRA_USER_EMAIL is optional: without it, requests use Bearer auth.
-: "${JIRA_TOKEN:?JIRA_TOKEN must be set}"
-: "${JIRA_BASE_URL:?JIRA_BASE_URL must be set}"
-: "${SCRIBE_JIRA_PROJECT:?SCRIBE_JIRA_PROJECT must be set}"
-
 # shellcheck source=jira-auth.lib.sh
 # BEGIN bundled: lib/jira-auth.lib.sh
 # shellcheck shell=bash
 # jira-auth.lib.sh — Jira credential-mode selection for host-side scripts.
 #
 # Shared by the Jira triage and scribe ops libraries and post-code.sh, and
-# bundled into each script that sources it. Two credential modes
-# (fullsend#9007):
+# bundled into each script that sources it. Three credential modes
+# (fullsend#9007, agents#1926):
 #
-#   token + email — bot user: Basic auth with email:token
-#   token only    — service account: Bearer auth with the token
+#   token + email      — bot user: Basic auth with email:token
+#   token only         — service account: Bearer auth with the token
+#   client credentials — service account OAuth 2.0 client credentials
+#                        (FULLSEND_JIRA_CLIENT_ID and
+#                        FULLSEND_JIRA_CLIENT_SECRET): REST calls use a
+#                        Bearer access token minted on the runner, and the
+#                        fullsend CLI gets the client credentials and mints
+#                        for itself
 #
 # An email that is empty or only whitespace counts as absent. A harness
 # that maps an unset FULLSEND_JIRA_EMAIL to JIRA_USER_EMAIL yields an empty
@@ -749,9 +878,45 @@ JIRA_SCRIBE_OPS_SH_LOADED=1
 #
 # Every helper takes the token and email as arguments, so callers that
 # withhold the credentials from their environment can pass saved copies.
+# jira_auth_select chooses the mode once; until it is called, the helpers
+# use the token and email they are given (the token modes).
+#
+# The client secret is kept in shell variables only. It never reaches a
+# command line, a file, the output, or an xtrace line: jira_auth_select
+# takes the names of the client ID and secret variables and reads them
+# with xtrace off, jq builds the token request body from its environment
+# and sends it to curl on stdin, and a failed request reports its HTTP
+# status, never the response body.
 
 [[ -n "${JIRA_AUTH_SH_LOADED:-}" ]] && return 0
 JIRA_AUTH_SH_LOADED=1
+
+# Emit a GitHub Actions masking command for a secret. Defined here rather
+# than in a caller's library so every bundle that sources Jira auth can mask
+# a minted token, whatever the agent. Percent signs, CR and LF are escaped
+# because an unescaped line break would end the workflow command.
+_jira_auth_gha_mask() {
+  local value="$1"
+  value="${value//%/%25}"
+  value="${value//$'\r'/%0D}"
+  value="${value//$'\n'/%0A}"
+  printf '::add-mask::%s\n' "${value}"
+}
+
+# Selected mode: "token", "client", or "none". Empty until jira_auth_select.
+JIRA_AUTH_MODE=""
+_JIRA_AUTH_CLIENT_ID=""
+_JIRA_AUTH_CLIENT_SECRET=""
+_JIRA_AUTH_ACCESS_TOKEN=""
+_JIRA_AUTH_EXPIRES_AT=0
+
+# Print the argument with surrounding whitespace removed.
+_jira_auth_trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "${s}"
+}
 
 # Print the email with surrounding whitespace removed. Empty output means
 # no email, which selects Bearer auth.
@@ -764,8 +929,169 @@ jira_auth_email() {
   printf '%s' "${email}"
 }
 
+# Select the credential mode and set JIRA_AUTH_MODE:
+#   token  — a token is set (the email decides Basic or Bearer per call)
+#   client — the client ID and secret are both set and no token is
+#   none   — nothing is set
+# The client ID and secret are passed as variable names, never values, so
+# a traced call line shows only the names; they are read with xtrace off.
+# Fails, naming the variables but never their values, when a token and
+# client credentials are both set, only one client variable is, or a name
+# is not a shell identifier. Values are trimmed, so one that is only
+# whitespace counts as unset.
+#
+# Usage: jira_auth_select <token> <client-id-var> <client-secret-var>
+jira_auth_select() {
+  local _jas_xtrace=0 _jas_rc=0
+  if [[ $- == *x* ]]; then
+    _jas_xtrace=1
+    set +x
+  fi
+  _jira_auth_select_now "$@" || _jas_rc=$?
+  if [[ "${_jas_xtrace}" -eq 1 ]]; then
+    set -x
+  fi
+  return "${_jas_rc}"
+}
+
+# Locals use a _jas_ prefix, and such names are refused, so the indirect
+# reads see the caller's variables, not these.
+_jira_auth_select_now() {
+  local _jas_name
+  for _jas_name in "$2" "$3"; do
+    if [[ ! "${_jas_name}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ || "${_jas_name}" == _jas_* ]]; then
+      echo "ERROR: jira_auth_select needs the names of the client ID and secret variables" >&2
+      return 1
+    fi
+  done
+  local _jas_token _jas_id _jas_secret
+  _jas_token="$(_jira_auth_trim "$1")"
+  _jas_id="$(_jira_auth_trim "${!2:-}")"
+  _jas_secret="$(_jira_auth_trim "${!3:-}")"
+  if [[ -n "${_jas_token}" && ( -n "${_jas_id}" || -n "${_jas_secret}" ) ]]; then
+    echo "ERROR: set either FULLSEND_JIRA_TOKEN (JIRA_TOKEN) or FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET, not both" >&2
+    return 1
+  fi
+  if [[ -n "${_jas_id}" && -z "${_jas_secret}" ]] || [[ -z "${_jas_id}" && -n "${_jas_secret}" ]]; then
+    echo "ERROR: FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET must be set together" >&2
+    return 1
+  fi
+  _JIRA_AUTH_ACCESS_TOKEN=""
+  _JIRA_AUTH_EXPIRES_AT=0
+  if [[ -n "${_jas_token}" ]]; then
+    JIRA_AUTH_MODE="token"
+  elif [[ -n "${_jas_id}" ]]; then
+    JIRA_AUTH_MODE="client"
+    _JIRA_AUTH_CLIENT_ID="${_jas_id}"
+    _JIRA_AUTH_CLIENT_SECRET="${_jas_secret}"
+  else
+    JIRA_AUTH_MODE="none"
+  fi
+}
+
+# In client-credentials mode, fail unless JIRA_API_URL is set. A minted
+# access token works only through the Atlassian API gateway
+# (https://api.atlassian.com/ex/jira/<cloudId>); the site URL in
+# JIRA_BASE_URL rejects it, so there is no fallback.
+#
+# Usage: jira_auth_require_api_url
+jira_auth_require_api_url() {
+  if [[ "${JIRA_AUTH_MODE}" == "client" && -z "${JIRA_API_URL:-}" ]]; then
+    echo "ERROR: JIRA_API_URL (the Atlassian API gateway URL) must be set when FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET are used; JIRA_BASE_URL does not accept their access tokens" >&2
+    return 1
+  fi
+}
+
+# In client-credentials mode, make sure a usable access token is held:
+# mint one when there is none or it expires within 5 minutes. A no-op in
+# the other modes. The token is kept in a shell variable only and masked
+# before anything else is printed. Mint once in the script's own shell,
+# with stdout not redirected, so the mask line reaches the log and later
+# calls, including those in command substitutions, reuse the token.
+#
+# Usage: jira_auth_mint
+jira_auth_mint() {
+  [[ "${JIRA_AUTH_MODE}" == "client" ]] || return 0
+  local now
+  now="$(date +%s)"
+  if [[ -n "${_JIRA_AUTH_ACCESS_TOKEN}" ]] && (( now < _JIRA_AUTH_EXPIRES_AT - 300 )); then
+    return 0
+  fi
+  local xtrace=0 rc=0
+  if [[ $- == *x* ]]; then
+    xtrace=1
+    set +x
+  fi
+  _jira_auth_mint_now "${now}" || rc=$?
+  if [[ "${xtrace}" -eq 1 ]]; then
+    set -x
+  fi
+  return "${rc}"
+}
+
+# Request an access token the way fullsend does
+# (internal/forge/jira/oauth.go). Called by jira_auth_mint with xtrace off.
+# jq builds the body from the trimmed ID and secret in its environment and
+# curl reads it on stdin; curl -q ignores curl config files.
+_jira_auth_mint_now() {
+  local now="$1"
+  local raw rc=0
+  raw="$(_JIRA_AUTH_ID="${_JIRA_AUTH_CLIENT_ID}" \
+    _JIRA_AUTH_SECRET="${_JIRA_AUTH_CLIENT_SECRET}" \
+    jq -cn '{grant_type: "client_credentials", client_id: env._JIRA_AUTH_ID, client_secret: env._JIRA_AUTH_SECRET}' \
+    | curl -q --proto =https --silent --connect-timeout 10 --max-time 30 \
+      --header "Content-Type: application/json" \
+      --data @- \
+      --write-out '\n%{http_code}' \
+      "https://auth.atlassian.com/oauth/token" 2>/dev/null)" || rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    echo "ERROR: Jira OAuth token request failed (curl exit ${rc})" >&2
+    return 1
+  fi
+  local http_code="${raw##*$'\n'}"
+  local body="${raw%$'\n'*}"
+  [[ "${http_code}" =~ ^[0-9]{3}$ ]] || http_code="unknown"
+  if [[ "${http_code}" != 2?? ]]; then
+    echo "ERROR: Jira OAuth token request failed (HTTP ${http_code})" >&2
+    return 1
+  fi
+  local token expires_in
+  token="$(printf '%s' "${body}" | jq -r '.access_token // empty' 2>/dev/null)" || token=""
+  expires_in="$(printf '%s' "${body}" | jq -r '.expires_in // empty' 2>/dev/null)" || expires_in=""
+  # Atlassian access tokens are JWTs. Anything outside this charset could
+  # break or inject into the workflow command, so it is refused unprinted.
+  if [[ ! "${token}" =~ ^[A-Za-z0-9._~+/=-]+$ ]]; then
+    echo "ERROR: Jira OAuth token response has no usable access_token" >&2
+    return 1
+  fi
+  # ::add-mask:: is a GitHub Actions workflow command. On any other runner
+  # the line is ordinary log output and would print the token, so the mask
+  # is emitted only when GITHUB_ACTIONS is "true".
+  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    # In the script's own shell the mask goes to stdout. In a subshell, such
+    # as a command substitution, stdout may be captured, so it goes to the
+    # main shell's current stdout through /proc when that is a pipe or a
+    # terminal (the runner log), else to stderr. A file or /dev/null there
+    # means the caller redirected stdout around the call.
+    local main_out="/proc/$$/fd/1"
+    if (( BASH_SUBSHELL == 0 )); then
+      _jira_auth_gha_mask "${token}"
+    elif [[ -w "${main_out}" ]] && [[ -p "${main_out}" || -c "${main_out}" ]] \
+      && ! [[ "${main_out}" -ef /dev/null ]]; then
+      _jira_auth_gha_mask "${token}" >> "${main_out}"
+    else
+      _jira_auth_gha_mask "${token}" >&2
+    fi
+  fi
+  [[ "${expires_in}" =~ ^[0-9]+$ ]] || expires_in=3600
+  _JIRA_AUTH_ACCESS_TOKEN="${token}"
+  _JIRA_AUTH_EXPIRES_AT=$((now + expires_in))
+}
+
 # Run curl with the Authorization for the selected mode, followed by the
-# caller's arguments. Fails without calling curl when the token is empty.
+# caller's arguments. In client-credentials mode the token and email
+# arguments are ignored and the minted access token is sent as Bearer.
+# Otherwise fails without calling curl when the token is empty.
 #
 # Usage: jira_auth_curl <token> <email> [curl args...]
 jira_auth_curl() {
@@ -773,6 +1099,11 @@ jira_auth_curl() {
   local email
   email="$(jira_auth_email "$2")"
   shift 2
+  if [[ "${JIRA_AUTH_MODE}" == "client" ]]; then
+    jira_auth_mint || return 1
+    curl --oauth2-bearer "${_JIRA_AUTH_ACCESS_TOKEN}" "$@"
+    return
+  fi
   if [[ -z "${token}" ]]; then
     echo "ERROR: Jira token is empty" >&2
     return 1
@@ -787,8 +1118,11 @@ jira_auth_curl() {
 # Run the fullsend CLI with the Jira credentials it reads from its
 # environment: FULLSEND_JIRA_TOKEN always, FULLSEND_JIRA_EMAIL only for a
 # bot user. In Bearer mode an inherited FULLSEND_JIRA_EMAIL is removed, so
-# the CLI cannot pick Basic auth. The values go through the environment,
-# never the command line.
+# the CLI cannot pick Basic auth. In client-credentials mode the CLI gets
+# FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET, with
+# FULLSEND_JIRA_TOKEN and FULLSEND_JIRA_EMAIL removed, and mints for
+# itself, with xtrace off. The values go through the environment, never
+# the command line.
 #
 # Usage: jira_auth_fullsend <fullsend-bin> <token> <email> [cli args...]
 jira_auth_fullsend() {
@@ -797,6 +1131,22 @@ jira_auth_fullsend() {
   local email
   email="$(jira_auth_email "$3")"
   shift 3
+  if [[ "${JIRA_AUTH_MODE}" == "client" ]]; then
+    local xtrace=0 rc=0
+    if [[ $- == *x* ]]; then
+      xtrace=1
+      set +x
+    fi
+    (
+      unset FULLSEND_JIRA_TOKEN FULLSEND_JIRA_EMAIL
+      FULLSEND_JIRA_CLIENT_ID="${_JIRA_AUTH_CLIENT_ID}" \
+        FULLSEND_JIRA_CLIENT_SECRET="${_JIRA_AUTH_CLIENT_SECRET}" "${bin}" "$@"
+    ) || rc=$?
+    if [[ "${xtrace}" -eq 1 ]]; then
+      set -x
+    fi
+    return "${rc}"
+  fi
   if [[ -z "${token}" ]]; then
     echo "ERROR: Jira token is empty" >&2
     return 1
@@ -811,6 +1161,17 @@ jira_auth_fullsend() {
   fi
 }
 # END bundled: lib/jira-auth.lib.sh
+
+# shellcheck source=scribe-labels.lib.sh
+# (already bundled: lib/scribe-labels.lib.sh)
+jira_auth_select "${JIRA_TOKEN:-}" FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET || exit 1
+if [[ "${JIRA_AUTH_MODE}" == "none" ]]; then
+  echo "ERROR: JIRA_TOKEN must be set, or FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET" >&2
+  exit 1
+fi
+: "${JIRA_BASE_URL:?JIRA_BASE_URL must be set}"
+: "${SCRIBE_JIRA_PROJECT:?SCRIBE_JIRA_PROJECT must be set}"
+jira_auth_require_api_url || exit 1
 
 while [[ "${JIRA_BASE_URL}" == */ ]]; do
   JIRA_BASE_URL="${JIRA_BASE_URL%/}"
@@ -833,17 +1194,21 @@ if [[ ! "${SCRIBE_JIRA_PROJECT}" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
   exit 1
 fi
 SCRIBE_JIRA_ISSUE_TYPE="${SCRIBE_JIRA_ISSUE_TYPE:-Task}"
-SCRIBE_JIRA_LABELS="${SCRIBE_JIRA_LABELS:-meeting-notes}"
+SCRIBE_JIRA_LABELS="${SCRIBE_JIRA_LABELS:-fs:scribe:meeting-notes}"
 
 # Maximum pages fetched per paginated Jira read (100 issues per JQL page).
 SCRIBE_JIRA_MAX_PAGES="${SCRIBE_JIRA_MAX_PAGES:-50}"
+# Client credentials: mint the access token here, in the script's own
+# shell, so later REST calls reuse it. A failure is reported here and each
+# REST call then fails on its own.
+jira_auth_mint || true
 
 _scribe_jira_api() {
   local method="$1"
   shift
   local endpoint="$1"
   shift
-  jira_auth_curl "${JIRA_TOKEN}" "${JIRA_USER_EMAIL:-}" \
+  jira_auth_curl "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
     --fail --silent --show-error \
     --connect-timeout 10 --max-time 30 \
     --header "Content-Type: application/json" \
@@ -863,7 +1228,7 @@ _scribe_jira_api_with_status() {
   shift
   local err_file raw http_code body
   err_file=$(mktemp)
-  raw=$(jira_auth_curl "${JIRA_TOKEN}" "${JIRA_USER_EMAIL:-}" \
+  raw=$(jira_auth_curl "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
     --silent --show-error \
     --connect-timeout 10 --max-time 30 \
     --header "Content-Type: application/json" \
@@ -872,7 +1237,7 @@ _scribe_jira_api_with_status() {
     --write-out '\n%{http_code}' \
     "${SCRIBE_JIRA_API_BASE}/rest/api/3${endpoint}" \
     "$@" 2>"${err_file}") || {
-    echo "Jira API error: curl failed — $(_gha_sanitize "$(cat "${err_file}")")" >&2
+    echo "Jira API error: curl failed — $(_gha_sanitize "$(grep -v '^::add-mask::' "${err_file}")")" >&2
     rm -f "${err_file}"
     return 1
   }
@@ -1030,29 +1395,26 @@ forge_post_issue_comment() {
   return 1
 }
 
-# Filter and sanitize labels for Jira:
+# Filter labels for Jira without repairing invalid input:
 # 1. Accepts either a JSON array or a comma-separated list.
-# 2. Intersects with the operator allowlist SCRIBE_JIRA_LABELS (default: "meeting-notes").
-# 3. Enforces ^[A-Za-z0-9._-]{1,64}$ per label.
+# 2. Intersects with the operator allowlist SCRIBE_JIRA_LABELS (default: "fs:scribe:meeting-notes").
+# 3. Allows single colons and slashes, but rejects double colons and whitespace.
 # 4. Caps at 10 labels and deduplicates while preserving order.
 _scribe_jira_filter_labels() {
-  local raw="$1"
+  local labels
+  labels=$(scribe_filter_labels "$1" "${2:-}")
   jq -cn \
-    --arg raw "${raw}" \
-    --arg allowlist "${SCRIBE_JIRA_LABELS:-meeting-notes}" '
-    def parse_list:
-      if (type == "array") then .
-      elif (type == "string") then [split(",")[] | gsub("^\\s+|\\s+$"; "")]
-      else [] end;
-    def parse_raw:
-      ($raw | try fromjson catch $raw) | parse_list;
+    --argjson labels "${labels}" \
+    --arg allowlist "${SCRIBE_JIRA_LABELS:-fs:scribe:meeting-notes}" '
+    def valid_label:
+      test("^[A-Za-z0-9._:/-]{1,64}$") and (contains("::") | not);
     def parse_allowlist:
-      $allowlist | split(",") | map(gsub("^\\s+|\\s+$"; "") | select(test("^[A-Za-z0-9._-]{1,64}$")));
+      $allowlist | split(",") | map(gsub("^\\s+|\\s+$"; "") | select(valid_label)) |
+      map(if . == "meeting-notes" or . == "fs:scribe:meeting-notes"
+          then ["meeting-notes", "fs:scribe:meeting-notes"] else [.] end) | add // [];
     (parse_allowlist) as $allowed |
-    [parse_raw[]?
-      | select(type == "string")
-      | gsub("^\\s+|\\s+$"; "")
-      | select(test("^[A-Za-z0-9._-]{1,64}$"))
+    [$labels[]
+      | select(valid_label)
       | select(. as $item | $allowed | index($item))
     ] | reduce .[] as $item ([]; if index($item) then . else . + [$item] end) | .[0:10]
   '
@@ -1064,7 +1426,7 @@ _scribe_jira_filter_labels() {
 _scribe_jira_add_labels() {
   local key="$1" labels="$2"
   local labels_json ops
-  labels_json=$(_scribe_jira_filter_labels "${labels}")
+  labels_json=$(_scribe_jira_filter_labels "${labels}" "${3:-}")
   if [[ "$(printf '%s' "${labels_json}" | jq 'length')" -eq 0 ]]; then
     return 0
   fi
@@ -1216,7 +1578,7 @@ forge_create_issue() {
     echo "ERROR: forge_create_issue: FULLSEND_DIR is not set; the fullsend CLI needs it for the tracker.jira settings" >&2
     return 1
   fi
-  response=$(printf '%s' "${body}" | jira_auth_fullsend fullsend "${JIRA_TOKEN}" "${JIRA_USER_EMAIL:-}" \
+  response=$(printf '%s' "${body}" | jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
     issues create \
     --tracker jira \
     --fullsend-dir "${FULLSEND_DIR}" \
@@ -1241,8 +1603,8 @@ forge_create_issue() {
   # edit screen differs, the PUT will fail and the issue is created without
   # labels — surfaced in the step summary and Slack output below.
   local label_failed=false
-  if [[ "${SCRIBE_JIRA_LABELS_AVAILABLE:-true}" == "true" ]] && [[ -n "${labels}" ]]; then
-    if ! _scribe_jira_add_labels "${key}" "${labels}"; then
+  if [[ "${SCRIBE_JIRA_LABELS_AVAILABLE:-true}" == "true" ]] && [[ -n "${labels}" || -n "${4:-}" ]]; then
+    if ! _scribe_jira_add_labels "${key}" "${labels}" "${4:-}"; then
       echo "WARNING: forge_create_issue: failed to add labels to ${key} (issue created without labels)" >&2
       label_failed=true
     fi
@@ -1265,8 +1627,7 @@ forge_issue_url_base() {
 # Normalize and filter labels for Jira against allowlist, format, and cap.
 # Returns comma-separated string for display and logging.
 forge_normalize_labels() {
-  local labels="$1"
-  printf '%s' "$(_scribe_jira_filter_labels "${labels}")" | jq -r 'join(",")'
+  _scribe_jira_filter_labels "$1" "${2:-}" | jq -r 'join(",")'
 }
 # END bundled: lib/jira-scribe-ops.lib.sh
     ;;
@@ -1277,16 +1638,23 @@ forge_normalize_labels() {
 esac
 # END bundled: lib/scribe-ops.lib.sh
 
-if [[ -n "${GH_TOKEN:-}" ]]; then
-  echo "::add-mask::${GH_TOKEN}"
-fi
-if [[ -n "${GITLAB_TOKEN:-}" ]]; then
-  echo "::add-mask::${GITLAB_TOKEN}"
-fi
-if [[ -n "${JIRA_TOKEN:-}" ]]; then
-  # Sanitize workflow-command delimiters before interpolating into ::add-mask::
-  # so a crafted token cannot inject additional workflow commands.
-  printf '::add-mask::%s\n' "$(printf '%s' "${JIRA_TOKEN}" | tr -d '\n\r')"
+# ::add-mask:: is GHA-only; on other runners the echo would print the token.
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+  if [[ -n "${GH_TOKEN:-}" ]]; then
+    echo "::add-mask::${GH_TOKEN}"
+  fi
+  if [[ -n "${GITLAB_TOKEN:-}" ]]; then
+    echo "::add-mask::${GITLAB_TOKEN}"
+  fi
+  # With FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET there is no
+  # token to mask here: jira-auth.lib.sh masks the access token it mints, the
+  # client secret is never printed, and a missing JIRA_API_URL has already
+  # failed the load of jira-scribe-ops.lib.sh.
+  if [[ -n "${JIRA_TOKEN:-}" ]]; then
+    # Sanitize workflow-command delimiters before interpolating into ::add-mask::
+    # so a crafted token cannot inject additional workflow commands.
+    printf '::add-mask::%s\n' "$(printf '%s' "${JIRA_TOKEN}" | tr -d '\n\r')"
+  fi
 fi
 
 # ============================================================
@@ -1727,23 +2095,33 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
   TITLE=$(jq -r ".new_issues[${i}].title" "${RESULT_FILE}")
   BODY=$(jq -r ".new_issues[${i}].body" "${RESULT_FILE}")
   CONFIDENCE=$(jq -r ".new_issues[${i}].confidence" "${RESULT_FILE}")
-  LABELS=$(jq -r ".new_issues[${i}].labels // [\"meeting-notes\"] | join(\",\")" "${RESULT_FILE}")
+  LABELS=$(jq -c ".new_issues[${i}].labels // [\"fs:scribe:meeting-notes\"]" "${RESULT_FILE}")
+  LABEL_TEXT=$(jq -r 'join(",")' <<<"${LABELS}")
 
   # Content gates run before any gate that prints the title, and reject
   # without echoing it.
   # Gate: sensitive content (deterministic PII/secret patterns)
   # Labels are model-produced free text (Jira creates them on the fly), so
   # they pass the same gates as the title and body.
-  if contains_sensitive "${TITLE}" || contains_sensitive "${BODY}" || contains_sensitive "${LABELS}"; then
+  if contains_sensitive "${TITLE}" || contains_sensitive "${BODY}" || contains_sensitive "${LABEL_TEXT}"; then
     gate_reject_content "$((i + 1))" "${NEW_COUNT}" "sensitive content"
     continue
   fi
 
   # Gate: suspicious Unicode (prompt injection defense)
-  if contains_suspicious_unicode "${TITLE}" || contains_suspicious_unicode "${BODY}" || contains_suspicious_unicode "${LABELS}"; then
+  if contains_suspicious_unicode "${TITLE}" || contains_suspicious_unicode "${BODY}" || contains_suspicious_unicode "${LABEL_TEXT}"; then
     gate_reject_content "$((i + 1))" "${NEW_COUNT}" "suspicious Unicode (potential prompt injection)"
     continue
   fi
+
+  # Apply canonical provenance separately from contextual model
+  # labels. An explicit empty list still requests no labels, and Jira's
+  # operator allowlist still decides whether provenance is applied.
+  PROVENANCE_LABEL=""
+  if jq -e 'index("meeting-notes") != null or index("fs:scribe:meeting-notes") != null' <<<"${LABELS}" >/dev/null; then
+    PROVENANCE_LABEL="fs:scribe:meeting-notes"
+  fi
+  LABELS=$(jq -c 'map(select(. != "meeting-notes" and . != "fs:scribe:meeting-notes"))' <<<"${LABELS}")
 
   # Gate: confidence
   if ! is_valid_confidence "${CONFIDENCE}"; then
@@ -1788,7 +2166,7 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
 
   if [[ "${DRY_RUN}" == "true" ]]; then
     echo "    [DRY RUN] Would create issue: ${SAFE_TITLE}"
-    DISPLAY_LABELS=$(forge_normalize_labels "${LABELS}")
+    DISPLAY_LABELS=$(forge_normalize_labels "${LABELS}" "${PROVENANCE_LABEL}")
     echo "    [DRY RUN] Labels: $(_gha_sanitize "${DISPLAY_LABELS}")"
     echo "    [DRY RUN] Body length: ${BODY_LEN} chars"
     NEW_ISSUE_URLS+=("")
@@ -1808,7 +2186,7 @@ if [[ "${NEW_COUNT}" -gt 0 ]]; then
       fi
     fi
     CREATE_RC=0
-    ISSUE_URL=$(printf '%s' "${FULL_BODY}" | forge_create_issue "${SCRIBE_REPO}" "${TITLE}" "${LABELS}") || CREATE_RC=$?
+    ISSUE_URL=$(printf '%s' "${FULL_BODY}" | forge_create_issue "${SCRIBE_REPO}" "${TITLE}" "${LABELS}" "${PROVENANCE_LABEL}") || CREATE_RC=$?
     if [[ ${CREATE_RC} -ne 0 && ${CREATE_RC} -ne 2 ]]; then
       echo "    ERROR: forge_create_issue failed (exit ${CREATE_RC})"
       unset "NEW_ISSUE_TITLES[$((${#NEW_ISSUE_TITLES[@]} - 1))]"
@@ -1983,7 +2361,9 @@ fi
 # ============================================================
 SLACK_WEBHOOK="${SCRIBE_SLACK_WEBHOOK_URL:-${SLACK_WEBHOOK_URL:-}}"
 if [[ -n "${SLACK_WEBHOOK}" ]]; then
-  echo "::add-mask::${SLACK_WEBHOOK}"
+  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    echo "::add-mask::${SLACK_WEBHOOK}"
+  fi
   RUN_URL=$(forge_run_url "${SCRIBE_REPO}")
 
   SLACK_TEXT=":memo: *Scribe agent* (${RUN_MODE_LABEL})"

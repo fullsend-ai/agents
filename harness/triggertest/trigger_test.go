@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -43,6 +44,40 @@ func loadTrigger(t *testing.T, harnessFile string) string {
 		t.Fatalf("%s has no trigger", harnessFile)
 	}
 	return h.Trigger
+}
+
+// overlayWhen returns the when of the overlay in harness/<harnessFile> that
+// sets key to "true" in env.<block>, where block is runner or sandbox. It
+// fails unless exactly one overlay sets key in that block.
+func overlayWhen(t *testing.T, harnessFile, block, key string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", harnessFile))
+	if err != nil {
+		t.Fatalf("reading %s: %v", harnessFile, err)
+	}
+	var h struct {
+		Overlays []struct {
+			When string                       `yaml:"when"`
+			Env  map[string]map[string]string `yaml:"env"`
+		} `yaml:"overlays"`
+	}
+	if err := yaml.Unmarshal(data, &h); err != nil {
+		t.Fatalf("parsing %s: %v", harnessFile, err)
+	}
+	when, n := "", 0
+	for _, o := range h.Overlays {
+		if v, ok := o.Env[block][key]; ok {
+			if v != "true" {
+				t.Fatalf("an overlay in %s sets env.%s %s to %q, not \"true\"", harnessFile, block, key, v)
+			}
+			when = o.When
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d overlays in %s set env.%s %s, want 1", n, harnessFile, block, key)
+	}
+	return when
 }
 
 func compileTrigger(t *testing.T, expr string) cel.Program {
@@ -117,26 +152,78 @@ type triggerCase struct {
 
 func runTriggerCases(t *testing.T, harnessFile string, cases []triggerCase) {
 	t.Helper()
-	prg := compileTrigger(t, loadTrigger(t, filepath.Join("..", harnessFile)))
+	runCases(t, compileTrigger(t, loadTrigger(t, filepath.Join("..", harnessFile))), cases)
+}
+
+// runCases evaluates a compiled trigger or overlay when against each case.
+func runCases(t *testing.T, prg cel.Program, cases []triggerCase) {
+	t.Helper()
 	dir := fixturesDir(t)
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ev := loadFixture(t, dir, tc.fixture)
-			if tc.edit != nil {
-				tc.edit(t, ev)
+		for _, spelling := range []string{"legacy", "canonical", "mixed"} {
+			t.Run(tc.name+"/"+spelling, func(t *testing.T) {
+				ev := loadFixture(t, dir, tc.fixture)
+				if tc.edit != nil {
+					tc.edit(t, ev)
+				}
+				if spelling != "legacy" {
+					useCanonicalLabels(t, ev, spelling == "mixed")
+				}
+				out, _, err := prg.Eval(map[string]any{"event": ev})
+				if err != nil {
+					t.Fatalf("evaluating trigger: %v", err)
+				}
+				got, ok := out.Value().(bool)
+				if !ok {
+					t.Fatalf("trigger result is %T, not bool", out.Value())
+				}
+				if got != tc.want {
+					t.Errorf("trigger = %v, want %v", got, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// Exercise the same authorization, command and event-shape cases against
+// both naming generations. Mixed state must not alter stop/opt-in precedence.
+func useCanonicalLabels(t *testing.T, ev map[string]any, mixed bool) {
+	t.Helper()
+	aliases := map[string]string{
+		"ready-for-triage": "fs:triage:ready",
+		"skip-triage":      "fs:triage:skip",
+		"ready-to-code":    "fs:code:ready",
+		"ready-for-review": "fs:review:ready",
+		"fullsend-no-fix":  "fs:fix:no-fix",
+		"fullsend-fix":     "fs:fix:opt-in",
+	}
+	// empty-event cases clear(ev); there is nothing to dual-read.
+	state, _ := ev["state"].(map[string]any)
+	if state != nil {
+		if labels, ok := state["labels"].([]any); ok {
+			converted := make([]any, 0, len(labels)*2)
+			for _, label := range labels {
+				name, _ := label.(string)
+				if canonical, exists := aliases[name]; exists {
+					if mixed {
+						converted = append(converted, name)
+					}
+					converted = append(converted, canonical)
+				} else {
+					converted = append(converted, label)
+				}
 			}
-			out, _, err := prg.Eval(map[string]any{"event": ev})
-			if err != nil {
-				t.Fatalf("evaluating trigger: %v", err)
+			state["labels"] = converted
+		}
+	}
+	if transition, _ := ev["transition"].(map[string]any); transition != nil {
+		if label, ok := transition["label"].(map[string]any); ok {
+			if name, ok := label["name"].(string); ok {
+				if canonical, exists := aliases[name]; exists {
+					label["name"] = canonical
+				}
 			}
-			got, ok := out.Value().(bool)
-			if !ok {
-				t.Fatalf("trigger result is %T, not bool", out.Value())
-			}
-			if got != tc.want {
-				t.Errorf("trigger = %v, want %v", got, tc.want)
-			}
-		})
+		}
 	}
 }
 
@@ -591,6 +678,95 @@ func TestTriageTrigger(t *testing.T) {
 		{name: "MR opened", fixture: "gitlab-mr-opened.json", want: false},
 		{name: "PR closed", fixture: "pr-closed.json", want: false},
 		{name: "review requested changes", fixture: "review-changes-requested.json", want: false},
+		{
+			name:    "issue opened with skip-triage",
+			fixture: "issue-opened.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				sub(t, ev, "state")["labels"] = []any{"skip-triage"}
+			},
+			want: false,
+		},
+		{
+			name:    "issue edited with skip-triage",
+			fixture: "issue-opened.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				sub(t, ev, "transition")["kind"] = "edited"
+				sub(t, ev, "state")["labels"] = []any{"kind/feature", "skip-triage"}
+			},
+			want: false,
+		},
+		{
+			name:    "ready-for-triage label added to an issue with skip-triage",
+			fixture: "ready-to-code-labeled.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				sub(t, sub(t, ev, "transition"), "label")["name"] = "ready-for-triage"
+				sub(t, ev, "state")["labels"] = []any{"ready-for-triage", "skip-triage"}
+			},
+			want: false,
+		},
+		{
+			name:    "/fs-triage comment on an issue with skip-triage",
+			fixture: "jira-fs-triage-comment.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				sub(t, ev, "state")["labels"] = []any{"skip-triage"}
+			},
+			want: true,
+		},
+		{
+			name:    "issue opened with another label",
+			fixture: "issue-opened.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				sub(t, ev, "state")["labels"] = []any{"needs-design"}
+			},
+			want: true,
+		},
+	})
+}
+
+// TestTriageSkipLabelOverrideOverlay checks the triage overlay that marks a
+// human /fs-triage as an override of the skip labels (#2076).
+func TestTriageSkipLabelOverrideOverlay(t *testing.T) {
+	prg := compileTrigger(t, overlayWhen(t, "triage.yaml", "runner", "TRIAGE_SKIP_LABEL_OVERRIDE"))
+	runCases(t, prg, []triggerCase{
+		{name: "/fs-triage comment on a Jira issue", fixture: "jira-fs-triage-comment.json", want: true},
+		{
+			name:    "/fs-triage comment on an issue",
+			fixture: "fs-fix-comment.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				setCommand(t, ev, "/fs-triage")
+				asIssueComment(t, ev)
+			},
+			want: true,
+		},
+		{
+			name:    "/fs-triage comment by a bot",
+			fixture: "jira-fs-triage-comment.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				sub(t, ev, "actor")["kind"] = "bot"
+			},
+			want: false,
+		},
+		{
+			name:    "comment without a command",
+			fixture: "jira-fs-triage-comment.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				delete(sub(t, sub(t, ev, "transition"), "comment"), "command")
+			},
+			want: false,
+		},
+		{name: "/fs-fix comment on a PR", fixture: "fs-fix-comment.json", want: false},
+		{name: "issue opened", fixture: "issue-opened.json", want: false},
+		{name: "ready-to-code label added to an issue", fixture: "ready-to-code-labeled.json", want: false},
+		// Runs without a normalized event resolve overlays against an empty
+		// event, where the skip must hold.
+		{
+			name:    "empty event",
+			fixture: "jira-fs-triage-comment.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				clear(ev)
+			},
+			want: false,
+		},
 	})
 }
 
@@ -662,6 +838,169 @@ func TestPrioritizeTrigger(t *testing.T) {
 		{name: "ready-to-code label added to an issue", fixture: "ready-to-code-labeled.json", want: false},
 		{name: "PR opened", fixture: "pr-opened.json", want: false},
 	})
+}
+
+// prioritizeOverlay holds the fields the prioritize overlays set.
+type prioritizeOverlay struct {
+	When      string   `yaml:"when"`
+	Providers []string `yaml:"providers"`
+	OpenShell struct {
+		Profiles []string `yaml:"profiles"`
+	} `yaml:"openshell"`
+	Skills    []string             `yaml:"skills"`
+	HostFiles []prioritizeHostFile `yaml:"host_files"`
+	Env       struct {
+		Runner  map[string]string `yaml:"runner"`
+		Sandbox map[string]string `yaml:"sandbox"`
+	} `yaml:"env"`
+}
+
+type prioritizeHostFile struct {
+	Src    string `yaml:"src"`
+	Dest   string `yaml:"dest"`
+	Expand bool   `yaml:"expand"`
+}
+
+// TestPrioritizeOverlays checks that harness/prioritize.yaml selects its
+// per-forge settings by runtime.forge alone, as the forge map it replaced
+// did (#1016): exactly one overlay matches each forge, with or without a
+// normalized event and whatever the event's source system, and its settings
+// equal the old forge.<platform> block. Merging that one overlay is then the
+// whole resolution. The CEL environment and the treatment of an evaluation
+// error as no match mirror fullsend's internal/harness EvaluateOverlay and
+// ResolveOverlays.
+func TestPrioritizeOverlays(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "prioritize.yaml"))
+	if err != nil {
+		t.Fatalf("reading prioritize.yaml: %v", err)
+	}
+	var h struct {
+		Forge    any                 `yaml:"forge"`
+		Overlays []prioritizeOverlay `yaml:"overlays"`
+	}
+	if err := yaml.Unmarshal(data, &h); err != nil {
+		t.Fatalf("parsing prioritize.yaml: %v", err)
+	}
+	if h.Forge != nil {
+		t.Fatal("prioritize.yaml still has a forge: block; it cannot coexist with overlays")
+	}
+
+	env, err := cel.NewEnv(
+		cel.Variable("event", cel.DynType),
+		cel.Variable("runtime", cel.DynType),
+		cel.Variable("config", cel.DynType),
+	)
+	if err != nil {
+		t.Fatalf("creating CEL env: %v", err)
+	}
+	prgs := make([]cel.Program, len(h.Overlays))
+	for i, o := range h.Overlays {
+		ast, issues := env.Compile(o.When)
+		if issues != nil && issues.Err() != nil {
+			t.Fatalf("compiling overlays[%d].when: %v", i, issues.Err())
+		}
+		if !ast.OutputType().IsExactType(types.BoolType) {
+			t.Fatalf("overlays[%d].when must evaluate to bool, got %v", i, ast.OutputType())
+		}
+		if prgs[i], err = env.Program(ast); err != nil {
+			t.Fatalf("building overlays[%d] program: %v", i, err)
+		}
+	}
+	matching := func(ev map[string]any, forge string) []int {
+		var idx []int
+		for i, prg := range prgs {
+			out, _, err := prg.Eval(map[string]any{
+				"event":   ev,
+				"runtime": map[string]any{"forge": forge},
+				"config":  map[string]any{},
+			})
+			if err != nil {
+				continue
+			}
+			if b, _ := out.Value().(bool); b {
+				idx = append(idx, i)
+			}
+		}
+		return idx
+	}
+
+	envFile := func(f string) []prioritizeHostFile {
+		return []prioritizeHostFile{{Src: "env/" + f + "/prioritize.env", Dest: "/sandbox/workspace/.env.d/prioritize.env", Expand: true}}
+	}
+	want := map[string]prioritizeOverlay{}
+	gh := prioritizeOverlay{Providers: []string{"github-ro"}, Skills: []string{"skills/github-forge"}, HostFiles: envFile("github")}
+	gh.Env.Runner = map[string]string{
+		"ISSUE_URL":      "${GITHUB_ISSUE_URL}",
+		"GH_TOKEN":       "${GH_TOKEN}",
+		"ORG":            "${ORG}",
+		"PROJECT_NUMBER": "${PROJECT_NUMBER}",
+		"FULLSEND_FORGE": "github",
+	}
+	gh.Env.Sandbox = map[string]string{"ISSUE_URL": "${GITHUB_ISSUE_URL}", "FULLSEND_FORGE": "github"}
+	want["github"] = gh
+	gl := prioritizeOverlay{Providers: []string{"providers/gitlab-ro.yaml"}, Skills: []string{"skills/gitlab-forge"}, HostFiles: envFile("gitlab")}
+	gl.OpenShell.Profiles = []string{"profiles/fullsend-gitlab-ro.yaml"}
+	gl.Env.Runner = map[string]string{
+		"ISSUE_URL":      "${GITLAB_ISSUE_URL}",
+		"GITLAB_TOKEN":   "${GITLAB_TOKEN}",
+		"FULLSEND_FORGE": "gitlab",
+	}
+	gl.Env.Sandbox = map[string]string{"ISSUE_URL": "${GITLAB_ISSUE_URL}", "FULLSEND_FORGE": "gitlab"}
+	want["gitlab"] = gl
+	// Jira credentials stay runner-only: the sandbox gets the builtin jira
+	// provider's placeholder, never JIRA_TOKEN or a FULLSEND_JIRA_* value.
+	jira := prioritizeOverlay{Providers: []string{"jira"}, Skills: []string{"skills/jira-forge"}, HostFiles: envFile("jira")}
+	jira.Env.Runner = map[string]string{
+		"ISSUE_URL":                   "${FULLSEND_WORK_ITEM_URL}",
+		"JIRA_TOKEN":                  "${FULLSEND_JIRA_TOKEN}",
+		"JIRA_USER_EMAIL":             "${FULLSEND_JIRA_EMAIL}",
+		"FULLSEND_JIRA_CLIENT_ID":     "${FULLSEND_JIRA_CLIENT_ID}",
+		"FULLSEND_JIRA_CLIENT_SECRET": "${FULLSEND_JIRA_CLIENT_SECRET}",
+		"FULLSEND_DIR":                "${FULLSEND_DIR}",
+		"JIRA_BASE_URL":               "${JIRA_BASE_URL}",
+		"FULLSEND_FORGE":              "jira",
+	}
+	jira.Env.Sandbox = map[string]string{
+		"ISSUE_URL":      "${FULLSEND_WORK_ITEM_URL}",
+		"JIRA_BASE_URL":  "${JIRA_BASE_URL}",
+		"FULLSEND_FORGE": "jira",
+	}
+	want["jira"] = jira
+
+	dir := fixturesDir(t)
+	events := []struct {
+		name string
+		ev   map[string]any
+	}{
+		// Scheduled scoring and manual runs resolve overlays against an
+		// empty event.
+		{"no event", map[string]any{}},
+		{"github event", loadFixture(t, dir, "issue-opened.json")},
+		{"gitlab event", loadFixture(t, dir, "gitlab-mr-opened.json")},
+		{"jira event", loadFixture(t, dir, "jira-fs-triage-comment.json")},
+	}
+	for _, forge := range []string{"github", "gitlab", "jira"} {
+		for _, e := range events {
+			t.Run(forge+"/"+e.name, func(t *testing.T) {
+				idx := matching(e.ev, forge)
+				if len(idx) != 1 {
+					t.Fatalf("runtime.forge %q matches overlays %v, want exactly one", forge, idx)
+				}
+				got := h.Overlays[idx[0]]
+				got.When = ""
+				if !reflect.DeepEqual(got, want[forge]) {
+					t.Errorf("runtime.forge %q resolves\n%+v\nwant\n%+v", forge, got, want[forge])
+				}
+			})
+		}
+	}
+	// Without a runtime forge nothing matches, whatever the event: Jira in
+	// particular stays opt-in through runtime.forge.
+	for _, e := range events {
+		if idx := matching(e.ev, ""); len(idx) != 0 {
+			t.Errorf("empty runtime.forge with %s matches overlays %v, want none", e.name, idx)
+		}
+	}
 }
 
 // asIssueComment turns the GitHub PR comment fixture into a comment on a
@@ -807,6 +1146,74 @@ func TestCodeTrigger(t *testing.T) {
 		{name: "issue opened", fixture: "issue-opened.json", want: false},
 		{name: "PR opened", fixture: "pr-opened.json", want: false},
 		{name: "review requested changes", fixture: "review-changes-requested.json", want: false},
+	})
+}
+
+// TestCodeStartedByLabelOverlay checks the code overlay that tells the agent
+// a label added on Jira started the run. fullsend removes that label as the
+// run starts (fullsend ADR 0096), under the same three conditions.
+func TestCodeStartedByLabelOverlay(t *testing.T) {
+	prg := compileTrigger(t, overlayWhen(t, "code.yaml", "sandbox", "CODE_STARTED_BY_LABEL"))
+	runCases(t, prg, []triggerCase{
+		{
+			name:    "ready-to-code label added to a Jira issue",
+			fixture: "jira-fs-triage-comment.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				setLabel(ev, "ready-to-code", "added")
+			},
+			want: true,
+		},
+		{
+			name:    "differently named label added to a Jira issue",
+			fixture: "jira-fs-triage-comment.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				setLabel(ev, "agent-code", "added")
+			},
+			want: true,
+		},
+		{
+			name:    "ready-to-code label removed from a Jira issue",
+			fixture: "jira-fs-triage-comment.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				setLabel(ev, "ready-to-code", "removed")
+			},
+			want: false,
+		},
+		{
+			name:    "label change without a label on a Jira issue",
+			fixture: "jira-fs-triage-comment.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				ev["transition"] = map[string]any{"kind": "label_changed"}
+			},
+			want: false,
+		},
+		{
+			name:    "/fs-code comment on a Jira issue",
+			fixture: "jira-fs-triage-comment.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				setCommand(t, ev, "/fs-code")
+			},
+			want: false,
+		},
+		{name: "ready-to-code label added to a GitHub issue", fixture: "ready-to-code-labeled.json", want: false},
+		{
+			name:    "ready-to-code label added to a GitLab issue",
+			fixture: "ready-to-code-labeled.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				sub(t, ev, "source")["system"] = "gitlab"
+			},
+			want: false,
+		},
+		// Runs without a normalized event resolve overlays against an empty
+		// event, where the agent keeps its label check.
+		{
+			name:    "empty event",
+			fixture: "jira-fs-triage-comment.json",
+			edit: func(t *testing.T, ev map[string]any) {
+				clear(ev)
+			},
+			want: false,
+		},
 	})
 }
 

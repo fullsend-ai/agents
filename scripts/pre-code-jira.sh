@@ -3,10 +3,10 @@
 # Pre-script for Jira-sourced code agent runs.
 #
 # Validates the Jira issue URL, skips the run when an open human PR already
-# addresses the issue or the issue has child issues (like pre-code.sh), and
-# auto-installs pre-commit tool dependencies.  The sandbox reads Jira work
-# items directly through provider-backed API access — no .issue-context.json
-# prefetching.
+# addresses the issue or the issue has child issues (like pre-code.sh), stages
+# document attachments from the issue and its immediate parent, and
+# auto-installs pre-commit tool dependencies. The sandbox still reads Jira
+# work items directly through provider-backed API access.
 #
 # Runs on the CI runner BEFORE sandbox creation.
 #
@@ -19,18 +19,61 @@
 # Optional environment variables:
 #   JIRA_BASE_URL      — Jira instance base URL; derived from ISSUE_URL when unset,
 #                         cross-checked when set
-#   JIRA_TOKEN         — Jira token for the child-issue check and the skip
-#                         comment; both are skipped when it is unset
+#   JIRA_TOKEN         — Jira token for the child-issue check, skip comment
+#                         and attachment staging; all are skipped when it
+#                         and the client credentials are unset
 #   JIRA_USER_EMAIL    — bot-user email (Basic auth); unset means a
 #                         service-account token (Bearer auth)
+#   FULLSEND_JIRA_CLIENT_ID, FULLSEND_JIRA_CLIENT_SECRET
+#                      — service-account OAuth 2.0 client credentials,
+#                         instead of JIRA_TOKEN (needs JIRA_API_URL)
+#   RUNNER_TEMP        — required for Jira attachment staging; holds per-job
+#                         manifest.json and attachments.tar under fullsend-code-jira-attachments/
+#   GITHUB_RUN_ID or CI_JOB_ID — required to identify this job for attachment staging
 #   GH_TOKEN / GITLAB_TOKEN — target forge token for the existing-PR check;
 #                         the check is skipped when unset
-#   COMMENT_BODY       — trigger comment; when unset, read from the dispatch
-#                         event payload (${FULLSEND_DIR}/dispatch/event-payload.json)
+#   CODE_JIRA_STARTED_TRANSITION — optional Jira transition after preflight; "off"
+#                         (default) disables it; not proof the sandbox started
 #   CODE_FORCE         — "true" bypasses the existing-PR and child-issue checks
 #   FULLSEND_APP_SET   — GitHub App identity prefix (default "fullsend-ai"),
 #                         used to exclude bot-authored PRs
 set -euo pipefail
+
+# Withhold Jira credentials before repository dependency tools can run.
+# As in post-code, re-exec without them: plain unset leaves the initial
+# environment readable through /proc. Existing Jira helpers use the restored
+# unexported variables; only trusted API calls receive the token. This is not
+# isolation from a same-user process with ptrace access.
+_jira_xtrace_was_on=0; [[ $- == *x* ]] && _jira_xtrace_was_on=1; set +x
+if [[ -n "${_PRE_CODE_JIRA_FD:-}" ]]; then
+  _jira_stash_fd="${_PRE_CODE_JIRA_FD}"
+  unset _PRE_CODE_JIRA_FD
+  { IFS= read -r -d '' JIRA_TOKEN || true; IFS= read -r -d '' JIRA_USER_EMAIL || true;
+    IFS= read -r -d '' FULLSEND_JIRA_CLIENT_ID || true; IFS= read -r -d '' FULLSEND_JIRA_CLIENT_SECRET || true; } \
+    <&"${_jira_stash_fd}"
+  exec {_jira_stash_fd}<&-
+  unset _jira_stash_fd
+elif [[ -n "${JIRA_TOKEN:-}${JIRA_USER_EMAIL:-}${FULLSEND_JIRA_TOKEN:-}${FULLSEND_JIRA_EMAIL:-}${FULLSEND_JIRA_CLIENT_ID:-}${FULLSEND_JIRA_CLIENT_SECRET:-}" ]]; then
+  _jira_stash_file="$(mktemp)"
+  printf '%s\0%s\0%s\0%s\0' "${JIRA_TOKEN-}" "${JIRA_USER_EMAIL-}" \
+    "${FULLSEND_JIRA_CLIENT_ID-}" "${FULLSEND_JIRA_CLIENT_SECRET-}" >"${_jira_stash_file}"
+  # Open a fresh reader at offset zero before unlinking. Direct descriptor
+  # redirection works on both Linux and macOS without /proc/self/fd.
+  exec {_jira_stash_fd}<"${_jira_stash_file}"
+  rm -f "${_jira_stash_file}"
+  # The child runs traced when the caller is traced: SHELLOPTS is not
+  # exported by bash, so -x must be re-applied explicitly across the re-exec.
+  # That makes every credential expansion after this point a trace hazard,
+  # so each one is guarded by suspending xtrace for the whole CLI call.
+  _jira_bash_flags=()
+  (( _jira_xtrace_was_on )) && _jira_bash_flags+=(-x)
+  exec env -u JIRA_TOKEN -u JIRA_USER_EMAIL -u FULLSEND_JIRA_TOKEN -u FULLSEND_JIRA_EMAIL \
+    -u FULLSEND_JIRA_CLIENT_ID -u FULLSEND_JIRA_CLIENT_SECRET \
+    _PRE_CODE_JIRA_FD="${_jira_stash_fd}" "${BASH}" "${_jira_bash_flags[@]}" "${BASH_SOURCE[0]}" "$@"
+fi
+
+(( _jira_xtrace_was_on )) && set -x
+unset _jira_xtrace_was_on
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/prescript-output.lib.sh
@@ -61,6 +104,547 @@ prescript_output() {
   fi
 }
 # END bundled: lib/prescript-output.lib.sh
+# shellcheck source=lib/jira-code-attachments.lib.sh
+# BEGIN bundled: lib/jira-code-attachments.lib.sh
+# shellcheck shell=bash
+# jira-code-attachments.lib.sh — Stage Jira documents before
+# repository-controlled tools run. Relies on jira-auth.lib.sh and
+# jira-triage-ops.lib.sh (jira_auth_curl, jira_auth_mint, _jira_require_vars,
+# _jira_api_base) when credentials are available.
+#
+# Bundled into pre-code-jira.sh by scripts/bundle-sh.sh at build time.
+#
+# Expected env vars:
+#   RUNNER_TEMP      — required; the runner temp root that holds this job's
+#                      staging directory
+#   GITHUB_RUN_ID or CI_JOB_ID
+#                    — required; identifies this CI job in the staging path.
+#                      GITHUB_RUN_ATTEMPT and GITHUB_JOB are used when set
+#   JIRA_TOKEN       — Jira API token (the code harness maps
+#                      FULLSEND_JIRA_TOKEN to it). Or, instead of it:
+#   FULLSEND_JIRA_CLIENT_ID, FULLSEND_JIRA_CLIENT_SECRET
+#                    — service-account OAuth 2.0 client credentials; REST
+#                      calls then use an access token minted on the runner
+#                      and need JIRA_API_URL. Setting both modes fails.
+#   JIRA_USER_EMAIL  — (optional) bot-user email; with it, requests use Basic
+#                      auth, without it Bearer auth. See lib/jira-auth.lib.sh
+#   JIRA_CODE_ATTACHMENTS_MAX_FILE_BYTES, JIRA_CODE_ATTACHMENTS_MAX_TOTAL_BYTES,
+#   JIRA_CODE_ATTACHMENTS_DEADLINE_SECONDS
+#                    — (optional) caps for one staging run; defaults 10 MiB,
+#                      25 MiB and 120 seconds
+
+[[ -n "${JIRA_CODE_ATTACHMENTS_SH_LOADED:-}" ]] && return 0
+JIRA_CODE_ATTACHMENTS_SH_LOADED=1
+
+# curl exit codes for a timed-out transfer and an exceeded filesize.
+readonly _JIRA_CODE_CURL_TIMED_OUT=28
+readonly _JIRA_CODE_CURL_FILESIZE_EXCEEDED=63
+
+# jq definition: normalize a Jira ISO-8601 timestamp such as
+# 2026-11-19T21:50:20.347+0000 to UTC with millisecond precision
+# (2026-11-19T21:50:20.347Z), or null when it cannot be parsed. Values in
+# this fixed-width form compare correctly as strings; raw values with
+# different offsets do not.
+readonly _JIRA_CODE_JQ_TIME='
+  def jira_time:
+    (try (
+      capture("\\A(?<dt>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\\.(?<frac>[0-9]{1,9}))?(?<tz>Z|[+-][0-9]{2}:?[0-9]{2})\\z")
+      | (if .tz == "Z" then 0
+         else (.tz | sub(":"; "")) as $tz
+           | ((($tz[1:3] | tonumber) * 3600 + ($tz[3:5] | tonumber) * 60)
+              * (if $tz[0:1] == "-" then -1 else 1 end))
+         end) as $offset
+      | (((.frac // "") + "000")[0:3]) as $ms
+      | ((.dt + "Z") | fromdateiso8601) - $offset
+      | todate
+      | sub("Z\\z"; ".\($ms)Z")
+    ) catch null) // null;
+'
+
+_jira_code_attachment_warning() {
+  printf '::warning::Could not stage Jira attachments (%s)\n' "$1"
+}
+
+# GitLab jobs can share RUNNER_TEMP. Keep this job-specific path in step
+# with harness/code.yaml, and never use a shared fallback without a job ID.
+_jira_code_attachments_dir() {
+  [[ -n "${RUNNER_TEMP:-}" ]] || return 1
+  [[ -n "${GITHUB_RUN_ID:-}${CI_JOB_ID:-}" ]] || return 1
+  printf '%s/fullsend-code-jira-attachments/run-%s-%s-%s-%s\n' "${RUNNER_TEMP}" \
+    "${GITHUB_RUN_ID:-}" "${GITHUB_RUN_ATTEMPT:-}" "${GITHUB_JOB:-}" "${CI_JOB_ID:-}"
+}
+
+# code_clear_jira_attachments — remove this job's staging directory so a
+# rerun cannot deliver an earlier run's files. Needs RUNNER_TEMP and a job
+# identifier; returns 0 when either is unset (nothing can have been staged)
+# and 1 when the directory can neither be removed nor moved aside, which
+# makes the caller skip staging.
+code_clear_jira_attachments() {
+  local dir
+  dir=$(_jira_code_attachments_dir) || return 0
+  if ! rm -rf -- "${dir}" >/dev/null 2>&1; then
+    # A directory that cannot be deleted can often still be renamed, and the
+    # harness mounts this exact path: moving it aside keeps the previous
+    # run's files out of reach even when they cannot be removed.
+    mv -- "${dir}" "${dir}.stale.$$-${RANDOM}" 2>/dev/null || {
+      _jira_code_attachment_warning cleanup
+      return 1
+    }
+  fi
+}
+
+# Print tab-separated candidates. The original filename is JSON-encoded
+# because Jira filenames can contain tab, newline and other control bytes.
+# Versions of one document are matched on the case-folded basename of the
+# original Jira filename: case-only differences count as the same name, and
+# directory parts are dropped so archive paths stay relative. The archive
+# name is ASCII-only (to avoid filesystem Unicode normalization) and gains
+# ~<id> when two selected documents sanitize to it. created is the selected
+# version's Jira created time, normalized by jira_time, or "-".
+_jira_code_attachment_candidates() {
+  jq -r --argjson ceiling "$2" "${_JIRA_CODE_JQ_TIME}"'
+    def filename: (.filename | strings // "");
+    def basename: (filename | split("/") | last // "");
+    def sanitize:
+      basename
+      | gsub("[^A-Za-z0-9_.() -]"; "_")
+      | if . == "" or . == "." or . == ".." then "unnamed" else . end;
+    def metadata_size:
+      ((.size | tonumber?) // 0) | floor
+      | if . < 0 then 0 elif . > $ceiling then $ceiling else . end;
+    def version_key: [(.created // ""), ((.id | tonumber?) // -1), (.content // "")];
+    def numeric_id: (.id | tostring | if test("\\A[0-9]+\\z") then . else "-" end);
+    def unique_name($name; $id):
+      # "~" cannot survive sanitize: the allow-list has no "~", so no original
+      # name collides with a disambiguated one, and ids are unique.
+      $name
+      | if test("\\.[^./]+$") then
+          capture("(?<stem>.*)(?<ext>\\.[^./]+)$") as $m
+          | $m.stem + "~" + $id + $m.ext
+        else
+          . + "~" + $id
+        end;
+    (.fields.attachment | if type == "array" then . else error("invalid attachments") end) as $attachments
+    | (
+        (
+          $attachments[:200]
+          | map(. + {original: basename})
+          | group_by(.original | ascii_downcase)
+          | map((length - 1) as $duplicates
+                | max_by(version_key)
+                | {name: sanitize,
+                   reason: (if (sanitize | test("\\.(md|txt|yaml|yml)\\z"; "i")) then "-" else "unsupported format" end),
+                   id: numeric_id,
+                   size: metadata_size,
+                   duplicates: $duplicates,
+                   created: ((.created | jira_time) // "-"),
+                   filename: (filename | @json)})
+          | . as $documents
+          | ($documents | group_by(.name | ascii_downcase)) as $groups
+          | [ $groups[]
+              | if length == 1 then .[0]
+                else (to_entries[]
+                      | .key as $index
+                      | .value
+                      | .name = unique_name(.name; (if .id == "-" then "x\($index)" else .id end)))
+                end ]
+          | sort_by(.name)[]
+          | [.name, .reason, .id, .size, .duplicates, .created, .filename]
+        ),
+        ($attachments[200:][] | ["unnamed", "over limit", "-", 0, 0, "-", (filename | @json)])
+      )
+    | join("\t")
+  ' "$1"
+}
+
+# Same URL and request flags as _jira_api from jira-triage-ops.lib.sh, but
+# inside _jira_code_stage_attachments: client-credentials mode sends the
+# pinned bearer token directly (see below), so no staging request can
+# trigger a token refresh, while token mode keeps jira_auth_curl.
+_jira_code_api() {
+  local method="$1"
+  shift
+  local endpoint="$1"
+  shift
+
+  _jira_require_vars || return 1
+  local api_base
+  api_base=$(_jira_api_base) || return 1
+  local args=(
+    --fail --silent --show-error
+    --connect-timeout 10 --max-time 30
+    --header "Content-Type: application/json"
+    --request "${method}"
+    "${api_base}/rest/api/3${endpoint}"
+    "$@"
+  )
+
+  if [[ -n "${_jira_code_pinned_token}" ]]; then
+    # Hand the pinned token to curl through a config file on a file
+    # descriptor: argv is readable by other users on a shared runner through
+    # ps and /proc/<pid>/cmdline.
+    curl --config \
+      <(printf 'oauth2-bearer = "%s"\n' "${_jira_code_pinned_token}") "${args[@]}"
+  else
+    jira_auth_curl "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" "${args[@]}"
+  fi
+}
+
+# Print the actual byte count, preserving the deadline and filesize exit codes.
+# Older curl versions only enforce --max-filesize with a known Content-Length.
+# Bound the stream as well, keeping at most one byte beyond the cap.
+_jira_code_download_attachment() {
+  local id="$1" file="$2" limit="$3" size
+  local pipe_status=(0 0)
+  # The pipeline below needs pipefail: without it head's exit hides a curl
+  # failure and a truncated file would stage as valid. Assert the option
+  # instead of setting it, which would leak into the caller's shell.
+  [[ -o pipefail ]] || return 1
+  _jira_code_api GET "/attachment/content/${id}?redirect=false" --max-filesize "$((limit > 0 ? limit : 1))" |
+    head -c "$((limit + 1))" > "${file}" || pipe_status=("${PIPESTATUS[@]}")
+  [[ "${pipe_status[1]}" -eq 0 ]] || return 1
+  size="$(wc -c < "${file}")" || return 1
+  # head reaching the bound can close the pipe before curl exits successfully.
+  if (( size > limit || pipe_status[0] == _JIRA_CODE_CURL_FILESIZE_EXCEEDED )); then
+    return "${_JIRA_CODE_CURL_FILESIZE_EXCEEDED}"
+  fi
+  [[ "${pipe_status[0]}" -eq 0 ]] || return "${pipe_status[0]}"
+  printf '%d\n' "$((size))"
+}
+
+# _jira_code_description_updated KEY PAGE_FILE — print the time of KEY's
+# latest description edit, normalized by jira_time, or nothing when the
+# description was never edited. Walks every changelog page (startAt paging,
+# as in jira-scribe-ops.lib.sh): entries come oldest first, so the latest
+# edit can be on the last page. Fails when a page cannot be read or parsed,
+# including when the staging deadline expires mid-walk: a partial walk
+# cannot tell which edit is the latest.
+_jira_code_description_updated() {
+  local key="$1" page="$2" start=0 line count last total page_latest latest=""
+  # The [[ > ]] comparison below collates by locale; the normalized times
+  # are ASCII and must compare byte-wise.
+  local LC_ALL=C
+  while :; do
+    _jira_code_api GET "/issue/${key}/changelog?startAt=${start}&maxResults=100" > "${page}" || return 1
+    line="$(jq -er "${_JIRA_CODE_JQ_TIME}"'
+      (.values | if type == "array" then . else error("invalid changelog") end) as $values
+      | [$values[]
+         | select(any(.items[]?; .field == "description" or .fieldId == "description"))
+         | .created | jira_time] as $edits
+      | if any($edits[]; . == null) then error("invalid created") else . end
+      | [($values | length),
+         (if has("isLast") then (.isLast | tostring) else "absent" end),
+         ((.total | numbers | floor) // "-"),
+         ($edits | max // "-")]
+      | map(tostring) | join("\t")
+    ' "${page}")" || return 1
+    IFS=$'\t' read -r count last total page_latest <<< "${line}"
+    if [[ "${page_latest}" != "-" && "${page_latest}" > "${latest}" ]]; then
+      latest="${page_latest}"
+    fi
+    start=$((start + count))
+    # Without a total or isLast marker the response is a single page.
+    if (( count == 0 )) || [[ "${last}" == true ]] ||
+       [[ "${total}" == "-" && "${last}" == absent ]] ||
+       { [[ "${total}" != "-" ]] && (( start >= total )); }; then
+      break
+    fi
+  done
+  printf '%s\n' "${latest}"
+}
+
+_jira_code_contains_private_key() {
+  # On macOS, Bash locale updates in a forked subshell can crash in CoreFoundation.
+  env LC_ALL=C grep -aEq -- '-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----' "$@"
+}
+
+# Pass literal patterns on an fd rather than in an external command's argv.
+# Reads the caller's secrets (JIRA_TOKEN, _jira_code_pinned_token,
+# _JIRA_AUTH_CLIENT_SECRET, preflight_token) from the calling scope;
+# _jira_code_stage_attachments sets all four.
+_jira_code_contains_credential() {
+  local secret
+  env LC_ALL=C grep -aFq -f <(
+    for secret in "${JIRA_TOKEN:-}" "${_jira_code_pinned_token:-}" "${_JIRA_AUTH_CLIENT_SECRET:-}" "${preflight_token:-}"; do
+      [[ -z "${secret}" ]] || printf '%s\n' "${secret}"
+    done
+  ) -- "$@"
+}
+
+# EXIT trap of _jira_code_stage_attachments, where `work` and `phase` are the
+# staging subshell's locals: remove the scratch directory and report the
+# phase that failed on a non-zero exit.
+_jira_code_stage_cleanup() {
+  local rc=$?
+  [[ -z "${work}" ]] || rm -rf -- "${work}"
+  if (( rc != 0 )); then _jira_code_attachment_warning "${phase}"; fi
+}
+
+# Keep scratch files and tracing changes private to the staging operation.
+# No raw curl, jq or filesystem diagnostics reach the log.
+_jira_code_stage_attachments() (
+  set +x
+  local issue_key="$1" dir="$2"
+  local phase=setup work=""
+  trap '_jira_code_stage_cleanup' EXIT
+
+  local max_file="${JIRA_CODE_ATTACHMENTS_MAX_FILE_BYTES:-10485760}"
+  local max_total="${JIRA_CODE_ATTACHMENTS_MAX_TOTAL_BYTES:-26214400}"
+  local duration="${JIRA_CODE_ATTACHMENTS_DEADLINE_SECONDS:-120}"
+  [[ "${max_file}" =~ ^[0-9]{1,12}$ && "${max_total}" =~ ^[0-9]{1,12}$ &&
+     "${duration}" =~ ^[0-9]{1,12}$ ]] || return 1
+  max_file=$((10#${max_file}))
+  max_total=$((10#${max_total}))
+  local deadline=$((SECONDS + 10#${duration}))
+
+  work="$(mktemp -d "${RUNNER_TEMP}/fullsend-code-jira-attachments.XXXXXX")" || return 1
+  local response="${work}/response.json" candidates="${work}/candidates"
+  local documents="${work}/documents" unavailable="${work}/unavailable"
+  local lookup_errors="${work}/lookup_errors" members="${work}/members"
+  mkdir -- "${work}/files" || return 1
+  : > "${documents}" && : > "${unavailable}" && : > "${lookup_errors}" && : > "${members}" || return 1
+
+  # Ignore runner curl config (-q must be first). A redirect fails without
+  # making a second request. Keep the usual 30s request cap within the budget.
+  curl() {
+    local remaining=$((deadline - SECONDS)) curl_status=0
+    (( remaining > 0 )) || return "${_JIRA_CODE_CURL_TIMED_OUT}"
+    command curl -q --proto '=https' --location --max-redirs 0 "$@" \
+      --max-time "$((remaining < 30 ? remaining : 30))" || curl_status=$?
+    # A connect or request timeout may leave time for later downloads.
+    if (( curl_status == _JIRA_CODE_CURL_TIMED_OUT && SECONDS < deadline )); then
+      return 1
+    fi
+    return "${curl_status}"
+  }
+
+  phase=lookup
+  local preflight_token="${_JIRA_AUTH_ACCESS_TOKEN:-}"
+  # Client-credentials mode pins the bearer token for the whole staging run:
+  # _jira_code_api sends it directly, so jira_auth_curl cannot refresh the
+  # token in a pipeline mid-staging and leave the credential scan checking
+  # the wrong one. The token modes leave it empty and use jira_auth_curl.
+  local _jira_code_pinned_token=""
+  if [[ "${JIRA_AUTH_MODE}" == client ]]; then
+    # Mint inside the staging subshell so it holds a usable token even when
+    # the source-time mint failed. Suppress the GitHub Actions mask
+    # registration for this mint only (by scoping GITHUB_ACTIONS=false to
+    # the call, restored on return): the subshell's stdout is prescript
+    # output or captured files, not the runner's workflow-command stream,
+    # and a ::add-mask:: line there would print the raw token.
+    GITHUB_ACTIONS=false jira_auth_mint || return 1
+    _jira_code_pinned_token="${_JIRA_AUTH_ACCESS_TOKEN}"
+  fi
+
+  # Read both lists before starting downloads so known parent documents can
+  # still be reported if issue downloads exhaust the remaining time.
+  local source key fields parent="" parent_key=""
+  for source in issue parent; do
+    if [[ "${source}" == issue ]]; then
+      key="${issue_key}"
+      fields=attachment,parent
+    else
+      [[ -n "${parent}" ]] || break
+      key="${parent}"
+      fields=attachment
+    fi
+
+    if _jira_code_api GET "/issue/${key}?fields=${fields}" > "${response}" &&
+       jq -se 'length == 1 and (.[0].fields | type == "object")' "${response}" > /dev/null; then
+      if [[ "${source}" == issue ]] && ! parent="$(jq -er '
+        .fields.parent
+        | if . == null then ""
+          elif type == "object" then .key | strings | select(test("\\A[A-Z][A-Z0-9_]*-[0-9]+\\z"))
+          else empty end
+      ' "${response}")"; then
+        parent=""
+        jq -cn --arg key "${issue_key}" '{source: "parent", key: $key}' >> "${lookup_errors}" || return 1
+      fi
+      if _jira_code_attachment_candidates "${response}" "$((max_file + 1))" > "${candidates}.${source}"; then
+        if [[ "${source}" == parent ]]; then
+          parent_key="${key}"
+        fi
+        continue
+      fi
+    fi
+    : > "${candidates}.${source}" || return 1
+    jq -cn --arg source "${source}" --arg key "${key}" \
+      '{source: $source, key: $key}' >> "${lookup_errors}" || return 1
+  done
+
+  phase=archive
+  local prefix total=0
+  local name reason id metadata_size duplicates created filename path size lines limit cap_reason
+  local download="${work}/download" without_nuls scan_status=0
+  for source in issue parent; do
+    if [[ "${source}" == issue ]]; then
+      key="${issue_key}"
+      prefix=issue
+    else
+      [[ -n "${parent_key}" ]] || break
+      key="${parent_key}"
+      prefix="parent/${key}"
+    fi
+
+    mkdir -p -- "${work}/files/${prefix}" || return 1
+    while IFS=$'\t' read -r name reason id metadata_size duplicates created filename; do
+      if [[ "${reason}" == "-" ]] && (( SECONDS >= deadline )); then
+        reason="time limit"
+      elif [[ "${reason}" == "-" ]]; then
+        path="${prefix}/${name}"
+        limit=$((max_total - total))
+        cap_reason="over total limit"
+        if (( max_file <= limit )); then
+          limit="${max_file}"
+          cap_reason="too large"
+        fi
+
+        if (( metadata_size > max_file )); then
+          reason="too large"
+        elif (( metadata_size > limit )); then
+          reason="over total limit"
+        elif [[ "${id}" == "-" ]]; then
+          reason="invalid attachment ID"
+        elif size="$(_jira_code_download_attachment "${id}" "${download}" "${limit}")"; then
+          phase=credential-check
+          if _jira_code_contains_private_key "${download}"; then
+            reason="contains private key"
+          else
+            scan_status=$?
+            [[ "${scan_status}" -eq 1 ]] || return 1
+            if _jira_code_contains_credential "${download}"; then
+              reason="contains Jira credential"
+            else
+              scan_status=$?
+              [[ "${scan_status}" -eq 1 ]] || return 1
+            fi
+          fi
+          phase=archive
+          if [[ "${reason}" == "-" ]]; then
+            without_nuls="$(env LC_ALL=C tr -d '\000' < "${download}" | wc -c)" || return 1
+            if (( without_nuls != size )); then
+              reason="not text"
+            elif command -v iconv >/dev/null 2>&1 &&
+                 ! env LC_ALL=C iconv -f UTF-8 -t UTF-8 "${download}" >/dev/null 2>&1; then
+              # NUL-free is not enough: a binary or mis-encoded file would reach
+              # the agent as mojibake. Skip the check when iconv is absent.
+              reason="not text"
+            elif (( SECONDS >= deadline )); then
+              reason="time limit"
+            elif ! mv -- "${download}" "${work}/files/${path}"; then
+              reason="download failed"
+            else
+              lines="$(env LC_ALL=C awk 'END { print NR + 0 }' "${work}/files/${path}")" || return 1
+              printf '%s\n' "${path}" >> "${members}" || return 1
+              jq -cn --arg source "${source}" --arg key "${key}" --argjson filename "${filename}" \
+                --arg path "${path}" --argjson size "${size}" --argjson lines "${lines}" --argjson duplicates "${duplicates}" \
+                --arg created "${created}" \
+                '{source: $source, key: $key, filename: $filename, path: $path,
+                  size: $size, line_count: $lines, duplicates_skipped: $duplicates,
+                  created: (if $created == "-" then null else $created end)}' >> "${documents}" || return 1
+              total=$((total + size))
+              continue
+            fi
+          fi
+        else
+          case "$?" in
+            "${_JIRA_CODE_CURL_TIMED_OUT}") reason="time limit" ;;
+            "${_JIRA_CODE_CURL_FILESIZE_EXCEEDED}") reason="${cap_reason}" ;;
+            *) reason="download failed" ;;
+          esac
+        fi
+      fi
+      jq -cn --arg source "${source}" --arg key "${key}" --argjson filename "${filename}" --arg reason "${reason}" \
+        '{source: $source, key: $key, filename: $filename, reason: $reason}' >> "${unavailable}" || return 1
+    done < "${candidates}.${source}"
+  done
+
+  # Description edit times come after the downloads, so a long changelog
+  # never costs a document its share of the deadline. Each side compares
+  # against its own description, and a side's changelog is read only when it
+  # has a staged document with a created time: with none, there is nothing to
+  # compare. A failed or timed-out lookup only warns and leaves the value
+  # null: it is not a lookup error, which would report good staged documents
+  # as unavailable context.
+  phase=changelog
+  local description_updated="" parent_description_updated="" has_created
+  if has_created="$(jq -s --arg source issue 'any(.[]; .source == $source and .created != null)' "${documents}")" &&
+     [[ "${has_created}" == true ]] &&
+     ! description_updated="$(_jira_code_description_updated "${issue_key}" "${work}/changelog.json")"; then
+    description_updated=""
+    _jira_code_attachment_warning "issue description changelog"
+  fi
+  if [[ -n "${parent_key}" ]] &&
+     has_created="$(jq -s --arg source parent 'any(.[]; .source == $source and .created != null)' "${documents}")" &&
+     [[ "${has_created}" == true ]] &&
+     ! parent_description_updated="$(_jira_code_description_updated "${parent_key}" "${work}/changelog.json")"; then
+    parent_description_updated=""
+    _jira_code_attachment_warning "parent description changelog"
+  fi
+
+  phase=archive
+  jq -n --arg issue_key "${issue_key}" --arg parent_key "${parent_key}" \
+    --arg description_updated "${description_updated}" \
+    --arg parent_description_updated "${parent_description_updated}" \
+    --slurpfile documents "${documents}" --slurpfile unavailable "${unavailable}" \
+    --slurpfile lookup_errors "${lookup_errors}" \
+    'def nullable: if . == "" then null else . end;
+     {issue_key: $issue_key, parent_key: ($parent_key | nullable),
+      description_updated: ($description_updated | nullable),
+      parent_description_updated: ($parent_description_updated | nullable),
+      documents: $documents, unavailable: $unavailable, lookup_errors: $lookup_errors}' > "${work}/manifest.json" || return 1
+  # Archive only explicit, regular files from our private tree. No directory
+  # entries or host-specific AppleDouble files, even with BSD tar on macOS.
+  # An empty member list intentionally produces a zero-member archive.
+  TAR_OPTIONS='' COPYFILE_DISABLE=1 tar -cf "${work}/attachments.tar" -C "${work}/files" -T "${members}" || return 1
+
+  # Metadata can also echo credentials or contain a PEM header in a filename.
+  phase=credential-check
+  local scan
+  for scan in _jira_code_contains_credential _jira_code_contains_private_key; do
+    if "${scan}" "${work}/manifest.json" "${work}/attachments.tar"; then
+      return 1
+    else
+      [[ "$?" -eq 1 ]] || return 1
+    fi
+  done
+
+  # Publish only into a parent this user owns and that is not a symlink: the
+  # harness mounts this path, so a swapped parent would deliver foreign files.
+  phase=publish
+  local parent="${dir%/*}"
+  # A shared temp root lets another local user own or symlink the staging
+  # parent; the per-job leaf protects nothing if its parent is theirs.
+  # The chmod below sets the mode on an existing parent too; -m with -p only
+  # applies to the deepest directory it creates.
+  mkdir -p -- "${parent}" || return 1
+  [[ -d "${parent}" && ! -L "${parent}" && -O "${parent}" ]] || return 1
+  # BSD chmod has no `--` terminator; the path is absolute and ours.
+  chmod 700 "${parent}" || return 1
+  mkdir -m 700 -- "${dir}" || return 1
+  if ! mv -- "${work}/attachments.tar" "${work}/manifest.json" "${dir}/"; then
+    rm -rf -- "${dir}"
+    return 1
+  fi
+)
+
+# code_stage_jira_attachments ISSUE_KEY — fetch the issue's documents and its
+# immediate parent's, with each side's last description edit time, then
+# publish manifest.json and attachments.tar for this
+# CI job under RUNNER_TEMP; harness/code.yaml mounts both into the sandbox.
+# Never fails the run: failures warn and leave no staging directory.
+code_stage_jira_attachments() {
+  local dir
+  if ! dir=$(_jira_code_attachments_dir); then
+    echo "::warning::RUNNER_TEMP or the CI job identifier is not set — no Jira attachments staged for the code agent"
+  else
+    _jira_code_stage_attachments "$1" "${dir}" 2>/dev/null || true
+  fi
+}
+# END bundled: lib/jira-code-attachments.lib.sh
+
+JIRA_ATTACHMENT_CLEANUP_OK=1
+code_clear_jira_attachments || JIRA_ATTACHMENT_CLEANUP_OK=0
 
 : "${ISSUE_URL:?ISSUE_URL must be set}"
 : "${REPO_FULL_NAME:?REPO_FULL_NAME must be set}"
@@ -74,7 +658,7 @@ _gha_sanitize() {
 # ---------------------------------------------------------------------------
 # Validate Jira issue URL
 # ---------------------------------------------------------------------------
-if [[ ! "${ISSUE_URL}" =~ ^https://[a-zA-Z0-9.-]+/browse/[A-Z][A-Z0-9]*-[0-9]+$ ]]; then
+if [[ ! "${ISSUE_URL}" =~ ^https://[a-zA-Z0-9.-]+/browse/[A-Z][A-Z0-9_]*-[0-9]+$ ]]; then
   echo "::error::ISSUE_URL does not match expected Jira pattern: $(_gha_sanitize "${ISSUE_URL}")"
   exit 1
 fi
@@ -142,27 +726,46 @@ CODE_OPS_SH_LOADED=1
 [[ -n "${FORGE_TRANSIENT_RETRY_SH_LOADED:-}" ]] && return 0
 FORGE_TRANSIENT_RETRY_SH_LOADED=1
 
+# Resolve the filters this lib needs through the system default PATH, like
+# post-failure-report.lib.sh's guard — diagnostics pass through these, and
+# PATH may include repo-installed tools by this point in the run.
+_forge_retry_system_filter() {
+  local tool="$1" resolved=""
+  if ! resolved="$(command -p -v "${tool}")" || [[ "${resolved}" != /* ]] || [ ! -x "${resolved}" ]; then
+    printf 'ERROR: required system filter %s is unavailable in the system default PATH\n' "${tool}" >&2
+    return 1
+  fi
+  printf '%s' "${resolved}"
+}
+# In executed bundles, return is invalid and exit is reached.
+# shellcheck disable=SC2317
+_FORGE_RETRY_TR="$(_forge_retry_system_filter tr)" || { return 1 2>/dev/null || exit 1; }
+# shellcheck disable=SC2317
+_FORGE_RETRY_GREP="$(_forge_retry_system_filter grep)" || { return 1 2>/dev/null || exit 1; }
+# shellcheck disable=SC2317
+_FORGE_RETRY_CAT="$(_forge_retry_system_filter cat)" || { return 1 2>/dev/null || exit 1; }
+
 forge_is_transient_error() {
   local text="$1"
   local lower
-  lower=$(printf '%s' "${text}" | tr '[:upper:]' '[:lower:]')
+  lower=$(printf '%s' "${text}" | "${_FORGE_RETRY_TR}" '[:upper:]' '[:lower:]')
 
-  if echo "${lower}" | grep -qE \
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
     'http[[:space:]]*5[0-9][0-9]|status([:]|[[:space:]]+code:?)[[:space:]]*5[0-9][0-9]|error:[[:space:]]*5[0-9][0-9]|\(http 5[0-9][0-9]\)'; then
     return 0
   fi
-  if echo "${lower}" | grep -qE \
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
     'internal server error|service unavailable|bad gateway|gateway timeout'; then
     return 0
   fi
-  if echo "${lower}" | grep -qE \
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
     'context deadline exceeded|connection reset|i/o timeout|operation timed out|timed out'; then
     return 0
   fi
   # Go net/http (gh) and curl timeout diagnostics that carry no other marker.
   # Specific phrases only: a bare "timeout" would match branch names such as
   # "agent/42-fix-webhook-timeout".
-  if echo "${lower}" | grep -qE \
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
     'tls handshake timeout|ssl connection timeout|timeout awaiting response headers|connection timeout after|client\.timeout exceeded'; then
     return 0
   fi
@@ -173,8 +776,8 @@ forge_is_transient_error() {
 # include this phrase; other 422/400 validation errors do not.
 forge_is_already_exists_error() {
   local lower
-  lower=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
-  grep -qE 'already exists' <<< "${lower}"
+  lower=$(printf '%s' "$1" | "${_FORGE_RETRY_TR}" '[:upper:]' '[:lower:]')
+  "${_FORGE_RETRY_GREP}" -qE 'already exists' <<< "${lower}"
 }
 
 _forge_retry_notice() {
@@ -204,7 +807,7 @@ _forge_retry_sanitize() {
     # length-limited PR comment.
     text="$(sanitize_failure_detail "${text}" 0)"
   fi
-  text="$(printf '%s' "${text}" | LC_ALL=C tr -d '\000-\010\013-\037\177')"
+  text="$(printf '%s' "${text}" | LC_ALL=C "${_FORGE_RETRY_TR}" -d '\000-\010\013-\037\177')"
   text="${text//%/%25}"
   text="${text//::/%3A%3A}"
   printf '%s' "${text}"
@@ -235,11 +838,11 @@ forge_retry_transient() {
     if [ "${rc}" -eq 0 ]; then
       # shellcheck disable=SC2034
       FORGE_RETRY_LAST_ERROR=""
-      cat "${outfile}"
+      "${_FORGE_RETRY_CAT}" "${outfile}"
       return 0
     fi
 
-    combined=$(cat "${outfile}" "${errfile}")
+    combined=$("${_FORGE_RETRY_CAT}" "${outfile}" "${errfile}")
     if [ "${attempt}" -lt "${max_attempts}" ] && forge_is_transient_error "${combined}"; then
       _forge_retry_notice \
         "Transient forge error (attempt ${attempt}/${max_attempts}); retrying in ${delay}s..."
@@ -263,6 +866,27 @@ forge_retry_transient() {
   return 1
 }
 # END bundled: lib/forge-transient-retry.lib.sh
+# shellcheck source=forge-push-url.lib.sh
+# BEGIN bundled: lib/forge-push-url.lib.sh
+# forge-push-url.lib.sh — Shared builder for the credentialed push URL.
+#
+# GitHub uses x-access-token with the server URL; GitLab uses oauth2 with the
+# trusted origin. The shape is identical otherwise, so both forge families
+# build through _forge_push_url_build instead of duplicating the format.
+
+# shellcheck shell=bash
+
+[[ -n "${FORGE_PUSH_URL_SH_LOADED:-}" ]] && return 0
+FORGE_PUSH_URL_SH_LOADED=1
+
+# _forge_push_url_build <user> <host> <token> — print
+#   https://<user>:<token>@<host>/<REPO_FULL_NAME>.git
+# <host> must carry no scheme. REPO_FULL_NAME comes from the environment.
+_forge_push_url_build() {
+  local user="$1" host="$2" token="$3"
+  printf '%s\n' "https://${user}:${token}@${host}/${REPO_FULL_NAME}.git"
+}
+# END bundled: lib/forge-push-url.lib.sh
 
 case "${FULLSEND_FORGE:-}" in
   github)
@@ -285,6 +909,8 @@ GITHUB_CODE_OPS_SH_LOADED=1
 
 # shellcheck source=forge-transient-retry.lib.sh
 # (already bundled: lib/forge-transient-retry.lib.sh)
+# shellcheck source=forge-push-url.lib.sh
+# (already bundled: lib/forge-push-url.lib.sh)
 # forge_push_branch: a plain git push, or with GITHUB_SIGNED_COMMITS=true the
 # API publish that gets the commits signed by GitHub.
 # shellcheck source=github-signed-push.lib.sh
@@ -318,6 +944,9 @@ GITHUB_CODE_OPS_SH_LOADED=1
 #   PUSH_TOKEN     — GitHub App installation token (GH_TOKEN as fallback)
 #   GIT_BOT_EMAIL  — the App bot's noreply address; only a commit it
 #                    authored keeps an existing Authored-by trailer
+#   FORGE_PUSHED_SHA_FILE — optional; after a successful push, receives the
+#                    commit origin/BRANCH was published at, which can differ
+#                    from HEAD when the local branch could not be moved
 # origin must carry push credentials (forge_set_push_remote) for the final
 # fetch.
 
@@ -503,6 +1132,11 @@ _signed_push_repo_id() {
   echo "${id}"
 }
 
+# _forge_record_pushed SHA — writes SHA to FORGE_PUSHED_SHA_FILE when set.
+_forge_record_pushed() {
+  [ -z "${FORGE_PUSHED_SHA_FILE:-}" ] || printf '%s\n' "$1" > "${FORGE_PUSHED_SHA_FILE}"
+}
+
 # _signed_push_update_ref BRANCH BEFORE AFTER FORCE — moves refs/heads/BRANCH
 # from BEFORE (all zeros: create) to AFTER. updateRefs applies it only while
 # the ref is still at BEFORE, the compare-and-swap --force-with-lease needs,
@@ -551,10 +1185,12 @@ forge_push_branch() {
         echo "error: no remote-tracking ref origin/${branch} to lease on; refusing the non-fast-forward update" >&2
         return 1
       }
-      git push --force-with-lease="refs/heads/${branch}:${lease}" -u origin -- "${branch}"
+      git push --force-with-lease="refs/heads/${branch}:${lease}" -u origin -- "${branch}" || return
+      _forge_record_pushed "$(git rev-parse "refs/heads/${branch}")"
       return
     fi
-    git push "$@" -u origin -- "${branch}"
+    git push "$@" -u origin -- "${branch}" || return
+    _forge_record_pushed "$(git rev-parse "refs/heads/${branch}")"
     return
   fi
   _SIGNED_PUSH_DIR="$(mktemp -d)"
@@ -603,6 +1239,7 @@ _forge_push_branch() {
   else
     _signed_push_update_ref "${branch}" "${remote_sha:-${_SIGNED_PUSH_ZERO}}" "${tip}" false || return 1
   fi
+  _forge_record_pushed "${tip}"
 
   # The push is complete once the ref moved; failing to move the local
   # branch is a warning, not a failed push.
@@ -624,12 +1261,50 @@ _forge_push_branch() {
   echo "Branch ${branch} is at ${tip} on origin"
 }
 # END bundled: lib/github-signed-push.lib.sh
+# shellcheck source=github-host.lib.sh
+# BEGIN bundled: lib/github-host.lib.sh
+# shellcheck shell=bash
+# github-host.lib.sh — Shared GitHub host handling for GitHub ops.
+#
+# Derives the GitHub origin the run executes against from GITHUB_SERVER_URL,
+# a GitHub Actions default variable (https://github.com on github.com, the
+# instance URL on GitHub Enterprise Server). Defaults to https://github.com
+# when unset. Issue/PR URL validation, URL parsing and generated links use
+# this origin instead of a hard-coded github.com.
+#
+# Sourced by the github-*-ops.lib.sh files and inlined by the bundler.
+
+[[ -n "${GITHUB_HOST_SH_LOADED:-}" ]] && return 0
+GITHUB_HOST_SH_LOADED=1
+
+# Prints the GitHub origin (https://host[:port]) without a trailing slash.
+# Fails closed when GITHUB_SERVER_URL is not an HTTPS origin.
+_github_server_url() {
+  local origin="${GITHUB_SERVER_URL:-https://github.com}"
+  origin="${origin%/}"
+  if [[ ! "${origin}" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?$ ]]; then
+    echo "ERROR: GITHUB_SERVER_URL is not an HTTPS origin (https://host[:port]): $(printf '%s' "${origin}" | tr -d '\n\r')" >&2
+    return 1
+  fi
+  printf '%s\n' "${origin}"
+}
+
+# Prints the remainder of a URL after "<origin>/" when the URL is on the
+# GitHub origin; fails (printing nothing) when it is on another host.
+_github_url_path() {
+  local url="$1" base
+  base="$(_github_server_url)/" || return 1
+  [[ "${url}" == "${base}"* ]] || return 1
+  printf '%s\n' "${url#"${base}"}"
+}
+# END bundled: lib/github-host.lib.sh
 
 # --- URL handling ---
 
 forge_validate_issue_url() {
-  local url="${1:-${ISSUE_URL:-}}"
-  if [[ ! "${url}" =~ ^https://github\.com/[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+/issues/[0-9]+$ ]]; then
+  local url="${1:-${ISSUE_URL:-}}" path
+  if ! path=$(_github_url_path "${url}") \
+    || [[ ! "${path}" =~ ^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+/issues/[0-9]+$ ]]; then
     echo "ERROR: ISSUE_URL does not match expected GitHub pattern: ${url}" >&2
     return 1
   fi
@@ -637,13 +1312,13 @@ forge_validate_issue_url() {
 
 forge_parse_issue_url() {
   local url="${1:-${ISSUE_URL:-}}"
-  REPO_FULL_NAME=$(echo "${url}" | sed 's|https://github.com/||; s|/issues/.*||')
+  REPO_FULL_NAME=$(_github_url_path "${url}" | sed 's|/issues/.*||')
   ISSUE_NUMBER=$(basename "${url}")
 }
 
 forge_extract_repo_from_url() {
   local url="$1"
-  echo "${url}" | sed -E 's|https://github.com/([^/]+/[^/]+)/issues/.*|\1|'
+  _github_url_path "${url}" | sed -E 's|^([^/]+/[^/]+)/issues/.*|\1|'
 }
 
 forge_extract_issue_from_url() {
@@ -838,10 +1513,17 @@ forge_get_default_branch() {
   GH_TOKEN="${token}" gh api "repos/${REPO_FULL_NAME}" --jq '.default_branch' 2>/dev/null || echo 'main'
 }
 
+# forge_push_remote_url TOKEN — print the credentialed push URL.
+forge_push_remote_url() {
+  local token="$1" server
+  server=$(_github_server_url) || return 1
+  _forge_push_url_build x-access-token "${server#https://}" "${token}"
+}
+
 forge_set_push_remote() {
-  local token="$1"
-  git remote set-url origin \
-    "https://x-access-token:${token}@github.com/${REPO_FULL_NAME}.git"
+  local url
+  url="$(forge_push_remote_url "$1")" || return 1
+  git remote set-url origin "${url}"
 }
 
 forge_check_remote_branch() {
@@ -1071,6 +1753,8 @@ _validate_gitlab_origin() {
   fi
 }
 # END bundled: lib/gitlab-host-validation.lib.sh
+# shellcheck source=forge-push-url.lib.sh
+# (already bundled: lib/forge-push-url.lib.sh)
 # shellcheck source=forge-transient-retry.lib.sh
 # (already bundled: lib/forge-transient-retry.lib.sh)
 
@@ -1393,10 +2077,17 @@ forge_get_default_branch() {
   echo "${project_json}" | jq -r '.default_branch // "main"' 2>/dev/null || echo 'main'
 }
 
+# forge_push_remote_url TOKEN — print the credentialed push URL.
+forge_push_remote_url() {
+  local token="$1" origin
+  origin="$(_gitlab_trusted_origin)" || return 1
+  _forge_push_url_build oauth2 "${origin#https://}" "${token}"
+}
+
 forge_set_push_remote() {
-  local token="$1"
-  git remote set-url origin \
-    "https://oauth2:${token}@${GITLAB_HOST}/${REPO_FULL_NAME}.git"
+  local url
+  url="$(forge_push_remote_url "$1")" || return 1
+  git remote set-url origin "${url}"
 }
 
 # forge_push_branch BRANCH [--force-with-lease] — plain git push.
@@ -1669,6 +2360,18 @@ esac
 # END bundled: lib/code-ops.lib.sh
 
 # ---------------------------------------------------------------------------
+# Clear staged issue images
+# ---------------------------------------------------------------------------
+# This script replaces pre-code.sh for Jira work items, but on a GitHub target
+# the harness overlay still copies the image slots under
+# ${RUNNER_TEMP}/fullsend-code-images into the sandbox. A runner that reuses
+# its host could hold an earlier GitHub issue run's manifest and images there;
+# Jira work items have none, so remove them.
+if [[ "${FULLSEND_FORGE}" == "github" && -n "${RUNNER_TEMP:-}" ]]; then
+  rm -rf "${RUNNER_TEMP}/fullsend-code-images"
+fi
+
+# ---------------------------------------------------------------------------
 # Existing human-PR and child-issue checks, unless bypassed
 # ---------------------------------------------------------------------------
 # Mirrors pre-code.src.sh for Jira-sourced runs:
@@ -1678,37 +2381,45 @@ esac
 #   - an issue with child issues (JQL "parent = KEY", subtasks excluded,
 #     so a story split into subtasks still runs) skips the run;
 #     a failed child query logs a warning and proceeds (fail open);
-#   - `/fs-code --force` on the trigger comment's first line, or
-#     CODE_FORCE=true, bypasses both checks.
+#   - CODE_FORCE=true bypasses both checks. Unlike pre-code.src.sh there is
+#     no `/fs-code --force` (fullsend ADR 0096).
 # A skip writes skipped=true through prescript_output and posts one sticky
 # comment on the Jira issue; a failed Jira write still skips. A missing
-# forge token skips the PR check; a missing JIRA_TOKEN skips the child
+# forge token skips the PR check; missing Jira credentials skip the child
 # check and the comment.
 #
 # The child check and the comment use jira-triage-ops.lib.sh: Basic auth
 # when JIRA_USER_EMAIL is set (bot user), Bearer when it is not (service
 # account), sent to JIRA_API_URL or else JIRA_BASE_URL (#1900, #1876).
+# With client credentials, REST calls send a minted Bearer token to
+# JIRA_API_URL only (#1926).
 #
-# On a GitLab target, the trigger comment reaches neither COMMENT_BODY nor
-# the dispatch payload file, so `/fs-code --force` has no effect there until
-# fullsend exports COMMENT_BODY for Jira jobs (fullsend-ai/fullsend#9187).
 # The GitHub check reads the newest 500 open PRs.
 
-# jira-triage-ops.lib.sh exits at load time without JIRA_TOKEN, so load it
-# only when the token is set. JIRA_USER_EMAIL is optional.
+# jira-triage-ops.lib.sh exits at load time without Jira credentials, so
+# load it only when a token or a client credential is set. It also exits
+# when both modes are set, or only one client variable. JIRA_USER_EMAIL is
+# optional.
 JIRA_CREDS_OK=0
-if [[ -n "${JIRA_TOKEN:-}" ]]; then
+# Test the credentials with xtrace off so the secret is not traced.
+_jira_xtrace_was_on=0; [[ $- == *x* ]] && _jira_xtrace_was_on=1; set +x
+_jira_creds_set=0
+[[ -n "${JIRA_TOKEN:-}${FULLSEND_JIRA_CLIENT_ID:-}${FULLSEND_JIRA_CLIENT_SECRET:-}" ]] && _jira_creds_set=1
+(( _jira_xtrace_was_on )) && set -x
+unset _jira_xtrace_was_on
+if (( _jira_creds_set )); then
+  # The library expands token credentials during initialization. Suspend
+  # tracing in the caller, before those arguments can be printed.
+  _jira_load_xtrace=0; [[ $- == *x* ]] && _jira_load_xtrace=1; set +x
   # shellcheck source=lib/jira-triage-ops.lib.sh
 # BEGIN bundled: lib/jira-triage-ops.lib.sh
 # shellcheck shell=bash
 # jira-triage-ops.lib.sh — Jira Cloud tracker operations for triage scripts.
 #
 # Bundled into pre-triage.sh and post-triage.sh via triage-ops.lib.sh.
-# Labels, transitions, and cross-project issue creation use curl against
-# the Jira Cloud REST API v3. Comment posting shells out to
-# `fullsend issues post-comment --tracker jira`, which handles Jira's
-# markdown-to-ADF conversion and marker-based find-and-update semantics
-# that raw REST calls would otherwise have to reimplement.
+# Transitions use curl against the Jira Cloud REST API v3. Issue creation,
+# comments, label reads and changes, and component changes go through the
+# fullsend CLI (triage-ops.lib.sh).
 #
 # Jira Cloud only (v1): the issue host must match *.atlassian.net. Jira
 # Server/Data Center is not supported.
@@ -1723,7 +2434,11 @@ if [[ -n "${JIRA_TOKEN:-}" ]]; then
 # Expected env vars:
 #   ISSUE_URL       — HTML URL of the issue (https://<host>.atlassian.net/browse/PROJ-123)
 #   JIRA_TOKEN      — Jira API token (the triage harness maps
-#                     FULLSEND_JIRA_TOKEN to it)
+#                     FULLSEND_JIRA_TOKEN to it). Or, instead of it:
+#   FULLSEND_JIRA_CLIENT_ID, FULLSEND_JIRA_CLIENT_SECRET
+#                   — service-account OAuth 2.0 client credentials. REST
+#                     calls then use an access token minted on the runner
+#                     and need JIRA_API_URL. Setting both modes fails.
 #   JIRA_USER_EMAIL — (optional) bot-user email (the triage harness maps
 #                     FULLSEND_JIRA_EMAIL to it). When set, requests use
 #                     Basic auth with email and token; when unset or
@@ -1734,14 +2449,16 @@ if [[ -n "${JIRA_TOKEN:-}" ]]; then
 #   JIRA_API_URL    — (optional) where REST calls go, e.g. the Atlassian
 #                     API gateway https://api.atlassian.com/ex/jira/<cloudId>
 #                     that `fullsend run` resolves and exports. Falls back
-#                     to JIRA_BASE_URL when unset (older fullsend releases).
+#                     to JIRA_BASE_URL when unset (older fullsend releases),
+#                     except with client credentials, which require it.
 #                     Browse links always use JIRA_BASE_URL.
 #
 # The `fullsend issues` CLI reads its credentials from FULLSEND_JIRA_TOKEN
 # and, for a bot user, FULLSEND_JIRA_EMAIL, and its Jira site and API
 # gateway from tracker.jira in --fullsend-dir. jira_auth_fullsend passes
-# the same token and email to it, so one set of credentials covers both
-# the raw REST calls in this file and the `fullsend` shell-outs below.
+# the same token and email to it, or the client credentials, so one set of
+# credentials covers both the raw REST calls in this file and the
+# `fullsend` shell-outs in triage-ops.lib.sh.
 #
 # Optional env vars:
 #   JIRA_DUPLICATE_TRANSITION   — transition name for the "duplicate" action
@@ -1760,19 +2477,23 @@ JIRA_TRIAGE_OPS_SH_LOADED=1
 # Matches the idiom pre-triage.src.sh / post-triage.src.sh already use for
 # ISSUE_URL and FULLSEND_TRACKER.
 # JIRA_USER_EMAIL is optional: without it, requests use Bearer auth.
-: "${JIRA_TOKEN:?JIRA_TOKEN must be set}"
-
 # shellcheck source=jira-auth.lib.sh
 # BEGIN bundled: lib/jira-auth.lib.sh
 # shellcheck shell=bash
 # jira-auth.lib.sh — Jira credential-mode selection for host-side scripts.
 #
 # Shared by the Jira triage and scribe ops libraries and post-code.sh, and
-# bundled into each script that sources it. Two credential modes
-# (fullsend#9007):
+# bundled into each script that sources it. Three credential modes
+# (fullsend#9007, agents#1926):
 #
-#   token + email — bot user: Basic auth with email:token
-#   token only    — service account: Bearer auth with the token
+#   token + email      — bot user: Basic auth with email:token
+#   token only         — service account: Bearer auth with the token
+#   client credentials — service account OAuth 2.0 client credentials
+#                        (FULLSEND_JIRA_CLIENT_ID and
+#                        FULLSEND_JIRA_CLIENT_SECRET): REST calls use a
+#                        Bearer access token minted on the runner, and the
+#                        fullsend CLI gets the client credentials and mints
+#                        for itself
 #
 # An email that is empty or only whitespace counts as absent. A harness
 # that maps an unset FULLSEND_JIRA_EMAIL to JIRA_USER_EMAIL yields an empty
@@ -1780,9 +2501,45 @@ JIRA_TRIAGE_OPS_SH_LOADED=1
 #
 # Every helper takes the token and email as arguments, so callers that
 # withhold the credentials from their environment can pass saved copies.
+# jira_auth_select chooses the mode once; until it is called, the helpers
+# use the token and email they are given (the token modes).
+#
+# The client secret is kept in shell variables only. It never reaches a
+# command line, a file, the output, or an xtrace line: jira_auth_select
+# takes the names of the client ID and secret variables and reads them
+# with xtrace off, jq builds the token request body from its environment
+# and sends it to curl on stdin, and a failed request reports its HTTP
+# status, never the response body.
 
 [[ -n "${JIRA_AUTH_SH_LOADED:-}" ]] && return 0
 JIRA_AUTH_SH_LOADED=1
+
+# Emit a GitHub Actions masking command for a secret. Defined here rather
+# than in a caller's library so every bundle that sources Jira auth can mask
+# a minted token, whatever the agent. Percent signs, CR and LF are escaped
+# because an unescaped line break would end the workflow command.
+_jira_auth_gha_mask() {
+  local value="$1"
+  value="${value//%/%25}"
+  value="${value//$'\r'/%0D}"
+  value="${value//$'\n'/%0A}"
+  printf '::add-mask::%s\n' "${value}"
+}
+
+# Selected mode: "token", "client", or "none". Empty until jira_auth_select.
+JIRA_AUTH_MODE=""
+_JIRA_AUTH_CLIENT_ID=""
+_JIRA_AUTH_CLIENT_SECRET=""
+_JIRA_AUTH_ACCESS_TOKEN=""
+_JIRA_AUTH_EXPIRES_AT=0
+
+# Print the argument with surrounding whitespace removed.
+_jira_auth_trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "${s}"
+}
 
 # Print the email with surrounding whitespace removed. Empty output means
 # no email, which selects Bearer auth.
@@ -1795,8 +2552,169 @@ jira_auth_email() {
   printf '%s' "${email}"
 }
 
+# Select the credential mode and set JIRA_AUTH_MODE:
+#   token  — a token is set (the email decides Basic or Bearer per call)
+#   client — the client ID and secret are both set and no token is
+#   none   — nothing is set
+# The client ID and secret are passed as variable names, never values, so
+# a traced call line shows only the names; they are read with xtrace off.
+# Fails, naming the variables but never their values, when a token and
+# client credentials are both set, only one client variable is, or a name
+# is not a shell identifier. Values are trimmed, so one that is only
+# whitespace counts as unset.
+#
+# Usage: jira_auth_select <token> <client-id-var> <client-secret-var>
+jira_auth_select() {
+  local _jas_xtrace=0 _jas_rc=0
+  if [[ $- == *x* ]]; then
+    _jas_xtrace=1
+    set +x
+  fi
+  _jira_auth_select_now "$@" || _jas_rc=$?
+  if [[ "${_jas_xtrace}" -eq 1 ]]; then
+    set -x
+  fi
+  return "${_jas_rc}"
+}
+
+# Locals use a _jas_ prefix, and such names are refused, so the indirect
+# reads see the caller's variables, not these.
+_jira_auth_select_now() {
+  local _jas_name
+  for _jas_name in "$2" "$3"; do
+    if [[ ! "${_jas_name}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ || "${_jas_name}" == _jas_* ]]; then
+      echo "ERROR: jira_auth_select needs the names of the client ID and secret variables" >&2
+      return 1
+    fi
+  done
+  local _jas_token _jas_id _jas_secret
+  _jas_token="$(_jira_auth_trim "$1")"
+  _jas_id="$(_jira_auth_trim "${!2:-}")"
+  _jas_secret="$(_jira_auth_trim "${!3:-}")"
+  if [[ -n "${_jas_token}" && ( -n "${_jas_id}" || -n "${_jas_secret}" ) ]]; then
+    echo "ERROR: set either FULLSEND_JIRA_TOKEN (JIRA_TOKEN) or FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET, not both" >&2
+    return 1
+  fi
+  if [[ -n "${_jas_id}" && -z "${_jas_secret}" ]] || [[ -z "${_jas_id}" && -n "${_jas_secret}" ]]; then
+    echo "ERROR: FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET must be set together" >&2
+    return 1
+  fi
+  _JIRA_AUTH_ACCESS_TOKEN=""
+  _JIRA_AUTH_EXPIRES_AT=0
+  if [[ -n "${_jas_token}" ]]; then
+    JIRA_AUTH_MODE="token"
+  elif [[ -n "${_jas_id}" ]]; then
+    JIRA_AUTH_MODE="client"
+    _JIRA_AUTH_CLIENT_ID="${_jas_id}"
+    _JIRA_AUTH_CLIENT_SECRET="${_jas_secret}"
+  else
+    JIRA_AUTH_MODE="none"
+  fi
+}
+
+# In client-credentials mode, fail unless JIRA_API_URL is set. A minted
+# access token works only through the Atlassian API gateway
+# (https://api.atlassian.com/ex/jira/<cloudId>); the site URL in
+# JIRA_BASE_URL rejects it, so there is no fallback.
+#
+# Usage: jira_auth_require_api_url
+jira_auth_require_api_url() {
+  if [[ "${JIRA_AUTH_MODE}" == "client" && -z "${JIRA_API_URL:-}" ]]; then
+    echo "ERROR: JIRA_API_URL (the Atlassian API gateway URL) must be set when FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET are used; JIRA_BASE_URL does not accept their access tokens" >&2
+    return 1
+  fi
+}
+
+# In client-credentials mode, make sure a usable access token is held:
+# mint one when there is none or it expires within 5 minutes. A no-op in
+# the other modes. The token is kept in a shell variable only and masked
+# before anything else is printed. Mint once in the script's own shell,
+# with stdout not redirected, so the mask line reaches the log and later
+# calls, including those in command substitutions, reuse the token.
+#
+# Usage: jira_auth_mint
+jira_auth_mint() {
+  [[ "${JIRA_AUTH_MODE}" == "client" ]] || return 0
+  local now
+  now="$(date +%s)"
+  if [[ -n "${_JIRA_AUTH_ACCESS_TOKEN}" ]] && (( now < _JIRA_AUTH_EXPIRES_AT - 300 )); then
+    return 0
+  fi
+  local xtrace=0 rc=0
+  if [[ $- == *x* ]]; then
+    xtrace=1
+    set +x
+  fi
+  _jira_auth_mint_now "${now}" || rc=$?
+  if [[ "${xtrace}" -eq 1 ]]; then
+    set -x
+  fi
+  return "${rc}"
+}
+
+# Request an access token the way fullsend does
+# (internal/forge/jira/oauth.go). Called by jira_auth_mint with xtrace off.
+# jq builds the body from the trimmed ID and secret in its environment and
+# curl reads it on stdin; curl -q ignores curl config files.
+_jira_auth_mint_now() {
+  local now="$1"
+  local raw rc=0
+  raw="$(_JIRA_AUTH_ID="${_JIRA_AUTH_CLIENT_ID}" \
+    _JIRA_AUTH_SECRET="${_JIRA_AUTH_CLIENT_SECRET}" \
+    jq -cn '{grant_type: "client_credentials", client_id: env._JIRA_AUTH_ID, client_secret: env._JIRA_AUTH_SECRET}' \
+    | curl -q --proto =https --silent --connect-timeout 10 --max-time 30 \
+      --header "Content-Type: application/json" \
+      --data @- \
+      --write-out '\n%{http_code}' \
+      "https://auth.atlassian.com/oauth/token" 2>/dev/null)" || rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    echo "ERROR: Jira OAuth token request failed (curl exit ${rc})" >&2
+    return 1
+  fi
+  local http_code="${raw##*$'\n'}"
+  local body="${raw%$'\n'*}"
+  [[ "${http_code}" =~ ^[0-9]{3}$ ]] || http_code="unknown"
+  if [[ "${http_code}" != 2?? ]]; then
+    echo "ERROR: Jira OAuth token request failed (HTTP ${http_code})" >&2
+    return 1
+  fi
+  local token expires_in
+  token="$(printf '%s' "${body}" | jq -r '.access_token // empty' 2>/dev/null)" || token=""
+  expires_in="$(printf '%s' "${body}" | jq -r '.expires_in // empty' 2>/dev/null)" || expires_in=""
+  # Atlassian access tokens are JWTs. Anything outside this charset could
+  # break or inject into the workflow command, so it is refused unprinted.
+  if [[ ! "${token}" =~ ^[A-Za-z0-9._~+/=-]+$ ]]; then
+    echo "ERROR: Jira OAuth token response has no usable access_token" >&2
+    return 1
+  fi
+  # ::add-mask:: is a GitHub Actions workflow command. On any other runner
+  # the line is ordinary log output and would print the token, so the mask
+  # is emitted only when GITHUB_ACTIONS is "true".
+  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    # In the script's own shell the mask goes to stdout. In a subshell, such
+    # as a command substitution, stdout may be captured, so it goes to the
+    # main shell's current stdout through /proc when that is a pipe or a
+    # terminal (the runner log), else to stderr. A file or /dev/null there
+    # means the caller redirected stdout around the call.
+    local main_out="/proc/$$/fd/1"
+    if (( BASH_SUBSHELL == 0 )); then
+      _jira_auth_gha_mask "${token}"
+    elif [[ -w "${main_out}" ]] && [[ -p "${main_out}" || -c "${main_out}" ]] \
+      && ! [[ "${main_out}" -ef /dev/null ]]; then
+      _jira_auth_gha_mask "${token}" >> "${main_out}"
+    else
+      _jira_auth_gha_mask "${token}" >&2
+    fi
+  fi
+  [[ "${expires_in}" =~ ^[0-9]+$ ]] || expires_in=3600
+  _JIRA_AUTH_ACCESS_TOKEN="${token}"
+  _JIRA_AUTH_EXPIRES_AT=$((now + expires_in))
+}
+
 # Run curl with the Authorization for the selected mode, followed by the
-# caller's arguments. Fails without calling curl when the token is empty.
+# caller's arguments. In client-credentials mode the token and email
+# arguments are ignored and the minted access token is sent as Bearer.
+# Otherwise fails without calling curl when the token is empty.
 #
 # Usage: jira_auth_curl <token> <email> [curl args...]
 jira_auth_curl() {
@@ -1804,6 +2722,11 @@ jira_auth_curl() {
   local email
   email="$(jira_auth_email "$2")"
   shift 2
+  if [[ "${JIRA_AUTH_MODE}" == "client" ]]; then
+    jira_auth_mint || return 1
+    curl --oauth2-bearer "${_JIRA_AUTH_ACCESS_TOKEN}" "$@"
+    return
+  fi
   if [[ -z "${token}" ]]; then
     echo "ERROR: Jira token is empty" >&2
     return 1
@@ -1818,8 +2741,11 @@ jira_auth_curl() {
 # Run the fullsend CLI with the Jira credentials it reads from its
 # environment: FULLSEND_JIRA_TOKEN always, FULLSEND_JIRA_EMAIL only for a
 # bot user. In Bearer mode an inherited FULLSEND_JIRA_EMAIL is removed, so
-# the CLI cannot pick Basic auth. The values go through the environment,
-# never the command line.
+# the CLI cannot pick Basic auth. In client-credentials mode the CLI gets
+# FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET, with
+# FULLSEND_JIRA_TOKEN and FULLSEND_JIRA_EMAIL removed, and mints for
+# itself, with xtrace off. The values go through the environment, never
+# the command line.
 #
 # Usage: jira_auth_fullsend <fullsend-bin> <token> <email> [cli args...]
 jira_auth_fullsend() {
@@ -1828,6 +2754,22 @@ jira_auth_fullsend() {
   local email
   email="$(jira_auth_email "$3")"
   shift 3
+  if [[ "${JIRA_AUTH_MODE}" == "client" ]]; then
+    local xtrace=0 rc=0
+    if [[ $- == *x* ]]; then
+      xtrace=1
+      set +x
+    fi
+    (
+      unset FULLSEND_JIRA_TOKEN FULLSEND_JIRA_EMAIL
+      FULLSEND_JIRA_CLIENT_ID="${_JIRA_AUTH_CLIENT_ID}" \
+        FULLSEND_JIRA_CLIENT_SECRET="${_JIRA_AUTH_CLIENT_SECRET}" "${bin}" "$@"
+    ) || rc=$?
+    if [[ "${xtrace}" -eq 1 ]]; then
+      set -x
+    fi
+    return "${rc}"
+  fi
   if [[ -z "${token}" ]]; then
     echo "ERROR: Jira token is empty" >&2
     return 1
@@ -1842,12 +2784,23 @@ jira_auth_fullsend() {
   fi
 }
 # END bundled: lib/jira-auth.lib.sh
+jira_auth_select "${JIRA_TOKEN:-}" FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET || exit 1
+if [[ "${JIRA_AUTH_MODE}" == "none" ]]; then
+  echo "ERROR: JIRA_TOKEN must be set, or FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET" >&2
+  exit 1
+fi
 # JIRA_API_URL is optional, but the credentials are sent to it, so refuse
 # anything that is not https.
 if [[ -n "${JIRA_API_URL:-}" && "${JIRA_API_URL}" != https://* ]]; then
   echo "ERROR: JIRA_API_URL must start with https://" >&2
   exit 1
 fi
+jira_auth_require_api_url || exit 1
+# Client credentials: mint the access token here, in the script's own
+# shell, so later REST calls reuse it. A failure is reported here and each
+# REST call then fails on its own, keeping the caller's fail-open or
+# fail-closed handling.
+jira_auth_mint || true
 
 # JIRA_BASE_URL is derived at runtime by tracker_parse_issue_url, so it
 # cannot be validated at source time — keep a per-call guard for it.
@@ -1875,7 +2828,7 @@ _jira_api() {
   local api_base
   api_base=$(_jira_api_base) || return 1
 
-  jira_auth_curl "${JIRA_TOKEN}" "${JIRA_USER_EMAIL:-}" \
+  jira_auth_curl "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
     --fail --silent --show-error \
     --connect-timeout 10 --max-time 30 \
     --header "Content-Type: application/json" \
@@ -1897,7 +2850,7 @@ _jira_api_with_status() {
   local err_file
   err_file=$(mktemp)
   local raw
-  raw=$(jira_auth_curl "${JIRA_TOKEN}" "${JIRA_USER_EMAIL:-}" \
+  raw=$(jira_auth_curl "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
     --silent --show-error \
     --connect-timeout 10 --max-time 30 \
     --header "Content-Type: application/json" \
@@ -1905,7 +2858,7 @@ _jira_api_with_status() {
     --write-out '\n%{http_code}' \
     "${api_base}/rest/api/3${endpoint}" \
     "$@" 2>"${err_file}") || {
-    echo "Jira API error: curl failed — $(cat "${err_file}")" >&2
+    echo "Jira API error: curl failed — $(grep -v '^::add-mask::' "${err_file}")" >&2
     rm -f "${err_file}"
     return 1
   }
@@ -1924,7 +2877,7 @@ _jira_api_with_status() {
 # --- URL handling ---
 
 tracker_validate_issue_url() {
-  if [[ ! "${ISSUE_URL}" =~ ^https://[a-zA-Z0-9.-]+/browse/[A-Z][A-Z0-9]*-[0-9]+$ ]]; then
+  if [[ ! "${ISSUE_URL}" =~ ^https://[a-zA-Z0-9.-]+/browse/[A-Z][A-Z0-9_]*-[0-9]+$ ]]; then
     echo "ERROR: ISSUE_URL does not match expected Jira pattern: ${ISSUE_URL}" >&2
     return 1
   fi
@@ -1952,187 +2905,10 @@ tracker_parse_issue_url() {
   fi
   JIRA_BASE_URL="${parsed_base_url}"
   ISSUE_NUMBER=$(echo "${ISSUE_URL}" | sed -E 's|.*/browse/||')
+  # shellcheck disable=SC2034 # REPO consumed by triage-ops.lib.sh
   REPO="${ISSUE_NUMBER%-*}"
+  # shellcheck disable=SC2034 # JIRA_ISSUE_NUM consumed by triage-ops.lib.sh
   JIRA_ISSUE_NUM="${ISSUE_NUMBER##*-}"
-}
-
-# --- Labels ---
-
-tracker_add_label() {
-  local label="$1"
-  if ! _jira_api PUT "/issue/${ISSUE_NUMBER}" \
-    --data "$(jq -cn --arg l "${label}" '{update:{labels:[{add:$l}]}}')" > /dev/null; then
-    echo "ERROR: failed to add label '${label}' to issue ${ISSUE_NUMBER} via PUT /issue/${ISSUE_NUMBER}" >&2
-    return 1
-  fi
-}
-
-tracker_remove_label() {
-  local label="$1"
-  # Jira treats removing an absent label as a no-op, so an error here is a
-  # real write failure. Fail the step instead of reporting success.
-  if ! _jira_api PUT "/issue/${ISSUE_NUMBER}" \
-    --data "$(jq -cn --arg l "${label}" '{update:{labels:[{remove:$l}]}}')" > /dev/null; then
-    echo "ERROR: failed to remove label '${label}' from issue ${ISSUE_NUMBER} via PUT /issue/${ISSUE_NUMBER}" >&2
-    return 1
-  fi
-}
-
-tracker_strip_labels() {
-  local labels=("$@")
-  for label in "${labels[@]}"; do
-    _jira_api PUT "/issue/${ISSUE_NUMBER}" \
-      --data "$(jq -cn --arg l "${label}" '{update:{labels:[{remove:$l}]}}')" > /dev/null 2>/dev/null || true
-  done
-}
-
-tracker_verify_labels_stripped() {
-  local labels=("$@")
-  local raw_labels
-  raw_labels=$(_jira_api GET "/issue/${ISSUE_NUMBER}?fields=labels" 2>/dev/null) || {
-    echo "ERROR: cannot verify label state — API call failed" >&2
-    return 1
-  }
-
-  # An unparseable body must not read as "no labels remaining" — parse it up
-  # front so a bad shape fails loudly, matching the GitHub/GitLab sentinel.
-  local current_labels
-  current_labels=$(echo "${raw_labels}" | jq -r '[.fields.labels[]] | join("\n")' 2>/dev/null) \
-    || current_labels="VERIFY_FAILED"
-  if [[ "${current_labels}" == "VERIFY_FAILED" ]]; then
-    echo "ERROR: cannot verify label state — unexpected response shape" >&2
-    return 1
-  fi
-
-  local remaining=""
-  local current
-  while IFS= read -r current; do
-    [[ -z "${current}" ]] && continue
-    for check in "${labels[@]}"; do
-      if [[ "${current}" == "${check}" ]]; then
-        if [[ -n "${remaining}" ]]; then
-          remaining="${remaining}, ${current}"
-        else
-          remaining="${current}"
-        fi
-      fi
-    done
-  done <<< "${current_labels}"
-
-  if [[ -n "${remaining}" ]]; then
-    echo "ERROR: triage labels still present after reset: ${remaining}" >&2
-    return 1
-  fi
-}
-
-# Jira has no per-project label registry like GitHub/GitLab — any string is
-# a valid label with no creation step. As the closest analog to "labels the
-# maintainers already established" (which the "will not auto-create" guard
-# in post-triage.src.sh relies on), this lists labels already used anywhere
-# in the Jira site via the global label-suggestion endpoint.
-tracker_list_repo_labels() {
-  local start_at=0 max_pages=50
-  for _ in $(seq 1 "${max_pages}"); do
-    local batch
-    batch=$(_jira_api GET "/label?startAt=${start_at}&maxResults=200" 2>/dev/null) || break
-    local count
-    count=$(echo "${batch}" | jq '.values | length') || break
-    [[ "${count}" -eq 0 ]] && break
-    echo "${batch}" | jq -r '.values[]'
-    if [[ "$(echo "${batch}" | jq -r '.isLast')" == "true" ]]; then
-      break
-    fi
-    start_at=$((start_at + count))
-  done
-}
-
-# Jira has no label-creation step (see tracker_list_repo_labels) — adding an
-# unused label to an issue works without registering it first.
-tracker_create_label() {
-  :
-}
-
-# Alias used by labels.lib.sh (forge_ensure_label delegates to forge_create_label).
-forge_create_label() {
-  tracker_create_label "$@"
-}
-
-# --- Components ---
-
-# Set components on a Jira issue. Accepts a JSON array of component objects
-# (e.g., [{"name":"backend"},{"name":"frontend"}]) and replaces the issue's
-# component list with that set.
-tracker_set_components() {
-  local components_json="$1"
-  if ! _jira_api PUT "/issue/${ISSUE_NUMBER}" \
-    --data "$(jq -cn --argjson c "${components_json}" '{fields:{components:$c}}')" > /dev/null; then
-    echo "ERROR: failed to set components on issue ${ISSUE_NUMBER} via PUT /issue/${ISSUE_NUMBER}" >&2
-    return 1
-  fi
-}
-
-# Get current components on a Jira issue. Returns a JSON array of component
-# name strings (e.g., ["backend","frontend"]).
-tracker_get_components() {
-  local response
-  response=$(_jira_api GET "/issue/${ISSUE_NUMBER}?fields=components" 2>/dev/null) || {
-    echo "ERROR: failed to get components for issue ${ISSUE_NUMBER}" >&2
-    return 1
-  }
-  echo "${response}" | jq -r '[(.fields.components // [])[].name]'
-}
-
-# --- Comments ---
-
-tracker_post_comment() {
-  local body="$1"
-  _jira_require_vars || return 1
-  # `fullsend issues post-comment` always does marker-based find-and-update;
-  # there is no "always create new" mode. Each triage run gets a new comment,
-  # matching tracker_post_comment's always-new contract on GitHub/GitLab.
-  # The marker is scoped to the CI run (GITHUB_RUN_ID survives a workflow
-  # re-run, CI_PIPELINE_ID a GitLab job retry), so a retried run edits its
-  # own earlier comment instead of posting a duplicate.
-  local marker stamp
-  local run_id="${GITHUB_RUN_ID:-${CI_PIPELINE_ID:-}}"
-  if [[ "${run_id}" =~ ^[0-9]+$ ]]; then
-    marker="<!-- fullsend:triage-run-${run_id} -->"
-  else
-    # No CI run ID: a marker unique to this invocation guarantees no prior
-    # comment matches it.
-    stamp=$(date +%s%N)
-    # BSD date without %N support leaves the literal "N" in place, which would
-    # make the marker identical for every invocation within the same second and
-    # break the always-create-new contract. Fall back to a random suffix.
-    if [[ "${stamp}" == *N* ]]; then
-      stamp="$(date +%s)${RANDOM}${RANDOM}"
-    fi
-    marker="<!-- fullsend:triage-${stamp} -->"
-  fi
-  _jira_post_comment "${body}" "${marker}"
-}
-
-tracker_post_sticky_comment() {
-  local body="$1"
-  local marker="$2"
-  _jira_require_vars || return 1
-  _jira_post_comment "${body}" "${marker}"
-}
-
-# Post or update the comment carrying <marker> through the fullsend CLI,
-# which takes the Jira site and API gateway from tracker.jira in
-# FULLSEND_DIR's config.yaml and the credentials from its environment.
-_jira_post_comment() {
-  local body="$1"
-  local marker="$2"
-  if [[ -z "${FULLSEND_DIR:-}" ]]; then
-    echo "ERROR: FULLSEND_DIR is not set; the fullsend CLI needs it for the tracker.jira settings" >&2
-    return 1
-  fi
-  printf '%s' "${body}" | jira_auth_fullsend fullsend "${JIRA_TOKEN}" "${JIRA_USER_EMAIL:-}" \
-    issues post-comment --tracker jira --fullsend-dir "${FULLSEND_DIR}" \
-    --project "${REPO}" --number "${JIRA_ISSUE_NUM}" \
-    --marker "${marker}" --result -
 }
 
 # --- Issues ---
@@ -2175,137 +2951,44 @@ tracker_close_issue() {
     return 1
   fi
 }
-
-_text_to_adf() {
-  # Convert plain text to Atlassian Document Format (ADF) JSON.
-  # Splits on blank lines into separate paragraphs; within a paragraph,
-  # single newlines become hardBreak nodes.
-  local text="$1"
-  jq -cn --arg text "${text}" '
-    # Split into paragraphs on blank lines (two or more consecutive newlines).
-    ($text | split("\n\n")) as $paragraphs |
-    {
-      type: "doc",
-      version: 1,
-      content: [
-        $paragraphs[] |
-        select(length > 0) |
-        # Split each paragraph on single newlines and interleave hardBreak nodes.
-        (split("\n") | map(select(length > 0))) as $lines |
-        select(($lines | length) > 0) |
-        {
-          type: "paragraph",
-          content: (
-            reduce $lines[] as $line (
-              {idx: 0, nodes: []};
-              if .idx > 0 then
-                .nodes += [{type: "hardBreak"}, {type: "text", text: $line}]
-              else
-                .nodes += [{type: "text", text: $line}]
-              end | .idx += 1
-            ) | .nodes
-          )
-        }
-      ]
-    }
-  '
-}
-
-tracker_create_issue() {
-  local target_repo="$1"
-  local title="$2"
-  local body="$3"
-  local issue_type="${JIRA_CREATE_ISSUE_TYPE:-Task}"
-  # Jira Cloud REST v3 requires the description as Atlassian Document
-  # Format, not plain text/markdown. Multi-line bodies are split into
-  # ADF paragraphs (on blank lines) with hardBreak nodes for single
-  # newlines within a paragraph.
-  local description_adf
-  description_adf=$(_text_to_adf "${body}")
-  local response
-  response=$(_jira_api_with_status POST "/issue" \
-    --data "$(jq -cn --arg proj "${target_repo}" --arg title "${title}" \
-      --arg itype "${issue_type}" --argjson desc "${description_adf}" \
-      '{fields:{project:{key:$proj},summary:$title,description:$desc,issuetype:{name:$itype}}}')") || {
-    echo "Jira API error: failed to create issue in ${target_repo}" >&2
-    return 1
-  }
-  local key
-  key=$(echo "${response}" | jq -r '.key // empty' 2>/dev/null)
-  if [[ -z "${key}" ]]; then
-    echo "ERROR: Jira create-issue response for ${target_repo} contained no issue key" >&2
-    return 1
-  fi
-  echo "${JIRA_BASE_URL}/browse/${key}"
-}
-
-# Apply ready-for-triage to a newly created issue so Jira dispatch can
-# pick it up. Failures are non-fatal for the caller.
-#
-# target_project must be the same already-allowlisted project key (checked
-# via is_target_allowed) that created_url's issue was created in. Unlike
-# GitHub/GitLab, the issue key used to address the label PUT (not just a
-# REPO global) has to be derived from created_url, so this validates the
-# URL against the same anchored pattern tracker_validate_issue_url uses and
-# then rebuilds the issue key from target_project plus only the numeric
-# suffix of created_url — rather than trusting the project name parsed out
-# of created_url — before mutating.
-tracker_dispatch_triage() {
-  local created_url="$1"
-  local target_project="$2"
-  local saved_number="${ISSUE_NUMBER}"
-  if [[ ! "${created_url}" =~ ^https://[a-zA-Z0-9.-]+/browse/[A-Z][A-Z0-9]*-[0-9]+$ ]]; then
-    echo "ERROR: created_url does not match expected Jira pattern: $(_gha_sanitize "${created_url}")" >&2
-    return 1
-  fi
-  local parsed_key="${created_url##*/browse/}"
-  if [[ -n "${target_project}" ]]; then
-    # Rebuild the issue key from the already-allowlisted target project
-    # plus only the numeric suffix from created_url, rather than trusting
-    # the project name parsed out of created_url.
-    ISSUE_NUMBER="${target_project}-${parsed_key##*-}"
-  else
-    ISSUE_NUMBER="${parsed_key}"
-  fi
-  local rc=0
-  if ! tracker_add_label "ready-for-triage"; then
-    echo "::warning::Failed to add ready-for-triage label to $(_gha_sanitize "${created_url}")" >&2
-    rc=1
-  fi
-  ISSUE_NUMBER="${saved_number}"
-  return "${rc}"
-}
 # END bundled: lib/jira-triage-ops.lib.sh
+  (( _jira_load_xtrace )) && set -x
+  unset _jira_load_xtrace
   JIRA_CREDS_OK=1
-  # Globals tracker_post_sticky_comment reads.
+  # Project and issue number for the skip comment.
   # shellcheck disable=SC2034
   REPO="${PROJECT_KEY}"
   # shellcheck disable=SC2034
   JIRA_ISSUE_NUM="${ISSUE_KEY##*-}"
 else
-  echo "No Jira credentials set — skipping child-issue check and skip comment"
+  echo "No Jira credentials set — skipping child-issue check, skip comment and attachment staging"
 fi
 
 SKIP_COMMENT_MARKER="<!-- fullsend:pre-code-jira-skip -->"
 
-# _jira_first_line_token TEXT N — print the Nth whitespace-separated token of
-# the first line of TEXT. Parameter expansion instead of `head -1` avoids
-# SIGPIPE on a large TEXT under pipefail.
-_jira_first_line_token() {
-  local first_line="${1%%$'\n'*}"
-  printf '%s' "${first_line}" | tr -d '\r' | awk -v n="$2" '{print $n}'
-}
-
-# _jira_post_skip_comment BODY — post or update the sticky skip comment.
-# Never fails: a skip must stay a skip when the Jira write fails.
+# _jira_post_skip_comment BODY — post the skip comment through
+# `fullsend issues post-comment`, which takes the Jira site and API gateway
+# from tracker.jira in FULLSEND_DIR's config.yaml. Never fails: a skip must
+# stay a skip when the Jira write fails.
 _jira_post_skip_comment() {
   if [[ "${JIRA_CREDS_OK}" -ne 1 ]]; then
     echo "No Jira credentials set — not commenting on ${ISSUE_KEY}"
     return 0
   fi
-  if ! tracker_post_sticky_comment "$1" "${SKIP_COMMENT_MARKER}" > /dev/null; then
+  local skip_xtrace=0
+  [[ $- == *x* ]] && skip_xtrace=1
+  set +x
+  if [[ -z "${FULLSEND_DIR:-}" ]]; then
+    echo "ERROR: FULLSEND_DIR is not set; the fullsend CLI needs it for the tracker.jira settings" >&2
+    echo "::warning::Failed to post the skip comment on Jira issue ${ISSUE_KEY} — skipping the run anyway"
+  elif ! printf '%s' "$1" | jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
+      issues post-comment --tracker jira --fullsend-dir "${FULLSEND_DIR}" \
+      --project "${REPO}" --number "${JIRA_ISSUE_NUM}" \
+      --marker "${SKIP_COMMENT_MARKER}" --result - > /dev/null; then
     echo "::warning::Failed to post the skip comment on Jira issue ${ISSUE_KEY} — skipping the run anyway"
   fi
+  (( skip_xtrace )) && set -x
+  return 0
 }
 
 # _jira_list_human_prs KEY BOT_LOGIN CODER_BOT_LOGIN — print one
@@ -2368,44 +3051,14 @@ _jira_list_human_prs() {
 # non-zero when the count cannot be read.
 _jira_child_count() {
   local resp
-  resp="$(_jira_api POST "/search/jql" \
+  resp="$(set +x; _jira_api POST "/search/jql" \
     --data "$(jq -cn --arg jql "parent = ${ISSUE_KEY} AND issuetype not in subTaskIssueTypes()" '{jql: $jql, maxResults: 1, fields: ["key"]}')" 2>/dev/null)" \
     || return 1
   printf '%s' "${resp}" | jq -er '.issues | length' 2>/dev/null
 }
 
-# --force counts only as the command's flag token on the trigger comment's
-# first line, the same tokenization as pre-code.src.sh. COMMENT_BODY wins
-# when set; otherwise read the dispatch event payload. A label-triggered run
-# has no comment and therefore no --force.
-FORCE_WORD=""
-if [[ -n "${COMMENT_BODY:-}" ]]; then
-  FORCE_WORD="$(_jira_first_line_token "${COMMENT_BODY}" 2)"
-else
-  EVENT_PAYLOAD_FILE=""
-  for _payload_candidate in \
-    "${FULLSEND_DIR:+${FULLSEND_DIR}/dispatch/event-payload.json}" \
-    "${GITHUB_WORKSPACE:-.}/.fullsend/dispatch/event-payload.json"; do
-    if [[ -n "${_payload_candidate}" && -f "${_payload_candidate}" ]]; then
-      EVENT_PAYLOAD_FILE="${_payload_candidate}"
-      break
-    fi
-  done
-  if [[ -n "${EVENT_PAYLOAD_FILE}" ]]; then
-    # .comment.body is the full comment ("/fs-code --force ..."); the
-    # normalized instruction is the rest of line 1 after the command.
-    _trigger_line="$(jq -r '(.comment.body // "") | (split("\n")[0] // "")' "${EVENT_PAYLOAD_FILE}" 2>/dev/null)" || _trigger_line=""
-    if [[ -n "${_trigger_line}" ]]; then
-      FORCE_WORD="$(_jira_first_line_token "${_trigger_line}" 2)"
-    else
-      _trigger_line="$(jq -r '(._normalized_event.transition.comment.instruction // "") | (split("\n")[0] // "")' "${EVENT_PAYLOAD_FILE}" 2>/dev/null)" || _trigger_line=""
-      FORCE_WORD="$(_jira_first_line_token "${_trigger_line}" 1)"
-    fi
-  fi
-fi
-
 SKIP_EXISTING_CHECKS=0
-if [[ "${CODE_FORCE:-}" == "true" ]] || [[ "${FORCE_WORD}" == "--force" ]]; then
+if [[ "${CODE_FORCE:-}" == "true" ]]; then
   echo "Force override — skipping existing-PR and child-issue checks"
   SKIP_EXISTING_CHECKS=1
 fi
@@ -2437,9 +3090,10 @@ if [[ "${SKIP_EXISTING_CHECKS}" -eq 0 ]]; then
       _jira_post_skip_comment "An open pull request already addresses ${ISSUE_KEY} — skipping automated implementation.
 ${PR_LIST_MD}
 
-To override, comment \`/fs-code --force\` on this issue."
+To run the code agent anyway, close every pull request listed above, then add the \`fs:code:ready\` label again. If the label is still on the issue, remove it first."
 
       echo "Skipping code agent — existing PR(s) found for ${ISSUE_KEY}"
+      code_clear_jira_attachments || true
       prescript_output "skipped" "true"
       prescript_output "reason" "open PR ${_pr_prefix}${FIRST_PR_NUM} by @${FIRST_PR_AUTHOR} already addresses ${ISSUE_KEY}"
       exit 0
@@ -2456,8 +3110,9 @@ To override, comment \`/fs-code --force\` on this issue."
 
       _jira_post_skip_comment "${ISSUE_KEY} has child issues — skipping automated implementation.
 
-The code agent implements leaf work items. Use the child issues for implementation, or comment \`/fs-code --force\` to implement this parent issue anyway."
+The code agent implements leaf work items. Add the \`fs:code:ready\` label to the child issues instead. If a child already has it, remove it first."
 
+      code_clear_jira_attachments || true
       prescript_output "skipped" "true"
       prescript_output "reason" "${ISSUE_KEY} has child issue(s); implement the child issues instead"
       exit 0
@@ -2466,6 +3121,23 @@ The code agent implements leaf work items. Use the child issues for implementati
     fi
   fi
 fi
+
+if [[ "${JIRA_ATTACHMENT_CLEANUP_OK}" -eq 0 ]]; then
+  # The mounts are static optional host_files: if a previous handoff cannot be
+  # cleared, anything left at the per-job path is copied into the sandbox and
+  # the manifest's issue_key check accepts a same-issue stale or planted file.
+  # Refusing to continue is the only way to guarantee the mounts stay empty.
+  echo "::error::Previous Jira attachment handoff could not be cleared; refusing to create the sandbox with a stale manifest and archive still mounted"
+  exit 1
+fi
+
+if [[ "${JIRA_CREDS_OK}" -eq 1 ]]; then
+  code_stage_jira_attachments "${ISSUE_KEY}"
+fi
+
+# Resolve the trusted CLI before repository-controlled tool installation or
+# the ~/.local/bin PATH prepend. The optional write happens only at the end.
+_JIRA_STARTED_FULLSEND_BIN="$(command -v fullsend 2>/dev/null || true)"
 
 # ---------------------------------------------------------------------------
 # Auto-detect and install pre-commit tool dependencies
@@ -2523,3 +3195,51 @@ if [ -f "${TARGET_REPO}/.pre-commit-config.yaml" ] \
 fi
 export PATH="${HOME}/.local/bin:${PATH}"
 forge_append_path "${HOME}/.local/bin"
+
+# Preflight accepted: this is still before sandbox creation. A later sandbox
+# failure does not roll back the workflow transition. Skip/failure exits above
+# never reach this optional write, including a failed dependency installer.
+_jira_transition_started() {
+  local transition="${CODE_JIRA_STARTED_TRANSITION:-off}"
+  if [[ "${transition}" == "off" ]]; then
+    return 0
+  fi
+  if [[ ( -n "${FULLSEND_TRACKER:-}" && "${FULLSEND_TRACKER}" != jira ) \
+     || ( -n "${FULLSEND_WORK_ITEM_SOURCE:-}" && "${FULLSEND_WORK_ITEM_SOURCE}" != jira ) \
+     || ( -n "${FULLSEND_WORK_ITEM_KEY:-}" && "${FULLSEND_WORK_ITEM_KEY}" != "${ISSUE_KEY}" ) \
+     || ( -n "${FULLSEND_WORK_ITEM_URL:-}" && "${FULLSEND_WORK_ITEM_URL}" != "${ISSUE_URL}" ) ]]; then
+    echo "::warning::Jira source identity does not match ISSUE_URL; skipping the optional started transition"
+    return 0
+  fi
+  if [[ "${JIRA_CREDS_OK}" != 1 || -z "${FULLSEND_DIR:-}" || -z "${_JIRA_STARTED_FULLSEND_BIN}" ]]; then
+    echo "::warning::Optional Jira started transition requires Jira credentials, FULLSEND_DIR and the fullsend CLI; skipping"
+    return 0
+  fi
+  # No retry: transitions can have side effects even when the status stays
+  # the same. Redact in-process before passing diagnostics to PATH utilities.
+  local output line email transition_xtrace=0
+  [[ $- == *x* ]] && transition_xtrace=1
+  set +x
+  if ! output="$(jira_auth_fullsend "${_JIRA_STARTED_FULLSEND_BIN}" "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
+    issues transition --tracker jira --fullsend-dir "${FULLSEND_DIR}" \
+    --project "${PROJECT_KEY}" --number "${ISSUE_KEY##*-}" \
+    --transition "${transition}" 2>&1)"; then
+    if [[ -n "${JIRA_TOKEN:-}" ]]; then
+      output="${output//"${JIRA_TOKEN}"/[REDACTED]}"
+    fi
+    if [[ -n "${_JIRA_AUTH_CLIENT_SECRET:-}" ]]; then
+      output="${output//"${_JIRA_AUTH_CLIENT_SECRET}"/[REDACTED]}"
+    fi
+    email="$(jira_auth_email "${JIRA_USER_EMAIL:-}")"
+    if [[ -n "${email}" ]]; then
+      output="${output//"${email}"/[REDACTED]}"
+    fi
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      printf '%s\n' "$(_gha_sanitize "${line}")"
+    done <<< "${output}"
+    echo "::warning::Optional Jira started transition failed; coding will proceed. Inspect the issue before retrying"
+  fi
+  (( transition_xtrace )) && set -x
+  return 0
+}
+_jira_transition_started

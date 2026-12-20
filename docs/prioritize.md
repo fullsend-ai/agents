@@ -2,9 +2,11 @@
 
 ![Prioritize agent icon](icons/prioritize.png)
 
-Scores an issue using the RICE framework (Reach, Impact, Confidence, Effort) and produces scores with reasoning for project board ranking. Supports both GitHub and GitLab forges.
+Scores an issue using the RICE framework (Reach, Impact, Confidence, Effort) and produces scores with reasoning for project board ranking. Supports GitHub and GitLab forges. A Jira Cloud forge exists in the harness but is **dark**: it is not dispatched, does not change `/fs-prioritize` on GitHub or GitLab, and is used only when `FULLSEND_FORGE=jira`.
 
 On GitHub, scores are written to Projects V2 custom fields and posted as a reasoning comment. On GitLab, scores are posted as a sticky issue comment. GitLab custom fields API integration is deferred — the Issues API silently ignores unknown keys, and the correct Custom Fields API requires Premium/Ultimate with runtime field ID resolution.
+
+On Jira, when that forge is explicitly selected, five fields on the `Prioritization` tab are written with one `fullsend issues set-fields` call, named exactly: `Reach`, `Impact`, `Effort`, and `RICE Score` (number/float) and `Confidence` (a shared select list: `50% (Low)`, `75% (Medium)`, `100% (High)`). Jira admins keep Confidence as that select; it cannot become a number without breaking other projects. The agent Confidence float is used as-is in `RICE Score = (Reach × Impact × Confidence) / Effort`. The same float is mapped onto those three options only for the Confidence field (`< 0.4` → Low, `< 0.7` → Medium, otherwise High). The sticky comment still prints the unmapped floats, the formula, and reasoning. Rank, Priority, and other Jira fields are never written. GitHub and GitLab `/fs-prioritize` are unchanged. The fullsend CLI resolves the fields: a native Jira field wins over a custom field of the same name, and each field is written with an explicit type (`number` for Reach, Impact, Effort, and RICE Score, and `string/select` for Confidence) that the CLI uses to pick among same-named custom fields, so the CLI refuses a Confidence field that is not a Jira select (exit `16`), so a site-wide `Impact` select next to the project's `Impact` number field is not ambiguous. A name that still matches several custom fields of the requested type is refused as ambiguous. The post-script fails closed, writes nothing and posts no comment when the CLI reports a field that is missing or off the issue's edit screen (exit `15`), ambiguous, of the wrong type, or given a value Jira rejects (exit `16`), a project that is not an allowed target (exit `12`), or any other failure.
 
 ## Setup
 
@@ -20,7 +22,7 @@ No additional setup is required beyond the standard fullsend configuration.
 
 On GitHub, the prioritize agent runs on a schedule, polling the project board for unscored or stale issues. On GitLab, it is triggered manually.
 
-It can also be triggered manually on either forge with the `/fs-prioritize` command.
+It can also be triggered manually on GitHub or GitLab with the `/fs-prioritize` command. Jira has no `/fs-prioritize` dispatch in this release.
 
 The harness also declares a CEL `trigger:` for fullsend's harness dispatch that matches `/fs-prioritize` from a human on an issue, a PR or an MR. The scheduled path does not use it. Dispatch does not evaluate it for the built-in prioritize agent yet, so the routing above is what runs today.
 
@@ -41,7 +43,10 @@ skill data.
 The prioritize agent does not apply or consume control labels. It reads the
 issue content and produces a score. On GitHub, the project board is updated
 directly via Projects V2 custom fields. On GitLab, scores are posted as
-a sticky comment on the issue.
+a sticky comment on the issue. On Jira (opt-in forge only), the five
+RICE custom fields are updated (Confidence mapped onto the shared select)
+and the sticky comment carries the unmapped floats; Rank and Priority
+are not written.
 
 ## Configuration
 
@@ -70,11 +75,26 @@ about it" (Reach 2.0), instead of guessing from the issue text alone.
 
 | Variable | Description | Default | Valid values |
 |----------|-------------|---------|--------------|
-| `FULLSEND_FORGE` | Forge platform. Set automatically by the harness `forge.<platform>.env` section. | (set by harness) | `"github"`, `"gitlab"` |
+| `FULLSEND_FORGE` | Forge platform. Set automatically by the harness overlay `env` section (matched via `when: 'runtime.forge == "<platform>"'`). | (set by harness) | `"github"`, `"gitlab"`, `"jira"` (jira is dark / not dispatched) |
+
+The following apply **only** when `FULLSEND_FORGE=jira`. GitHub and GitLab `/fs-prioritize` ignore them. Nothing in this repo dispatches the Jira forge yet.
+
+| Variable | Description |
+|----------|-------------|
+| `FULLSEND_JIRA_TOKEN` | Repository secret. The harness maps it to runner `JIRA_TOKEN` for post-script field writes and sticky comments. The sandbox never gets the real token; it receives the builtin `jira` provider's opaque placeholder. Required unless client credentials are used. |
+| `FULLSEND_JIRA_CLIENT_ID`, `FULLSEND_JIRA_CLIENT_SECRET` | Optional repository secrets, the OAuth 2.0 client-credentials alternative to `FULLSEND_JIRA_TOKEN`. Runner only. `post-prioritize.sh` selects the mode with `jira_auth_select` and passes the client credentials to the `fullsend issues set-fields` and `post-comment` CLI calls, which mint the access token themselves. Set both or neither; setting a token together with client credentials, or only one of the two, fails closed before any Jira call. |
+| `FULLSEND_JIRA_EMAIL` | Optional. Bot-user email. When set, the CLI uses Basic auth (email + token); when unset or empty (service account), Bearer auth with the token. The harness maps it to runner `JIRA_USER_EMAIL`; the sandbox gets `JIRA_USER_EMAIL` through `env/jira/prioritize.env`. |
+| `JIRA_API_URL` | Optional, sandbox only. `fullsend run` sets it to the Atlassian API gateway URL for the site (`https://api.atlassian.com/ex/jira/<cloudId>`), and the sandbox receives it via `env/jira/prioritize.env` for the read-only skills. Host-side `post-prioritize.sh` does **not** read it. |
+| `JIRA_BASE_URL` | The Jira connection's site URL (e.g. `https://<site>.atlassian.net`), which `fullsend run` exports for a Jira-sourced run. It must match the `ISSUE_URL` host. The CLI writes to the configured site, so the field write fails closed when `JIRA_BASE_URL` is unset or names another site. This keeps prioritize from writing to an issue with the same key on another tenant. |
+| `FULLSEND_DIR` | The `.fullsend` directory. The post-script passes it to `fullsend issues set-fields --fullsend-dir` and `fullsend issues post-comment --fullsend-dir`. Required on Jira. |
+
+The post-script reads no fullsend configuration and calls no Jira REST API. The fullsend CLI resolves the Jira connection, from a `connections.jira` entry or the legacy `tracker.jira` block layered over `config.base.yaml`. It also resolves the API gateway (`api_url`, default `https://api.atlassian.com`), the site's cloud ID, the credentials, the field IDs and their encoding. It checks the issue's project against the connection's allowed targets before it writes. With `connections.jira`, list the project in `allowed_targets.projects`. With legacy `tracker.jira`, the configured `project` is also allowed. See [`fullsend issues get-fields` and `set-fields`](https://github.com/fullsend-ai/fullsend/blob/main/docs/guides/user/issues-commands.md#fullsend-issues-get-fields-and-set-fields).
+
+**Compatibility:** The Jira field write needs the fullsend CLI release after `v0.59.0`, the first release with `fullsend issues set-fields`. This repository is versioned in lockstep with fullsend, so use the agents release with the same version as that fullsend release, or a later one. The CLI must also include the typed field disambiguation from [fullsend-ai/fullsend#10456](https://github.com/fullsend-ai/fullsend/pull/10456); without it, a name shared by custom fields of different types is refused as ambiguous. It must also include the `string/select` field type from [fullsend-ai/fullsend#10461](https://github.com/fullsend-ai/fullsend/pull/10461); older builds reject `Confidence:string/select` with exit `16`. With an older CLI, the field write fails and no comment is posted.
 
 ## How the agent works
 
-The prioritize agent fetches the issue and all its context, then evaluates it across the four RICE dimensions. It can invoke customer-research skills to gather additional signal about reach and impact. The output is a structured JSON result with per-dimension scores and written reasoning, which the post-script uses to update scores on the forge (GitHub Projects V2 fields or GitLab issue comment).
+The prioritize agent fetches the issue and all its context, then evaluates it across the four RICE dimensions. It can invoke customer-research skills to gather additional signal about reach and impact. The output is a structured JSON result with per-dimension scores and written reasoning, which the post-script uses to update scores on the forge (GitHub Projects V2 fields, GitLab issue comment, or the five Jira RICE custom fields when that forge is selected).
 
 ### Migration notes for custom harness overrides
 
@@ -87,16 +107,20 @@ If you use `base:` composition to override `harness/prioritize.yaml`:
   pre/post scripts that reference `GITHUB_ISSUE_URL` directly should switch to
   `ISSUE_URL`.
 - **`FULLSEND_FORGE` is required**: Pre- and post-scripts require this env var
-  to select the correct forge operations. It is set automatically by the forge
-  sections in the harness; if your override removes the forge sections, set it
+  to select the correct forge operations. It is set automatically by the
+  overlays in the harness; if your override removes the overlays, set it
   explicitly in `env.runner` and `env.sandbox`.
 - **`ORG` and `PROJECT_NUMBER` are now optional**: These were previously
   hard-required; they are now soft-optional. When unset, the project
   board update is skipped and scores are posted as a comment only.
-- **`providers`, `openshell`, `skills`, and `host_files` live in forge sections**: This
+- **`providers`, `openshell`, `skills`, and `host_files` live in overlays**: This
   harness defines providers, openshell profiles, skills, and the forge-specific
-  env file (`env/github/prioritize.env` / `env/gitlab/prioritize.env`) under
-  `forge.<platform>` rather than at the top level.
+  env file (`env/github/prioritize.env` / `env/gitlab/prioritize.env` /
+  `env/jira/prioritize.env`) under `overlays` entries rather than at the top
+  level. Each overlay is selected by `runtime.forge` alone
+  (`when: 'runtime.forge == "<platform>"'`), as the `forge.<platform>` map it
+  replaced was, so the triggering event's source system never changes the
+  selection. The Jira overlay is unused unless `FULLSEND_FORGE=jira`.
 
 ### GitLab host validation
 

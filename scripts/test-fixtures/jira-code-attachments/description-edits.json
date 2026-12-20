@@ -1,0 +1,93 @@
+{
+  "PROJ-42": {
+    "key": "PROJ-42",
+    "fields": {
+      "parent": {"key": "FEAT-8"},
+      "attachment": [
+        {
+          "id": "501",
+          "filename": "older.md",
+          "created": "2026-11-20T09:00:00.000+0000",
+          "size": 6,
+          "mock_body": "older\n"
+        },
+        {
+          "id": "502",
+          "filename": "same-time.md",
+          "created": "2026-11-20T11:00:00.000+0100",
+          "size": 5,
+          "mock_body": "same\n"
+        },
+        {
+          "id": "503",
+          "filename": "offset-newer.md",
+          "created": "2026-11-20T09:30:00.000-0200",
+          "size": 6,
+          "mock_body": "newer\n"
+        }
+      ]
+    },
+    "mock_changelog": [
+      {
+        "startAt": 0,
+        "maxResults": 2,
+        "total": 3,
+        "isLast": false,
+        "values": [
+          {
+            "id": "1",
+            "created": "2026-11-19T08:00:00.000+0000",
+            "items": [{"field": "description", "fieldId": "description"}]
+          },
+          {
+            "id": "2",
+            "created": "2026-11-21T00:00:00.000+0000",
+            "items": [{"field": "labels", "fieldId": "labels"}]
+          }
+        ]
+      },
+      {
+        "startAt": 2,
+        "maxResults": 2,
+        "total": 3,
+        "isLast": true,
+        "values": [
+          {
+            "id": "3",
+            "created": "2026-11-20T10:00:00.000+0000",
+            "items": [{"field": "summary", "fieldId": "summary"}, {"field": "Description", "fieldId": "description"}]
+          }
+        ]
+      }
+    ]
+  },
+  "FEAT-8": {
+    "key": "FEAT-8",
+    "fields": {
+      "attachment": [
+        {
+          "id": "601",
+          "filename": "review.md",
+          "created": "2026-11-15T00:00:00.000+0000",
+          "size": 7,
+          "mock_body": "review\n"
+        }
+      ]
+    },
+    "mock_changelog": [
+      {
+        "startAt": 0,
+        "maxResults": 100,
+        "total": 1,
+        "isLast": true,
+        "values": [
+          {
+            "id": "11",
+            "created": "2026-11-10T00:00:00.000+0000",
+            "items": [{"field": "description", "fieldId": "description"}]
+          }
+        ]
+      }
+    ]
+  }
+}

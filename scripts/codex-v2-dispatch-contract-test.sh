@@ -4,7 +4,10 @@
 # fullsend's runtime note carries the sentence below once fullsend admits
 # collaboration V2 parents (fullsend-ai/fullsend#9085). The review and retro
 # agents gate their V2 rules on it, so a wording change on either side must
-# change both.
+# change both. The same holds for fullsend's withheld notice (its
+# codexWithheldNotice), which the V2 rules treat as a final result with no
+# content. This test sees only this repository's copies of both strings: a
+# change on the fullsend side does not fail it.
 #
 # The test checks three things:
 # - both agents gate on the sentence;
@@ -27,6 +30,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 MARKER='`Dispatch follows collaboration V2.`'
+NOTICE='`RESULT WITHHELD BY FULLSEND`'
 FAILURES=0
 
 pass() { echo "PASS: $1"; }
@@ -55,6 +59,7 @@ has() {
 
 for f in agents/review.md agents/retro.md; do
   has "${f}" "$(join_lines <"${REPO_ROOT}/${f}")" "${MARKER}"
+  has "${f}" "$(join_lines <"${REPO_ROOT}/${f}")" "${NOTICE}"
 done
 
 # --- V2 rule bodies ---------------------------------------------------------
@@ -112,6 +117,7 @@ for rule in \
   'one call per child' \
   'a payload that is empty, is `Agent shut down.` or `Agent was not found.`' \
   '`Agent errored:` or `Agent interrupted by Guardian:`' \
+  "a payload that is ${NOTICE}, ignoring whitespace around it (the runtime sends it in place of a result it withheld)" \
   'still running 900 s after its spawn: interrupt it' \
   'it sends no result, unless the call reports it `completed`, when its result message is the result' \
   "Apply that sub-agent's failure fallback" \
@@ -130,7 +136,7 @@ for rule in \
   'with no result, apply item 4'; do
   has "${NAME}" "${REVIEW_RULES}" "${rule}"
 done
-only_in "${NAME}" "${REVIEW_RULES}" close 'the Codex lines of step 6d) and the `close_agent` final-state rule under Constraints:' 'There is no `close_agent`'
+only_in "${NAME}" "${REVIEW_RULES}" close 'the `close_agent` final-state rule under Constraints:' 'There is no `close_agent`'
 only_in "${NAME}" "${REVIEW_RULES}" fork_context 'never `model`, `reasoning_effort` or `fork_context`'
 only_in "${NAME}" "${REVIEW_RULES}" wait_agent '`wait_agent` takes only `timeout_ms`' '`wait_agent` never takes one'
 only_in "${NAME}" "${REVIEW_RULES}" target 'never a target' '`interrupt_agent` always takes `target`'
@@ -159,6 +165,7 @@ for rule in \
   'run `date +%s` after each spawn and at each timed-out wait' \
   'a payload that is empty, is `Agent shut down.` or `Agent was not found.`' \
   '`Agent errored:` or `Agent interrupted by Guardian:`' \
+  "a payload that is ${NOTICE}, ignoring whitespace around it (the runtime sends it in place of a result it withheld)" \
   'a task still running 900 s after its spawn (interrupt it with `interrupt_agent`' \
   '`target` = the task name `spawn_agent` returned, `/root/<task_name>`; it sends no result' \
   'is final for that task' \
@@ -223,7 +230,7 @@ cites() {
 }
 
 SKILL=skills/pr-review/SKILL.md
-TRIAGE='`agent_type`: `security-triage` when listed'
+TRIAGE="The composer's dispatch table owns this sub-agent's dispatch overrides"
 WAVES='**Codex roster:** at most four open'
 SKIP='**Skip when there is nothing to adjudicate.**'
 cites 'check the Time budget' "${SKILL}" '### Time budget' '' 'under 240 s remaining'
@@ -234,7 +241,7 @@ cites '**Step 3c-1:**' "${SKILL}" '#### 3c-1. ' 4 "${TRIAGE}"
 cites '3c-1 item 6' "${SKILL}" '#### 3c-1. ' 6 'If the security-triage sub-agent fails'
 cites '3c-2' "${SKILL}" '#### 3c-2. ' '' 'If risk assessment fails'
 cites 'before step 3d' "${SKILL}" '#### 3d. ' '' 'assemble a context package'
-cites 'step 4 item 2' "${SKILL}" '### 4. ' 2 '**Codex roster** (a codex note'
+cites 'step 4 and its waves' "${SKILL}" '### 4. ' '' "Spawn each sub-agent with the dispatch file's fields"
 cites 'and its waves' "${SKILL}" '### 4. ' '' "${WAVES}"
 cites '**Step 4 waves:**' "${SKILL}" '### 4. ' '' "${WAVES}"
 cites 'every step 4 sub-agent' "${SKILL}" '### 4. ' '' "${WAVES}"
@@ -247,6 +254,19 @@ cites 'the Codex lines of step 6d' "${SKILL}" '#### 6d. ' '' 'Codex: once its ch
 cites '6d item 4' "${SKILL}" '#### 6d. ' 4 'fall back to the pre-challenger merged finding set'
 cites 'apply item 4' "${SKILL}" '#### 6d. ' 4 'fall back to the pre-challenger merged finding set'
 cites 'the `close_agent` final-state rule under Constraints' agents/review.md '## Constraints' '' 'If `close_agent` reports `completed`'
+
+# The V2 rules also cite the composer's Codex dispatch rows, which hold
+# the V1 codex spawn shapes the skill's deleted dispatch bullets moved
+# into (security-triage's row pins the step 3c-1 exception).
+COMPOSER=skills/pr-review/scripts/compose-subagent-prompt.sh
+CODROWS="the composer's Codex dispatch rows"
+if [[ "${REVIEW_RULES}" != *"${CODROWS}"* ]]; then
+  fail "agents/review.md V2 rules no longer say \"${CODROWS}\"; update this row with them"
+elif [[ "$(count "$(join_lines <"${REPO_ROOT}/${COMPOSER}")" 'agent_type: security-triage when listed, else explore')" -ne 1 ]]; then
+  fail "${COMPOSER} no longer holds security-triage's Codex dispatch row; update the citation and this row together"
+else
+  pass "\"${CODROWS}\" is ${COMPOSER}: security-triage's Codex dispatch row"
+fi
 
 if [[ "${FAILURES}" -gt 0 ]]; then
   echo "${FAILURES} failure(s)"

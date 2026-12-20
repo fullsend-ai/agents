@@ -12,9 +12,11 @@
 #   REVIEW_SKIP_AUTHORS — comma-separated author list to skip
 #   PRIOR_REVIEW_FILE   — prior sticky review body; rewritten to validated JSON
 #   PRIOR_REVIEW_PROVENANCE — authenticated provenance for the prior review
+#   PRIOR_REVIEW_SHA    — head SHA the prior review evaluated
 #
-# A closed/merged PR or a REVIEW_SKIP_AUTHORS author writes skipped=true via
-# the pre-script output protocol, so fullsend run stops before the sandbox.
+# A closed/merged PR, a REVIEW_SKIP_AUTHORS author, or a push re-review of a
+# cleanly approved PR with an unchanged file set writes skipped=true via the
+# pre-script output protocol, so fullsend run stops before the sandbox.
 set -euo pipefail
 
 : "${PR_URL:?PR_URL must be set}"
@@ -26,6 +28,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/lib/prescript-output.lib.sh"
 # shellcheck source=lib/review-ops.lib.sh
 source "${SCRIPT_DIR}/lib/review-ops.lib.sh"
+# shellcheck source=lib/review-categories.lib.sh
+source "${SCRIPT_DIR}/lib/review-categories.lib.sh"
 
 forge_validate_pr_url
 echo "::notice::🔗 Review target: $(_gha_sanitize "${PR_URL}")"
@@ -101,17 +105,9 @@ validate_prior_review_projection() {
   encoded="${encoded% -->}"
   decoded="$(printf '%s' "${encoded}" | base64 --decode 2>/dev/null || true)"
 
-  if printf '%s' "${decoded}" | jq -ce --argjson marker_version "${marker_version}" '
-    def allowed_category:
-      IN(
-        "logic-error", "nil-deref", "off-by-one", "edge-case", "api-contract", "missing-test", "test-inadequate", "pattern-violation", "test-weakened", "test-removed", "mock-loosened", "assertion-weakened", "coverage-reduced", "test-poisoning", "split-payload", "stale-reference",
-        "auth-bypass", "rbac-violation", "data-exposure", "privilege-escalation", "injection-vuln", "sandbox-escape", "xss", "ssrf", "insecure-deserialization", "prompt-injection", "unicode-steganography", "bidi-override", "homoglyph-attack", "instruction-smuggling", "fail-open", "permission-expansion", "permission-reduction", "role-escalation", "workflow-permission", "secret-exposure",
-        "scope-exceeded", "tier-mismatch", "unauthorized-change", "scope-creep", "missing-authorization", "misleading-label", "design-direction", "complexity-ratio", "misplaced-abstraction", "architectural-conflict", "design-smell", "over-engineering", "under-engineering", "scope-bundling",
-        "naming-convention", "error-handling-idiom", "api-shape", "code-organization", "doc-style", "pattern-inconsistency",
-        "stale-doc", "missing-doc", "incorrect-doc", "incomplete-doc",
-        "breaking-api", "breaking-schema", "breaking-config", "breaking-cli", "missing-deprecation", "missing-version-bump", "backward-incompatible",
-        "uxd-evaluate-code-heuristics"
-      );
+  if printf '%s' "${decoded}" | jq -ce --argjson marker_version "${marker_version}" \
+    --argjson allowed_categories "$(review_dimension_categories_json)" '
+    def allowed_category: IN($allowed_categories[]);
     def safe_path:
       type == "string" and length > 0 and . != "N/A" and
       test("^[ -~]+$") and
@@ -120,6 +116,14 @@ validate_prior_review_projection() {
     # persona disabled between rounds keeps its prior ledger.
     def safe_dimension:
       type == "string" and test("^[a-z0-9][a-z0-9-]{0,63}$");
+    # A short description of the prior concern, written by post-review from
+    # the finding text. It reaches the sandbox only as untrusted data so the
+    # model can tell the prior concern apart from another defect at the same
+    # place. Bounded, printable ASCII, and no angle brackets, so it cannot
+    # close the untrusted-data fence or carry a long payload.
+    def safe_summary:
+      type == "string" and length > 0 and length <= 160 and
+      test("^[ -~]+$") and (test("[<>]") | not);
     .version as $projection_version
     | if (
       type == "object" and
@@ -130,14 +134,15 @@ validate_prior_review_projection() {
       (.findings | type == "array") and
       all(.findings[];
         type == "object" and
-        ((keys - ["severity", "category", "file", "line", "id", "actionable", "dimension"]) | length == 0) and
+        ((keys - ["severity", "category", "file", "line", "id", "actionable", "dimension", "summary"]) | length == 0) and
         (.severity | IN("info", "low", "medium", "high", "critical")) and
         (.category | type == "string" and allowed_category) and
         ((.file == null and $projection_version == 2) or (.file | safe_path)) and
         (.line == null or (.line | type == "number" and . > 0 and floor == .)) and
         (.id == null or (.id | type == "string" and test("^f_[A-Za-z0-9]+$"))) and
         (.actionable == null or (.actionable | type == "boolean")) and
-        (.dimension == null or ($projection_version == 2 and (.dimension | safe_dimension)))
+        (.dimension == null or ($projection_version == 2 and (.dimension | safe_dimension))) and
+        (.summary == null or ($projection_version == 2 and (.summary | safe_summary)))
       ) and
       ([.findings[].id | select(. != null)] | length == (unique | length)) and
       (.dispositions == null or (
@@ -159,7 +164,8 @@ validate_prior_review_projection() {
         line: .line
       } + (if .id == null then {} else {id: .id} end)
         + (if .actionable == null then {} else {actionable: .actionable} end)
-        + (if .dimension == null then {} else {dimension: .dimension} end)]
+        + (if .dimension == null then {} else {dimension: .dimension} end)
+        + (if .summary == null then {} else {summary: .summary} end)]
     } + (if .action == null then {} else {action: .action} end)
     + (if .dispositions == null then {} else {
       dispositions: [.dispositions[] | {id, status}]
@@ -259,17 +265,21 @@ fi
 
 # ADR 0002 block 12: clear a stale ready-for-merge at review start, before the
 # skip-author exit. post-review re-adds it only when this run approves.
+READY_FOR_MERGE_CLEARED="true"
 if ! PR_LABELS="$(forge_get_pr_labels)"; then
   echo "::warning::Could not read PR labels — removing ready-for-merge unchecked"
-  PR_LABELS="ready-for-merge"
+  PR_LABELS=$'ready-for-merge\nfs:review:ready-for-merge'
 fi
-if grep -qxF "ready-for-merge" <<< "${PR_LABELS}"; then
-  if forge_remove_label_checked "ready-for-merge"; then
-    echo "::notice::Removed ready-for-merge from PR #${PR_NUMBER} at review start"
-  else
-    echo "::warning::Failed to remove ready-for-merge from PR #${PR_NUMBER}"
+for merge_label in "ready-for-merge" "fs:review:ready-for-merge"; do
+  if grep -qxF "${merge_label}" <<< "${PR_LABELS}"; then
+    if forge_remove_label_checked "${merge_label}"; then
+      echo "::notice::Removed ${merge_label} from PR #${PR_NUMBER} at review start"
+    else
+      echo "::warning::Failed to remove ${merge_label} from PR #${PR_NUMBER}"
+      READY_FOR_MERGE_CLEARED="false"
+    fi
   fi
-fi
+done
 
 # ---------------------------------------------------------------------------
 # Check author skip list — exit early if PR author is in REVIEW_SKIP_AUTHORS
@@ -300,6 +310,54 @@ if [[ -n "${REVIEW_SKIP_AUTHORS:-}" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
+# Skip a push re-review of a cleanly approved PR whose file set is unchanged.
+# Bot rebases (digest/dependency bumps) dispatch a full review on every push.
+# Skip only when ALL hold:
+#   - a push to the PR head triggered this run (never /fs-review or labels);
+#   - a verified prior review on this PR exists (never the first review) and
+#     its validated projection approved with no findings;
+#   - ready-for-merge was cleared or never present (the normal review path's
+#     post-review backstop does not run on a skip);
+#   - the dispatching event's head SHA is still the live PR head (a newer
+#     push is evaluated by its own run, never skipped on this one's behalf);
+#   - the bot's latest formal review is still APPROVED on the prior review's
+#     full head SHA (a dismissed approval or a wrong or truncated SHA is not
+#     a clean baseline), and that approval is dismissed on skip so it does
+#     not stay active on content nobody reviewed;
+#   - the changed file paths at the prior review's head SHA equal those at
+#     the current head (an added or removed path still gets a review).
+# Any lookup or dismissal failure proceeds with the review.
+# ---------------------------------------------------------------------------
+PRIOR_APPROVAL_ID=""
+prior_clean_approval_same_files() {
+  local head_sha event_sha prior_paths head_paths
+  forge_is_push_trigger || return 1
+  [[ "${READY_FOR_MERGE_CLEARED}" == "true" ]] || return 1
+  # Non-empty only after validate_prior_review_projection accepted a
+  # verified prior review; it is emptied otherwise.
+  [[ -n "${PRIOR_REVIEW_FILE:-}" && -s "${PRIOR_REVIEW_FILE}" ]] || return 1
+  jq -e '.action == "approve" and (.findings | length) == 0' \
+    "${PRIOR_REVIEW_FILE}" > /dev/null 2>&1 || return 1
+  [[ "${PRIOR_REVIEW_SHA:-}" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 1
+  head_sha="$(forge_get_pr_head_sha)" || return 1
+  [[ "${head_sha}" =~ ^[0-9a-f]{40,64}$ ]] || return 1
+  event_sha="$(forge_get_event_head_sha)" || return 1
+  [[ "${event_sha}" == "${head_sha}" ]] || return 1
+  PRIOR_APPROVAL_ID="$(forge_get_active_approval_id "${PRIOR_REVIEW_SHA}")" || return 1
+  [[ "${PRIOR_APPROVAL_ID}" =~ ^[0-9]+$ ]] || return 1
+  prior_paths="$(forge_get_changed_paths_at "${PRIOR_REVIEW_SHA}")" || return 1
+  head_paths="$(forge_get_changed_paths_at "${head_sha}")" || return 1
+  [[ "${prior_paths}" != "[]" && "${prior_paths}" == "${head_paths}" ]]
+}
+
+if prior_clean_approval_same_files && forge_dismiss_review "${PRIOR_APPROVAL_ID}"; then
+  echo "::notice::PR #${PR_NUMBER} push re-review skipped — prior review of ${PRIOR_REVIEW_SHA} approved with no findings and the changed file set is unchanged; dismissed that approval"
+  prescript_output "skipped" "true"
+  prescript_output "reason" "prior review approved with no findings and the changed file set is unchanged"
+  exit 0
+fi
+
+# ---------------------------------------------------------------------------
 # Deepen shallow clone for git history analysis (risk assessment Tier 2).
 # When REVIEW_GIT_FETCH_DEPTH is unset, default to "0" (full unshallow) if
 # risk assessment is enabled — the Tier 2 sub-agent needs full git history.
@@ -315,11 +373,16 @@ if [[ "${REVIEW_GIT_FETCH_DEPTH:-}" == "0" ]]; then
   elif git -C "${_TARGET_DIR}" rev-parse --is-shallow-repository 2>/dev/null | grep -q true; then
     echo "Deepening shallow clone for git history analysis..."
     if [[ "${FULLSEND_FORGE}" == "github" && -n "${GH_TOKEN:-}" && -n "${REPO_FULL_NAME:-}" ]]; then
-      git -C "${_TARGET_DIR}" \
-        -c "http.extraheader=Authorization: basic $(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)" \
-        fetch --unshallow "https://github.com/${REPO_FULL_NAME}.git" 2>/dev/null \
-        && echo "Clone deepened successfully" \
-        || echo "::warning::Failed to deepen clone — Tier 2 risk signals may be degraded"
+      # Fetch from the run's own GitHub host and scope the token to it.
+      if server=$(_github_server_url); then
+        git -C "${_TARGET_DIR}" \
+          -c "http.${server}/.extraheader=Authorization: basic $(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)" \
+          fetch --unshallow "${server}/${REPO_FULL_NAME}.git" 2>/dev/null \
+          && echo "Clone deepened successfully" \
+          || echo "::warning::Failed to deepen clone — Tier 2 risk signals may be degraded"
+      else
+        echo "::warning::Cannot deepen clone — GITHUB_SERVER_URL is not a valid HTTPS origin"
+      fi
     else
       echo "::warning::Cannot deepen clone — missing credentials or unsupported forge"
     fi

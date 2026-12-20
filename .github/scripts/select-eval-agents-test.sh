@@ -139,8 +139,6 @@ post_script: scripts/post-code.sh
 host_files:
   - src: env/gcp-vertex.env
     dest: /sandbox/workspace/.env.d/gcp-vertex.env
-  - src: env/ssl-cainfo.env
-    dest: /sandbox/workspace/.env.d/ssl-cainfo.env
 YAML
 
   # Minimal eval configs (just need to exist)

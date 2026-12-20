@@ -11,6 +11,9 @@ parse_script_test_args "$@"
 POST_SCRIPT="$(resolve_agent_script post-code "${SCRIPT_DIR}")"
 # shellcheck source=lib/gitleaks-install.lib.sh
 source "${SCRIPT_DIR}/lib/gitleaks-install.lib.sh"
+# Maps the target pin's credentialed URL onto the fixture remote; the mock
+# git below resolves it at run time from the environment.
+export PIN_LS_REMOTE_SHIM="${SCRIPT_DIR}/test-fixtures/pin-ls-remote-shim.sh"
 
 TEST_DIR="$(mktemp -d)"
 trap 'rm -rf "${TEST_DIR}"' EXIT
@@ -35,6 +38,8 @@ mkdir -p "${TEST_HOME}/.local/bin" "${TEST_DIR}/bin"
 cat > "${TEST_DIR}/bin/git" <<'EOF'
 #!/usr/bin/env bash
 if [ "$1 $2" = "remote set-url" ]; then exit 0; fi
+# The target pin passes the credentialed URL explicitly; map it to the fixture remote.
+case " $* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" "${REAL_GIT}" "$@" ;; esac
 exec "${REAL_GIT}" "$@"
 EOF
 cat > "${TEST_DIR}/bin/gh" <<'EOF'
@@ -153,6 +158,11 @@ run_case() {
     empty) text='' ;;
     allow) text="${text} # gitleaks:allow" ;;
     encoded) text="aws_access_key_id = \"${TEST_CREDENTIAL:0:8}%0A${TEST_CREDENTIAL:8}\"" ;;
+    origin-split-secret)
+      # Removing the post-script-owned origin comment joins the credential.
+      text="aws_access_key_id = \"${TEST_CREDENTIAL:0:8}<!-- fullsend:work-item
+{\"source\":\"jira\"}
+-->${TEST_CREDENTIAL:8}\"" ;;
     normalized-secret) text="api_key
 Signed-off-by: Test <test@example.com>
 = \"${TEST_GENERIC_KEY}\"" ;;
@@ -189,7 +199,7 @@ Signed-off-by: Test <test@example.com>
       config-toml)
         GITLEAKS_CONFIG_TOML="$(< "${run_dir}/repo/.agentready/allow.toml")"
         export GITLEAKS_CONFIG_TOML ;;
-      jira) export FULLSEND_TRACKER=jira FULLSEND_WORK_ITEM_URL=https://jira.example.com/browse/TEST-99 ;;
+      jira) export FULLSEND_TRACKER=jira FULLSEND_WORK_ITEM_URL=https://test.atlassian.net/browse/TEST-99 ;;
     esac
     bash "${POST_SCRIPT}"
   ) > "${run_dir}/log" 2>&1 || rc=$?
@@ -221,7 +231,7 @@ Signed-off-by: Test <test@example.com>
   elif [ "${path}" = pr ] && [ "${expected}" = generic ] \
     && ! grep -qF 'Automated implementation for issue #99.' "${run_dir}/published.txt"; then
     echo "FAIL: ${name} — generic fallback missing"; FAILURES=$((FAILURES + 1))
-  elif [ "${path}" = pr ] && [ "${mode}" = normalized-secret ] \
+  elif [ "${path}" = pr ] && [[ "${mode}" = normalized-secret || "${mode}" = origin-split-secret ]] \
     && ! grep -qF 'Final PR description secret scan: blocked; generic description used' "${run_dir}/published.txt"; then
     echo "FAIL: ${name} — final normalized description scan missing"; FAILURES=$((FAILURES + 1))
   elif [ "${path}" = pr ] && [ "${expected}" = blocked ] \
@@ -262,6 +272,7 @@ for forge in github gitlab; do
   run_case "${forge}" noop encoded blocked
   run_case "${forge}" pr commit-secret generic
   run_case "${forge}" pr normalized-secret generic
+  run_case "${forge}" pr origin-split-secret generic
   run_case "${forge}" noop jira jira
 done
 [ "${FAILURES}" -eq 0 ] || { echo "${FAILURES} public-text tests failed"; exit 1; }

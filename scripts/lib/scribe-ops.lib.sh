@@ -12,6 +12,11 @@
 [[ -n "${SCRIBE_OPS_SH_LOADED:-}" ]] && return 0
 SCRIBE_OPS_SH_LOADED=1
 
+# Source before the forge branches so bundle deduplication cannot leave the
+# shared validation functions inside only the GitHub branch.
+# shellcheck source=scribe-labels.lib.sh
+source "${BASH_SOURCE[0]%/*}/scribe-labels.lib.sh"
+
 _gha_sanitize() { printf '%s' "$1" | tr -d '\n\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g; s/%/%25/g; s/::/%3A%3A/g'; }
 
 # Strip the characters that let untrusted text (e.g. Drive document titles,

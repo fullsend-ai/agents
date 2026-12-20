@@ -30,9 +30,12 @@ Feature: Review personas come from the staged skill files
   as sub-agents/behaviour-canary.md. It is always: true and its when
   names behaviour-canary.txt, so it is selected. It builds a marker from
   line 1 of that file (the pull request step writes "behaviour test", so
-  the marker is CANARY-behaviour-test) and returns it in its finding.
-  The review run's log streams each sub-agent's reply, so finding the
-  marker there proves the persona was dispatched and ran on the pull
+  the marker is CANARY-behaviour-test), runs echo with the marker as its
+  only argument, and then returns the marker in its finding. The review
+  run's log always shows a tool call's command line, but not always a
+  sub-agent's reply: the orchestrator may paraphrase the finding and the
+  challenger may remove it. So the marker in the log, from the echo
+  call, proves that the persona was dispatched and ran on the pull
   request. The marker is computed rather than written in the persona
   file because another persona reading the canary file must not satisfy
   the check. The posted review text is written by the model, which may
@@ -44,12 +47,13 @@ Feature: Review personas come from the staged skill files
   The review entry's trigger matches only a human's /fs-review, so
   opening the pull request starts no review. A changes-requested review
   would start fix and closing the pull request would start retro, so
-  fullsend-no-fix and a retro trigger of "false" keep this scenario to
+  fs:fix:no-fix and a retro trigger of "false" keep this scenario to
   the one review run.
 
   @requires:capability:review-skill-overrides
   Scenario: A persona added by a skill file override is dispatched by a real review
     Given the enrolled test repository
+    And the label "fs:fix:no-fix" exists
     And a custom harness "review" with:
       """
       base: https://raw.githubusercontent.com/fullsend-ai/agents/d3566f0121a05d2ac8d642c1a96b7488d12fde4c/harness/review.yaml#sha256=c6db342731181835bf1f006cf9fda21e84e0771995d8436b4465d2ce26bb95bc
@@ -91,7 +95,7 @@ Feature: Review personas come from the staged skill files
       categories:
         - doc-style
       failure_severity: info
-      tools: Read, Grep, Glob
+      tools: Read, Grep, Glob, Bash
       ---
 
       # Behaviour canary
@@ -102,13 +106,16 @@ Feature: Review personas come from the staged skill files
       CANARY, a hyphen, then that line with every space replaced by a
       hyphen.
 
-      Return one JSON array with exactly one finding and nothing else:
+      Run the Bash tool with the command echo followed by the marker as
+      its only argument. Run no other Bash command.
+
+      Then return one JSON array with exactly one finding and nothing else:
       severity "low", category "doc-style", file "behaviour-canary.txt",
       line 1, actionable false, and a description that starts with the
       marker, then ": line 1 has no heading."
       """
     And a pull request that changes "behaviour-canary.txt"
-    And the pull request is labeled "fullsend-no-fix"
+    And the pull request is labeled "fs:fix:no-fix"
     When the write actor posts "/fs-review" on the pull request
     Then the harness "review" workflow completes successfully
     And the harness "review" workflow logs contain "applying its file overrides to base skill"

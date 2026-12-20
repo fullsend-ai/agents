@@ -15,18 +15,25 @@ fetching to these commands when `FULLSEND_FORGE=github`.
 ## PR data fetching
 
 ```bash
-# PR metadata: title, body, author, labels, draft status, head SHA
-PR_DATA=$(gh api "repos/${REPO_FULL_NAME}/pulls/${PR_NUMBER}")
-HEAD_SHA=$(echo "$PR_DATA" | jq -r '.head.sha')
-IS_DRAFT=$(echo "$PR_DATA" | jq -r '.draft')
+# PR metadata: title, body, author, labels, draft status, head SHA.
+# The metadata JSON and body are saved to disk — shell variables do not
+# survive between Bash tool calls; files do. Steps 2b, 3d, 6d, 6e, and
+# dependency scoping read them.
+gh api "repos/$REPO_FULL_NAME/pulls/$PR_NUMBER" > /sandbox/workspace/pr-data.json \
+  && jq -e '.head.sha | strings | length > 0' /sandbox/workspace/pr-data.json > /dev/null \
+  || { echo "PR metadata unavailable — produce a failure result (reason tool-failure)"; exit 1; }
+# jq -r emits a newline, so an empty description is whitespace-only, not zero bytes.
+jq -r '.body // ""' /sandbox/workspace/pr-data.json > /sandbox/workspace/pr-body.txt
+HEAD_SHA=$(jq -r '.head.sha' /sandbox/workspace/pr-data.json)
 # Total commit count, used by "Commit messages" below to detect the
 # commits endpoint's 250-commit fetch cap.
-PR_COMMIT_COUNT=$(echo "$PR_DATA" | jq -r '.commits')
+PR_COMMIT_COUNT=$(jq -r '.commits' /sandbox/workspace/pr-data.json)
 PR_COMMIT_COUNT_FILE=/sandbox/workspace/pr-commit-count
-case "$PR_COMMIT_COUNT" in
-  ''|*[!0-9]*) printf '%s\n' unknown > "$PR_COMMIT_COUNT_FILE" ;;
-  *) printf '%s\n' "$PR_COMMIT_COUNT" > "$PR_COMMIT_COUNT_FILE" ;;
-esac
+if printf '%s' "$PR_COMMIT_COUNT" | grep -Eqxz '[0-9]+'; then
+  printf '%s\n' "$PR_COMMIT_COUNT" > "$PR_COMMIT_COUNT_FILE"
+else
+  printf '%s\n' unknown > "$PR_COMMIT_COUNT_FILE"
+fi
 
 # PR files list — every page, flattened, saved for later Bash calls
 # (shell variables do not survive between calls; files do)
@@ -66,11 +73,11 @@ test -s /sandbox/workspace/pr-diff.txt || echo "EMPTY DIFF — produce a failure
 PR_HEAD=/sandbox/workspace/pr-head; WORK=/sandbox/workspace/pr-head.work; MANIFEST=/sandbox/workspace/pr-head.manifest
 FILES=/sandbox/workspace/pr-files.json
 mkdir -p "$PR_HEAD" "$WORK"; : > "$MANIFEST"; : > "$WORK/failed"; FETCH_START=$(date +%s)
-jq -r '.[] | select(.status == "removed") | "removed \(.filename)"' "$FILES" >> "$MANIFEST"
+jq -r '.[] | select(.status == "removed") | "removed \(.filename | if test("[\\p{Cc}\\p{Zl}\\p{Zp}\\p{Cf}]") then @json else . end)"' "$FILES" >> "$MANIFEST"
 jq -r '.[] | select(.status != "removed") | .filename
-  | select(test("\n") or startswith("/") or test("(^|/)\\.\\.(/|$)")) | "unsafe \(. | @json)"' "$FILES" >> "$MANIFEST"
+  | select(test("[\\p{Cc}\\p{Zl}\\p{Zp}\\p{Cf}]") or startswith("/") or test("(^|/)\\.\\.(/|$)")) | "unsafe \(. | @json)"' "$FILES" >> "$MANIFEST"
 jq -r '.[] | select(.status != "removed") | .filename
-  | select((test("\n") or startswith("/") or test("(^|/)\\.\\.(/|$)")) | not)' "$FILES" > "$WORK/files"
+  | select((test("[\\p{Cc}\\p{Zl}\\p{Zp}\\p{Cf}]") or startswith("/") or test("(^|/)\\.\\.(/|$)")) | not)' "$FILES" > "$WORK/files"
 n=0
 while IFS= read -r f; do
   mkdir -p "$PR_HEAD/$(dirname -- "$f")"
@@ -94,12 +101,43 @@ echo "pr-head: $OK of $ALL files ok in $(( FETCH_END - FETCH_START ))s"
 ## Issue context
 
 ```bash
-# Fetch linked issue metadata from the PR repository. Step 2b resolves bare
-# `#N` and same-repository issue URLs; never fetch contributor-named repos.
-gh api "repos/${REPO_FULL_NAME}/issues/<issue-number>" --jq '{title, body}'
+# Linked issues from the PR repository, written to issue-context.txt for the
+# composer, from the numbers step 2b writes to issue-numbers.txt. Step 2b resolves
+# bare `#N` and same-repository issue URLs; never fetch contributor-named repos.
+# The -available / -incomplete files record the fetch status, as for commit messages;
+# each response is staged in /tmp and appended only when its request succeeded.
+issue_context=/sandbox/workspace/issue-context.txt; fetched=/tmp/issue-fetch.json
+: > "$issue_context"
+touch /sandbox/workspace/issue-numbers.txt
+ok=0; failed=0
+while IFS= read -r n || test -n "$n"; do
+  printf '%s' "$n" | grep -q '[^[:space:]]' || continue
+  printf '%s' "$n" | grep -Eqxz '[1-9][0-9]*' || { echo "skipping a non-numeric issue number" >&2; failed=$(( failed + 1 )); continue; }
+  if gh api "repos/${REPO_FULL_NAME}/issues/${n}" --jq '{number, title, body}' < /dev/null > "$fetched"; then
+    cat "$fetched" >> "$issue_context"; ok=$(( ok + 1 ))
+  else
+    failed=$(( failed + 1 )); echo "issue ${n}: fetch failed" >&2
+  fi
+  if gh api --paginate "repos/${REPO_FULL_NAME}/issues/${n}/comments" \
+    --jq 'map({author: .user.login, body})' < /dev/null > "$fetched"; then
+    cat "$fetched" >> "$issue_context"; ok=$(( ok + 1 ))
+  else
+    failed=$(( failed + 1 )); echo "issue ${n}: comments fetch failed" >&2
+  fi
+done < /sandbox/workspace/issue-numbers.txt
+: > "$fetched"
+{ test "$ok" -gt 0 && echo true || echo false; } > /sandbox/workspace/issue-context-available
+{ test "$failed" -gt 0 && echo true || echo false; } > /sandbox/workspace/issue-context-incomplete
+```
 
-# Fetch issue comments
-gh api "repos/${REPO_FULL_NAME}/issues/<issue-number>/comments"
+## PR author comments
+
+```bash
+# The PR author's own comments on the PR, for the dependency-scope procedure.
+gh api --paginate --slurp "repos/${REPO_FULL_NAME}/issues/${PR_NUMBER}/comments" \
+  | jq --slurpfile pr /sandbox/workspace/pr-data.json \
+    'add // [] | map(select(.user.login == $pr[0].user.login) | .body)' \
+  > /sandbox/workspace/pr-author-comments.json
 ```
 
 ## Commit messages
@@ -126,11 +164,11 @@ printf '%s\n' false > "$COMMIT_MESSAGES_INCOMPLETE_FILE"
 printf '%s\n' false > "$COMMIT_MESSAGES_AVAILABLE_FILE"
 PR_COMMIT_COUNT=unknown
 if test -r "$PR_COMMIT_COUNT_FILE"; then
-  PR_COMMIT_COUNT=$(cat "$PR_COMMIT_COUNT_FILE")
+  PR_COMMIT_COUNT=$(cat /sandbox/workspace/pr-commit-count)
 fi
-case "$PR_COMMIT_COUNT" in
-  ''|*[!0-9]*) PR_COMMIT_COUNT=unknown ;;
-esac
+if ! printf '%s' "$PR_COMMIT_COUNT" | grep -Eqxz '[0-9]+'; then
+  PR_COMMIT_COUNT=unknown
+fi
 if gh api --paginate --slurp "repos/${REPO_FULL_NAME}/pulls/${PR_NUMBER}/commits?per_page=100" > "$COMMITS_FILE"; then
   if jq -r 'add // [] | [.[] | .commit.message] | join("\n---\n")' "$COMMITS_FILE" > "$COMMIT_MESSAGES_FILE"; then
     printf '%s\n' true > "$COMMIT_MESSAGES_AVAILABLE_FILE"
@@ -149,13 +187,15 @@ fi
 ## Dependency-PR scoping
 
 Run once, per the orchestrator's dependency-scope procedure.
-Set `DEP_PRS` to the normalized candidate numbers and `PINNED_SHA` to the
-step 1 head SHA. The example uses pi's config directory. On Claude or
-Codex, replace `PI_CODING_AGENT_DIR` with `CLAUDE_CONFIG_DIR` or
-`CODEX_HOME` respectively.
+Write the candidate PR numbers as digits only (no `#`), one per
+line, with your file-writing tool to `/sandbox/workspace/dep-candidates.txt`; `DEP_PRS`
+is read from it. Set `PINNED_SHA` to the step 1 head SHA. The example
+uses pi's config directory. On Claude or Codex, replace
+`PI_CODING_AGENT_DIR` with `CLAUDE_CONFIG_DIR` or `CODEX_HOME`
+respectively.
 
 ```bash
-DEP_PRS="<candidate PR numbers>" PINNED_SHA="<step 1 head SHA>" bash "${PI_CODING_AGENT_DIR}/skills/pr-review-github/scripts/dependency-scope.sh"
+DEP_PRS=$(tr '\n' ' ' < /sandbox/workspace/dep-candidates.txt) PINNED_SHA="<step 1 head SHA>" bash "${PI_CODING_AGENT_DIR}/skills/pr-review-github/scripts/dependency-scope.sh"
 ```
 
 ## Prior review comparison
@@ -173,9 +213,9 @@ COMPARE_INCOMPLETE_FILE=/sandbox/workspace/pr-compare-incomplete
 COMPARE_COMPLETE_FILTER='def safe_path: type == "string" and length > 0 and test("^[ -~]+$") and (test("(^/|/$|//|(^|/)\\.\\.?(/|$)|[\\\\\\r\\n<>])") | not); def binary_path: type == "string" and test("\\.(?i:png|jpe?g|gif|webp|bmp|ico|svgz|pdf|zip|gz|tgz|bz2|xz|7z|tar|mp3|mp4|mov|avi|webm|woff2?|ttf|otf|eot|wasm|exe|dll|so|dylib|jar|class|psd|ai|sketch)$"); def usable_patch: (.patch | type == "string" and length > 0); def content_free_rename: (.status == "renamed" and .additions == 0 and .deletions == 0 and (.previous_filename | safe_path)); type == "object" and (.status == "ahead" or .status == "identical") and (.behind_by == 0) and (.total_commits | type == "number") and (.files | type == "array") and ((.files | length) < 300) and all(.files[]?; (.filename | safe_path) and (.previous_filename == null or (.previous_filename | safe_path)) and (usable_patch or (.filename | binary_path) or content_free_rename))'
 INCOMPLETE_COMPARE=true
 CHANGED_FILES=all
-if ! { printf '%s\n' true > "$COMPARE_INCOMPLETE_FILE" \
-  && printf '%s\n' all > "$CHANGED_FILES_FILE" \
-  && cp /sandbox/workspace/pr-diff.txt "$INCREMENTAL_DIFF"; }; then
+if ! printf '%s\n' true > "$COMPARE_INCOMPLETE_FILE" \
+  || ! printf '%s\n' all > "$CHANGED_FILES_FILE" \
+  || ! cp /sandbox/workspace/pr-diff.txt "$INCREMENTAL_DIFF"; then
   echo "cannot initialize fail-closed compare state" >&2
   exit 1
 fi
@@ -196,20 +236,22 @@ elif jq -e "$COMPARE_COMPLETE_FILTER" "$COMPARE_FILE" >/dev/null \
   fi
 fi
 
-CHANGED_FILES=$(cat "$CHANGED_FILES_FILE")
+CHANGED_FILES=$(cat /sandbox/workspace/pr-changed-files.txt)
 ```
 
 ## Interactive mode (non-pipeline)
 
 ```bash
+# Write the review comment to /tmp/review-body.md with your file-writing
+# tool first; it quotes PR content, so it never goes on the command line.
 # Approve
-gh pr review <number> --approve --body "<review comment>"
+gh pr review <number> --repo <owner/repo> --approve --body-file /tmp/review-body.md
 
 # Request changes
-gh pr review <number> --request-changes --body "<review comment>"
+gh pr review <number> --repo <owner/repo> --request-changes --body-file /tmp/review-body.md
 
 # Comment only
-gh pr review <number> --comment --body "<review comment>"
+gh pr review <number> --repo <owner/repo> --comment --body-file /tmp/review-body.md
 ```
 
 ## GraphQL access

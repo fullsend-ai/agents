@@ -8,6 +8,21 @@ Review-feedback specialist that reads review comments on open PRs, implements ta
 
 No additional setup is required beyond the standard fullsend configuration.
 
+### Label naming compatibility
+
+Default writers now emit canonical `fs:*` labels. The harness accepts
+`fs:fix:no-fix` alongside `fullsend-no-fix`, and `fs:fix:opt-in` alongside
+`fullsend-fix`, with the existing trigger and authorization rules. The stop
+label still affects only automatic fix runs; the opt-in label only enables
+the existing review-driven path for a human-authored PR.
+
+The pre- and post-scripts read both `fullsend-fix-budget/N` and
+`fs:fix:budget/N`. The smallest valid value below the configured bot cap wins
+across both spellings. These labels never increase the cap or change the
+human command budget. Updating agents alone does not update fullsend's
+built-in dispatch workflows; deploy compatible platform readers before
+switching writers.
+
 ## How it helps
 
 - Review feedback is addressed quickly — often before the reviewer checks back.
@@ -22,7 +37,7 @@ The fix agent runs automatically when the [review agent](review.md) submits a
 
 It can also be triggered manually with the `/fs-fix` command.
 
-The harness also declares a CEL `trigger:` for fullsend's harness dispatch, on GitHub and GitLab only: `/fs-fix` from a human on a same-repo PR/MR, or a "changes requested" review from a `*-review[bot]` reviewer on a same-repo PR that is bot-authored or labeled `fullsend-fix` and is not labeled `fullsend-no-fix`. It has no Jira path. Dispatch does not evaluate it for the built-in fix agent yet, so the routing above is what runs today.
+The harness also declares a CEL `trigger:` for fullsend's harness dispatch, on GitHub and GitLab only: `/fs-fix` from a human on a same-repo PR/MR, or a "changes requested" review from a `*-review[bot]` reviewer on a same-repo PR that is bot-authored or labeled `fs:fix:opt-in` and is not labeled `fs:fix:no-fix`. It has no Jira path. Dispatch does not evaluate it for the built-in fix agent yet, so the routing above is what runs today.
 
 ## Commands
 
@@ -51,18 +66,25 @@ command. The text gives you direct control over what to fix:
   contiguous fix-agent commits at HEAD and redo that work
   ([details](#squashing-or-redoing-fix-agent-commits))
 
-`/fs-fix-stop` adds the `fullsend-no-fix` label to the PR, preventing any
-further automatic fix runs. Manual `/fs-fix` commands still work.
-Remove the label or use `/fs-fix` to re-engage.
+`/fs-fix-stop` prevents further automatic fix runs on the PR. The installed
+Fullsend workflow chooses the label. Workflows predating
+[the writer migration](https://github.com/fullsend-ai/fullsend/pull/10565)
+apply `fullsend-no-fix`. Updated workflows apply `fs:fix:no-fix`.
+Either label stops automatic fixes. Remove both labels if present to
+resume automatic runs. Manual `/fs-fix` commands still work.
 
 ## Control labels
 
 | Label | Meaning |
 |-------|---------|
-| `fullsend-no-fix` | Prevents automatic fix runs on this PR. Applied by `/fs-fix-stop`. Manual `/fs-fix` commands are unaffected. |
-| `fullsend-fix-budget/N` | Lowers the automatic fix cap for this PR to `N` (a positive integer below `ITERATION_CAP`). Set by a maintainer; the review agent cannot add or remove it. A label that is not a positive integer, is oversized, or is not lower than `ITERATION_CAP` is ignored; with several valid labels the smallest `N` wins. `needs-human` and the stop message use the lowered cap. Manual `/fs-fix` commands are unchanged and keep `ITERATION_CAP_HUMAN`. |
-| `needs-human` | The fix agent is approaching its iteration cap and needs human direction. Applied automatically when an automatic fix iteration reaches the warning threshold. |
-| `fix-agent-failed` | Last-resort fallback applied to the PR when the post-fix script fails and cannot post a failure comment even after retrying transient forge errors. Does not trigger or block the agent — it exists purely so the failure stays discoverable when the forge outage also swallows the comment. |
+| `fs:fix:no-fix` (legacy `fullsend-no-fix`) | Applied by `/fs-fix-stop`. Either spelling prevents automatic fix runs on this PR. Manual `/fs-fix` commands are unaffected. |
+| `fs:fix:budget/N` | Lowers the automatic fix cap for this PR to `N` (a positive integer below `ITERATION_CAP`). Set by a maintainer; the review agent cannot add or remove it. A label that is not a positive integer, is oversized, or is not lower than `ITERATION_CAP` is ignored; with several valid labels the smallest `N` wins. `fs:fix:needs-human` and the stop message use the lowered cap. Manual `/fs-fix` commands are unchanged and keep `ITERATION_CAP_HUMAN`. |
+| `fs:fix:needs-human` | The fix agent is approaching its iteration cap and needs human direction. Applied automatically when an automatic fix iteration reaches the warning threshold. |
+| `fs:fix:failed` | Last-resort fallback applied to the PR when the post-fix script fails and cannot post a failure comment even after retrying transient forge errors. Does not trigger or block the agent — it exists purely so the failure stays discoverable when the forge outage also swallows the comment. |
+
+Before upgrading, update failure alerts to match either `fix-agent-failed`
+or `fs:fix:failed`. Test each spelling separately and count each PR
+only once if both labels are present. New failures use only `fs:fix:failed`.
 
 ## Configuration
 
@@ -99,6 +121,10 @@ The fix agent uses the `fix-verification` skill after fixes are implemented: man
 
 The fix agent uses the `fix-result-contract` skill as the canonical owner of the `agent-result.json` handoff contract: schema requirements, the `fullsend-check-output` validation loop, partial-work behavior, failure handling, optional PR title/description proposals, and validation-retry semantics (including carrying `rebased_onto_target`, `merged_target`, `conflict_update`, `history_rewritten`, and the PR metadata fields forward when the runner clears the output directory between retries).
 
+### Skill: `finding-ids`
+
+The review and fix agents share the `finding-ids` skill. It explains the stable `f_…` finding id stamped in review-bot thread comments (`<!-- finding:f_… -->`), how it differs from the per-run number a review summary gives a finding, which stamps to trust, and the fix agent's `fixed` / `declined` / `needs_human` dispositions.
+
 ## How the agent works
 
 The fix agent follows a similar pipeline to the [code agent](code.md), with an additional validation step:
@@ -113,9 +139,89 @@ The fix agent follows a similar pipeline to the [code agent](code.md), with an a
 A fix can leave the PR title or description inaccurate, for example after content moves to a different file or a test count changes. When that happens the agent proposes a replacement in the optional `pr_title` / `pr_body` fields of `agent-result.json`, and the post-script applies it. GitHub uses `gh pr edit` with the body passed through `--body-file -`. GitLab uses the merge request update API (`title` / `description`). The update happens only when all of these hold:
 
 - the output passed schema validation and the post-script's secret scan of `agent-result.json`;
+- the final description, after the normalization below, passes a second secret scan. Removing a `fullsend:work-item` comment can join text that was separate when `agent-result.json` was scanned, so a credential split by such a comment is caught here. If the scan finds a secret or cannot run, only the body update is skipped with a warning;
 - the live value still matches the SHA-256 the agent recorded for the value it read (`pr_title_base_sha256` / `pr_body_base_sha256`). A human edit made after the agent read the value and before the post-script's check is not overwritten; the field is skipped with a warning instead. The check and the write are separate API calls, because neither `gh pr edit` nor the GitLab MR update offers a conditional write, so an edit landing in the short window between them can still be overwritten.
 
-A field the agent did not propose is left unchanged. When the body is replaced, the existing issue-closing reference and the `### Post-script verification` section are kept. Before the body is written, the post-script checks that the merged body still shows them outside fenced code and HTML comments. If a proposal's Markdown could hide them (for example an unclosed code fence or HTML comment), only the body update is skipped with a warning; the post-script does not close or change the agent's Markdown, and a valid title update still applies. The outcome is noted in the summary comment. A failed update is logged as a warning and does not fail the run or block the summary.
+A field the agent did not propose is left unchanged. When the body is replaced, the existing issue-closing reference and the `### Post-script verification` section are kept. Before the body is written, the post-script checks that the merged body still shows them outside fenced code and HTML comments. If a proposal's Markdown could hide them (for example an unclosed code fence or HTML comment), only the body update is skipped with a warning; the post-script does not close or change the agent's Markdown, and a valid title update still applies. The outcome is noted in the summary comment.
+
+The body update also preserves origin metadata. A Jira-originated PR/MR created by the [code agent](code.md#multi-forge-support) carries a `<!-- fullsend:work-item {...} -->` comment under the `### Post-script verification` heading. This record belongs to the post-script, so a body update keeps the existing record in that footer, and the agent cannot add, change or promote one:
+
+- every `fullsend:work-item` comment in the proposed text is removed, including multiline, differently spaced or cased, and nested forms, and an unclosed opener that would hide the footer. The comment is removed before closing keywords (`Fixes`, `Closes`, ...) are stripped, and the whole normalization repeats until the text stops changing. A keyword split by a comment, or separated from its issue reference by one, is therefore still removed;
+- an example of the comment inside Markdown code (an inline code span or a fenced block) is literal text, not a record, so it is kept and does not block the update. Only comments outside code are removed or counted. A fence the proposal never closes would hide the footer, so that update is skipped. The code agent's creation path shelters inline spans and closed fences only, so it also removes a comment in indented code;
+- if the current body holds an origin record that the update cannot keep in the selected footer (for example a record in the description, under an earlier heading, or duplicated), the body update is skipped with a warning and the record is not moved. The summary comment reports the body as not updated because the origin metadata is ambiguous, and a valid title update still applies;
+- a PR/MR without an origin record gets none from a body update. A Jira link in the description does not create one.
+
+This applies on GitHub and GitLab. A failed update is logged as a warning and does not fail the run or block the summary.
+
+### Finding threads
+
+On GitHub, the fix run settles the review bot's inline finding threads, so you
+do not have to find and close them yourself.
+
+1. **Pre-script.** `pre-fix.sh` reads the PR's review threads and writes every
+   open thread whose first comment is from the review bot (`<org>-review[bot]`,
+   `fullsend-ai-review[bot]`, or `<FULLSEND_APP_SET>-review[bot]`) and carries
+   one `<!-- finding:f_… -->` stamp. Each entry has the id, a link, and every
+   comment, human replies included. The file is
+   `${RUNNER_TEMP}/fullsend-fix-finding-threads.json`, mounted in the sandbox as
+   `/sandbox/workspace/finding-threads.json`.
+2. **Agent.** The agent addresses each thread and records the thread's
+   `finding_id` with one `disposition` on the action: `fixed`, `declined`
+   (invalid, duplicate, or no longer needed), or `needs_human` (a valid or
+   uncertain concern the agent did not settle). Actions for a standalone
+   `/fs-fix` instruction have no id.
+3. **Post-script.** After the push, `process-fix-result.py` reads the live
+   threads again. It acts only on threads that the review bot started with that
+   exact stamp. On the finding's current thread, it first posts a reply
+   explaining the outcome. A `fixed` reply links the pushed commit. It then
+   resolves the thread for `fixed` and `declined`. A `needs_human` thread gets
+   the reply and stays open. A hidden marker in the reply keeps a rerun from
+   posting it twice.
+4. **Duplicate threads.** Each review run posts an open finding again, so one
+   id can have a thread from each run. The current thread is the one whose
+   first comment is strictly newer than every other thread with that id,
+   resolved or not. This is the same rule the review post-script uses. Each
+   older open copy gets a reply that links the current thread (also with a
+   hidden marker), and then it is resolved. Copies are handled only after the
+   current thread is settled: replied and resolved (or already resolved) for
+   `fixed` and `declined`, or replied for `needs_human`. For `needs_human` the
+   post-script re-reads the current thread before each copy and stops when it
+   is no longer open, so the finding always keeps an open thread. When the
+   first-comment times do not show a single newest thread (a tie or a missing
+   time), no thread is changed and each open one is listed.
+
+The post-script leaves a thread open and changes nothing in it when:
+
+- no open review-bot thread carries the id, or several do and the newest
+  cannot be told apart;
+- the stamp is only in a thread a human started;
+- the threads or the thread's comments could not be read completely;
+- the PR head is no longer the commit this run pushed. GitHub moves the PR
+  head a few seconds after a push, so while the PR still shows the head the
+  push replaced, the post-script reads the threads again for up to 30 seconds
+  before it gives up;
+- a human replied after the pre-script built the manifest, or edited a reply
+  after it (the live text no longer matches the manifest), so the agent never
+  saw that text;
+- the result gave the id more than one action, or the result was not
+  schema-validated and secret-scanned;
+- it is an older copy and the current thread was not settled, or (for
+  `needs_human`) the current thread is resolved, gone, or cannot be re-read.
+
+The post-script also resolves outdated review-bot threads under the same
+conditions as the review post-script: the thread is unresolved and
+outdated, and every one of its comments is fully read, outdated, and from
+the review bot. The sweep never touches a thread a finding action names,
+whatever its outcome, and runs only when the result was schema-validated and
+secret-scanned, the threads were read completely, and the PR head is still the
+commit this run pushed.
+
+The summary comment lists threads it resolved. Under **Finding threads that
+need attention** it lists each thread left open or that failed to update, with
+a link and a next step: resolve it manually, or rerun `/fs-fix` with
+instructions. A failed reply or resolve is reported there and never fails the
+run. If the reply fails, the thread is not resolved. GitLab merge requests are
+not changed yet.
 
 ### Signed-off-by trailers
 
@@ -241,7 +347,7 @@ updates the remote PR branch.
 
 | Input | Source | How it gets there |
 |-------|--------|-------------------|
-| Human instruction | Free text after `/fs-fix` in the comment | Extracted by the workflow, passed as `HUMAN_INSTRUCTION` env var (up to 10,000 bytes) |
+| Human instruction | Free text after `/fs-fix` in the comment | Extracted by the workflow, passed as `HUMAN_INSTRUCTION` env var (up to 10,000 bytes). On GitHub, `pre-fix.sh` also writes it whole to `${RUNNER_TEMP}/fullsend-fix-human-instruction.txt`, injected as `human-instruction.txt`, so a multi-line instruction is read in full |
 | PR diff | Forge-specific skill | Same as bot-triggered |
 | Project CI | Forge-specific skill | Same as bot-triggered |
 | Repository checkout | Full repo at PR HEAD | Same as bot-triggered |
@@ -286,9 +392,11 @@ diagnosis in the PR summary.
 This is worth being explicit about, because the fix agent's scope is narrower
 than you might expect:
 
-- **Inline PR review comments.** The agent reads the consolidated review body,
-  not individual line-level comments. If you need the agent to act on a
-  specific inline comment, copy the relevant text into a `/fs-fix` instruction.
+- **Inline PR review comments, apart from finding threads.** The agent reads
+  the consolidated review body and, on GitHub, the open review-bot finding
+  threads with their replies (see [Finding threads](#finding-threads)). It
+  does not read other line-level comments. If you need the agent to act on
+  one, copy the relevant text into a `/fs-fix` instruction.
 - **Other PR comments.** General discussion comments on the PR are not part of
   the agent's input. Only the review body and the `/fs-fix` instruction are
   read.
@@ -321,12 +429,12 @@ instruction supports multi-line text (up to 10,000 bytes).
 The fix agent enforces iteration caps to prevent infinite review-fix loops:
 
 - **Automatic:** up to 5 iterations per PR (configurable). A maintainer can
-  lower this for a single PR with a `fullsend-fix-budget/N` label
+  lower this for a single PR with a `fs:fix:budget/N` label
   ([control labels](#control-labels)).
 - **Manual (`/fs-fix`):** up to 10 total iterations per PR (configurable), shared
   across automatic and manual triggers.
 - When an automatic run is approaching its cap, the agent applies the
-  `needs-human` label.
+  `fs:fix:needs-human` label.
 - Each `/fs-fix` comment cancels any in-flight fix run for the same PR and
   starts a new one.
 

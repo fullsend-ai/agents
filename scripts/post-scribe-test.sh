@@ -28,7 +28,7 @@ cat > "${MOCK_BIN}/fullsend" <<MOCKEOF
 #!/usr/bin/env bash
 echo "fullsend \$*" >> "${FULLSEND_LOG}"
 # Record the Jira credentials the CLI reads from its environment.
-echo "token=\${FULLSEND_JIRA_TOKEN-unset} email=\${FULLSEND_JIRA_EMAIL-unset}" >> "${FULLSEND_ENV_LOG}"
+echo "token=\${FULLSEND_JIRA_TOKEN-unset} email=\${FULLSEND_JIRA_EMAIL-unset} client-id=\${FULLSEND_JIRA_CLIENT_ID-unset} client-secret=\${FULLSEND_JIRA_CLIENT_SECRET:+set}" >> "${FULLSEND_ENV_LOG}"
 if [[ "\$1" == "issues" ]] && [[ "\$2" == "create" ]]; then
   if [[ "\$3" == "--help" ]]; then
     echo "Usage: fullsend issues create [flags]"
@@ -84,6 +84,13 @@ for arg in "\$@"; do
   [[ "\${PREV}" == "--data" ]] && DATA="\${arg}"
   PREV="\${arg}"
 done
+
+# OAuth 2.0 client-credentials token request: the body comes on stdin.
+if [[ "\${URL}" == "https://auth.atlassian.com/oauth/token" ]]; then
+  cat > /dev/null
+  printf '{"access_token":"minted-access-token","expires_in":3600}\n200'
+  exit 0
+fi
 
 # Jira Cloud REST API
 if [[ "\${URL}" == *"atlassian.net/rest/api/3"* ]]; then
@@ -651,6 +658,37 @@ run_validated_dir_test "validated-dir-expected-filename" "agent-result.json"
 run_validated_dir_test "validated-dir-fallback-filename" "result.json"
 run_validated_dir_test "validated-dir-neither-filename" "none" "true"
 
+# Provenance is host-selected before contextual labels cross the guard. Keep
+# the absent/null default and the explicit empty-list behavior unchanged.
+LABEL_FIXTURE='{"topics":[],"new_issues":[{"title":"Add dark mode","summary":"Users want dark mode.","body":"## Problem\nNo dark mode.\n\n## Acceptance criteria\n- [ ] Toggle works","confidence":0.9,"public_safe":true,"public_safe_category":null}],"stats":{"notes_processed":1,"topics_extracted":0,"existing_matched":0,"new_proposed":1,"omitted":0}}'
+export SCRIBE_DRY_RUN="true"
+run_test_stdout "github/absent-labels-keep-provenance" "${LABEL_FIXTURE}" \
+  "[DRY RUN] Labels: fs:scribe:meeting-notes"
+run_test_stdout "github/null-labels-keep-provenance" \
+  "$(jq -c '.new_issues[0].labels = null' <<<"${LABEL_FIXTURE}")" \
+  "[DRY RUN] Labels: fs:scribe:meeting-notes"
+for provenance in meeting-notes fs:scribe:meeting-notes; do
+  run_test_stdout "github/${provenance//:/_}-emits-canonical-provenance" \
+    "$(jq -c --arg label "${provenance}" '.new_issues[0].labels = [$label]' <<<"${LABEL_FIXTURE}")" \
+    "[DRY RUN] Labels: fs:scribe:meeting-notes"
+done
+run_test_stdout "github/empty-labels-have-no-provenance" \
+  "$(jq -c '.new_issues[0].labels = []' <<<"${LABEL_FIXTURE}")" \
+  "[DRY RUN] Labels: "
+if ! grep -qFx '    [DRY RUN] Labels: ' "${TMPDIR}/stdout.log"; then
+  echo "FAIL: github/explicit-empty-list-remains-empty"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: github/explicit-empty-list-remains-empty"
+fi
+LABEL_INJECTION_FIXTURE=$(jq -c '.new_issues[0].labels = ["meeting-notes","FS:fix:off","ready-for-review","bug","risk/low","code-agent-failed","team::platform"," area/api","area/api ","safe,fs:code:ready","area/api","team:platform","customer requested"]' <<<"${LABEL_FIXTURE}")
+run_test_stdout "github/dry-run-filters-control-injection" "${LABEL_INJECTION_FIXTURE}" \
+  "[DRY RUN] Labels: fs:scribe:meeting-notes,area/api,team:platform,customer requested"
+export SCRIBE_DRY_RUN="false"
+run_test "github/live-filters-control-injection" "${LABEL_INJECTION_FIXTURE}" \
+  " --label fs:scribe:meeting-notes,area/api,team:platform,customer requested"
+export SCRIBE_DRY_RUN="true"
+
 # --- GitLab test cases (FULLSEND_FORGE=gitlab) ---
 
 # shellcheck disable=SC2031 # FULLSEND_FORGE exported for subshell test runs
@@ -877,6 +915,68 @@ run_slack_test "github/slack-stalled-webhook" "timeout" \
   "WARNING: Slack notification failed (non-fatal)" \
   "--max-time 30"
 
+# ---------------------------------------------------------------------------
+# ::add-mask:: only on GitHub Actions (#2058): other CI systems print the
+# workflow command verbatim, which would put each secret in the job log.
+# ---------------------------------------------------------------------------
+run_mask_test() {
+  local test_name="$1"
+  local gha="$2"
+  local gh_tok="gh-tok-2058-distinct"
+  local gitlab_tok="gitlab-tok-2058-distinct"
+  local jira_tok="jira-tok-2058-distinct"
+  local webhook="https://hooks.slack.com/services/webhook-2058-distinct"
+
+  local run_dir="${TMPDIR}/run-${test_name}"
+  mkdir -p "${run_dir}/iteration-1/output"
+  echo "${SLACK_OK_JSON}" > "${run_dir}/iteration-1/output/agent-result.json"
+  : > "${GH_LOG}"
+  : > "${CURL_LOG}"
+
+  local -a gha_env=(-u GITHUB_ACTIONS)
+  if [[ -n "${gha}" ]]; then
+    gha_env=("GITHUB_ACTIONS=${gha}")
+  fi
+
+  local exit_code=0
+  (cd "${run_dir}" && env "${gha_env[@]}" \
+    GH_TOKEN="${gh_tok}" GITLAB_TOKEN="${gitlab_tok}" JIRA_TOKEN="${jira_tok}" \
+    SCRIBE_SLACK_WEBHOOK_URL="${webhook}" bash "${POST_SCRIPT}") \
+    > "${TMPDIR}/stdout.log" 2>&1 || exit_code=$?
+
+  if [[ ${exit_code} -ne 0 ]]; then
+    echo "FAIL: ${test_name} — exit code ${exit_code}"
+    cat "${TMPDIR}/stdout.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  local secret
+  if [[ "${gha}" == "true" ]]; then
+    for secret in "${gh_tok}" "${gitlab_tok}" "${jira_tok}" "${webhook}"; do
+      if ! grep -qxF "::add-mask::${secret}" "${TMPDIR}/stdout.log"; then
+        echo "FAIL: ${test_name} — missing ::add-mask:: for '${secret}'"
+        cat "${TMPDIR}/stdout.log"
+        FAILURES=$((FAILURES + 1))
+        return
+      fi
+    done
+  elif grep -qF -e "${gh_tok}" -e "${gitlab_tok}" -e "${jira_tok}" -e "${webhook}" \
+       -e "::add-mask::" "${TMPDIR}/stdout.log"; then
+    echo "FAIL: ${test_name} — secret or ::add-mask:: printed outside GitHub Actions"
+    grep -nF -e "${gh_tok}" -e "${gitlab_tok}" -e "${jira_tok}" -e "${webhook}" \
+      -e "::add-mask::" "${TMPDIR}/stdout.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  echo "PASS: ${test_name}"
+}
+
+run_mask_test "github/mask-skipped-outside-gha" ""
+run_mask_test "github/mask-skipped-gha-false" "false"
+run_mask_test "github/mask-printed-on-gha" "true"
+
 # --- Jira tracker test cases (FULLSEND_FORGE=github, FULLSEND_TRACKER=jira) ---
 
 JIRA_NEW_ISSUE='{"topics":[],"new_issues":[{"title":"Add dark mode","summary":"Users want dark mode.","body":"## Problem\nNo dark mode.\n\n## Acceptance criteria\n- [ ] Toggle works","confidence":0.9,"public_safe":true,"public_safe_category":null,"labels":["meeting-notes"]}],"stats":{"notes_processed":1,"topics_extracted":0,"existing_matched":0,"new_proposed":1,"omitted":0}}'
@@ -977,6 +1077,34 @@ for email_case in unset empty blank; do
   fi
 done
 export JIRA_USER_EMAIL="bot@mock.example"
+
+# OAuth 2.0 client credentials (#1926): REST calls send a minted Bearer
+# token to JIRA_API_URL, `fullsend issues create` gets the client variables
+# and no token or email, and the secret reaches no argv and no output.
+JIRA_CLIENT_SECRET_VALUE="client-secret-DO-NOT-LEAK"
+_saved_jira_token="${JIRA_TOKEN}"
+export JIRA_TOKEN=""
+export FULLSEND_JIRA_CLIENT_ID="client-id-1"
+export FULLSEND_JIRA_CLIENT_SECRET="${JIRA_CLIENT_SECRET_VALUE}"
+export JIRA_API_URL="https://mock-gateway.atlassian.net"
+: > "${FULLSEND_ENV_LOG}"
+run_test_stdout "jira/live-client-credentials" "${JIRA_NEW_ISSUE}" \
+  "Created: https://mock.atlassian.net/browse/PROJ-100"
+if grep -qF -- "--oauth2-bearer minted-access-token" "${CURL_LOG}" \
+  && grep -F -- "--oauth2-bearer minted-access-token" "${CURL_LOG}" | grep -qF "${JIRA_API_URL}/rest/api/3/" \
+  && ! grep -qF -- '--user' "${CURL_LOG}" \
+  && grep -qF "token=unset email=unset client-id=client-id-1 client-secret=set" "${FULLSEND_ENV_LOG}" \
+  && ! grep -qF "${JIRA_CLIENT_SECRET_VALUE}" "${CURL_LOG}" "${FULLSEND_LOG}" "${TMPDIR}/stdout.log"; then
+  echo "PASS: jira/live-client-credentials-minted-token-and-cli-env"
+else
+  echo "FAIL: jira/live-client-credentials-minted-token-and-cli-env — expected minted Bearer to JIRA_API_URL, client vars for the CLI, and no secret in argv or output"
+  cat "${FULLSEND_ENV_LOG}" "${CURL_LOG}" 2>/dev/null || true
+  FAILURES=$((FAILURES + 1))
+fi
+unset JIRA_API_URL
+run_test_stdout "jira/live-client-credentials-without-api-url-fails" "${JIRA_NEW_ISSUE}" "" true
+unset FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET
+export JIRA_TOKEN="${_saved_jira_token}"
 
 # The config-backed CLI needs FULLSEND_DIR for tracker.jira.
 unset FULLSEND_DIR
@@ -1145,7 +1273,7 @@ if grep -qF 'LABEL_PUT_DATA=' "${CURL_LOG}" 2>/dev/null; then
   # Extract everything after LABEL_PUT_DATA= on that line.
   LABEL_DATA=$(sed -n 's/^LABEL_PUT_DATA=//p' "${CURL_LOG}" | head -1)
   if echo "${LABEL_DATA}" | jq -e '.update.labels | length > 0' >/dev/null 2>&1 \
-    && echo "${LABEL_DATA}" | jq -e '.update.labels[0].add == "meeting-notes"' >/dev/null 2>&1; then
+    && echo "${LABEL_DATA}" | jq -e '.update.labels[0].add == "fs:scribe:meeting-notes"' >/dev/null 2>&1; then
     echo "PASS: jira/label-put-payload-has-update-labels-add"
   else
     echo "FAIL: jira/label-put-payload-has-update-labels-add — unexpected payload: ${LABEL_DATA}"
@@ -1162,7 +1290,7 @@ JIRA_UNALLOWLISTED_LABELS_ISSUE=$(echo "${JIRA_NEW_ISSUE}" | jq -c '.new_issues[
 run_test_stdout "jira/live-unallowlisted-labels-filtered" "${JIRA_UNALLOWLISTED_LABELS_ISSUE}" \
   "Created: https://mock.atlassian.net/browse/PROJ-100"
 LABEL_DATA=$(sed -n 's/^LABEL_PUT_DATA=//p' "${CURL_LOG}" | head -1)
-if echo "${LABEL_DATA}" | jq -e '.update.labels == [{"add":"meeting-notes"}]' >/dev/null 2>&1; then
+if echo "${LABEL_DATA}" | jq -e '.update.labels == [{"add":"fs:scribe:meeting-notes"}]' >/dev/null 2>&1; then
   echo "PASS: jira/unallowlisted-labels-excluded-from-put"
 else
   echo "FAIL: jira/unallowlisted-labels-excluded-from-put — unexpected payload: ${LABEL_DATA}"
@@ -1170,12 +1298,12 @@ else
 fi
 
 # Custom allowlist: operator-specified allowlist permits multiple configured labels
-export SCRIBE_JIRA_LABELS="meeting-notes,team-a"
+export SCRIBE_JIRA_LABELS="fs:scribe:meeting-notes,team-a"
 JIRA_CUSTOM_ALLOWLIST_ISSUE=$(echo "${JIRA_NEW_ISSUE}" | jq -c '.new_issues[0].labels = ["meeting-notes", "team-a", "unapproved"]')
 run_test_stdout "jira/live-custom-allowlist-applied" "${JIRA_CUSTOM_ALLOWLIST_ISSUE}" \
   "Created: https://mock.atlassian.net/browse/PROJ-100"
 LABEL_DATA=$(sed -n 's/^LABEL_PUT_DATA=//p' "${CURL_LOG}" | head -1)
-if echo "${LABEL_DATA}" | jq -e '.update.labels == [{"add":"meeting-notes"},{"add":"team-a"}]' >/dev/null 2>&1; then
+if echo "${LABEL_DATA}" | jq -e '.update.labels == [{"add":"fs:scribe:meeting-notes"},{"add":"team-a"}]' >/dev/null 2>&1; then
   echo "PASS: jira/custom-allowlist-permitted-labels"
 else
   echo "FAIL: jira/custom-allowlist-permitted-labels — unexpected payload: ${LABEL_DATA}"
@@ -1183,12 +1311,27 @@ else
 fi
 unset SCRIBE_JIRA_LABELS
 
+# A legacy-only allowlist is aliased to the canonical spelling, so the
+# canonical provenance label is still applied
+export SCRIBE_JIRA_LABELS="meeting-notes"
+run_test_stdout "jira/legacy-only-allowlist-applies-canonical-provenance" "${JIRA_NEW_ISSUE}" \
+  "Created: https://mock.atlassian.net/browse/PROJ-100"
+LABEL_DATA=$(sed -n 's/^LABEL_PUT_DATA=//p' "${CURL_LOG}" | head -1)
+if echo "${LABEL_DATA}" | jq -e '.update.labels == [{"add":"fs:scribe:meeting-notes"}]' >/dev/null 2>&1; then
+  echo "PASS: jira/legacy-only-allowlist-aliases-canonical-provenance"
+else
+  echo "FAIL: jira/legacy-only-allowlist-aliases-canonical-provenance — unexpected payload: ${LABEL_DATA}"
+  FAILURES=$((FAILURES + 1))
+fi
+unset SCRIBE_JIRA_LABELS
+
 # Label with comma is rejected by format regex and not split into multiple labels
+
 JIRA_COMMA_LABEL_ISSUE=$(echo "${JIRA_NEW_ISSUE}" | jq -c '.new_issues[0].labels = ["label,with,comma", "meeting-notes"]')
 run_test_stdout "jira/live-label-with-comma-rejected-not-split" "${JIRA_COMMA_LABEL_ISSUE}" \
   "Created: https://mock.atlassian.net/browse/PROJ-100"
 LABEL_DATA=$(sed -n 's/^LABEL_PUT_DATA=//p' "${CURL_LOG}" | head -1)
-if echo "${LABEL_DATA}" | jq -e '.update.labels == [{"add":"meeting-notes"}]' >/dev/null 2>&1; then
+if echo "${LABEL_DATA}" | jq -e '.update.labels == [{"add":"fs:scribe:meeting-notes"}]' >/dev/null 2>&1; then
   echo "PASS: jira/label-with-comma-rejected-and-not-split"
 else
   echo "FAIL: jira/label-with-comma-rejected-and-not-split — unexpected payload: ${LABEL_DATA}"
@@ -1199,14 +1342,14 @@ fi
 # 64-char boundary label is preserved.
 LONG_LABEL="this-label-is-sixty-five-characters-long-which-exceeds-the-max-65"
 BOUNDARY_64_LABEL="label-with-exact-length-of-sixty-four-characters-boundary-case64"
-export SCRIBE_JIRA_LABELS="meeting-notes,${LONG_LABEL},${BOUNDARY_64_LABEL}"
+export SCRIBE_JIRA_LABELS="fs:scribe:meeting-notes,${LONG_LABEL},${BOUNDARY_64_LABEL}"
 JIRA_LONG_LABEL_ISSUE=$(echo "${JIRA_NEW_ISSUE}" | jq -c --arg long "${LONG_LABEL}" --arg b64 "${BOUNDARY_64_LABEL}" \
   '.new_issues[0].labels = [$long, $b64, "meeting-notes"]')
 run_test_stdout "jira/live-label-over-64-chars-filtered" "${JIRA_LONG_LABEL_ISSUE}" \
   "Created: https://mock.atlassian.net/browse/PROJ-100"
 LABEL_DATA=$(sed -n 's/^LABEL_PUT_DATA=//p' "${CURL_LOG}" | head -1)
 if echo "${LABEL_DATA}" | jq -e --arg b64 "${BOUNDARY_64_LABEL}" \
-  '.update.labels == [{"add":$b64},{"add":"meeting-notes"}]' >/dev/null 2>&1; then
+    '.update.labels == [{"add":"fs:scribe:meeting-notes"},{"add":$b64}]' >/dev/null 2>&1; then
   echo "PASS: jira/label-over-64-chars-filtered"
 else
   echo "FAIL: jira/label-over-64-chars-filtered — unexpected payload: ${LABEL_DATA}"
@@ -1246,7 +1389,7 @@ fi
 export SCRIBE_DRY_RUN="true"
 JIRA_DRY_RUN_FILTER_ISSUE=$(echo "${JIRA_NEW_ISSUE}" | jq -c '.new_issues[0].labels = ["meeting-notes", "unapproved-label"]')
 run_test_stdout "jira/dry-run-filters-labels-in-output" "${JIRA_DRY_RUN_FILTER_ISSUE}" \
-  "[DRY RUN] Labels: meeting-notes"
+  "[DRY RUN] Labels: fs:scribe:meeting-notes"
 if grep -qF "unapproved-label" "${TMPDIR}/stdout.log"; then
   echo "FAIL: jira/dry-run-filters-labels-in-output — unapproved label leaked into stdout"
   FAILURES=$((FAILURES + 1))

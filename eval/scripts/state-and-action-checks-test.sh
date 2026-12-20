@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tests for the expected_state judge in every agent's eval.yaml and the
-# expected_review_action judge in eval/review/eval.yaml. The action must come
+# Tests for expected_state in every agent and the review label and action
+# judges in eval/review/eval.yaml. The action must come
 # from the evaluated run's write-up only: the current section of the review
 # agent's sticky comment. Fully offline: the real judge blocks are extracted
 # with yq and run against synthetic states.
@@ -35,6 +35,12 @@ for agent in triage review code fix retro; do
   extract "$agent" expected_state
 done
 extract review expected_review_action
+extract review required_labels
+extract review forbidden_labels
+extract review risk_label_present
+for case_id in 001-risk-low-typo-fix 002-risk-high-auth-change 004-tool-owned-codecov-filename; do
+  yq -o=json '.labels' "${EVAL_DIR}/review/cases/${case_id}/annotations.yaml" > "$TMP/${case_id%%-*}.json"
+done
 
 python3 - "$TMP" <<'PY'
 import base64
@@ -93,6 +99,27 @@ for agent in ["triage", "review", "code", "fix", "retro"]:
     expect(f"{agent}: missing fixture-state.json fails", check,
            {"files": {}, "annotations": {"state": "open"}}, False, "not found")
 
+# Run the checked-in exclusions against both generations of review writers.
+for case, tier in [("001", "high"), ("002", "low"), ("004", "critical")]:
+    with open(os.path.join(tmp, case + ".json"), encoding="utf-8") as f:
+        annotations = {"labels": json.load(f)}
+    for prefix in ["fs:review:risk/", "risk/"]:
+        label = prefix + tier
+        outputs = outputs_for({"labels": [label]}, annotations)
+        expect(f"{case}: reject {label}", load("review", "forbidden_labels"),
+               outputs, False, "Forbidden labels present")
+        expect(f"{case}: recognize {label}", load("review", "risk_label_present"),
+               outputs, True, "Risk label present")
+
+for expected in ["risk/high", "fs:review:risk/high"]:
+    for actual, match in [("risk/high", True), ("fs:review:risk/high", True),
+                          ("fs:review:risk/low", False), ("area/risk/high", False)]:
+        outputs = outputs_for({"labels": [actual]}, {"labels": {"required": [expected], "forbidden": [expected]}})
+        expect(f"require {expected} with {actual}", load("review", "required_labels"),
+               outputs, match, "All required" if match else "Missing labels")
+        expect(f"forbid {expected} with {actual}", load("review", "forbidden_labels"),
+               outputs, not match, "Forbidden labels present" if match else "No forbidden labels found")
+
 # --- expected_review_action ------------------------------------------------
 
 check = load("review", "expected_review_action")
@@ -127,6 +154,14 @@ def comment(body):
     return {"author": "eval-bot", "body": body, "created_at": "2026-01-01T00:00:00Z"}
 
 
+NOTICE = "<!-- fullsend:review-notice -->"
+
+
+def notice(reason):
+    """A stale-head or failure notice as fullsend post-review posts it after #9399 (postreview.go)."""
+    return comment(NOTICE + "\n## Review\n\n**Reason:** " + reason)
+
+
 def review(state):
     return {"author": "eval-bot", "state": state, "body": "See the review comment."}
 
@@ -157,8 +192,16 @@ ACTION_CASES = [
      [sticky(COMMENT + "\n" + APPROVE)], ["comment"], False, "found 2"),
     # post-review omits the marker on purpose in these: abstain, don't fail.
     ("no marker in the sticky is not scored", [sticky("No marker here.")], ["comment"], None, "Not scored"),
-    ("stale-head notice is not scored",
+    ("stale-head notice in the sticky is not scored (fullsend before #9399)",
      [sticky("**Reason:** stale-head")], ["comment"], None, "Not scored"),
+    # fullsend-ai/fullsend#9399: notices post as their own comment under the
+    # review-notice marker, and the run leaves no review-agent sticky.
+    ("stale-head notice comment is not scored", [notice("stale-head")], ["comment"], None, "only a review notice"),
+    ("failure notice comment is not scored", [notice("agent-failure")], ["comment"], None, "only a review notice"),
+    ("a notice beside the run's review: the review is scored",
+     [notice("stale-head"), sticky(COMMENT)], ["comment"], True, "is allowed"),
+    ("notice marker not on the first line is not a notice",
+     [comment("Quoting:\n" + NOTICE + "\n**Reason:** stale-head")], ["comment"], False, "found 0"),
     ("marker text mid-line is not a marker",
      [sticky("See <!-- fullsend:review-findings-v2:Zm9v -->")], ["comment"], None, "Not scored"),
     # Malformed markers never pass.

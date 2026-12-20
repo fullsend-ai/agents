@@ -1,0 +1,25 @@
+{
+  "PROJ-42": {
+    "key": "PROJ-42",
+    "fields": {
+      "parent": {"key": "FEAT-8"},
+      "attachment": []
+    }
+  },
+  "FEAT-8": {
+    "key": "FEAT-8",
+    "fields": {
+      "attachment": [
+        {
+          "id": "201",
+          "filename": "review.md",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 7,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/201",
+          "mock_body": "review\n"
+        }
+      ]
+    }
+  }
+}

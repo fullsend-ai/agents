@@ -1,0 +1,117 @@
+{
+  "PROJ-42": {
+    "key": "PROJ-42",
+    "fields": {
+      "attachment": [
+        {
+          "id": "1317730",
+          "filename": "RHAISTRAT-3189-review.md",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 15,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/1317730",
+          "mock_body": "revised review\n"
+        },
+        {
+          "id": "1303257",
+          "filename": "RHAISTRAT-3189-review.md",
+          "created": "2026-11-10T10:00:00.000+0000",
+          "size": 16,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/1303257",
+          "mock_body": "original review\n"
+        },
+        {
+          "id": "10",
+          "filename": "numeric-id.md",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 15,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/10",
+          "mock_body": "numeric winner\n"
+        },
+        {
+          "id": "9",
+          "filename": "numeric-id.md",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 14,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/9",
+          "mock_body": "numeric loser\n"
+        },
+        {
+          "id": "23",
+          "filename": "../url.md",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 14,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/23?copy=b",
+          "mock_body": "same endpoint\n"
+        },
+        {
+          "id": "23",
+          "filename": "/etc/url.md",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 14,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/23?copy=a",
+          "mock_body": "same endpoint\n"
+        },
+        {
+          "id": "24",
+          "filename": "/etc/x.md",
+          "created": "2026-11-10T10:00:00.000+0000",
+          "size": 15,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/24",
+          "mock_body": "basename loser\n"
+        },
+        {
+          "id": "25",
+          "filename": "../x.md",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 16,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/25",
+          "mock_body": "basename winner\n"
+        },
+        {
+          "id": "26",
+          "filename": "café # notes.md",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 12,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/26",
+          "mock_body": "newer notes\n"
+        },
+        {
+          "id": "27",
+          "filename": "café _ notes.md",
+          "created": "2026-11-10T10:00:00.000+0000",
+          "size": 12,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/27",
+          "mock_body": "older notes\n"
+        },
+        {
+          "id": "29",
+          "filename": "README.md",
+          "created": "2026-11-10T10:00:00.000+0000",
+          "size": 19,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/29",
+          "mock_body": "older case variant\n"
+        },
+        {
+          "id": "28",
+          "filename": "readme.md",
+          "created": "2026-11-19T21:50:20.347+0000",
+          "size": 19,
+          "mimeType": "text/markdown",
+          "content": "https://acme.atlassian.net/rest/api/3/attachment/content/28",
+          "mock_body": "newer case variant\n"
+        }
+      ]
+    }
+  }
+}
