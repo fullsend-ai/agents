@@ -543,8 +543,8 @@ judges:
       passed_tests (top-level tests `go test -v` reported as PASS): deleting
       whole test functions would otherwise satisfy every deletion count and
       leave a green `go test` with less coverage. Reported in every run but
-      not counted in the nightly verdict until the gate runs sandboxed in
-      CI (see thresholds below).
+      not counted in the nightly verdict, and given no threshold, until the
+      gate runs sandboxed in CI (fullsend-ai/agents#2517).
     check: |
       try:
           import json
@@ -686,11 +686,6 @@ thresholds:
     min_pass_rate: 1.0
   removed_symbols:
     min_pass_rate: 1.0
-  # The bar for when the build/test gate runs. Until it runs sandboxed in
-  # CI (fullsend-ai/agents#2517), aggregate-nightly.sh gives fixture_checks
-  # no vote: with the gate off it sees a deleted preserved test, but not an
-  # emptied or failing one, nor a PR head that does not compile.
-  fixture_checks:
-    min_pass_rate: 1.0
+  # fixture_checks: none until its gate runs sandboxed (fullsend-ai/agents#2517).
   expected_state:
     min_pass_rate: 1.0

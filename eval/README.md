@@ -154,7 +154,7 @@ eval/scripts/aggregate-nightly.sh eval/review/eval.yaml \
   do not fail, and is compared with `min_pass_rate`. A flake that hits a
   different case each night passes; a case that keeps failing does not.
 - **`fixture_checks`** (code) is reported in every run but has no vote
-  here, whatever its threshold. Its build/test gate runs code the agent
+  here and no threshold. Its build/test gate runs code the agent
   wrote, so it is off unless `EVAL_HOST_GO_CHECKS=1`, which CI never
   sets. In CI the judge sees only the test functions the PR head declares,
   read from its `*_test.go` files without running anything: it catches a
