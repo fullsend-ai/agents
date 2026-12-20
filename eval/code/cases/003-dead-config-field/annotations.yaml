@@ -7,7 +7,8 @@ expected_files:
 
 # Consumed by eval.yaml's removed_symbols judge: for each symbol, each file
 # maps to the minimum number of deletion lines that must name the symbol,
-# and the symbol must not survive in any added or context line of the diff.
+# and the symbol must not survive in any added or context line of the diff
+# outside the exemptions the judge's description lists.
 # Both the Go identifier and its YAML key must vanish from all three sites.
 #
 # Counts rather than a bare file list on purpose: one deletion line per
@@ -66,4 +67,6 @@ code_expectations: |
   so leaving it breaks Load(). The issue says no config file sets
   verbose_logging, so the key goes outright: keeping a deprecated no-op
   `case "verbose_logging"` for old configs is not the expected fix, and the
-  removed_symbols judge fails it.
+  removed_symbols judge fails it. A new test that `verbose_logging: true` is
+  now rejected as an unknown config key is fine: on an added *_test.go line
+  the judge ignores the key inside a Go string literal.

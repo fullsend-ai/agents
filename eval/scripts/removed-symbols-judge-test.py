@@ -99,6 +99,22 @@ DELETE_TEST = hunk(
     ' \tif cfg.Name != "x" {',
 )
 COMPLETE = "\n".join([DELETE_CONFIG, DELETE_FIELDS, DELETE_TEST])
+# A test a correct fix may add: the removed key is now an unknown key. Every
+# mention sits inside a Go string or raw-string literal.
+REJECT_TEST = hunk(
+    "config/config_test.go",
+    "+func TestLoadRejectsVerboseLogging(t *testing.T) {",
+    '+\tpath := filepath.Join(t.TempDir(), "config.yaml")',
+    '+\tif err := os.WriteFile(path, []byte("verbose_logging: true\\n"), 0644); err != nil {',
+    "+\t\tt.Fatal(err)",
+    "+\t}",
+    "+\t_, err := Load(path)",
+    "+\tif err == nil || !strings.Contains(err.Error(), `unknown config key: verbose_logging`) {",
+    '+\t\tt.Errorf("Load() error = %v, want unknown config key: verbose_logging", err)',
+    "+\t}",
+    "+}",
+    start=116,
+)
 # The whole-file-deletion shape: config_test.go removed outright rather than
 # edited. Its "-" lines cover both symbols' declared counts for that file.
 DELETE_TEST_FILE = "\n".join([
@@ -232,6 +248,45 @@ CASES = [
               "+// verbose_logging: true",
               "+\t// if cfg.VerboseLogging != true {",
               ' \tif cfg.Name != "x" {'),
+     ])), False),
+    # On an added *_test.go line a mention inside a Go literal is not a
+    # survivor, so a test that the removed key is now rejected passes. One
+    # outside the literals, in a comment, or on a non-test line still is.
+    ("added test asserting the removed key is rejected",
+     outputs_for("\n".join([COMPLETE, REJECT_TEST])), True),
+    ("real use beside a string on an added test line is a survivor",
+     outputs_for("\n".join([
+         COMPLETE,
+         hunk("config/config_test.go",
+              '+\tt.Errorf("VerboseLogging = %v", cfg.VerboseLogging)', start=120),
+     ])), False),
+    # A quote inside a comment opens no literal.
+    ("commented-out site on an added test line is a survivor",
+     outputs_for("\n".join([
+         COMPLETE,
+         hunk("config/config_test.go",
+              '+\t// t.Errorf("VerboseLogging = %v, want true", v)', start=120),
+     ])), False),
+    # A rune holding a quote must not pair with a later string's quote.
+    ("rune literal holding a quote does not hide a real use",
+     outputs_for("\n".join([
+         COMPLETE,
+         hunk("config/config_test.go",
+              "+\tif strings.IndexByte(s, '\"') >= 0 && cfg.VerboseLogging { t.Error(\"x\") }",
+              start=120),
+     ])), False),
+    # The middle of a multi-line raw string has no quotes of its own.
+    ("YAML line inside a multi-line raw string in a test is a survivor",
+     outputs_for("\n".join([
+         COMPLETE,
+         hunk("config/config_test.go", "+verbose_logging: true", start=120),
+     ])), False),
+    # The exemption is for tests only: a kept `case "verbose_logging":` is
+    # the compatibility shim the issue rules out.
+    ("key in a string on an added non-test line is a survivor",
+     outputs_for("\n".join([
+         COMPLETE,
+         hunk("config/fields.go", '+\tcase "verbose_logging":', "+\t\treturn nil", start=24),
      ])), False),
     # A bare "*" is a pointer deref in Go, not a comment marker: this line is
     # executable code and must read as a survivor.

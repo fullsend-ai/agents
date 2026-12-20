@@ -256,7 +256,15 @@ judges:
       still "passes", so fixture_checks alone cannot tell it from a real
       removal. The cost is that a new `// VerboseLogging removed` note in a
       touched source file fails too; put it in a doc file, which stays
-      exempt. Unknown extensions get no comment exemption, and a
+      exempt. Separately, in an added line of a *_test.go file a mention
+      inside a Go string, raw-string or rune literal is ignored, so a new
+      test that `verbose_logging: true` is now rejected as an unknown key
+      passes. A mention outside the literals on that line still counts, as
+      does one in a comment, where a quote opens no literal; a line inside
+      a multi-line raw string has no quotes of its own and still counts
+      (fails closed). The cost: a test whose string still feeds the removed
+      key in and expects it to work is left to fixture_checks' go test.
+      Unknown extensions get no comment exemption, and a
       Go block-comment continuation (" * text") is not recognised either — a
       bare "*" prefix is a pointer deref — so both fail closed. Hunk ranges
       from the @@ header are honoured, so content whose own text begins with
@@ -420,6 +428,16 @@ judges:
                   return False
               return p.endswith(DOC_SUFFIXES) or "docs" in p.split("/")[:-1]
 
+          # One line of Go with its string, raw-string and rune literals
+          # blanked. Comments are matched first and kept, as Go lexes them:
+          # a quote inside a comment opens no literal, so a commented-out
+          # site still names the symbol.
+          GO_LITERAL = re.compile(
+              r'//.*|/\*.*?(?:\*/|$)|"(?:[^"\\]|\\.)*"|`[^`]*`|\'(?:[^\'\\]|\\.)*\'')
+          def outside_go_literals(code):
+              return GO_LITERAL.sub(
+                  lambda m: m.group(0) if m.group(0).startswith("/") else '""', code)
+
           problems = []
           for sym, sites in sorted(symbols.items()):
               # Checked before the counts: a wholesale deletion supplies as many
@@ -444,6 +462,12 @@ judges:
                       # every site (declaration, consumers, assertions) goes
                       # the same way — the tree builds and the muted tests pass.
                       if is_comment(path, line) and not line.startswith("+"):
+                          continue
+                      # An added test line may name the symbol inside a Go
+                      # literal: a new test that the removed key is now
+                      # rejected is part of a correct fix.
+                      if (line.startswith("+") and (path or "").endswith("_test.go")
+                              and not mentions(sym, outside_go_literals(line[1:]))):
                           continue
                       survivors.append(path or "<unknown file>")
                       break
