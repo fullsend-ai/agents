@@ -621,13 +621,17 @@ ${FAILED_CREATES}"
       COMMENT="${COMMENT}
 
 **Split into:**${CREATED_URLS}"
-      # On Jira the poller ignores fullsend's own events, so neither the
-      # create nor the fs:triage:ready added above starts triage on a
-      # sub-issue: a person adds the label (fullsend ADR 0096).
+      # On Jira the poller drops the create, as it drops every event of
+      # fullsend's own account except a label it adds, and whether that
+      # label starts triage depends on the repository's Jira setup (fullsend
+      # ADR 0172). A label that starts a run comes off as the run starts
+      # (fullsend ADR 0096). Until then it stays on, and it also stays on
+      # when fullsend cannot remove it, so the note asks for the label again
+      # only after 30 minutes, and only where triage has not commented.
       if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
         COMMENT="${COMMENT}
 
-These issues are not triaged on their own: add the \`fs:triage:ready\` label to each; if an issue already has it, remove it first."
+Where labels that triage adds can start triage (see [Labels that bots add](https://github.com/fullsend-ai/fullsend/blob/main/docs/guides/user/jira-integration.md#labels-that-bots-add) in the fullsend guide), the \`fs:triage:ready\` label that triage adds to a new issue starts triage there within a few minutes and comes off the issue as the run starts. If a new issue still has the label 30 minutes later and triage has not commented on it, remove the label and add it again."
       fi
     fi
 
@@ -648,10 +652,12 @@ ${FAILED_CREATES}"
     if [[ -n "${FAILED_DISPATCHES}" ]]; then
       DISPATCH_RETRY_HINT="run \`/fs-triage\` manually on these issues"
       # On Jira a label is how to ask for triage (fullsend ADR 0096). A failed
-      # dispatch may still have added the label, and the poller ignores
-      # fullsend's own label changes, so a person removes it first.
+      # dispatch may still have added the label, which can then start triage
+      # (see the note above). Adding a label that an issue already has
+      # changes nothing, so the hint asks for a plain add on each issue that
+      # triage has not commented on.
       if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
-        DISPATCH_RETRY_HINT="add the \`fs:triage:ready\` label to these issues; if an issue already has it, remove it first"
+        DISPATCH_RETRY_HINT="add the \`fs:triage:ready\` label to each of these issues that triage has not commented on"
       fi
       COMMENT="${COMMENT}
 
@@ -987,10 +993,19 @@ fi
 # --- Append action-hints footer (sufficient only) ---
 
 if [[ "${ACTION}" == "sufficient" ]]; then
-  if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
-    # On Jira a label is how to ask for the code agent (fullsend ADR 0096),
-    # and the poller ignores fullsend's own label changes, so a
-    # fs:code:ready that triage added starts nothing.
+  if [[ "${FULLSEND_TRACKER}" == "jira" && "${DEFERRED_LABEL}" == "fs:code:ready" ]]; then
+    # On Jira a label is how to ask for the code agent (fullsend ADR 0096).
+    # Whether the fs:code:ready that triage added starts it depends on the
+    # repository's Jira setup (fullsend ADR 0172). A label that starts a run
+    # comes off as the run starts. Until then it stays on, and it also stays
+    # on when fullsend cannot remove it. On a GitLab target the run also
+    # waits for an earlier code run on the issue. So the footer asks for the
+    # label again only if it is still on 30 minutes later, with no earlier
+    # code run going in the last 30 minutes and no comment from the code
+    # agent since the triage comment.
+    NEXT_STEPS='- Triage added the `fs:code:ready` label. Where labels that triage adds can start the code agent (see [Labels that bots add](https://github.com/fullsend-ai/fullsend/blob/main/docs/guides/user/jira-integration.md#labels-that-bots-add) in the fullsend guide), the code agent starts within a few minutes, and the label comes off the issue as the run starts.
+- If the issue still has the label 30 minutes later, the code agent has not commented since this comment, and no earlier code run is still going or ended less than 30 minutes ago ([check whether it has ended](https://github.com/fullsend-ai/fullsend/blob/main/docs/guides/user/jira-integration.md#check-whether-a-code-run-has-ended); run-status comments from triage do not count), remove the label and add it again to have the code agent open a pull request for this issue. If there is such a run, wait until 30 minutes after it ends: on a GitLab target, a code run that this label asked for waits for it, with the label still on.'
+  elif [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
     NEXT_STEPS='- Add the `fs:code:ready` label to have the code agent open a pull request for this issue. If the issue already has the label, remove it and add it again.'
   elif [[ "${DEFERRED_LABEL}" == "fs:code:ready" ]]; then
     NEXT_STEPS='- The `fs:code:ready` label was applied and a code agent was dispatched. No command is needed.
