@@ -3292,6 +3292,22 @@ run_disposition_case "projection-dismissal-different-concern-same-category-mints
 assert_last_result "projection-dismissal-different-concern-same-category-mints" \
   '(.findings | length) == 1 and .findings[0].category == "logic-error" and .findings[0].id != "f_old"'
 
+# Exercise synthesis and posting together. A new concern near a dismissed
+# one in the same category must reach post-review without the dismissed id.
+merged_concerns="$(bash "${SCRIPT_DIR}/../skills/pr-review/scripts/merge-findings.sh" \
+  --output - --report "${TMPDIR}/merge-dismissal-report.json" correctness=- <<'JSON'
+[
+  {"severity":"low","category":"logic-error","file":"a.go","line":10,"id":"f_old","description":"The retry loop never stops after the last attempt."},
+  {"severity":"low","category":"logic-error","file":"a.go","line":10,"description":"The retry path discards the response."}
+]
+JSON
+)"
+run_disposition_case "projection-dismissal-after-synthesis" \
+  "$(jq -c --argjson rows "${merged_concerns}" '.findings = $rows' <<< "${BASE_REVIEW}")" \
+  "${REDISMISS_PRIOR}" "$(redismiss_minted a.go logic-error)"
+assert_last_result "projection-dismissal-after-synthesis" \
+  '(.findings | length) == 1 and .findings[0].id != "f_old" and .findings[0].description == "The retry path discards the response."'
+
 # The different concern is the only blocker (a medium row at a dismissed
 # medium line, which the dismissal used to swallow): the verdict keeps it and
 # is not downgraded, unlike the same concern raised again (downgrade cases

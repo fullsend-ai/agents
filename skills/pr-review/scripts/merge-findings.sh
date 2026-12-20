@@ -40,8 +40,9 @@
 #              except that a correctness-dimension finding never merges with a
 #              security-dimension finding (a finding from another dimension
 #              joins the side its category belongs to), and findings carrying
-#              different prior `id`s never merge (id-less findings join the
-#              highest-ranked id). Rank: higher severity, then the longer
+#              different prior `id`s never merge. Findings without an id
+#              merge only with one another, so a new concern cannot inherit
+#              a dismissed id. Rank: higher severity, then the longer
 #              remediation, then a fixed field order. The top-ranked finding
 #              supplies severity, category, file, line, description, dimension
 #              and id. Description rule: the top-ranked finding's description
@@ -206,10 +207,7 @@ def identity: {dimension, severity, category, file} + (if .line then {line} else
 
 # 6b merge, 6c cross-reference
 | [ $groups[]
-    | [ group_by([.category, side])[]
-        | sort_by(rank)
-        | ([.[] | .id | select(. != null)] | first) as $anchor
-        | group_by(.id // $anchor)[]
+    | [ group_by([.category, side, .id])[]
         | sort_by(rank)
         | . as $members
         | .[0] as $top
@@ -222,8 +220,7 @@ def identity: {dimension, severity, category, file} + (if .line then {line} else
               + (if any($members[]; .actionable == true) then {actionable: true}
                  elif any($members[]; .actionable == false) then {actionable: false}
                  else {} end)
-              + ([$members[] | .id | select(. != null)] | first
-                 | if . then {id: .} else {} end)
+              + (if $top.id then {id: $top.id} else {} end)
             ),
             merge: (if length > 1
                     then {kept: ($top | identity), merged: [$members[1:][] | identity]}
