@@ -957,6 +957,19 @@ run_test "step2c-rerun-same-outcome" "${FIRST_OUT}" "$(run_step2c "${WS}")"
 run_test "step2c-rerun-same-summary-and-diffs" "${FIRST_STATE}" \
   "$(cat "${WS}/pr-excluded.txt" "${WS}/pr-full-diff.txt" "${WS}/pr-diff.txt")"
 
+# A run that cannot filter puts every diff back as fetched, also after a run
+# that did: no filtered diff stays behind with its disclosures cleared.
+WS="${TMPDIR}/ws-rerun-unfiltered"
+mkdir -p "${WS}"
+printf '%s\n%s\n' "${CODE_SECTION}" "${LOCKFILE_SECTION}" > "${WS}/pr-diff.txt"
+FETCHED=$(cat "${WS}/pr-diff.txt")
+run_step2c "${WS}" > /dev/null
+FAILED_OUT=$(CLAUDE_CONFIG_DIR="${TMPDIR}/no-skills" PI_CODING_AGENT_DIR="" CODEX_HOME="" \
+  bash -c "${STEP2C//\/sandbox\/workspace/${WS}}")
+run_test_contains "step2c-failed-rerun-says-so" "Filter failed" "${FAILED_OUT}"
+run_test "step2c-failed-rerun-restores-the-diff" "${FETCHED}" "$(cat "${WS}/pr-diff.txt")"
+run_test "step2c-failed-rerun-clears-the-summary" "" "$(cat "${WS}/pr-excluded.txt")"
+
 # --- Wrap up ---
 
 echo ""

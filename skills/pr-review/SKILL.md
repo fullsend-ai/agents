@@ -225,7 +225,6 @@ a model reads (`pr-diff.txt`, SCOPED's `pr-full-diff.txt`, 2a's
 
 ```bash
 # Scanner dialect (fullsend-ai/agents#1190): `test` not `[ ]`, no rm.
-# The skills root is exported under a different name per runtime.
 W=/sandbox/workspace; S="$W/pr-excluded.txt"; filter=
 for root in "${CLAUDE_CONFIG_DIR:-}" "${PI_CODING_AGENT_DIR:-}" "${CODEX_HOME:-}"; do
   test -f "${root}/skills/pr-review/scripts/filter-review-diff.sh" \
@@ -239,13 +238,11 @@ for f in "$W/pr-full-diff.txt" "$W/pr-diff.txt" "$W/pr-incremental-diff.txt"; do
   test -n "$ok" && bash "$filter" "$sum" "$W/pr-head" < "$f.unfiltered" > "$f.filtered" || ok=
   sum=/dev/null
 done
-if test -n "$ok"; then
-  for f in "$W/pr-full-diff.txt" "$W/pr-diff.txt" "$W/pr-incremental-diff.txt"; do
-    test -f "$f.filtered" && mv "$f.filtered" "$f"
-  done
-else
-  : > "$S"; echo "Filter failed — diffs left as fetched; review them unfiltered"
-fi
+for f in "$W/pr-full-diff.txt" "$W/pr-diff.txt" "$W/pr-incremental-diff.txt"; do
+  test -n "$ok" && test -f "$f.filtered" && mv "$f.filtered" "$f"
+  test -n "$ok" || test ! -f "$f.unfiltered" || cp "$f.unfiltered" "$f"
+done
+test -n "$ok" || { : > "$S"; echo "Filter failed — diffs left as fetched; review them unfiltered"; }
 if ! test -s "$W/pr-diff.txt"; then
   if ! test -s "$S"; then echo "EMPTY DIFF after filtering — produce a failure result (reason tool-failure)"
   elif test -s "$W/pr-full-diff.txt"; then echo "Own commits all excluded — dispatch only the security reviewers, on pr-full-diff.txt"
