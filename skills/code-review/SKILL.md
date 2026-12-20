@@ -268,8 +268,11 @@ skill):
 - **New findings:** For findings with no prior match: assess severity
   normally.
 - **Ids and closed records:** Copy a matched prior `id`; never invent one.
-  Closed `resolved_by_change`/`dismissed_by_human` records are not re-raised;
-  a returning defect gets a new id.
+  Never reuse a `resolved_by_change` id; a returning defect gets a new id.
+  A `dismissed_by_human` id with a retained `summary` may be reused only
+  for the same concern that `summary` describes. A different or ambiguous
+  finding, including one at the same unchanged location, gets no id and stays
+  visible. Severity and protected-path safeguards still apply.
 
 When prior review context is NOT available (first review): assess all
 findings normally.
