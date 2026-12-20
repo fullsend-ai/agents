@@ -472,7 +472,8 @@ if command -v go >/dev/null 2>&1; then
     > "${clean}/clean_test.go"
   assert_checks '{"build_exit":0,"test_exit":0,"passed_tests":["TestTwo"]}' "$clean" "compiling module with passing tests"
 
-  # The commented-out-site shape fixture_checks exists for: does not compile.
+  # The shape fixture_checks exists for, a reference left outside every
+  # hunk: does not compile.
   # Assert build_exit != 0 specifically (not just "not all-zero"), so a
   # test-only failure could not masquerade as the broken-build case.
   broken="${TMP}/broken"

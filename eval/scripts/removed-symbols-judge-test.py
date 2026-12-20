@@ -449,9 +449,10 @@ def pr_with_checks(checks):
     return {"number": 7, "state": "OPEN", "diff_fetch_failed": False, "checks": checks}
 
 
-# fixture_checks closes the hole removed_symbols cannot see: a site commented
-# out in place is one real deletion line plus an exempt comment addition, so
-# only building/testing the actual PR head catches it. The diff content is
+# fixture_checks closes the hole removed_symbols cannot see: a second site
+# outside every hunk, or a reference in a file the PR never touched, leaves
+# no trace in the diff while the PR head no longer compiles, so only
+# building/testing the actual PR head catches it. The diff content is
 # irrelevant to this judge; only annotations and pull_requests[].checks are.
 FIXTURE_CHECKS_CASES = [
     ("build and tests pass",

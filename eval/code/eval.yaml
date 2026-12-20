@@ -8,8 +8,9 @@ description: >
   lines required per file; the removed_symbols judge then checks those
   counts in the captured PR diff and fails if the symbol survives anywhere
   in it, while the fixture_checks judge builds and tests the checked-out PR
-  head so a change that satisfies the diff but does not compile (a usage
-  site commented out while its declaration stays) still fails. That
+  head so a change that satisfies the diff but does not compile (a second
+  site in the same file outside every hunk, or a reference in a file the PR
+  never touched) still fails. That
   build/test gate runs agent-written code on the host, so it is off unless
   EVAL_HOST_GO_CHECKS=1 and CI records a skip. Cases with no removed_symbols get
   file-touch only — no diff inspection, no build/test gate
@@ -166,7 +167,17 @@ outputs:
       fixture-state.json: Captured GitHub issue state plus any PRs opened
       by the code post-script. Contains: state, labels, comments, pull_requests,
       pull_requests_fetch_failed (true when the PR lookup failed; then
-      pull_requests is null and PR existence is unknown).
+      pull_requests is null and PR existence is unknown). Each PR entry
+      carries number, title, url, state, head, base, files,
+      files_fetch_failed, diff_fetch_failed (true when gh pr diff failed)
+      and checks, the build/test gate's result read by fixture_checks:
+      {build_exit, test_exit, passed_tests}, {skipped, declared_tests},
+      {skipped} or {clone_failed}.
+      pr-<num>.diff: the PR's diff, read by removed_symbols. It and the
+      gate are captured only for a case that declares removed_symbols;
+      otherwise diff_fetch_failed and checks stay false/null.
+      go-pr-<num>-build.log, go-pr-<num>-test.log: go build and go test
+      output, written only when the gate runs (EVAL_HOST_GO_CHECKS=1).
 
 # ---------------------------------------------------------------------------
 # Judges
