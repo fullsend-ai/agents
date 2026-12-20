@@ -3984,6 +3984,39 @@ else
   echo "PASS: ${_rec_name}"
 fi
 
+# --- Messaging separates saving the patch from artifact availability --------
+# The note must not promise an uploaded artifact (artifacts.content metadata
+# or none excludes it), and fullsend's fetch cache must stay out of the patch.
+_rec_name="recovery-message-artifact-availability-and-fetch-cache"
+_rec_dir="${SEC_CODE_TMPDIR}/run-${_rec_name}"
+_rec_log="${SEC_CODE_TMPDIR}/stdout-${_rec_name}.log"
+setup_sec_code_repo "${_rec_dir}" "agent/99-recover-message"
+mkdir -p "${_rec_dir}/repo/.fullsend/.fullsend-cache/resources/sha256/abc123"
+echo "cached" > "${_rec_dir}/repo/.fullsend/.fullsend-cache/resources/sha256/abc123/content"
+echo "{}" > "${_rec_dir}/repo/.fullsend/.fullsend-cache/fetch-audit.jsonl"
+echo "real work" > "${_rec_dir}/repo/notes.txt"
+_rec_rc=0
+run_recovery_post_code "${_rec_dir}" "${_rec_log}" \
+  "MOCK_PUSH_FAIL=fatal: repository not found" || _rec_rc=$?
+_rec_patch="${_rec_dir}/recovery/agent-work.patch"
+if [ "${_rec_rc}" -eq 0 ]; then
+  recovery_fail "${_rec_name}" "expected non-zero exit" "${_rec_log}"
+elif [ ! -s "${_rec_patch}" ] || ! grep -q "^+++ b/notes.txt" "${_rec_patch}"; then
+  recovery_fail "${_rec_name}" "recovery patch missing the agent's work" "${_rec_log}"
+elif grep -q "fullsend-cache" "${_rec_patch}" \
+     || grep -q "fullsend-cache" "${_rec_dir}/recovery/README.md"; then
+  recovery_fail "${_rec_name}" "fullsend fetch cache included in recovery files" "${_rec_log}"
+elif grep -q "in the workflow run's uploaded output artifact" "${_rec_log}"; then
+  recovery_fail "${_rec_name}" "comment still promises an uploaded artifact" "${_rec_log}"
+elif ! grep -q "in the run output directory" "${_rec_log}" \
+     || ! grep -q "artifacts.content: all" "${_rec_log}" \
+     || ! grep -q "artifacts.content: metadata" "${_rec_log}" \
+     || ! grep -q "not uploaded" "${_rec_log}"; then
+  recovery_fail "${_rec_name}" "comment missing artifact-availability distinction" "${_rec_log}"
+else
+  echo "PASS: ${_rec_name}"
+fi
+
 # --- Patch read fails: withheld, nothing written, content not leaked --------
 _rec_name="recovery-patch-read-failure-withheld"
 _rec_dir="${SEC_CODE_TMPDIR}/run-${_rec_name}"

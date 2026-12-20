@@ -127,8 +127,13 @@ was killed before committing, the agent's work would otherwise be lost with
 the runner. The post-script snapshots it first: commits, staged and modified
 files, and untracked files, excluding agent working directories. It writes a
 binary-safe patch against the starting commit to `recovery/agent-work.patch`
-(with a `README.md`) in the run's output directory, which the workflow
-uploads as an artifact. The failure comment lists the starting commit, the
+(with a `README.md`) in the run's output directory. Saving the patch there is
+separate from its availability in uploaded artifacts: it can be downloaded from
+the workflow run only when the artifact policy uploads the full output
+(`artifacts.content: all`). With `artifacts.content: metadata` or `none` the
+patch is still written to the run output directory but is not uploaded, and it
+is discarded with the runner. The failure comment says so. Fullsend's artifact
+policy is unchanged. The failure comment lists the starting commit, the
 changed and untracked paths, and the commands to apply the patch. For a
 workflow-permission rejection it also explains that the pull request must be
 opened manually, or the workflow changes removed before retrying. The starting

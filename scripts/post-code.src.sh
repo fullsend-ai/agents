@@ -905,8 +905,9 @@ ${dirty}"
 # extracted repo, which is discarded with the runner. On failure, snapshot
 # it (commits, staged, modified and untracked files, minus agent working
 # directories) as a binary-safe patch against the starting commit, written
-# to ${RUN_DIR}/recovery/. RUN_DIR is inside the run output directory that
-# the workflow uploads as an artifact. The patch is secret-scanned first;
+# to ${RUN_DIR}/recovery/. RUN_DIR is inside the run output directory, which
+# the workflow uploads as an artifact only when artifacts.content is all
+# (metadata and none exclude it). The patch is secret-scanned first;
 # when the scan does not pass, or the failure itself was a secret-scan
 # block, the patch is withheld and only the changed paths are reported.
 #
@@ -1139,7 +1140,9 @@ EOF
   fi
 
   POST_FAILURE_RECOVERY_PATCH="${out_dir}/agent-work.patch"
-  POST_FAILURE_RECOVERY_NOTE="**Recovered work:** the branch was not pushed, so the agent's changes were saved as \`${RUN_DIR##*/}/recovery/agent-work.patch\` in the workflow run's uploaded output artifact.
+  POST_FAILURE_RECOVERY_NOTE="**Recovered work:** the branch was not pushed, so the agent's changes were saved as \`${RUN_DIR##*/}/recovery/agent-work.patch\` in the run output directory.
+
+**Availability:** the patch can be downloaded from the workflow run's artifacts only when the artifact policy uploads the full run output (\`artifacts.content: all\`). With \`artifacts.content: metadata\` or \`none\` the patch is saved on the runner but not uploaded, and it is discarded with the runner.
 
 ${paths_block}${untracked_block}
 
