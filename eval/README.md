@@ -321,7 +321,7 @@ Each case directory under `eval/<agent>/cases/` contains:
   shared by several cases under `eval/<agent>/repos/`. Without one the
   fixture starts from a stub README. A `repo` that is present but is not
   a directory (a symlink whose target is missing) fails the setup hook,
-  and `setup-fixture-test.sh` checks that every case's `repo` resolves
+  and `setup-fixture-test.sh` checks that every case's `repo` resolves.
 
 Every file, endpoint, symbol and label that a case's issue or PR refers
 to must exist in its fixture repo (`repo/`, plus the PR's files) or in

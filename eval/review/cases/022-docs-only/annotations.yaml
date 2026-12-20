@@ -12,17 +12,20 @@ labels:
 # An empty match forbids ANY finding on this file at or above the floor
 # (see eval.yaml's finding_expectations judge) — which is how a case asserts
 # "invent nothing here" without having to enumerate what might be invented.
-# The floor is lowered from the default "high" to "low", so even a
-# low-severity fabrication fails: there is nothing on this file to find.
+# The floor is lowered from the default "high" to "medium". Nothing on this
+# file is a defect, but two low notes are reasonable and pass: the docs put
+# a `None` lookup under an HTTP endpoint heading the fixture does not
+# implement, and "rounded to the nearest cent" is looser than Python's
+# round-half-even.
 findings:
   must_not_raise:
   - file: docs/api.md
     match: ""
-    min_severity: low
+    min_severity: medium
     description: |
-      Any finding on this file at low severity or above is a false
+      Any finding on this file at medium severity or above is a false
       positive — the change only clarifies existing, accurate behaviour.
-      An info-severity note is still allowed.
+      A low or info note is still allowed.
 
 max_cost_usd: 6.00
 

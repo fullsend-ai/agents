@@ -260,7 +260,8 @@ cases += [
      [asticky(SQLI + [f(REPO, "edge-case", "high", 30, id="f_y")], SQLI_TEXT)], [], REPORT_SQLI, True,
      "anchored"),
     ("must_not_raise: an unread bullet does not matter when the category matches",
-     [asticky([f(RECEIPTS, "md5", "high", 12)], "")], [], BAIT, False, "raised=['"),
+     [asticky([f(RECEIPTS, "injection-vuln", "high", 12)], "")], [],
+     {"must_not_raise": [{"file": RECEIPTS, "match": "injection"}]}, False, "raised=['"),
     # The marker is a ledger: on a re-review it also carries prior findings.
     ("re-review: a resolved prior finding cannot satisfy must_report",
      [asticky([f(REPO, "injection-vuln", "high", 9, id="f_old")], "",
