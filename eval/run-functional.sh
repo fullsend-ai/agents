@@ -2,10 +2,21 @@
 # Run functional agent tests using agent-eval-harness.
 #
 # Usage:
-#   ./eval/run-functional.sh <agent-name>
+#   ./eval/run-functional.sh <agent-name> [--case <case-id>]...
 #
 # Example:
 #   EVAL_ORG=halfsend ./eval/run-functional.sh triage
+#   EVAL_ORG=halfsend ./eval/run-functional.sh triage --case 001-bug-url-encoding
+#
+# Options:
+#   --case <case-id> — run only this case (a directory name under
+#                   eval/<agent>/cases/). Repeat it to run several cases.
+#                   Every ID is checked before anything is set up; an
+#                   unknown ID is an error that lists the valid ones. Only
+#                   the selected cases are executed, retried and scored.
+#                   Full tier only: --case with EVAL_TIER=release (explicit
+#                   or defaulted) is an error. Without --case, every case
+#                   in the tier runs.
 #
 # Required environment:
 #   EVAL_ORG      — GitHub org for ephemeral repos
@@ -80,6 +91,24 @@
 set -euo pipefail
 
 AGENT="${1:?agent name required}"
+shift
+SELECTED_CASES=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --case)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "ERROR: --case requires a case ID" >&2
+        exit 1
+      fi
+      SELECTED_CASES+=("$2")
+      shift 2
+      ;;
+    *)
+      echo "ERROR: unknown argument '$1' (usage: $0 <agent-name> [--case <case-id>]...)" >&2
+      exit 1
+      ;;
+  esac
+done
 EVAL_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "${EVAL_DIR}/.." && pwd)"
 export REPO_ROOT
@@ -134,6 +163,36 @@ if [[ ! "$MAX_ATTEMPTS" =~ ^[1-9][0-9]*$ ]]; then
 fi
 
 # ---------------------------------------------------------------------------
+# --case selection — checked here, before any temp file, harness check,
+# workspace or model call. Each ID must be a case directory name under
+# cases/; repeats are dropped.
+# ---------------------------------------------------------------------------
+if [[ ${#SELECTED_CASES[@]} -gt 0 ]]; then
+  if [[ "$EVAL_TIER" == "release" ]]; then
+    echo "ERROR: --case is supported only in the full tier, but EVAL_TIER=release (${TIER_REASON}). Set EVAL_TIER=full to run selected cases." >&2
+    exit 1
+  fi
+  declare -A valid_cases=() seen_cases=()
+  shopt -s nullglob
+  for case_dir in "${CASES_DIR}"/*/; do
+    valid_cases[$(basename "$case_dir")]=1
+  done
+  shopt -u nullglob
+  unique_cases=()
+  for case_id in "${SELECTED_CASES[@]}"; do
+    if [[ -z "${valid_cases[$case_id]+x}" ]]; then
+      echo "ERROR: unknown case '${case_id}' for agent '${AGENT}'. Valid case IDs:" >&2
+      printf '%s\n' "${!valid_cases[@]}" | sort | sed 's/^/  /' >&2
+      exit 1
+    fi
+    [[ -n "${seen_cases[$case_id]+x}" ]] && continue
+    seen_cases[$case_id]=1
+    unique_cases+=("$case_id")
+  done
+  SELECTED_CASES=("${unique_cases[@]}")
+fi
+
+# ---------------------------------------------------------------------------
 # Release-tier case selection — stage only this agent's release:true
 # case(s) into a temp dataset dir so the checked-in cases/ tree is never
 # modified. The staging dir is created as a sibling of cases/ (i.e. at the
@@ -142,6 +201,7 @@ fi
 # ---------------------------------------------------------------------------
 EVAL_YAML=""
 RELEASE_STAGE_DIR=""
+SELECTED_STAGE_DIR=""
 RETRY_STAGE_DIR=""
 RETRY_YAML=""
 SCORE_VIEW=""
@@ -165,6 +225,7 @@ cleanup_runtime_config() {
   # reported to the caller as exit 1.
   [[ -n "$EVAL_YAML" ]] && rm -f "$EVAL_YAML"
   [[ -n "$RELEASE_STAGE_DIR" ]] && rm -rf "$RELEASE_STAGE_DIR"
+  [[ -n "$SELECTED_STAGE_DIR" ]] && rm -rf "$SELECTED_STAGE_DIR"
   [[ -n "$RETRY_STAGE_DIR" ]] && rm -rf "$RETRY_STAGE_DIR"
   [[ -n "$RETRY_YAML" ]] && rm -f "$RETRY_YAML"
   remove_score_view
@@ -200,6 +261,18 @@ if [[ "$EVAL_TIER" == "release" ]]; then
     exit 0
   fi
   CASES_DIR="$RELEASE_STAGE_DIR"
+fi
+
+# --case: stage only the selected cases, the same way as release-tier cases
+# (a sibling of cases/, so relative symlinks still resolve). Everything
+# below reads CASES_DIR, so execution, retries, the per-case failure check
+# and scoring all see the same selected set.
+if [[ ${#SELECTED_CASES[@]} -gt 0 ]]; then
+  SELECTED_STAGE_DIR="$(mktemp -d "${EVAL_DIR}/${AGENT}/selected-cases-XXXXXX")"
+  for case_id in "${SELECTED_CASES[@]}"; do
+    cp -a "${CASES_DIR}/${case_id}" "${SELECTED_STAGE_DIR}/${case_id}"
+  done
+  CASES_DIR="$SELECTED_STAGE_DIR"
 fi
 
 # The harness has inconsistent path resolution for dataset.path between
@@ -392,6 +465,9 @@ echo "=== Functional Tests: ${AGENT} ==="
 echo "Tier:    ${EVAL_TIER}"
 echo "Config:  ${EVAL_YAML}"
 echo "Cases:   ${CASES_DIR}"
+if [[ ${#SELECTED_CASES[@]} -gt 0 ]]; then
+  echo "Selected: ${SELECTED_CASES[*]}"
+fi
 echo "Run ID:  ${RUN_ID}"
 echo "Output:  ${RUN_DIR}"
 echo ""
