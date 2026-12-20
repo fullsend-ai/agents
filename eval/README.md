@@ -23,6 +23,33 @@ script runs three phases:
 
 Results are written to `eval/runs/<agent>/<run-id>/`.
 
+### Selecting cases
+
+To rerun only some of an agent's cases, name each one with `--case`. A
+case ID is the case's directory name under `eval/<agent>/cases/`.
+Repeat the flag to run several cases:
+
+```bash
+EVAL_ORG=my-org ./eval/run-functional.sh triage --case 001-bug-url-encoding
+EVAL_ORG=my-org ./eval/run-functional.sh triage \
+  --case 001-bug-url-encoding --case 003-feature-request
+```
+
+- Every ID is checked before any workspace, fixture repo or model call
+  is created. An unknown ID is an error that lists the valid IDs.
+- The run header prints the selected cases (`Selected: ...`).
+- Only the selected cases are executed, retried and scored. A selected
+  case is checked for a clean exit exactly as in a full run, and
+  unselected cases are not reported as missing.
+- Selected cases are staged into a temporary directory next to
+  `cases/`, as release-tier cases are. Fixture-relative paths (such as
+  a `repo` symlink to `../../repos/<name>`) still resolve.
+- `--case` is supported only in the `full` tier. With `EVAL_TIER=release`,
+  set explicitly or by the cross-repo default (see [Tiers](#tiers)), the
+  script exits with an error.
+
+Without `--case`, every case in the tier runs, as before.
+
 ### Artifact layout
 
 A case that fails before the agent runs (a non-zero exit that is not a
@@ -76,7 +103,9 @@ uploaded artifact.
 
 `EVAL_TIER` selects how many cases run and what gates the result:
 
-- **`full`** (default) — runs every case in `cases/`, as described above.
+- **`full`** (default) — runs every case in `cases/`, as described above,
+  or only the cases named with `--case` (see
+  [Selecting cases](#selecting-cases)).
   This is what local runs, merge-queue runs, the nightly run and PRs with
   the `eval-full` label use.
 - **`release`** — runs only this agent's case(s) whose `annotations.yaml`
