@@ -347,22 +347,27 @@ judges:
       # prose, so the shapes a review may also write are read too: bold
       # tokens before the category, a `file:start-end` range, and text that
       # wraps onto unindented lines. A bullet ends at a blank line, a
-      # heading or the next list item. Its tier is the severity heading it
-      # sits under ("#### High"; "#### Medium / Low / Info" reads as its
-      # highest), or None under any other heading.
+      # heading or the next list item. Its tier is a severity token written
+      # on the bullet (`**[low]** **[category]**`) when it has one, else the
+      # severity heading it sits under ("#### High"). A combined heading
+      # ("#### Medium / Low / Info", the skill's own) does not say which of
+      # its tiers a bullet is, so it reads as its lowest. Under any other
+      # heading the tier is None.
       bullets, open_bullet, tier = [], None, None
       for line in current.split("\n"):
           line = line.rstrip("\r")
           heading = re.match(r"#{1,6}\s+(.+)", line)
           if heading:
               tiers = [t.strip().lower() for t in heading.group(1).split("/")]
-              tier = max(tiers, key=severity_rank.get) if all(t in severity_rank for t in tiers) else None
-          head = re.match(r"\s*[-*]\s+(?:\*\*[^*\n]+\*\*\s*)*\*\*\[([^\]\n]+)\]\*\*\s*`([^`\n]+)`(.*)$", line)
+              tier = min(tiers, key=severity_rank.get) if all(t in severity_rank for t in tiers) else None
+          head = re.match(r"\s*[-*]\s+((?:\*\*[^*\n]+\*\*\s*)*)\*\*\[([^\]\n]+)\]\*\*\s*`([^`\n]+)`(.*)$", line)
           if head:
-              loc = re.fullmatch(r"(.+?)(?::(\d+)(?:-(\d+))?)?", head.group(2).strip())
+              loc = re.fullmatch(r"(.+?)(?::(\d+)(?:-(\d+))?)?", head.group(3).strip())
               first = int(loc.group(2)) if loc.group(2) else None
               last = int(loc.group(3)) if loc.group(3) else first
-              open_bullet = [head.group(1).strip().lower(), norm(loc.group(1)), first, last, head.group(3), tier]
+              own = [t.strip("[] ").lower() for t in re.findall(r"\*\*([^*\n]+)\*\*", head.group(1))]
+              own = next((t for t in own if t in severity_rank), tier)
+              open_bullet = [head.group(2).strip().lower(), norm(loc.group(1)), first, last, head.group(4), own]
               bullets.append(open_bullet)
           elif open_bullet and line.strip() and not re.match(r"#{1,6}\s|[-*+]\s|\d+[.)]\s", line):
               open_bullet[4] += "\n" + line
