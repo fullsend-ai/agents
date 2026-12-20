@@ -235,7 +235,8 @@ done
 : > "$S"; sum="$S"; ok="${filter}"
 for f in "$W/pr-full-diff.txt" "$W/pr-diff.txt" "$W/pr-incremental-diff.txt"; do
   test -f "$f" || continue
-  test -n "$ok" && bash "$filter" "$sum" "$W/pr-head" < "$f" > "$f.filtered" || ok=
+  test -f "$f.unfiltered" || cp "$f" "$f.unfiltered"
+  test -n "$ok" && bash "$filter" "$sum" "$W/pr-head" < "$f.unfiltered" > "$f.filtered" || ok=
   sum=/dev/null
 done
 if test -n "$ok"; then

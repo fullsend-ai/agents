@@ -1036,6 +1036,18 @@ printf '%s\n' "${LOCKFILE_SECTION}" > "${WS}/pr-diff.txt"
 STEP2C_OUT=$(run_step2c "${WS}")
 run_test_contains "step2c-unscoped-lockfile-only-is-all-excluded" "All excluded" "${STEP2C_OUT}"
 
+# Run twice, step 2c gives the same outcome, summary and diffs: the second
+# run filters the copies the first run kept, not the first run's output.
+WS="${TMPDIR}/ws-rerun"
+mkdir -p "${WS}"
+printf '%s\n%s\n' "${CODE_SECTION}" "${LOCKFILE_SECTION}" > "${WS}/pr-full-diff.txt"
+printf '%s\n' "${LOCKFILE_SECTION}" > "${WS}/pr-diff.txt"
+FIRST_OUT=$(run_step2c "${WS}")
+FIRST_STATE=$(cat "${WS}/pr-excluded.txt" "${WS}/pr-full-diff.txt" "${WS}/pr-diff.txt")
+run_test "step2c-rerun-same-outcome" "${FIRST_OUT}" "$(run_step2c "${WS}")"
+run_test "step2c-rerun-same-summary-and-diffs" "${FIRST_STATE}" \
+  "$(cat "${WS}/pr-excluded.txt" "${WS}/pr-full-diff.txt" "${WS}/pr-diff.txt")"
+
 # --- Wrap up ---
 
 echo ""
