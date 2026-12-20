@@ -1,0 +1,46 @@
+{
+  "PROJ-42": {
+    "key": "PROJ-42",
+    "fields": {
+      "attachment": [
+        {
+          "id": "801",
+          "filename": "notes.md",
+          "created": "2026-11-20T09:00:00.000+0000",
+          "size": 6,
+          "mock_body": "notes\n"
+        }
+      ]
+    },
+    "mock_changelog": [
+      {
+        "startAt": 0,
+        "maxResults": 1,
+        "total": 2,
+        "isLast": false,
+        "mock_delay_seconds": 1,
+        "values": [
+          {
+            "id": "31",
+            "created": "2026-11-21T00:00:00.000+0000",
+            "items": [{"field": "description", "fieldId": "description"}]
+          }
+        ]
+      },
+      {
+        "startAt": 1,
+        "maxResults": 1,
+        "total": 2,
+        "isLast": true,
+        "mock_delay_seconds": 30,
+        "values": [
+          {
+            "id": "32",
+            "created": "2026-11-22T00:00:00.000+0000",
+            "items": [{"field": "description", "fieldId": "description"}]
+          }
+        ]
+      }
+    ]
+  }
+}

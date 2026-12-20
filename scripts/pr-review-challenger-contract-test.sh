@@ -48,45 +48,30 @@ assert_not_contains() {
   fi
 }
 
-assert_contains "structured response requires both arrays" \
-  "Require a parsed object with both arrays."
-assert_contains "challenged findings are accounted exactly once" \
-  "Account for every challenged finding exactly once"
-assert_contains "accounting applies regardless of empty adjudication" \
-  'whether or not `adjudicated_findings` is empty'
-assert_contains "accounting matches one-to-one" \
-  "Match one-to-one on identity:"
-assert_contains "removed findings match on original identity fields" \
-  '`original_category` + `original_file` + `original_line`'
-assert_contains "line-less removals match on original description" \
-  '`original_description` when line-less'
-assert_contains "adjudicated findings match on category file line" \
-  '`category` + `file` + `line`'
-assert_contains "line-less findings match on verbatim original description" \
-  'Match line-less inputs on the verbatim original description'
-assert_contains "merged findings list consolidated inputs in merged_from" \
-  '`merged_from` list'
-assert_contains "removed findings never apply to withheld findings" \
-  'never apply to withheld findings'
-assert_contains "removal reasons cite specific evidence" \
-  '`removal_reason` must cite evidence.'
-assert_contains "adjudicated findings replace the challenged subset" \
-  'Replace the challenged subset with `adjudicated_findings`'
+# Accounting rules live in validate-challenger.sh (validate-challenger-test.sh);
+# step 6d item 3 only invokes it and decides the fallback.
+assert_contains "accounting runs in the validation script" \
+  'skills/pr-review/scripts/validate-challenger.sh'
+assert_contains "accounting is never validated by hand" \
+  'Never validate by hand.'
+assert_contains "size guard is passed to the validation script" \
+  '`--withhold-low-info` when the size guard triggered'
+assert_not_contains "no identity-matching prose remains" \
+  'Match one-to-one on identity'
+assert_not_contains "no field-stripping prose remains" \
+  'Strip `challenger_action`'
+assert_contains "validated findings replace the challenged subset" \
+  'replace the challenged subset with `adjudicated`'
 assert_contains "withheld findings are re-appended" \
-  're-append withheld findings'
+  're-append withheld findings from `reappend`'
 assert_contains "sub-agent-failure findings are never challenged" \
   'the `sub-agent-failure` findings, never challenged'
-
-assert_contains "ambiguous or incomplete accounting is a failure" \
-  "Missing, incomplete, duplicated, ambiguous, unmatched, or evidence-free accounting is a failure."
-assert_contains "merge forbids correctness plus security" \
-  'never combine a `correctness`-dimension input with a `security`-dimension input'
-assert_contains "severity violation is invalid accounting" \
-  'Any violation is invalid adjudication accounting'
-assert_contains "severity and category lookups anchor to the input set" \
-  'looked up in the 6a–6c set'
-assert_contains "merged dimension resolved via category mapping" \
-  'resolve the dimension from the input'
+assert_contains "valid false is invalid accounting" \
+  '`"valid": false` is invalid adjudication accounting'
+assert_contains "valid false applies the item 4 fallback" \
+  'apply the item 4 fallback'
+assert_contains "script failure applies the same fallback" \
+  'A missing script, a non-zero exit (unparseable challenger output), or unparseable script output gets the same fallback.'
 assert_not_contains "empty adjudication is no longer an unconditional failure" \
   "treat this as a challenger failure"
 assert_contains "genuine challenger failures use fallback" \

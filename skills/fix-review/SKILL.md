@@ -27,10 +27,12 @@ and 8.
 
 ## Time budget
 
-If `TIMEOUT_SECONDS` is set, capture `AGENT_START=$(date +%s)` at the
-very beginning — the `fix-verification` skill's time checks in steps 7
-and 8 depend on it. See that skill for the exact commands and
-per-step thresholds.
+At the very beginning, write the start marker with
+`date +%s > /sandbox/workspace/agent-start` — the `fix-verification`
+skill's time checks in steps 7 and 8 fall back on it when
+`FULLSEND_ITERATION_DEADLINE` is unset. A shell variable does not
+survive between Bash tool calls, so do not capture the start time in
+one. See that skill for the exact commands and per-step thresholds.
 
 ## Process
 
@@ -61,7 +63,19 @@ echo "FIX_CONFLICT_UPDATE_STRATEGY=${FIX_CONFLICT_UPDATE_STRATEGY:-merge}"
   - On GitLab (`FULLSEND_FORGE=gitlab`): if `TRIGGER_SOURCE` ends in `_bot` or starts with `service_account_` → trigger type is `"bot"`
   - Otherwise → trigger type is `"human"`
 - `HUMAN_INSTRUCTION` — the human's instruction text (only when
-  trigger type is `"human"`)
+  trigger type is `"human"`). It can span many lines. Read it with the
+  command below, never with a line-oriented filter such as
+  `env | grep`, which shows only its first line:
+
+  ```bash
+  if test -f /sandbox/workspace/human-instruction.txt; then
+    cat /sandbox/workspace/human-instruction.txt
+  else
+    printf '%s\n' "${HUMAN_INSTRUCTION:-}"
+  fi
+  ```
+
+  The file, when present, holds the whole instruction.
 - `FIX_ITERATION` — which iteration of the review→fix loop this is
 - `FIX_CONFLICT_UPDATE_STRATEGY` — `merge` (default) or `rebase` (agents/fix.md)
 
@@ -117,7 +131,7 @@ Match each thread to a finding in your action list by its stable
 review-body finding still needs an action. Record the `finding_id` on
 that action. Do not fetch review threads yourself.
 
-**If trigger type is `"human"`:** Use `HUMAN_INSTRUCTION` as primary directive. If empty or vague, also follow step 2a.
+**If trigger type is `"human"`:** Use the whole `HUMAN_INSTRUCTION` read in step 1 as primary directive. If empty or vague, also follow step 2a.
 
 ### 3. Discover repo conventions
 

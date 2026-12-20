@@ -359,7 +359,8 @@ forge_get_finding_comment_links() {
       echo '{}'
       return 0
     }
-    nodes_json=$(jq -c --argjson page "${page_nodes}" '. + $page' <<< "${nodes_json}" 2>/dev/null) || {
+    # Merge through stdin, not argv (128 KiB single-argument limit).
+    nodes_json=$(printf '%s\n%s\n' "${nodes_json}" "${page_nodes}" | jq -cs 'add' 2>/dev/null) || {
       echo "::warning::Failed to merge review thread pages — blocking finding links unavailable" >&2
       echo '{}'
       return 0
@@ -491,7 +492,8 @@ forge_resolve_outdated_review_threads() {
       echo "::warning::Failed to parse review threads — skipping outdated-thread resolution"
       return 0
     }
-    nodes_json=$(jq -c --argjson page "${page_nodes}" '. + $page' <<< "${nodes_json}" 2>/dev/null) || {
+    # Merge through stdin, not argv (128 KiB single-argument limit).
+    nodes_json=$(printf '%s\n%s\n' "${nodes_json}" "${page_nodes}" | jq -cs 'add' 2>/dev/null) || {
       echo "::warning::Failed to merge review thread pages — skipping outdated-thread resolution"
       return 0
     }
@@ -625,7 +627,9 @@ forge_fetch_finding_threads() {
     response=$(GH_TOKEN="${REVIEW_TOKEN}" gh "${gh_args[@]}" 2>/dev/null) || return 1
     jq -e '(.errors | type == "array" and length > 0) | not' <<< "${response}" >/dev/null 2>&1 || return 1
     jq -e '.data.repository.pullRequest.reviewThreads.nodes | type == "array"' <<< "${response}" >/dev/null 2>&1 || return 1
-    nodes_json=$(jq -c --argjson acc "${nodes_json}" '$acc + .data.repository.pullRequest.reviewThreads.nodes' <<< "${response}") || return 1
+    # Merge through stdin, not argv (128 KiB single-argument limit).
+    nodes_json=$({ printf '%s\n' "${nodes_json}"
+      jq -c '.data.repository.pullRequest.reviewThreads.nodes' <<< "${response}"; } | jq -cs 'add') || return 1
     head=$(jq -r '.data.repository.pullRequest.headRefOid // empty' <<< "${response}")
     has_next=$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage // false' <<< "${response}")
     cursor=$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.endCursor // empty' <<< "${response}")
@@ -693,8 +697,8 @@ _github_graphql_failure_reason() {
       -e 's/glpat-[A-Za-z0-9_-]{20,}/[REDACTED]/g' \
       -e 's/(x-access-token|oauth2):[^@[:space:]]+/\1:[REDACTED]/g' \
       -e 's|(://[^/:@[:space:]]+):[^@[:space:]/]+@|\1:[REDACTED]@|g' \
-      -e 's/\b(Bearer|Basic)[[:space:]]+[^[:space:]]+/\1 [REDACTED]/gI' \
-      -e 's/\b(token)[[:space:]]+[A-Za-z0-9._-]{20,}/\1 [REDACTED]/gI')"
+      -e 's/(^|[^A-Za-z0-9_])(Bearer|Basic)[[:space:]]+[^[:space:]]+/\1\2 [REDACTED]/gI' \
+      -e 's/(^|[^A-Za-z0-9_])(token)[[:space:]]+[A-Za-z0-9._-]{20,}/\1\2 [REDACTED]/gI')"
   if [[ -n "${REVIEW_TOKEN:-}" ]]; then
     reason="${reason//"${REVIEW_TOKEN}"/[REDACTED]}"
   fi
@@ -1089,7 +1093,8 @@ forge_fetch_finding_threads() {
   while [[ "${page}" -le 20 ]]; do
     batch=$(_gitlab_api GET "/projects/${REPO_ENCODED}/merge_requests/${PR_NUMBER}/discussions?per_page=100&page=${page}" 2>/dev/null) || return 1
     jq -e 'type == "array"' <<< "${batch}" >/dev/null 2>&1 || return 1
-    all=$(jq -c --argjson acc "${all}" '$acc + .' <<< "${batch}") || return 1
+    # Merge through stdin, not argv (128 KiB single-argument limit).
+    all=$(printf '%s\n%s\n' "${all}" "${batch}" | jq -cs 'add') || return 1
     count=$(jq 'length' <<< "${batch}")
     if [[ "${count}" -lt 100 ]]; then
       complete=true
@@ -1630,6 +1635,114 @@ forge_reconcile_finding_threads() {
   printf '%s\n' "${entries}"
 }
 # END bundled: lib/review-ops.lib.sh
+# shellcheck source=lib/review-categories.lib.sh
+# BEGIN bundled: lib/review-categories.lib.sh
+# shellcheck shell=bash
+# review-categories.lib.sh — Review category table for the host review scripts.
+#
+# Byte-for-byte copy of skills/pr-review/references/category-dimensions.tsv,
+# the single source of the category table. The skill copy reaches the sandbox
+# (merge-findings.sh); this copy reaches the bundled pre-review and
+# post-review scripts. scripts/merge-findings-test.sh fails when they differ.
+# Bundled inline by bundle-sh.sh at build time.
+
+[[ -n "${REVIEW_CATEGORIES_SH_LOADED:-}" ]] && return 0
+REVIEW_CATEGORIES_SH_LOADED=1
+
+review_category_table() {
+  cat <<'TSV'
+# pr-review category table: the single source for which review dimension owns
+# each finding category. Columns: dimension<TAB>category. A dimension of "-"
+# marks a non-dimensional (orchestrator-only) category, never remapped.
+# Within a dimension, row order is the persona's declared category order; its
+# first row is the step 6b stray-category remap target (merge-findings.sh).
+# Mirrored by scripts/lib/review-categories.lib.sh (byte-for-byte), the
+# schemas/review-result.schema.json category enum, the re-review.md table,
+# upstream persona categories frontmatter, and the challenger.md category
+# lists; scripts/merge-findings-test.sh fails when any copy drifts.
+correctness	logic-error
+correctness	nil-deref
+correctness	off-by-one
+correctness	edge-case
+correctness	api-contract
+correctness	missing-test
+correctness	test-inadequate
+correctness	pattern-violation
+correctness	test-weakened
+correctness	test-removed
+correctness	mock-loosened
+correctness	assertion-weakened
+correctness	coverage-reduced
+correctness	test-poisoning
+correctness	split-payload
+correctness	stale-reference
+security	auth-bypass
+security	rbac-violation
+security	data-exposure
+security	privilege-escalation
+security	injection-vuln
+security	sandbox-escape
+security	xss
+security	ssrf
+security	insecure-deserialization
+security	prompt-injection
+security	unicode-steganography
+security	bidi-override
+security	homoglyph-attack
+security	instruction-smuggling
+security	fail-open
+security	permission-expansion
+security	permission-reduction
+security	role-escalation
+security	workflow-permission
+security	secret-exposure
+intent-coherence	scope-exceeded
+intent-coherence	tier-mismatch
+intent-coherence	unauthorized-change
+intent-coherence	scope-creep
+intent-coherence	missing-authorization
+intent-coherence	misleading-label
+intent-coherence	design-direction
+intent-coherence	complexity-ratio
+intent-coherence	misplaced-abstraction
+intent-coherence	architectural-conflict
+intent-coherence	design-smell
+intent-coherence	over-engineering
+intent-coherence	under-engineering
+intent-coherence	scope-bundling
+style-conventions	naming-convention
+style-conventions	error-handling-idiom
+style-conventions	api-shape
+style-conventions	code-organization
+style-conventions	doc-style
+style-conventions	pattern-inconsistency
+docs-currency	stale-doc
+docs-currency	missing-doc
+docs-currency	incorrect-doc
+docs-currency	incomplete-doc
+cross-repo-contracts	breaking-api
+cross-repo-contracts	breaking-schema
+cross-repo-contracts	breaking-config
+cross-repo-contracts	breaking-cli
+cross-repo-contracts	missing-deprecation
+cross-repo-contracts	missing-version-bump
+cross-repo-contracts	backward-incompatible
+user-experience	uxd-evaluate-code-heuristics
+-	protected-path
+-	provenance-warning
+-	scope-authorization-implicit
+-	sub-agent-failure
+TSV
+}
+
+# JSON array of the closed schema enum's dimension categories (every table row
+# whose dimension is not "-"), in table order. Pass it to jq with --argjson.
+review_dimension_categories_json() {
+  review_category_table | jq -Rnc '
+    [inputs | select(length > 0 and (startswith("#") | not))
+     | split("\t") | select(.[0] != "-") | .[1]]'
+}
+# END bundled: lib/review-categories.lib.sh
 
 forge_validate_pr_url
 echo "::notice::🔗 Review target: $(_gha_sanitize "${PR_URL}")"
@@ -1705,17 +1818,9 @@ validate_prior_review_projection() {
   encoded="${encoded% -->}"
   decoded="$(printf '%s' "${encoded}" | base64 --decode 2>/dev/null || true)"
 
-  if printf '%s' "${decoded}" | jq -ce --argjson marker_version "${marker_version}" '
-    def allowed_category:
-      IN(
-        "logic-error", "nil-deref", "off-by-one", "edge-case", "api-contract", "missing-test", "test-inadequate", "pattern-violation", "test-weakened", "test-removed", "mock-loosened", "assertion-weakened", "coverage-reduced", "test-poisoning", "split-payload", "stale-reference",
-        "auth-bypass", "rbac-violation", "data-exposure", "privilege-escalation", "injection-vuln", "sandbox-escape", "xss", "ssrf", "insecure-deserialization", "prompt-injection", "unicode-steganography", "bidi-override", "homoglyph-attack", "instruction-smuggling", "fail-open", "permission-expansion", "permission-reduction", "role-escalation", "workflow-permission", "secret-exposure",
-        "scope-exceeded", "tier-mismatch", "unauthorized-change", "scope-creep", "missing-authorization", "misleading-label", "design-direction", "complexity-ratio", "misplaced-abstraction", "architectural-conflict", "design-smell", "over-engineering", "under-engineering", "scope-bundling",
-        "naming-convention", "error-handling-idiom", "api-shape", "code-organization", "doc-style", "pattern-inconsistency",
-        "stale-doc", "missing-doc", "incorrect-doc", "incomplete-doc",
-        "breaking-api", "breaking-schema", "breaking-config", "breaking-cli", "missing-deprecation", "missing-version-bump", "backward-incompatible",
-        "uxd-evaluate-code-heuristics"
-      );
+  if printf '%s' "${decoded}" | jq -ce --argjson marker_version "${marker_version}" \
+    --argjson allowed_categories "$(review_dimension_categories_json)" '
+    def allowed_category: IN($allowed_categories[]);
     def safe_path:
       type == "string" and length > 0 and . != "N/A" and
       test("^[ -~]+$") and
@@ -1724,6 +1829,14 @@ validate_prior_review_projection() {
     # persona disabled between rounds keeps its prior ledger.
     def safe_dimension:
       type == "string" and test("^[a-z0-9][a-z0-9-]{0,63}$");
+    # A short description of the prior concern, written by post-review from
+    # the finding text. It reaches the sandbox only as untrusted data so the
+    # model can tell the prior concern apart from another defect at the same
+    # place. Bounded, printable ASCII, and no angle brackets, so it cannot
+    # close the untrusted-data fence or carry a long payload.
+    def safe_summary:
+      type == "string" and length > 0 and length <= 160 and
+      test("^[ -~]+$") and (test("[<>]") | not);
     .version as $projection_version
     | if (
       type == "object" and
@@ -1734,14 +1847,15 @@ validate_prior_review_projection() {
       (.findings | type == "array") and
       all(.findings[];
         type == "object" and
-        ((keys - ["severity", "category", "file", "line", "id", "actionable", "dimension"]) | length == 0) and
+        ((keys - ["severity", "category", "file", "line", "id", "actionable", "dimension", "summary"]) | length == 0) and
         (.severity | IN("info", "low", "medium", "high", "critical")) and
         (.category | type == "string" and allowed_category) and
         ((.file == null and $projection_version == 2) or (.file | safe_path)) and
         (.line == null or (.line | type == "number" and . > 0 and floor == .)) and
         (.id == null or (.id | type == "string" and test("^f_[A-Za-z0-9]+$"))) and
         (.actionable == null or (.actionable | type == "boolean")) and
-        (.dimension == null or ($projection_version == 2 and (.dimension | safe_dimension)))
+        (.dimension == null or ($projection_version == 2 and (.dimension | safe_dimension))) and
+        (.summary == null or ($projection_version == 2 and (.summary | safe_summary)))
       ) and
       ([.findings[].id | select(. != null)] | length == (unique | length)) and
       (.dispositions == null or (
@@ -1763,7 +1877,8 @@ validate_prior_review_projection() {
         line: .line
       } + (if .id == null then {} else {id: .id} end)
         + (if .actionable == null then {} else {actionable: .actionable} end)
-        + (if .dimension == null then {} else {dimension: .dimension} end)]
+        + (if .dimension == null then {} else {dimension: .dimension} end)
+        + (if .summary == null then {} else {summary: .summary} end)]
     } + (if .action == null then {} else {action: .action} end)
     + (if .dispositions == null then {} else {
       dispositions: [.dispositions[] | {id, status}]
@@ -1866,16 +1981,18 @@ fi
 READY_FOR_MERGE_CLEARED="true"
 if ! PR_LABELS="$(forge_get_pr_labels)"; then
   echo "::warning::Could not read PR labels — removing ready-for-merge unchecked"
-  PR_LABELS="ready-for-merge"
+  PR_LABELS=$'ready-for-merge\nfs:review:ready-for-merge'
 fi
-if grep -qxF "ready-for-merge" <<< "${PR_LABELS}"; then
-  if forge_remove_label_checked "ready-for-merge"; then
-    echo "::notice::Removed ready-for-merge from PR #${PR_NUMBER} at review start"
-  else
-    echo "::warning::Failed to remove ready-for-merge from PR #${PR_NUMBER}"
-    READY_FOR_MERGE_CLEARED="false"
+for merge_label in "ready-for-merge" "fs:review:ready-for-merge"; do
+  if grep -qxF "${merge_label}" <<< "${PR_LABELS}"; then
+    if forge_remove_label_checked "${merge_label}"; then
+      echo "::notice::Removed ${merge_label} from PR #${PR_NUMBER} at review start"
+    else
+      echo "::warning::Failed to remove ${merge_label} from PR #${PR_NUMBER}"
+      READY_FOR_MERGE_CLEARED="false"
+    fi
   fi
-fi
+done
 
 # ---------------------------------------------------------------------------
 # Check author skip list — exit early if PR author is in REVIEW_SKIP_AUTHORS

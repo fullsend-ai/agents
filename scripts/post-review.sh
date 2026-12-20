@@ -348,7 +348,8 @@ forge_get_finding_comment_links() {
       echo '{}'
       return 0
     }
-    nodes_json=$(jq -c --argjson page "${page_nodes}" '. + $page' <<< "${nodes_json}" 2>/dev/null) || {
+    # Merge through stdin, not argv (128 KiB single-argument limit).
+    nodes_json=$(printf '%s\n%s\n' "${nodes_json}" "${page_nodes}" | jq -cs 'add' 2>/dev/null) || {
       echo "::warning::Failed to merge review thread pages — blocking finding links unavailable" >&2
       echo '{}'
       return 0
@@ -480,7 +481,8 @@ forge_resolve_outdated_review_threads() {
       echo "::warning::Failed to parse review threads — skipping outdated-thread resolution"
       return 0
     }
-    nodes_json=$(jq -c --argjson page "${page_nodes}" '. + $page' <<< "${nodes_json}" 2>/dev/null) || {
+    # Merge through stdin, not argv (128 KiB single-argument limit).
+    nodes_json=$(printf '%s\n%s\n' "${nodes_json}" "${page_nodes}" | jq -cs 'add' 2>/dev/null) || {
       echo "::warning::Failed to merge review thread pages — skipping outdated-thread resolution"
       return 0
     }
@@ -614,7 +616,9 @@ forge_fetch_finding_threads() {
     response=$(GH_TOKEN="${REVIEW_TOKEN}" gh "${gh_args[@]}" 2>/dev/null) || return 1
     jq -e '(.errors | type == "array" and length > 0) | not' <<< "${response}" >/dev/null 2>&1 || return 1
     jq -e '.data.repository.pullRequest.reviewThreads.nodes | type == "array"' <<< "${response}" >/dev/null 2>&1 || return 1
-    nodes_json=$(jq -c --argjson acc "${nodes_json}" '$acc + .data.repository.pullRequest.reviewThreads.nodes' <<< "${response}") || return 1
+    # Merge through stdin, not argv (128 KiB single-argument limit).
+    nodes_json=$({ printf '%s\n' "${nodes_json}"
+      jq -c '.data.repository.pullRequest.reviewThreads.nodes' <<< "${response}"; } | jq -cs 'add') || return 1
     head=$(jq -r '.data.repository.pullRequest.headRefOid // empty' <<< "${response}")
     has_next=$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage // false' <<< "${response}")
     cursor=$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.endCursor // empty' <<< "${response}")
@@ -682,8 +686,8 @@ _github_graphql_failure_reason() {
       -e 's/glpat-[A-Za-z0-9_-]{20,}/[REDACTED]/g' \
       -e 's/(x-access-token|oauth2):[^@[:space:]]+/\1:[REDACTED]/g' \
       -e 's|(://[^/:@[:space:]]+):[^@[:space:]/]+@|\1:[REDACTED]@|g' \
-      -e 's/\b(Bearer|Basic)[[:space:]]+[^[:space:]]+/\1 [REDACTED]/gI' \
-      -e 's/\b(token)[[:space:]]+[A-Za-z0-9._-]{20,}/\1 [REDACTED]/gI')"
+      -e 's/(^|[^A-Za-z0-9_])(Bearer|Basic)[[:space:]]+[^[:space:]]+/\1\2 [REDACTED]/gI' \
+      -e 's/(^|[^A-Za-z0-9_])(token)[[:space:]]+[A-Za-z0-9._-]{20,}/\1\2 [REDACTED]/gI')"
   if [[ -n "${REVIEW_TOKEN:-}" ]]; then
     reason="${reason//"${REVIEW_TOKEN}"/[REDACTED]}"
   fi
@@ -1078,7 +1082,8 @@ forge_fetch_finding_threads() {
   while [[ "${page}" -le 20 ]]; do
     batch=$(_gitlab_api GET "/projects/${REPO_ENCODED}/merge_requests/${PR_NUMBER}/discussions?per_page=100&page=${page}" 2>/dev/null) || return 1
     jq -e 'type == "array"' <<< "${batch}" >/dev/null 2>&1 || return 1
-    all=$(jq -c --argjson acc "${all}" '$acc + .' <<< "${batch}") || return 1
+    # Merge through stdin, not argv (128 KiB single-argument limit).
+    all=$(printf '%s\n%s\n' "${all}" "${batch}" | jq -cs 'add') || return 1
     count=$(jq 'length' <<< "${batch}")
     if [[ "${count}" -lt 100 ]]; then
       complete=true
@@ -1619,6 +1624,155 @@ forge_reconcile_finding_threads() {
   printf '%s\n' "${entries}"
 }
 # END bundled: lib/review-ops.lib.sh
+# shellcheck source=lib/label-guard.lib.sh
+# BEGIN bundled: lib/label-guard.lib.sh
+# shellcheck shell=bash
+# Shared boundary for model-proposed contextual labels. Deterministic agent
+# writers apply their own labels outside this boundary.
+
+[[ -n "${LABEL_GUARD_SH_LOADED:-}" ]] && return 0
+LABEL_GUARD_SH_LOADED=1
+
+# Keep one inventory for shell callers and JSON label arrays. Prefixes reserve
+# the whole namespace, including unknown fs: owners and malformed budgets.
+LABEL_RESERVED_OR_LEGACY_RE='^(fs:|risk/|fullsend-fix-budget/)|^(ready-for-triage|ready-to-code|ready-for-review|skip-triage|needs-info|duplicate|blocked|triaged|question|not-planned|completed|pr-open|ready-for-merge|requires-manual-review|rejected|fullsend-no-fix|fullsend-fix|needs-human|code-agent-failed|fix-agent-failed|meeting-notes|bug|documentation|feature)$'
+
+label_has_edge_whitespace() {
+  [[ "$1" =~ (^[[:space:]]|[[:space:]]$) ]]
+}
+
+label_has_double_colon() {
+  [[ "$1" == *::* ]]
+}
+
+label_is_reserved_or_legacy_control() {
+  local label="${1,,}"
+  [[ "${label}" =~ ${LABEL_RESERVED_OR_LEGACY_RE} ]]
+}
+
+# Accept a JSON array; preserve names verbatim until after validation. In
+# particular, neither commas nor newlines in one label may become two labels,
+# and double quotes are rejected so a quoted "fs:..." cannot slip the ^fs:
+# reserved check.
+label_filter_untrusted_json() {
+  jq -c --arg reserved "${LABEL_RESERVED_OR_LEGACY_RE}" '
+    [ .[]? | select(type == "string")
+      | select(test("^\\s|\\s$") | not)
+      | select(contains("::") | not)
+      | select(ascii_downcase | test($reserved) | not)
+      | select(length > 0 and (test("[,\"\\x00-\\x1f\\x7f]") | not))
+    ]
+  ' <<<"$1"
+}
+# END bundled: lib/label-guard.lib.sh
+# shellcheck source=lib/review-categories.lib.sh
+# BEGIN bundled: lib/review-categories.lib.sh
+# shellcheck shell=bash
+# review-categories.lib.sh — Review category table for the host review scripts.
+#
+# Byte-for-byte copy of skills/pr-review/references/category-dimensions.tsv,
+# the single source of the category table. The skill copy reaches the sandbox
+# (merge-findings.sh); this copy reaches the bundled pre-review and
+# post-review scripts. scripts/merge-findings-test.sh fails when they differ.
+# Bundled inline by bundle-sh.sh at build time.
+
+[[ -n "${REVIEW_CATEGORIES_SH_LOADED:-}" ]] && return 0
+REVIEW_CATEGORIES_SH_LOADED=1
+
+review_category_table() {
+  cat <<'TSV'
+# pr-review category table: the single source for which review dimension owns
+# each finding category. Columns: dimension<TAB>category. A dimension of "-"
+# marks a non-dimensional (orchestrator-only) category, never remapped.
+# Within a dimension, row order is the persona's declared category order; its
+# first row is the step 6b stray-category remap target (merge-findings.sh).
+# Mirrored by scripts/lib/review-categories.lib.sh (byte-for-byte), the
+# schemas/review-result.schema.json category enum, the re-review.md table,
+# upstream persona categories frontmatter, and the challenger.md category
+# lists; scripts/merge-findings-test.sh fails when any copy drifts.
+correctness	logic-error
+correctness	nil-deref
+correctness	off-by-one
+correctness	edge-case
+correctness	api-contract
+correctness	missing-test
+correctness	test-inadequate
+correctness	pattern-violation
+correctness	test-weakened
+correctness	test-removed
+correctness	mock-loosened
+correctness	assertion-weakened
+correctness	coverage-reduced
+correctness	test-poisoning
+correctness	split-payload
+correctness	stale-reference
+security	auth-bypass
+security	rbac-violation
+security	data-exposure
+security	privilege-escalation
+security	injection-vuln
+security	sandbox-escape
+security	xss
+security	ssrf
+security	insecure-deserialization
+security	prompt-injection
+security	unicode-steganography
+security	bidi-override
+security	homoglyph-attack
+security	instruction-smuggling
+security	fail-open
+security	permission-expansion
+security	permission-reduction
+security	role-escalation
+security	workflow-permission
+security	secret-exposure
+intent-coherence	scope-exceeded
+intent-coherence	tier-mismatch
+intent-coherence	unauthorized-change
+intent-coherence	scope-creep
+intent-coherence	missing-authorization
+intent-coherence	misleading-label
+intent-coherence	design-direction
+intent-coherence	complexity-ratio
+intent-coherence	misplaced-abstraction
+intent-coherence	architectural-conflict
+intent-coherence	design-smell
+intent-coherence	over-engineering
+intent-coherence	under-engineering
+intent-coherence	scope-bundling
+style-conventions	naming-convention
+style-conventions	error-handling-idiom
+style-conventions	api-shape
+style-conventions	code-organization
+style-conventions	doc-style
+style-conventions	pattern-inconsistency
+docs-currency	stale-doc
+docs-currency	missing-doc
+docs-currency	incorrect-doc
+docs-currency	incomplete-doc
+cross-repo-contracts	breaking-api
+cross-repo-contracts	breaking-schema
+cross-repo-contracts	breaking-config
+cross-repo-contracts	breaking-cli
+cross-repo-contracts	missing-deprecation
+cross-repo-contracts	missing-version-bump
+cross-repo-contracts	backward-incompatible
+user-experience	uxd-evaluate-code-heuristics
+-	protected-path
+-	provenance-warning
+-	scope-authorization-implicit
+-	sub-agent-failure
+TSV
+}
+
+# JSON array of the closed schema enum's dimension categories (every table row
+# whose dimension is not "-"), in table order. Pass it to jq with --argjson.
+review_dimension_categories_json() {
+  review_category_table | jq -Rnc '
+    [inputs | select(length > 0 and (startswith("#") | not))
+     | split("\t") | select(.[0] != "-") | .[1]]'
+}
+# END bundled: lib/review-categories.lib.sh
 
 forge_validate_pr_url
 forge_parse_pr_url
@@ -1893,8 +2047,11 @@ REREVIEW_FILTER_ORIGINAL_ACTION=""
 # a stamped id whose every thread is outdated has no line and mints, as does
 # an id-less row whose prior finding has no stamped thread: the recorded line
 # is never an identity map for copying an id onto an id-less row.
-# Do not copy an id
-# this review is closing, unless its stamped thread sits at the row: that
+# Copy an id the model answered (open, reclassified, resolved or dismissed)
+# only back onto a row that supplied that same id: the answer is the model's
+# decision about that concern, so a row at its place without the id is a
+# different defect the model judged new (#2332) and must not take it. A row
+# that supplied the id it resolves still keeps it at its stamped thread: that
 # concern is still present and its id stays open. Never copy an id only
 # because it is the one prior finding with that file and category. A missing
 # file (null or N/A) is not a place, so those rows mint instead of
@@ -1954,6 +2111,9 @@ if jq -e '.findings | type == "array"' "${RESULT_FILE}" >/dev/null 2>&1; then
     ($prior.open_ids) as $open
     | ([ (.dispositions // [])[] | select(resolving) | .id | select(valid_id) ]) as $resolving_ids
     | ([ (.dispositions // [])[] | select(reclassified) | .id | select(valid_id) ]) as $reclassified_ids
+    | ([ (.dispositions // [])[]
+         | select(type == "object" and (.status | IN("open", "reclassified", "resolved_by_change", "dismissed_by_human")))
+         | .id | select(valid_id) ]) as $answered_ids
     | ([ $prior.findings[] | select(.id as $pid | $open | index($pid) != null)
          | .id as $pid
          | ([ $stamped[] | select(.id == $pid) ]) as $threads
@@ -1986,6 +2146,7 @@ if jq -e '.findings | type == "array"' "${RESULT_FILE}" >/dev/null 2>&1; then
                  ]) as $reserved
                 | ([ $open_findings[]
                      | select(.id as $pid | ($taken + $reserved) | index($pid) == null)
+                     | select(.id as $pid | $pid == $f.id or ($answered_ids | index($pid)) == null)
                      | select(.category == $f.category)
                      | select((.places | length) < 2)
                      | select(($f.file | anchor_file) != null and ($f.line | anchor_line) != null)
@@ -2668,34 +2829,16 @@ fi
 # (e.g. area/api, priority/high). Validate them here so the label reason
 # appears in the review body. Actual label API calls happen after posting.
 # ---------------------------------------------------------------------------
-REVIEW_CONTROL_LABELS=(
-  "ready-for-merge" "requires-manual-review" "rejected"
-  "ready-for-review" "fullsend-no-fix" "fullsend-fix"
-)
-
 is_control_label() {
-  # Forges match label names case-insensitively, so compare lowercased.
-  local label="${1,,}"
-  for cl in "${REVIEW_CONTROL_LABELS[@]}"; do
-    if [[ "${cl}" == "${label}" ]]; then
-      return 0
-    fi
-  done
-  # Pipeline-managed label prefixes
-  if [[ "${label}" == risk/* ]]; then
-    return 0
-  fi
-  # Maintainer-set per-PR fix budget (issue #1680)
-  if [[ "${label}" == fullsend-fix-budget/* ]]; then
-    return 0
-  fi
-  return 1
+  label_is_reserved_or_legacy_control "$1"
 }
 
 remove_stale_risk_labels() {
   local keep="${1:-}"
-  for stale_risk in "risk/low" "risk/moderate" "risk/elevated" "risk/high" "risk/critical"; do
-    [[ -n "${keep}" && "risk/${keep}" == "${stale_risk}" ]] && continue
+  for stale_risk in "risk/low" "risk/moderate" "risk/elevated" "risk/high" "risk/critical" \
+    "fs:review:risk/low" "fs:review:risk/moderate" "fs:review:risk/elevated" \
+    "fs:review:risk/high" "fs:review:risk/critical"; do
+    [[ -n "${keep}" && ( "risk/${keep}" == "${stale_risk}" || "fs:review:risk/${keep}" == "${stale_risk}" ) ]] && continue
     forge_remove_label_edit "${stale_risk}"
   done
 }
@@ -2730,8 +2873,8 @@ if [[ "${HAS_LABEL_ACTIONS}" == "true" ]]; then
     # Leading/trailing whitespace is rejected: forges (notably GitLab) trim
     # it, so " fullsend-fix-budget/2" would evade is_control_label yet still
     # act on the real control label.
-    if [[ "${LA_LABEL}" == *::* || "${LA_LABEL}" == " "* || "${LA_LABEL}" == *" " \
-          || ! "${LA_LABEL}" =~ ^[a-zA-Z0-9._/:\ +\-]+$ ]]; then
+    if label_has_edge_whitespace "${LA_LABEL}" || label_has_double_colon "${LA_LABEL}" \
+        || [[ ! "${LA_LABEL}" =~ ^[a-zA-Z0-9._/:\ +\-]+$ ]]; then
       echo "::warning::Refused label '${LA_LABEL_SHOWN}' -- contains invalid characters, a double colon, or leading/trailing whitespace"
       continue
     fi
@@ -2835,9 +2978,17 @@ if [[ "${HAS_RISK}" == "true" ]]; then
       critical) RISK_COLOR="B60205" ;;
     esac
 
-    echo "Applying risk/${RISK_LEVEL} label"
-    forge_create_label "risk/${RISK_LEVEL}" "PR risk: ${RISK_LEVEL}" "${RISK_COLOR}"
-    forge_add_label_edit "risk/${RISK_LEVEL}"
+    echo "Applying fs:review:risk/${RISK_LEVEL} label"
+    forge_create_label "fs:review:risk/${RISK_LEVEL}" "PR risk: ${RISK_LEVEL}" "${RISK_COLOR}"
+    forge_add_label_edit "fs:review:risk/${RISK_LEVEL}"
+
+    # Label writes are best effort. Retire the same-tier legacy label only
+    # after the forge confirms that its replacement is on the PR.
+    if risk_labels=$(forge_get_pr_labels) &&
+      grep -Fxq "fs:review:risk/${RISK_LEVEL}" <<< "${risk_labels}" &&
+      grep -Fxq "risk/${RISK_LEVEL}" <<< "${risk_labels}"; then
+      forge_remove_label_edit "risk/${RISK_LEVEL}"
+    fi
 
     # Post sticky risk comment
     RISK_RATIONALE=$(jq -r '(.risk_assessment.rationale // "No rationale provided.")[0:2000]' "${RESULT_FILE}" \
@@ -2866,9 +3017,9 @@ fi
 # Ledger accounting. Each open prior id gets one effective status, decided
 # here and used by both the approval guard and the projection:
 #   resolved_by_change  — rationale and evidence given, and no current
-#                         finding carries the id. A finding at the id's
-#                         stamped thread keeps the id, so the concern is
-#                         still present and the id stays open.
+#                         finding carries the id. A finding that still
+#                         carries the id at its stamped thread means the
+#                         concern is still present, so the id stays open.
 #   reclassified        — rationale and evidence given, and this review
 #                         re-emits a finding with the same id (at its new
 #                         severity or category, below threshold or not).
@@ -3177,6 +3328,12 @@ fi
 # findings keep their anchor so the next review can recognise
 # them; the oldest closed entries are dropped past 100. Rationale and
 # evidence stay in the human-readable comment and never enter the marker.
+# Each finding carries a bounded summary of its concern so the next review
+# can tell it apart from another defect at the same place (#2332). The
+# summary is set when the id is first recorded and kept for the life of the
+# id: a rewording, reclassification, or wrongly reused id does not replace it.
+# Closed entries drop it: a closed id is never copied again, and the marker
+# must stay small enough for the sticky comment.
 # A prior reject is a human-decision hold. The posted review may be changed to
 # comment so it cannot itself reject the PR, but the ledger must retain reject
 # until a human acts; otherwise the hold disappears on the next round.
@@ -3188,17 +3345,8 @@ case "${ACTION}" in
     fi
     ;;
 esac
-PRIOR_FINDINGS_PROJECTION="$(jq -c --slurpfile unfiltered "${UNFILTERED_RESULT_FILE}" --argjson prior "${PRIOR_LEDGER}" --argjson effective "${LEDGER_EFFECTIVE}" --arg ledger_action "${LEDGER_ACTION}" '
-  def allowed_category:
-    IN(
-      "logic-error", "nil-deref", "off-by-one", "edge-case", "api-contract", "missing-test", "test-inadequate", "pattern-violation", "test-weakened", "test-removed", "mock-loosened", "assertion-weakened", "coverage-reduced", "test-poisoning", "split-payload", "stale-reference",
-      "auth-bypass", "rbac-violation", "data-exposure", "privilege-escalation", "injection-vuln", "sandbox-escape", "xss", "ssrf", "insecure-deserialization", "prompt-injection", "unicode-steganography", "bidi-override", "homoglyph-attack", "instruction-smuggling", "fail-open", "permission-expansion", "permission-reduction", "role-escalation", "workflow-permission", "secret-exposure",
-      "scope-exceeded", "tier-mismatch", "unauthorized-change", "scope-creep", "missing-authorization", "misleading-label", "design-direction", "complexity-ratio", "misplaced-abstraction", "architectural-conflict", "design-smell", "over-engineering", "under-engineering", "scope-bundling",
-      "naming-convention", "error-handling-idiom", "api-shape", "code-organization", "doc-style", "pattern-inconsistency",
-      "stale-doc", "missing-doc", "incorrect-doc", "incomplete-doc",
-      "breaking-api", "breaking-schema", "breaking-config", "breaking-cli", "missing-deprecation", "missing-version-bump", "backward-incompatible",
-      "uxd-evaluate-code-heuristics"
-    );
+PRIOR_FINDINGS_PROJECTION="$(jq -c --slurpfile unfiltered "${UNFILTERED_RESULT_FILE}" --argjson prior "${PRIOR_LEDGER}" --argjson effective "${LEDGER_EFFECTIVE}" --arg ledger_action "${LEDGER_ACTION}" --argjson allowed_categories "$(review_dimension_categories_json)" '
+  def allowed_category: IN($allowed_categories[]);
   def safe_path:
     type == "string" and length > 0 and . != "N/A" and
     test("^[ -~]+$") and
@@ -3215,6 +3363,20 @@ PRIOR_FINDINGS_PROJECTION="$(jq -c --slurpfile unfiltered "${UNFILTERED_RESULT_F
   def projectable:
     (.category | type == "string" and allowed_category) and (.file == "N/A" or (.file | safe_path));
   def closed_status: IN("resolved_by_change", "dismissed_by_human");
+  ([ $prior.findings[]?.id?, ($unfiltered[0].findings // [])[]?.id?, (.dispositions // [])[]?.id? ]
+    | map(select(type == "string" and test("^f_[A-Za-z0-9]+$"))) | unique) as $known_ids
+  |
+  # Bounded concern summary: printable ASCII without angle brackets or
+  # finding ids (known or minted-shaped), whitespace collapsed, at most 160
+  # characters. pre-review accepts nothing else, so the marker stays valid.
+  def concern_summary:
+    if type != "string" then null else
+      gsub("[^ -~]"; " ") | gsub("[<>]"; " ")
+      | reduce $known_ids[] as $k (.; gsub("\\b" + $k + "\\b"; " "))
+      | gsub("\\bf_[0-9a-f]{16}\\b"; " ")
+      | gsub(" +"; " ") | sub("^ "; "") | .[0:160] | sub(" $"; "")
+      | if length == 0 then null else . end
+    end;
   def project_finding:
     {
       severity,
@@ -3223,7 +3385,8 @@ PRIOR_FINDINGS_PROJECTION="$(jq -c --slurpfile unfiltered "${UNFILTERED_RESULT_F
       id
     } + (if (.line | type) == "number" then {line} else {} end)
       + (if (.actionable | type) == "boolean" then {actionable} else {} end)
-      + (if (.dimension | type == "string" and test("^[a-z0-9][a-z0-9-]{0,63}$")) then {dimension} else {} end);
+      + (if (.dimension | type == "string" and test("^[a-z0-9][a-z0-9-]{0,63}$")) then {dimension} else {} end)
+      + ((.summary | concern_summary) as $s | if $s == null then {} else {summary: $s} end);
   def is_closed($accounted; $id):
     [$accounted[] | select(.id == $id and (.status | closed_status))] | length > 0;
   (.findings // []) as $findings
@@ -3254,13 +3417,15 @@ PRIOR_FINDINGS_PROJECTION="$(jq -c --slurpfile unfiltered "${UNFILTERED_RESULT_F
              then $row + {severity: $p.severity, category: $p.category}
                + (if ($p.actionable | type) == "boolean" then {actionable: $p.actionable} else {} end)
              else $row end
+           | .summary = (if ($p.summary | concern_summary) != null then $p.summary else .description end)
            | project_finding ]) as $current
       | ([ $current[].id ]) as $current_ids
       | ([ $prior.findings[] | select(.id as $id | $current_ids | index($id) == null) | project_finding ]) as $carried_findings
       | ([ $carried_findings[] | select(is_closed($accounted; .id) | not) ]) as $carried_open
       | ([ $prior.closed[] | select(.id as $id | $current_ids | index($id) == null) | project_finding ]) as $older_closed
       | ([ $carried_findings[] | select(is_closed($accounted; .id)) | select(.id as $id | [$prior.closed[].id] | index($id) == null) ]) as $newly_closed
-      | ($older_closed + $newly_closed | if length > 100 then .[(length - 100):] else . end) as $carried_closed
+      | ($older_closed + $newly_closed | if length > 100 then .[(length - 100):] else . end
+         | map(del(.summary))) as $carried_closed
       | ([ $carried_closed[].id ]) as $kept_closed
       | {
           version: 2,
@@ -3309,8 +3474,12 @@ fi
 # forge_post_review succeeds (see below), so a failed or stale-head
 # publication never leaves threads closed while the published ledger
 # still lists the findings as open. The prior ids this review keeps open
-# (open or reclassified) are collected too: each review run posts an open
-# finding again, so their older duplicate threads are reconciled as well.
+# are collected too: each review run posts an open finding again, so their
+# older duplicate threads are reconciled as well. An id reclassified in this
+# run is left out: the post-script cannot confirm the new text describes the
+# same concern, so its older threads stay open for a human to compare rather
+# than being resolved as copies of the new one (#2332). The next run, which
+# records the id open, reconciles them as usual.
 FINDING_THREADS_SETTLED='[]'
 FINDING_THREADS_OPEN='[]'
 if [[ -n "${PRIOR_FINDINGS_PROJECTION}" ]]; then
@@ -3320,7 +3489,7 @@ if [[ -n "${PRIOR_FINDINGS_PROJECTION}" ]]; then
         | ($given | map(select(type == "object" and .id == $id)) | last) as $d
         | {id: $id, rationale: ($d.rationale // ""), evidence: ($d.evidence // "")} ]
   ' "${RESULT_FILE}")"
-  FINDING_THREADS_OPEN="$(jq -c '[ .[] | select(.status | IN("open", "reclassified")) | .id ]' <<< "${LEDGER_EFFECTIVE}")"
+  FINDING_THREADS_OPEN="$(jq -c '[ .[] | select(.status == "open") | .id ]' <<< "${LEDGER_EFFECTIVE}")"
 fi
 
 TMP_RESULT="$(mktemp)"
@@ -3530,12 +3699,12 @@ fi
 # labels in the loop that follows.
 OUTCOME_LABEL=""
 if [ "${ACTION}" = "approve" ] && [ "${DOWNGRADED}" = "false" ] && [ "${PR_IS_DRAFT}" != "true" ]; then
-  OUTCOME_LABEL="ready-for-merge"
+  OUTCOME_LABEL="fs:review:ready-for-merge"
 elif { [ "${ACTION}" = "approve" ] && { [ "${DOWNGRADED}" = "true" ] || [ "${PR_IS_DRAFT}" = "true" ]; }; } || \
      [ "${ACTION}" = "comment" ]; then
-  OUTCOME_LABEL="requires-manual-review"
+  OUTCOME_LABEL="fs:review:manual-review"
 elif [ "${ACTION}" = "reject" ]; then
-  OUTCOME_LABEL="rejected"
+  OUTCOME_LABEL="fs:review:rejected"
 fi
 
 # Remove stale outcome labels from prior runs, skipping the label we are
@@ -3547,7 +3716,8 @@ fi
 # stale ready-for-merge/requires-manual-review/rejected label from an
 # earlier run whose review did complete, and a failed run must not leave
 # that stale label in place (#1612).
-for stale_label in "ready-for-merge" "requires-manual-review" "rejected"; do
+for stale_label in "ready-for-merge" "requires-manual-review" "rejected" \
+  "fs:review:ready-for-merge" "fs:review:manual-review" "fs:review:rejected"; do
   [ "${stale_label}" = "${OUTCOME_LABEL}" ] && continue
   forge_remove_label_edit "${stale_label}"
 done
@@ -3566,29 +3736,29 @@ if [ "${ACTION}" = "failure" ]; then
   exit 1
 fi
 
-if [ "${OUTCOME_LABEL}" = "ready-for-merge" ]; then
-  echo "Approve disposition — applying ready-for-merge label"
-  forge_create_label "ready-for-merge" "All reviewers approved — ready to merge" "0E8A16"
-  forge_add_label_edit "ready-for-merge"
-elif [ "${OUTCOME_LABEL}" = "requires-manual-review" ]; then
+if [ "${OUTCOME_LABEL}" = "fs:review:ready-for-merge" ]; then
+  echo "Approve disposition — applying fs:review:ready-for-merge label"
+  forge_create_label "fs:review:ready-for-merge" "All reviewers approved — ready to merge" "0E8A16"
+  forge_add_label_edit "fs:review:ready-for-merge"
+elif [ "${OUTCOME_LABEL}" = "fs:review:manual-review" ]; then
   if [ "${PR_IS_DRAFT}" = "true" ] && [ "${ACTION}" = "approve" ]; then
-    echo "PR is a draft — skipping ready-for-merge, applying requires-manual-review"
+    echo "PR is a draft — skipping fs:review:ready-for-merge, applying fs:review:manual-review"
   else
-    echo "Review requires human judgment — applying requires-manual-review label"
+    echo "Review requires human judgment — applying fs:review:manual-review label"
   fi
-  forge_create_label "requires-manual-review" "Review requires human judgment" "FBCA04"
-  forge_add_label_edit "requires-manual-review"
-elif [ "${OUTCOME_LABEL}" = "rejected" ]; then
+  forge_create_label "fs:review:manual-review" "Review requires human judgment" "FBCA04"
+  forge_add_label_edit "fs:review:manual-review"
+elif [ "${OUTCOME_LABEL}" = "fs:review:rejected" ]; then
   if [ "${CLOSE_ON_REJECT}" = "true" ]; then
     echo "Reject disposition — closing PR and applying label"
   else
     echo "Reject disposition — leaving PR open (REVIEW_CLOSE_ON_REJECT=false)"
   fi
-  forge_create_label "rejected" "Approach rejected by review agent" "B60205"
+  forge_create_label "fs:review:rejected" "Approach rejected by review agent" "B60205"
   if [ "${CLOSE_ON_REJECT}" = "true" ]; then
     forge_close_pr "Closed by review agent: approach rejected."
   fi
-  forge_add_label_edit "rejected"
+  forge_add_label_edit "fs:review:rejected"
 elif [ "${ACTION}" = "request-changes" ]; then
   echo "Request-changes disposition — no outcome label (fix agent triggers on event)"
 fi
