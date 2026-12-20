@@ -134,10 +134,7 @@ score must treat `degraded` as "no score".
 The post-script creates the `fs:review:risk/degraded` label on first use
 (color `EDEDED`). The label stays on the PR while each review's score is
 degraded, and the next review without a degraded score removes it
-together with the stale level labels. A legacy `risk/degraded` label is
-handled like a legacy level label: a review without a degraded score
-removes it, and a degraded review removes it only once the forge confirms
-that `fs:review:risk/degraded` is on the PR.
+together with the stale level labels.
 
 The `issue-labels` skill may also apply contextual labels (e.g., `area/api`,
 `priority/high`) but these are informational — they do not control agent

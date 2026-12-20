@@ -4928,26 +4928,14 @@ run_label_test_no_pattern "risk-degraded-no-legacy-marker-written" \
 run_label_test_no_pattern "risk-computed-no-degraded-marker" \
   "${RISK_LOW_RESULT}" \
   "gh label create fs:review:risk/degraded"
-# The next computed score sweeps the marker, in both spellings, with the
-# stale level labels. A score that is still degraded keeps it: removing and
+# The next computed score sweeps the marker with the stale level labels. A score that is still degraded keeps it: removing and
 # re-adding the label would fire label events on every degraded review.
 run_label_test "risk-computed-removes-degraded-marker" \
   "${RISK_LOW_RESULT}" \
   "--remove-label fs:review:risk/degraded"
-run_label_test "risk-computed-removes-legacy-degraded-marker" \
-  "${RISK_LOW_RESULT}" \
-  "--remove-label risk/degraded"
 run_label_test_no_pattern "risk-degraded-marker-kept-not-removed" \
   "${RISK_DEGRADED_RESULT}" \
   "--remove-label fs:review:risk/degraded"
-# A legacy marker that still applies is retired, like a legacy tier label,
-# only once the forge confirms the canonical one is on the PR.
-MOCK_PR_LABELS=$'risk/degraded\nfs:review:risk/degraded' \
-  run_label_test "risk-retire-legacy-degraded-after-canonical-write" \
-    "${RISK_DEGRADED_RESULT}" "--remove-label risk/degraded"
-MOCK_PR_LABELS="risk/degraded" \
-  run_label_test_no_pattern "risk-keep-legacy-degraded-when-canonical-missing" \
-    "${RISK_DEGRADED_RESULT}" "--remove-label risk/degraded"
 
 # Degraded follows the field being present; the reason is validated, not
 # trusted. A schema-valid free-form reason keeps the marker label and the
