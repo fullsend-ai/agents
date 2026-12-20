@@ -88,12 +88,13 @@
 #      the review silently.
 #   4. Otherwise: kept, byte-identical.
 #
-# Sections are detected at `diff --git` headers (`gh pr diff`), at
+# Sections are detected at `diff --git` headers (`gh pr diff`, the
+# dependency-scoped compare diff, the re-review incremental diffs) and at
 # `### File: X` lines (the per-file shape both forge skills write from
 # the files/changes API, where the patch that follows starts straight
-# at @@), and, with no such headers, where sections start directly at
-# `--- a/X` (a synthesised GitLab MR diff) — see the gitlab_mode
-# transitions below.
+# at @@). No pr-review producer writes any other shape; input with
+# neither header, a header-less `--- a/X` diff included, passes through
+# unchanged.
 #
 # No PR-controlled byte may forge a `diff --git` or `### File:` boundary:
 # an author could otherwise end their own file's section early and have
@@ -104,13 +105,6 @@
 # `diff --git`/`---`/`+++`/rename lines, and as a JSON string by both forge
 # skills on the `### File:` line — so a newline in a filename never
 # arrives as a line break. dequote() undoes both quotings.
-# The header-less `--- a/X` shape cannot promise this: a removed
-# "-- a/X" line followed by an added "++ b/X" line is byte-identical to
-# its boundary. No pr-review producer writes that shape, and once a
-# `diff --git` or `### File:` header has opened the stream a `---`/`+++`
-# pair is never taken for a boundary.
-# Known limit: its one-line lookahead is a heuristic. Track @@ hunk line
-# counts (or drop the shape) before any producer starts writing it.
 #
 # Bash 3.2 compatible (macOS ships 3.2 — no associative arrays, no
 # ${var,,}). The classifier itself is a single awk program reading stdin
@@ -123,8 +117,8 @@
 # included), so neither a deletion-only section nor a `--binary` patch
 # preamble (no @@ line, no "Binary files" line) ever buffers whole.
 #
-# Malformed input (no `diff --git`, `### File: ` or `--- a/` section markers,
-# or a section this parser can't make sense of) passes through unchanged
+# Malformed input (no `diff --git` or `### File: ` section markers, or a
+# section this parser can't make sense of) passes through unchanged
 # rather than erroring: the failure mode here must be an unfiltered
 # review, never a broken one.
 set -euo pipefail
@@ -249,10 +243,9 @@ function bare_path(s) {
 
 # Path extraction from `--- `/`+++ ` header lines. Git terminates the
 # path with a tab when it contains spaces — strip from the first tab so
-# $-anchored rules still match. A git-quoted path is dequoted here too:
-# a GitLab-shaped section has no diff --git header to fall back on, so
-# leaving it unset would fail the section open. The a/ b/ prefix is
-# required; /dev/null and an unterminated quote leave the variable unset.
+# $-anchored rules still match. A git-quoted path is dequoted here too.
+# The a/ b/ prefix is required; /dev/null and an unterminated quote leave
+# the variable unset.
 function header_path(line,   p, i) {
   p = substr(line, 5)
   if (substr(p, 1, 1) == "\"") {
@@ -458,26 +451,7 @@ function finalize_section() {
   # phase == "keep": already streamed directly, buffer is already empty.
 }
 
-# A possible GitLab section boundary: a `--- ` path line seen where a
-# new section could start. Only a candidate — a REMOVED content line
-# whose original text begins "-- a/..." produces exactly the same
-# bytes, so the boundary is confirmed only when the very next line is
-# the paired `+++ ` header (one-line lookahead in the main block).
-function is_gl_candidate(line) {
-  if (line !~ /^--- (a\/|"a\/)/ && line != "--- /dev/null") return 0
-  if (!in_diff) return 1
-  if (gitlab_mode && phase != "header") return 1
-  # Header-only section (rename/mode-only/empty — no @@ yet) whose ---/+++
-  # are both already captured: the next `--- a/` opens a new section, so
-  # it is still a boundary. Without this the line is swallowed as another
-  # header line, set_old_path overwrites the path, and the accumulated
-  # section is misattributed and its kept lines lost.
-  return gitlab_mode && phase == "header" && old_path != "" && new_path != ""
-}
-
-# One input line through the full state machine. Factored into a
-# function so the GitLab-boundary lookahead in the main block can
-# replay a rejected candidate line through the exact same logic.
+# One input line through the full state machine.
 function process(line,   c) {
   # "### File: <path>" is the per-file header both forge skills write
   # (github "Per-file diffs", gitlab "Unified diff"); the API patch that
@@ -604,41 +578,12 @@ BEGIN {
   # Generators put it in the first few lines; 20 covers a build-stamp or
   # license preamble sitting above it.
   HEAD_MARKER_LINES = 20
-  in_diff = 0; gitlab_mode = 0; gl_cand = ""; reset_section()
+  in_diff = 0; reset_section()
 }
 
-{
-  if (gl_cand != "") {
-    cand = gl_cand
-    gl_cand = ""
-    if ($0 ~ /^\+\+\+ (b\/|"b\/)/ || $0 == "+++ /dev/null") {
-      # Confirmed GitLab section boundary: the ---/+++ pair, both sides
-      # matched as tightly as is_gl_candidate() matches the `---` side.
-      # A bare /^\+\+\+ / would also match an ADDED content line whose
-      # payload happens to start with "++ ". GitLab MR diffs carry no
-      # `diff --git` headers — sections start here.
-      if (in_diff) finalize_section()
-      reset_section()
-      in_diff = 1
-      gitlab_mode = 1
-      set_old_path(cand)
-      buf[++buf_n] = cand
-      process($0)
-      next
-    }
-    # Not a boundary: the candidate was ordinary content — replay it.
-    process(cand)
-  }
-  if (is_gl_candidate($0)) {
-    gl_cand = $0
-    next
-  }
-  process($0)
-  next
-}
+{ process($0) }
 
 END {
-  if (gl_cand != "") process(gl_cand)
   if (in_diff) finalize_section()
 }
 '

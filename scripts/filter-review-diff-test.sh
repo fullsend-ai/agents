@@ -541,108 +541,19 @@ run_test "tab-path-lockfile-stdout-empty" "" "${TAB_LOCK_OUT}"
 run_test_contains "tab-path-lockfile-in-summary" "pkg dir/package-lock.json" "$(cat "${TMPDIR}/tab-lock.summary")"
 run_test_contains "tab-path-lockfile-reason" "lockfile" "$(cat "${TMPDIR}/tab-lock.summary")"
 
-# --- 21. GitLab-shaped diff (no `diff --git` lines; sections start at
-#         `--- a/X`): filtering still applies, kept sections stream
-#         through byte-identical. ---
+# --- 21. A header-less diff (sections that start at `--- a/X`, with no
+#         `diff --git` or `### File:` line) is a shape no pr-review
+#         producer writes: it passes through unchanged and leaves no
+#         record, lockfile section, quoted path and all. ---
 
-GITLAB_KEPT_SECTION='--- a/src/app.js
-+++ b/src/app.js
-@@ -1,2 +1,3 @@
- function app() {
-+  console.log("hi");
- }'
-
-GITLAB_DIFF='--- a/package-lock.json
-+++ b/package-lock.json
-@@ -1,3 +1,3 @@
- {
--  "version": "1.0.0"
-+  "version": "1.0.1"
- }
-'"${GITLAB_KEPT_SECTION}"
-
-printf '%s\n' "${GITLAB_DIFF}" > "${TMPDIR}/gitlab.in"
-GITLAB_OUT=$("${FILTER}" "${TMPDIR}/gitlab.summary" < "${TMPDIR}/gitlab.in")
-run_test_not_contains "gitlab-lockfile-not-in-stdout" "package-lock.json" "${GITLAB_OUT}"
-run_test "gitlab-kept-section-byte-identical" "${GITLAB_KEPT_SECTION}" "${GITLAB_OUT}"
-run_test_contains "gitlab-lockfile-in-summary" "package-lock.json" "$(cat "${TMPDIR}/gitlab.summary")"
-run_test_contains "gitlab-lockfile-reason" "lockfile" "$(cat "${TMPDIR}/gitlab.summary")"
-
-# --- 21b. GitLab header-only section (rename/mode-only — no @@ hunk)
-#          immediately followed by a stripped section: the header-only
-#          section's kept lines must survive byte-identical, not be
-#          swallowed into the next section and misattributed. ---
-
-GITLAB_HEADERONLY='--- a/src/keep.js
-+++ b/src/keep.js
---- a/package-lock.json
-+++ b/package-lock.json
-@@ -1 +1 @@
--a
-+b'
-
-printf '%s\n' "${GITLAB_HEADERONLY}" > "${TMPDIR}/gitlab-headeronly.in"
-GITLAB_HO_OUT=$("${FILTER}" "${TMPDIR}/gitlab-headeronly.summary" < "${TMPDIR}/gitlab-headeronly.in")
-run_test "gitlab-headeronly-kept-lines-survive" \
-  '--- a/src/keep.js
-+++ b/src/keep.js' "${GITLAB_HO_OUT}"
-run_test_contains "gitlab-headeronly-lockfile-in-summary" "package-lock.json" \
-  "$(cat "${TMPDIR}/gitlab-headeronly.summary")"
-
-# --- 22. A REMOVED content line whose original text begins "-- a/..."
-#         renders as `--- a/...` — it must NOT be taken for a GitLab
-#         section boundary (a real boundary is `--- ` immediately
-#         followed by `+++ `). The section passes through intact with
-#         no false exclusion. ---
-
-GITLAB_FAKE_BOUNDARY='--- a/src/real.js
-+++ b/src/real.js
-@@ -1,4 +1,3 @@
- function real() {
---- a/vendor/fake.js
--  var y = 2
-+  var z = 3
- }
-@@ -10,2 +9,2 @@
- more()
--old()
-+new()'
-
-printf '%s\n' "${GITLAB_FAKE_BOUNDARY}" > "${TMPDIR}/gitlab-fake.in"
-"${FILTER}" "${TMPDIR}/gitlab-fake.summary" < "${TMPDIR}/gitlab-fake.in" > "${TMPDIR}/gitlab-fake.out"
-if cmp -s "${TMPDIR}/gitlab-fake.in" "${TMPDIR}/gitlab-fake.out"; then
-  echo "PASS: gitlab-fake-boundary-passthrough"
-else
-  echo "FAIL: gitlab-fake-boundary-passthrough"
-  diff -u "${TMPDIR}/gitlab-fake.in" "${TMPDIR}/gitlab-fake.out" || true
-  FAILURES=$((FAILURES + 1))
-fi
-run_test "gitlab-fake-boundary-empty-summary" "" "$(cat "${TMPDIR}/gitlab-fake.summary" 2>/dev/null || true)"
-
-# --- 23. An ADDED content line whose payload begins "++ " renders as
-#         `+++ ...` — it must NOT confirm a GitLab section boundary any
-#         more than a removed "-- a/..." line opens one (test 22). Both
-#         sides of the ---/+++ pair are matched on their a//b/ prefix. ---
-
-GITLAB_FORGED_BOUNDARY='--- a/src/real.js
-+++ b/src/real.js
-@@ -1,5 +1,6 @@
- function real() {
---- a/vendor/fake.js
-+++ note: the ++ operator is banned here
-   var z = 3
- }'
-
-printf '%s\n' "${GITLAB_FORGED_BOUNDARY}" > "${TMPDIR}/gitlab-forged.in"
-"${FILTER}" "${TMPDIR}/gitlab-forged.summary" < "${TMPDIR}/gitlab-forged.in" > "${TMPDIR}/gitlab-forged.out"
-if cmp -s "${TMPDIR}/gitlab-forged.in" "${TMPDIR}/gitlab-forged.out"; then
-  echo "PASS: gitlab-forged-plus-boundary-passthrough"
-else
-  echo "FAIL: gitlab-forged-plus-boundary-passthrough"
-  diff -u "${TMPDIR}/gitlab-forged.in" "${TMPDIR}/gitlab-forged.out" || true
-  FAILURES=$((FAILURES + 1))
-fi
-run_test "gitlab-forged-plus-boundary-empty-summary" "" "$(cat "${TMPDIR}/gitlab-forged.summary" 2>/dev/null || true)"
+{
+  printf -- '--- a/package-lock.json\n+++ b/package-lock.json\n@@ -1 +1 @@\n-a\n+b\n'
+  printf -- '--- "a/vendor/caf\\303\\251.min.js"\n+++ "b/vendor/caf\\303\\251.min.js"\n'
+  printf '@@ -1 +1 @@\n-x\n+y\n'
+} > "${TMPDIR}/headerless.in"
+HEADERLESS_OUT=$("${FILTER}" "${TMPDIR}/headerless.summary" < "${TMPDIR}/headerless.in")
+run_test "headerless-diff-passes-through" "$(cat "${TMPDIR}/headerless.in")" "${HEADERLESS_OUT}"
+run_test "headerless-diff-empty-summary" "" "$(cat "${TMPDIR}/headerless.summary")"
 
 # --- 24. Mid-file regen: an incremental `.pb.go` hunk carries no header
 #         line, so the in-hunk window can never see the marker. With the
@@ -819,19 +730,6 @@ run_test "perfile-lockfile-only-exit-0" "0" "${PERFILE_ONLY_EXIT}"
 run_test "perfile-lockfile-only-stdout-empty" "" "${PERFILE_ONLY_OUT}"
 run_test "perfile-lockfile-only-summary" "package-lock.json  +1/-1  lockfile" "$(cat "${TMPDIR}/perfile-only.summary")"
 
-# --- 28. A quoted GitLab-shaped section (`--- "a/…"` / `+++ "b/…"`, no
-#         diff --git header to fall back on) is classified from the
-#         dequoted path, not failed open. ---
-
-{
-  printf -- '--- "a/vendor/caf\\303\\251.min.js"\n'
-  printf -- '+++ "b/vendor/caf\\303\\251.min.js"\n'
-  printf '@@ -1,1 +1,1 @@\n-x\n+y\n'
-} > "${TMPDIR}/gitlab-quoted.in"
-GITLAB_QUOTED_OUT=$("${FILTER}" "${TMPDIR}/gitlab-quoted.summary" < "${TMPDIR}/gitlab-quoted.in")
-run_test "gitlab-quoted-path-stdout-empty" "" "${GITLAB_QUOTED_OUT}"
-run_test "gitlab-quoted-path-summary" "vendor/café.min.js  +1/-1  minified" "$(cat "${TMPDIR}/gitlab-quoted.summary")"
-
 # --- 29. The migrations exemption and the file-name rules (lockfile,
 #         minified, sourcemap, generated-looking) match on the lowercased
 #         path. "kept" is the exemption: EF Core's Migrations/ must keep
@@ -989,7 +887,7 @@ done
 
 # Content cannot forge a boundary either. A removed "-- a/vendor/f.js"
 # line followed by an added "++ b/vendor/f.js" line is byte-identical to a
-# GitLab-shaped boundary; inside a `### File:` or `diff --git` section it
+# ---/+++ header pair; inside a `### File:` or `diff --git` section it
 # must stay content, not strip the lines after it under vendor/f.js.
 i=0
 for opener in '### File: src/real.js' \
