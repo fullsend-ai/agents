@@ -58,7 +58,7 @@ case "$1 $2" in
     ;;
   "pr list")
     case "${GH_STUB_PR_LIST}" in
-      one|pass2) echo '[{"number":7,"title":"fix","url":"https://github.com/o/r/pull/7","state":"OPEN","headRefName":"agent/1-x","baseRefName":"main"}]' ;;
+      one|pass2*) echo '[{"number":7,"title":"fix","url":"https://github.com/o/r/pull/7","state":"OPEN","headRefName":"agent/1-x","baseRefName":"main"}]' ;;
       empty) echo '[]' ;;
       blank) ;;  # exits 0 with empty stdout
       error) echo "HTTP 502: Bad Gateway (https://api.github.com/graphql)" >&2; exit 1 ;;
@@ -459,6 +459,39 @@ else
 fi
 expect_judge pass2 fixture_checks True "checks skipped (host execution disabled)" \
   '{"removed_symbols":{"VerboseLogging":{"config/config.go":2}},"preserved_tests":["TestA"]}'
+
+# A kill or a failed mv between pass 2's write and its rename leaves the temp
+# state in output/, which is uploaded: its name must end in .json, a suffix
+# scrub-eval-results.sh redacts. A failed jq or mv must fail the hook.
+mkdir -p "$TMP/mvfail" "$TMP/jqfail"
+cat > "$TMP/mvfail/mv" <<STUB
+#!/usr/bin/env bash
+[[ "\$1" == *.tmp || "\$1" == *.tmp.json ]] && exit 1
+exec $(command -v mv) "\$@"
+STUB
+cat > "$TMP/jqfail/jq" <<STUB
+#!/usr/bin/env bash
+[[ "\$*" == *".pull_requests |= map("* ]] && exit 5
+exec $(command -v jq) "\$@"
+STUB
+chmod +x "$TMP/mvfail/mv" "$TMP/jqfail/jq"
+if CASE_DIR="$with_symbols" GH_STUB_PR_DIFF=ok GH_STUB_CLONE=ok EVAL_HOST_GO_CHECKS=0 \
+  PATH="$TMP/mvfail:$STUB_PATH" run_capture pass2-mv; then
+  fail "pass2: a failed rename of the merged state fails the hook"
+else
+  left="$(cd "$TMP/pass2-mv/output" && printf '%s ' *)"
+  if [[ "$left" == "fixture-state.json fixture-state.tmp.json pr-7.diff " ]]; then
+    pass "pass2: a failed rename fails the hook and leaves state ending in .json"
+  else
+    fail "pass2: a failed rename left: ${left}"
+  fi
+fi
+if CASE_DIR="$with_symbols" GH_STUB_PR_DIFF=ok GH_STUB_CLONE=ok EVAL_HOST_GO_CHECKS=0 \
+  PATH="$TMP/jqfail:$STUB_PATH" run_capture pass2-jq; then
+  fail "pass2: a failed jq merge fails the hook"
+else
+  pass "pass2: a failed jq merge fails the hook"
+fi
 
 # Everything below runs real go on modules this test writes, so it opts in.
 EVAL_HOST_GO_CHECKS=1

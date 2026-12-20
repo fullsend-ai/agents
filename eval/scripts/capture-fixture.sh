@@ -459,7 +459,10 @@ case "${FIXTURE_TYPE}" in
     # clone, and the build/test gate (a recorded skip unless
     # EVAL_HOST_GO_CHECKS=1; see run_go_checks). Results are merged into
     # the state written above; the tmp+mv keeps a kill mid-write from
-    # corrupting what pass 1 already secured.
+    # corrupting what pass 1 already secured. The temp name ends in .json
+    # so scrub-eval-results.sh still redacts it if a kill leaves it in
+    # output/, and jq and mv are separate commands so a failure in either
+    # fails the hook under set -e.
     if case_wants_pr_diff; then
       while IFS= read -r pr; do
         [[ -z "$pr" ]] && continue
@@ -474,7 +477,8 @@ case "${FIXTURE_TYPE}" in
           '.pull_requests |= map(if .number == $num
              then .diff_fetch_failed = $diff_failed | .checks = $checks
              else . end)' \
-          "$STATE_FILE" > "${STATE_FILE}.tmp" && mv "${STATE_FILE}.tmp" "$STATE_FILE"
+          "$STATE_FILE" > "${OUTPUT_DIR}/fixture-state.tmp.json"
+        mv "${OUTPUT_DIR}/fixture-state.tmp.json" "$STATE_FILE"
       done < <(printf '%s' "$prs_json" | jq -c '.[]')
     fi
     ;;
