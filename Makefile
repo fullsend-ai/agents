@@ -108,6 +108,7 @@ script-test:
 	$(call run-timed,bash scripts/post-review-test.sh)
 	$(call run-timed,bash scripts/risk-tier1-test.sh)
 	$(call run-timed,bash scripts/risk-score-test.sh)
+	$(call run-timed,bash scripts/pr-review-risk-fallback-test.sh)
 	$(call run-timed,bash scripts/pre-fix-test.sh)
 	$(call run-timed,bash scripts/post-fix-test.sh)
 	$(call run-timed,bash scripts/review-body-fallback-test.sh)

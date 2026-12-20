@@ -552,6 +552,7 @@ empty response, `score` not 1–5), score Tier 1 alone. On Pi, replace
 ```bash
 TIER1_FILE="$(mktemp /tmp/risk-tier1.XXXXXX.input)"
 bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-tier1.sh" > "${TIER1_FILE}" &&
+  ! grep -qx 'FILES_CHANGED=UNKNOWN' "${TIER1_FILE}" &&
   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-score.sh" --tier1 "${TIER1_FILE}"
 ```
 
