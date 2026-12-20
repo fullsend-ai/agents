@@ -57,13 +57,17 @@ test -s /sandbox/workspace/pr-diff.txt || echo "EMPTY DIFF — produce a failure
 # From the files API — the checkout is the base branch, so never `git diff` it.
 # Nothing is dropped here: pr-review step 2c filters unreviewable content
 # (with the migrations exemption and the per-file disclosure) for both paths.
-# `q` keeps a `### File:` heading on one line: a path holding a control
-# character, U+2028, U+2029, `"` or `\` is written as a JSON string with each
-# of them escaped (@json escapes U+0000 to U+001F; the loop escapes U+007F to
-# U+009F and the two separators). Any other path is written as it is.
+# `q` keeps a `### File:` heading on one line: a path holding a control or
+# format character, U+2028, U+2029, `"` or `\` is written as a JSON string
+# with each of them escaped, as the sub-agent prompts escape them (past
+# 16 bits as a surrogate pair). Any other path is written as it is.
 # The step 2c filter dequotes the JSON string.
-jq -r 'def q: (reduce (range(127; 160), 8232, 8233) as $n (@json; gsub([$n] | implode; "\\u" + ([4096, 256, 16, 1]
-    | map(($n / . | floor) % 16 | if . < 10 then . + 48 else . + 87 end) | implode)))) as $j | if $j[1:-1] == . then . else $j end;
+jq -r 'def hex4: [(. / 4096 | floor) % 16, (. / 256 | floor) % 16, (. / 16 | floor) % 16, . % 16]
+    | map(if . < 10 then . + 48 else . + 87 end) | implode;
+  def ucode: if . > 65535 then (. - 65536) as $v | "\\u" + ((55296 + ($v / 1024 | floor)) | hex4)
+    + "\\u" + ((56320 + ($v % 1024)) | hex4) else "\\u" + hex4 end;
+  def q: if test("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}\"\\\\]")
+    then @json | gsub("(?<c>[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}])"; .c | explode[0] | ucode) else . end;
   .[] | "### File: \(.filename | q)\n\(.patch // "(no patch from the API: binary or oversized)")"' \
   /sandbox/workspace/pr-files.json > /sandbox/workspace/pr-diff.txt
 test -s /sandbox/workspace/pr-diff.txt || echo "EMPTY DIFF — produce a failure result (reason tool-failure)"

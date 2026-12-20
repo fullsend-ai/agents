@@ -7,9 +7,12 @@
 # Each block is lifted out of its skill and run as written (only the
 # workspace path is swapped for a temp dir), once per path in the table.
 #
-# A path holding a C0 control, DEL, a C1 control (U+0080 to U+009F), U+2028,
-# U+2029, `"` or `\` must be written as a JSON string with each of those
-# escaped. Any other path, non-ASCII included, must be written as it is.
+# A path holding a C0 control, DEL, a C1 control (U+0080 to U+009F), a format
+# character (Unicode Cf: bidi controls, zero-width characters, tag
+# characters), U+2028, U+2029, `"` or `\` must be written as a JSON string
+# with each of those escaped, above U+FFFF as a surrogate pair. Any other
+# path, non-ASCII included, must be written as it is. Only the heading is
+# checked: the patch text under it is written as the forge returns it.
 #
 # Run from the repo root:
 #   bash scripts/pr-review-diff-heading-test.sh
@@ -82,8 +85,10 @@ run_test "gitlab-block-extracted" "1" "$(grep -c '### File: ' <<< "${GITLAB_BLOC
 
 # The paths spell their non-ASCII bytes as octal escapes, so no unseen
 # character sits in this file: \302\205 is U+0085 (NEL), \302\237 is U+009F,
-# \342\200\250 is U+2028, \342\200\251 is U+2029 and \303\251 is U+00E9
-# (e with an acute accent).
+# \342\200\250 is U+2028, \342\200\251 is U+2029, \342\200\256 is U+202E
+# (right-to-left override), \342\200\213 is U+200B (zero-width space),
+# \363\240\201\211 is U+E0049 (tag letter I) and \303\251 is U+00E9 (e with
+# an acute accent).
 #     name                 path                   heading
 check plain               'a.py'                 'a.py'
 check newline             $'x\ny'                '"x\ny"'
@@ -95,6 +100,9 @@ check nel                 $'n\302\205## Fake'    '"n\u0085## Fake"'
 check last-c1             $'c\302\237x'          '"c\u009fx"'
 check line-separator      $'l\342\200\250x'      '"l\u2028x"'
 check paragraph-separator $'p\342\200\251x'      '"p\u2029x"'
+check bidi-override       $'r\342\200\256x'      '"r\u202ex"'
+check zero-width          $'z\342\200\213w'      '"z\u200bw"'
+check tag-character       $'t\363\240\201\211x'  '"t\udb40\udc49x"'
 check non-ascii           $'\303\251.py'         $'\303\251.py'
 
 echo ""

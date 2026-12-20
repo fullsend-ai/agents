@@ -176,11 +176,12 @@ function quote_end(s,   i, c) {
 # in a filename never becomes a real newline here; classify_path()
 # keeps every such path, so none of them reaches the summary.
 # A JSON-quoted `### File:` path (written by the forge skills) decodes
-# the same way: JSON shares \" and \\, the forge skills write non-ASCII
-# raw except the C1 controls and the line and paragraph separators, and
-# every escape of those or of a control (\n, \u001b, \u0085) stays
-# literal here too.
-function dequote(s,   out, i, c, n, j) {
+# the same way: JSON shares \" and \\, and a \uXXXX escape of a format
+# character (U+00A0 and up, a surrogate pair past 16 bits) becomes its
+# UTF-8 bytes, as an octal escape does. The forge skills write any other
+# non-ASCII raw, and every escape of a control or of the line and
+# paragraph separators (\n, \u001b, \u0085, \u2028) stays literal here.
+function dequote(s,   out, i, c, n, j, lo) {
   s = substr(s, 2, length(s) - 2)
   out = ""
   for (i = 1; i <= length(s); i++) {
@@ -188,6 +189,15 @@ function dequote(s,   out, i, c, n, j) {
     if (c == "\\" && i < length(s)) {
       c = substr(s, i + 1, 1)
       if (c == "\"" || c == "\\") { out = out c; i++; continue }
+      n = (c == "u") ? hex4(substr(s, i + 2, 4)) : -1
+      j = 5
+      if (n >= 55296 && n < 56320 && substr(s, i + 6, 2) == "\\u") {
+        lo = hex4(substr(s, i + 8, 4))
+        if (lo >= 56320 && lo < 57344) { n = 65536 + (n - 55296) * 1024 + lo - 56320; j = 11 }
+      }
+      if (n >= 160 && n != 8232 && n != 8233 && (n < 55296 || n >= 57344)) {
+        out = out utf8(n); i += j; continue
+      }
       if (c >= "0" && c <= "7") {
         n = 0
         for (j = 0; j < 3 && i < length(s); j++) {
@@ -204,6 +214,25 @@ function dequote(s,   out, i, c, n, j) {
     out = out c
   }
   return out
+}
+
+# The value of four hex digits, or -1.
+function hex4(h,   i, d, n) {
+  if (length(h) != 4) return -1
+  n = 0
+  for (i = 1; i <= 4; i++) {
+    d = index("0123456789abcdef", tolower(substr(h, i, 1)))
+    if (d == 0) return -1
+    n = n * 16 + d - 1
+  }
+  return n
+}
+
+# The UTF-8 bytes of code point n (U+0080 and up).
+function utf8(n) {
+  if (n < 2048) return sprintf("%c%c", 192 + int(n / 64), 128 + n % 64)
+  if (n < 65536) return sprintf("%c%c%c", 224 + int(n / 4096), 128 + int(n / 64) % 64, 128 + n % 64)
+  return sprintf("%c%c%c%c", 240 + int(n / 262144), 128 + int(n / 4096) % 64, 128 + int(n / 64) % 64, 128 + n % 64)
 }
 
 # A path with no a/ b/ prefix that may be quoted: rename metadata
