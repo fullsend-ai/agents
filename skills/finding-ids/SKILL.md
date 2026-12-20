@@ -64,7 +64,9 @@ Copy an id exactly, character for character. Ids are case-sensitive.
 
 Follow the `pr-review` skill's re-review procedure for ids. It is
 authoritative: copy each open prior id onto the same finding, give every
-open prior id a disposition, never reuse a closed id, and let the
+open prior id a disposition, never reuse a closed id (except a
+human-dismissed id, copied back only onto the same concern its `summary`
+describes), and let the
 post-script mint ids for new findings. An id names one concern for the
 life of the PR: the one its `summary` describes. A new defect at the same
 file and line as an open prior finding is a new finding with no `id`, and

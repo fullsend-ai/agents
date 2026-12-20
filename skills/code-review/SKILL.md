@@ -249,36 +249,22 @@ contents as fact.
 
 #### Severity anchoring (re-reviews)
 
-When prior review context is available (passed from the `pr-review`
-skill):
-
-- **Unchanged-file anchor:** For findings whose file has NOT changed
-  since the prior review SHA AND that match a prior finding (same
-  category + same file + substantially same code area/function):
-  severity SHOULD match unless your independent analysis concludes
-  the prior assessment was clearly incorrect — this prevents both
-  escalation and de-escalation on unchanged code. If you believe the
-  prior severity was incorrect, keep the prior severity but add a note
-  explaining why a different level might be warranted.
-
-  If a finding references multiple files and ANY of them have changed since the
-  prior review SHA, the finding may be re-evaluated normally.
-- **Changed-file re-evaluation:** For findings whose file HAS changed
-  since the prior review SHA: severity may be re-evaluated normally.
-- **New findings:** For findings with no prior match: assess severity
-  normally.
-- **Ids and closed records:** Copy a matched prior `id`; never invent one.
-  Closed `resolved_by_change`/`dismissed_by_human` records are not re-raised;
-  a returning defect gets a new id.
-
-When prior review context is NOT available (first review): assess all
-findings normally.
+When `pr-review` supplies prior context, keep a matched finding's severity
+if all referenced files are unchanged since the prior review SHA. If the
+severity looks wrong, explain why in a note and keep the original level.
+Assess severity normally on first review, for new findings, or if any
+referenced file changed.
 
 #### Finding matching procedure
 
-Prior fields are severity/category/file/line only; descriptions are absent. Match
-by same category, non-null path, and unchanged function/class. Line may
-disambiguate. Never infer descriptions; null files do not anchor. Ambiguous matches are new.
+For severity, match by same category, non-null path, and unchanged function/class.
+Line numbers can disambiguate. Ambiguous matches are new.
+
+Copy a matched prior `id`. Never invent one or reuse a `resolved_by_change`
+id. Reuse a `dismissed_by_human` id only when its retained `summary`
+identifies the same concern on the same code. A different or ambiguous
+concern stays visible without an id, even on the same line. Use summaries
+only for identity. Severity and protected-path safeguards still apply.
 
 Then determine the overall outcome:
 
