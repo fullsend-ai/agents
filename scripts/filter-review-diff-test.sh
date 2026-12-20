@@ -942,6 +942,8 @@ mkdir -p "${WS}"
 printf '%s\n' "${LOCKFILE_SECTION}" > "${WS}/pr-diff.txt"
 STEP2C_OUT=$(run_step2c "${WS}")
 run_test_contains "step2c-unscoped-lockfile-only-is-all-excluded" "All excluded" "${STEP2C_OUT}"
+# The risk score reads no diff: an all-excluded PR still gets one.
+run_test_contains "step2c-all-excluded-keeps-risk-assessment" "but 3c-2" "${STEP2C_OUT}"
 
 # Run twice, step 2c gives the same outcome, summary and diffs: the second
 # run filters the copies the first run kept, not the first run's output.

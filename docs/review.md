@@ -509,12 +509,16 @@ named `*.min.js`, or hand-written code in a directory that is itself named
 `vendor/` (such as `app/models/vendor/`) is disclosed but not reviewed line by
 line. Treat an `excluded-content` finding as a file a human should look at.
 
-When every changed file is excluded, nothing was reviewed. The post-script
-never approves such a PR, on a first review or on a re-review: an approve
-becomes a comment with the `fs:review:manual-review` label. It does the same
-when an `excluded-content` finding names a path that is not in the PR's
-changed-file list, or two name the same file: it then cannot tell which files
-were reviewed.
+When every changed file is excluded, nothing was reviewed: the review agent
+skips the dimension reviewers and does not approve. The post-script does not
+run the filter; it goes by the review's findings. When the `excluded-content`
+findings name every file in the PR's changed-file list, on a first review or
+on a re-review, an approve becomes a comment with the
+`fs:review:manual-review` label. It does the same when an `excluded-content`
+finding names a path that is not in that list, or two name the same file: it
+then cannot tell which files were reviewed. The risk assessment still runs on
+such a PR: it is scored from PR metadata, the changed-file list, git history
+and the linked issue, not from the diff.
 
 ## Time budget
 

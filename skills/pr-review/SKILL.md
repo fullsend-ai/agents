@@ -249,15 +249,16 @@ fi
 if ! test -s "$W/pr-diff.txt"; then
   if ! test -s "$S"; then echo "EMPTY DIFF after filtering — produce a failure result (reason tool-failure)"
   elif test -s "$W/pr-full-diff.txt"; then echo "Own commits all excluded — dispatch only the security reviewers, on pr-full-diff.txt"
-  else echo "All excluded — skip steps 3–6d; run 6e onward, then step 7"; fi
+  else echo "All excluded — skip steps 3–6d but 3c-2 (dispatch it alone); run 6e onward, then step 7"; fi
 fi
 ```
 
 It fails open: any failure leaves every diff as fetched. "All excluded"
-skips dispatch only: 6e still runs, with the disclosures as the
-adjudicated set. "Own commits all excluded" is not that: the full diff
-still has dependency code, so the security reviewers keep it. What it
-strips and its residual risk are in `filter-review-diff.sh`'s header.
+skips the dimension reviewers only: the risk score needs no diff, and 6e
+runs with the disclosures as the adjudicated set. "Own commits all
+excluded" is not that: the full diff still has dependency code, so the
+security reviewers keep it. What it strips and its residual risk are in
+`filter-review-diff.sh`'s header.
 
 `$S` (never on stdout) is the orchestrator's context only; step 7
 discloses its paths. Only the diffs omit those files: the composer's
