@@ -241,8 +241,9 @@ POST_FAILURE_DETAIL="${POST_FAILURE_DETAIL:-}"
 # a fresh comment when they actively retry.
 POST_FAILURE_REPORTED=false
 POST_FAILURE_SECRET_SCAN_MESSAGE="Secret scan blocked the push. See workflow logs for details."
-# Set by an optional post_failure_capture_recovery hook (post-code defines
-# one) before the issue comment is built. NOTE is appended to the comment;
+# Set by an optional post_failure_capture_recovery hook (post-code and
+# post-fix each define one) before the failure comment is built. NOTE is
+# appended to the comment;
 # PATCH is the saved patch path, set only when the patch was written.
 POST_FAILURE_RECOVERY_NOTE=""
 POST_FAILURE_RECOVERY_PATCH=""
@@ -738,6 +739,13 @@ report_post_failure_to_pr() {
   _post_failure_ensure_token
 
   local category="${POST_FAILURE_CATEGORY:-post-script-error}"
+
+  # Preserve the agent's work before reporting. Called under `||` so a
+  # failing step inside the hook cannot abort the report under set -e.
+  if declare -F post_failure_capture_recovery >/dev/null 2>&1; then
+    post_failure_capture_recovery "${category}" || true
+  fi
+
   local detail="${POST_FAILURE_DETAIL:-Post-fix script failed before push or PR update completed.}"
   local body
   safe_pr_number="$(_sanitize_workflow_value "${PR_NUMBER}")"
