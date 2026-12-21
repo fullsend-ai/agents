@@ -146,7 +146,9 @@ Follow these steps in order. Do not skip steps.
 ### 1. Receive the change context
 
 Use the diff and changed file list provided by the invoking skill
-(typically `pr-review`). If invoked standalone, obtain the diff:
+(typically `pr-review`, whose diff file is
+`/sandbox/workspace/pr-diff.txt`). If invoked standalone, write the
+diff to a file:
 
 ```bash
 DEFAULT_BRANCH=$(gh repo view --json defaultBranchRef \
@@ -154,7 +156,8 @@ DEFAULT_BRANCH=$(gh repo view --json defaultBranchRef \
   || git rev-parse --abbrev-ref origin/HEAD 2>/dev/null \
   | sed 's|^origin/||')
 DEFAULT_BRANCH="${DEFAULT_BRANCH:-main}"
-git diff $(git merge-base HEAD "$DEFAULT_BRANCH")..HEAD
+DIFF_FILE=/tmp/docs-review.diff
+git diff $(git merge-base HEAD "$DEFAULT_BRANCH")..HEAD > "$DIFF_FILE"
 ```
 
 The primary discovery method (`gh repo view`) works in the sandbox;
@@ -162,32 +165,31 @@ The primary discovery method (`gh repo view`) works in the sandbox;
 CLI is unavailable. Origin refs may not resolve when the sandbox
 network policy blocks git protocol access.
 
-Record the list of files changed in the PR:
-
-```bash
-git diff --name-only $(git merge-base HEAD "$DEFAULT_BRANCH")..HEAD
-```
-
 If no change can be identified, stop and report — do not guess.
 
 ### 2. Build the identifier checklist
 
-Go through **every** changed file in the PR. For each file, extract
-identifiers from the modified lines (lines starting with `+` or `-`)
-and from diff hunk headers (`@@` lines). Write them down as a numbered
-checklist — one entry per changed file, with all identifiers from that
-file.
+List every identifier candidate in one Bash call (on Pi replace
+`CLAUDE_CONFIG_DIR` with `PI_CODING_AGENT_DIR`, on Codex with
+`CODEX_HOME`; standalone, pass `"$DIFF_FILE"`):
 
-Use the most specific form of each identifier. CLI flag names,
-configuration keys, full function names, and type names are good —
-they match only relevant docs. Avoid generic short words that would
-match hundreds of unrelated files. If a generic term is the only
-identifier available for a change, include it, but prefer specific
-forms when they exist.
+```bash
+bash "${CLAUDE_CONFIG_DIR}/skills/docs-review/scripts/extract-identifiers.sh" /sandbox/workspace/pr-diff.txt
+```
 
-Do not skip files. Do not prioritize some files over others. Every
-changed file gets an entry in the checklist. This checklist is your
-contract — you will search docs for every identifier on it.
+Each `FILE` row lists a path and candidate count, followed by numbered
+`HUNK` ranges. Each `ID` row groups space-separated tokens by origin
+(`-` removed, `+` added, `@` header) and hunk numbers. For example,
+`ID - 1,3 old_key old_flag` lists two removed tokens from hunks 1 and 3.
+Stop and report a non-zero exit. Without Bash, extract candidates from
+changed lines and hunk headers by hand.
+
+Every `FILE` row is a checklist entry; skip none. From its `ID` rows,
+pick the identifiers to search: the most specific forms (CLI flags,
+configuration keys, full function and type names), plus a compound
+token's parts (`a.b`, `--flag`) when docs might use them alone. Use a
+generic word only when nothing more specific covers the change. A
+candidate seen only as `-` was renamed or removed (see step 4).
 
 ### 3. Discover documentation files
 
@@ -205,8 +207,8 @@ and exit — there is nothing to check.
 
 ### 4. Search docs for every identifier
 
-Write a shell script that takes the identifiers from step 2 and
-greps for each one across the documentation files from step 3.
+Grep for each identifier you picked in step 2 across the
+documentation files from step 3.
 
 **Rename/deprecation PRs:** When a PR renames or removes an identifier,
 use a bare-word pattern (`\bOLD_NAME\b`) in addition to any
@@ -231,9 +233,7 @@ while IFS= read -r id; do
 done < /tmp/docs-identifiers.txt
 ```
 
-Include every identifier from every checklist entry in the file. The
-script handles the searching mechanically — no identifiers are
-skipped.
+Include every identifier you picked, from every checklist entry.
 
 From the script output, collect all matched doc files into a
 candidate list. Exclude documentation files that are already modified

@@ -1,0 +1,11 @@
+FILE	internal/config/load.go	16
+HUNK	1	-12,6 +12,7
+HUNK	2	-40,6 +41,6
+ID	+	1	5 60 MaxRetries
+ID	+	2	filepath.Clean
+ID	-	1	30
+ID	-+	1	DefaultTimeout const
+ID	-+	2	Path cfg
+ID	-+@	2	Config path
+ID	@	1	import
+ID	@	2	LoadConfig error func string

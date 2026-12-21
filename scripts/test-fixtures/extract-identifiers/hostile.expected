@@ -1,0 +1,11 @@
+FILE	docs/my guide.md	17
+HUNK	1	-1,2 +1,2
+ID	+	1	EXTRACT_PWNED EXTRACT_PWNED_TICK dq glob n q
+ID	+@	1	touch
+ID	-	1	--force -rf and etc or passwd rm see
+ID	-+	1	Pass
+ID	@	1	EXTRACT_PWNED_HEADER
+FILE	-e	2
+HUNK	1	-1 +1
+ID	+	1	-E
+ID	-+	1	-n
