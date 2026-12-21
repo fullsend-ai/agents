@@ -939,6 +939,64 @@ if [ "${ACTION}" = "approve" ]; then
 fi
 
 # ---------------------------------------------------------------------------
+# Security floor: a PR that touches a security-sensitive path never scores
+# below 2 (moderate). A file added, changed or deleted under such a path
+# touches it, and so does one renamed into or out of it: PR_FILES lists a
+# rename's old path beside the new one. The floor is computed here from the
+# changed files, so it does not depend on the sub-agent, and is written into
+# the result before the risk verdict gate, so the gate, the risk label and
+# the sticky comment all use the same score. Same list and match as
+# risk-tier1.sh (post-review-test.sh pins the two lists equal). PR_FILES is
+# already fetched on the approve path; other actions fetch it here, with the
+# same single retry for the transient empty list (#2093).
+# ---------------------------------------------------------------------------
+if jq -e '.risk_assessment | type == "object"' "${RESULT_FILE}" >/dev/null 2>&1; then
+  RISK_FLOOR=1
+  SECURITY_PATTERNS=(
+    "mint/" "auth/" "oidc/" "rbac/" "permissions/"
+    "secrets/" "crypto/" "token/" "tokens/" "trust/"
+    "policies/"
+  )
+  if [ -z "${PR_FILES:-}" ]; then
+    PR_FILES=$(forge_get_pr_files) || PR_FILES=""
+    if [ -z "${PR_FILES}" ]; then
+      echo "::notice::PR files came back empty; retrying once in case of a transient forge data race (forge_get_pr_files)" >&2
+      sleep 10
+      PR_FILES=$(forge_get_pr_files) || PR_FILES=""
+    fi
+  fi
+  if [ -z "${PR_FILES}" ]; then
+    # Fail closed, as risk-tier1.sh does: no file list means nothing was
+    # measured, never a PR with zero risky files. The review is still
+    # posted — only the score is held at the security floor.
+    echo "::warning::Could not fetch PR files — treating the change as security-sensitive (risk floor 2)"
+    RISK_FLOOR=2
+  else
+    while IFS= read -r file; do
+      [ -z "${file}" ] && continue
+      for pattern in "${SECURITY_PATTERNS[@]}"; do
+        if [[ "/${file}" == *"/${pattern}"* ]]; then
+          RISK_FLOOR=2
+          break 2
+        fi
+      done
+    done <<< "${PR_FILES}"
+  fi
+  # The level is held as well as the score: the label follows the level, and
+  # this script also runs on results the schema did not validate, where
+  # "low" can sit beside an invalid score or one already at the floor.
+  if [[ "${RISK_FLOOR}" -eq 2 ]] \
+      && jq -e '.risk_assessment | .score == 1 or .level == "low"' "${RESULT_FILE}" >/dev/null; then
+    echo "Risk raised to the security floor: moderate (2/5)"
+    FLOORED_RESULT=$(mktemp)
+    CLEANUP_FILES+=("${FLOORED_RESULT}")
+    jq '.risk_assessment |= ((if .score == 1 then .score = 2 else . end) | .level = "moderate")' \
+      "${RESULT_FILE}" > "${FLOORED_RESULT}"
+    RESULT_FILE="${FLOORED_RESULT}"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
 # Risk verdict gate: when risk assessment is enabled, downgrade approve to
 # comment if the risk score exceeds the threshold, the score is missing,
 # or the assessment is degraded. Runs after protected-path check so both
@@ -999,6 +1057,24 @@ if [ "${REVIEW_RISK_ASSESSMENT_ENABLED_RAW}" = "true" ]; then
     fi
   fi
 
+  # Detect a failed Tier 2 deepen independently of the sub-agent, which
+  # cannot see REVIEW_GIT_FETCH_DEPTH. Unset-only default (not `:-`),
+  # mirroring pre-review.src.sh: an explicit empty value skips deepening.
+  # Checked at every threshold: the gate uses it only when it is on, but the
+  # risk label and sticky comment mark the score as degraded either way.
+  TIER2_DEEPEN_FAILED=false
+  if [ "${REVIEW_GIT_FETCH_DEPTH-0}" = "0" ]; then
+    RISK_TARGET_DIR="${REPO_DIR:-${GITHUB_WORKSPACE:-.}/target-repo}"
+    if [ -d "${RISK_TARGET_DIR}" ]; then
+      RISK_SHALLOW_STATUS=0
+      RISK_SHALLOW_OUTPUT=$(git -C "${RISK_TARGET_DIR}" rev-parse --is-shallow-repository 2>/dev/null) || RISK_SHALLOW_STATUS=$?
+      # Only exit 0 with exactly "false" proves full history; fail closed.
+      if [ "${RISK_SHALLOW_STATUS}" -ne 0 ] || [ "${RISK_SHALLOW_OUTPUT}" != "false" ]; then
+        TIER2_DEEPEN_FAILED=true
+      fi
+    fi
+  fi
+
   # Threshold=6 disables the verdict gate entirely (informational scoring only).
   # Missing, degraded, invalid, and high scores all pass through as-is when
   # disabled — risk labels and comments still apply but do not gate the verdict.
@@ -1017,22 +1093,6 @@ if [ "${REVIEW_RISK_ASSESSMENT_ENABLED_RAW}" = "true" ]; then
       RISK_NOTICE+=$'> **Risk assessment missing** — risk assessment is enabled but no score was\n'
       RISK_NOTICE+=$'> produced. A human reviewer must evaluate this PR.\n'
     else
-      # Detect a failed Tier 2 deepen independently of the sub-agent, which
-      # cannot see REVIEW_GIT_FETCH_DEPTH. Unset-only default (not `:-`),
-      # mirroring pre-review.src.sh: an explicit empty value skips deepening.
-      TIER2_DEEPEN_FAILED=false
-      if [ "${REVIEW_GIT_FETCH_DEPTH-0}" = "0" ]; then
-        RISK_TARGET_DIR="${REPO_DIR:-${GITHUB_WORKSPACE:-.}/target-repo}"
-        if [ -d "${RISK_TARGET_DIR}" ]; then
-          RISK_SHALLOW_STATUS=0
-          RISK_SHALLOW_OUTPUT=$(git -C "${RISK_TARGET_DIR}" rev-parse --is-shallow-repository 2>/dev/null) || RISK_SHALLOW_STATUS=$?
-          # Only exit 0 with exactly "false" proves full history; fail closed.
-          if [ "${RISK_SHALLOW_STATUS}" -ne 0 ] || [ "${RISK_SHALLOW_OUTPUT}" != "false" ]; then
-            TIER2_DEEPEN_FAILED=true
-          fi
-        fi
-      fi
-
       RISK_HAS_DEGRADED=$(jq '.risk_assessment | has("degraded")' "${RESULT_FILE}")
       RISK_HAS_SCORE=$(jq '.risk_assessment | has("score")' "${RESULT_FILE}")
 
@@ -1042,7 +1102,10 @@ if [ "${REVIEW_RISK_ASSESSMENT_ENABLED_RAW}" = "true" ]; then
         RISK_NOTICE+=$'> **Risk assessment degraded** — the risk score was not fully computed\n'
         RISK_NOTICE+="> (tier2-deepen-failed). A human reviewer must evaluate this PR."$'\n'
       elif [ "${RISK_HAS_DEGRADED}" = "true" ]; then
-        RISK_DEGRADED_REASON=$(jq -r '.risk_assessment.degraded' "${RESULT_FILE}" | tr -dc '[:print:]')
+        # Same rule as the label and the sticky header below: the reason is
+        # the sub-agent's text, so it is shown only when it is a plain slug.
+        RISK_DEGRADED_REASON=$(jq -r '.risk_assessment.degraded | strings' "${RESULT_FILE}")
+        [[ "${RISK_DEGRADED_REASON}" =~ ^[a-z0-9-]{1,32}$ ]] || RISK_DEGRADED_REASON="unspecified"
         RISK_STATUS="degraded"
         RISK_NOTICE=$'\n\n---\n\n'
         RISK_NOTICE+=$'> **Risk assessment degraded** — the risk score was not fully computed\n'
@@ -1121,10 +1184,12 @@ is_control_label() {
 
 remove_stale_risk_labels() {
   local keep="${1:-}"
+  local keep_degraded="${2:-}"
   for stale_risk in "risk/low" "risk/moderate" "risk/elevated" "risk/high" "risk/critical" \
     "fs:review:risk/low" "fs:review:risk/moderate" "fs:review:risk/elevated" \
-    "fs:review:risk/high" "fs:review:risk/critical"; do
+    "fs:review:risk/high" "fs:review:risk/critical" "fs:review:risk/degraded"; do
     [[ -n "${keep}" && ( "risk/${keep}" == "${stale_risk}" || "fs:review:risk/${keep}" == "${stale_risk}" ) ]] && continue
+    [[ -n "${keep_degraded}" && "fs:review:risk/degraded" == "${stale_risk}" ]] && continue
     forge_remove_label_edit "${stale_risk}"
   done
 }
@@ -1252,8 +1317,32 @@ if [[ "${HAS_RISK}" == "true" ]]; then
       ;;
   esac
 
+  # Degraded has the verdict gate's two sources, in the gate's order: the
+  # runner's own failed Tier 2 deepen, then the field being present
+  # (has("degraded")). The sub-agent's reason is never interpolated raw: it is
+  # shown only when it is a plain slug, and replaced by a fixed one otherwise.
+  RISK_DEGRADED=""
+  if [[ "${TIER2_DEEPEN_FAILED:-false}" == "true" ]]; then
+    RISK_DEGRADED="tier2-deepen-failed"
+  elif jq -e '.risk_assessment | has("degraded")' "${RESULT_FILE}" >/dev/null 2>&1; then
+    RISK_DEGRADED=$(jq -r '.risk_assessment.degraded | strings' "${RESULT_FILE}")
+    [[ "${RISK_DEGRADED}" =~ ^[a-z0-9-]{1,32}$ ]] || RISK_DEGRADED="unspecified"
+  fi
+
   if [[ -n "${RISK_LEVEL}" ]]; then
-    remove_stale_risk_labels "${RISK_LEVEL}"
+    # A marker that still applies stays on, like the level label: removing
+    # and re-adding it would fire label events on every degraded review.
+    remove_stale_risk_labels "${RISK_LEVEL}" "${RISK_DEGRADED}"
+
+    # A degraded score is not a fully computed score. Mark it so consumers
+    # that route or gate on risk can treat it as "no score" — the level
+    # label alone is byte-identical to a fully computed one. The marker goes
+    # on first, so a consumer triggered by the level label's event sees it.
+    if [[ -n "${RISK_DEGRADED}" ]]; then
+      echo "Applying fs:review:risk/degraded marker (${RISK_DEGRADED})"
+      forge_create_label "fs:review:risk/degraded" "PR risk score is degraded (fallback)" "EDEDED"
+      forge_add_label_edit "fs:review:risk/degraded"
+    fi
 
     # Label color by level
     case "${RISK_LEVEL}" in
@@ -1280,11 +1369,15 @@ if [[ "${HAS_RISK}" == "true" ]]; then
     RISK_RATIONALE=$(jq -r '(.risk_assessment.rationale // "No rationale provided.")[0:2000]' "${RESULT_FILE}" \
       | sed 's/<[^>]*>//g; s/!\[[^]]*\]([^)]*)//g; s/\[\([^]]*\)\]([^)]*)/\1/g; s/|/\\|/g')
 
+    RISK_META=""
+    [[ -n "${RISK_DEGRADED}" ]] && RISK_META+=" · degraded: ${RISK_DEGRADED}"
+
     RISK_COMMENT=$(jq -n \
       --arg score "${RISK_SCORE}" \
       --arg level "${RISK_LEVEL}" \
+      --arg meta "${RISK_META}" \
       --arg rationale "${RISK_RATIONALE}" \
-      -r '"**Risk Assessment: \($level) (\($score)/5)**\n\n<details>\n<summary>Details</summary>\n\n\($rationale)\n\n</details>"')
+      -r '"**Risk Assessment: \($level) (\($score)/5)**\($meta)\n\n<details>\n<summary>Details</summary>\n\n\($rationale)\n\n</details>"')
 
     printf '%s' "${RISK_COMMENT}" | fullsend post-comment \
       --repo "${REPO}" \

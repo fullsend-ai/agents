@@ -602,9 +602,9 @@ if [[ "\$1" == "pr" ]] && [[ "\$2" == "view" ]] && [[ "\$*" == *"--json state"* 
   exit 0
 fi
 
-# gh api repos/.../pulls/{n}/files --paginate --jq '.[].filename'
+# gh api repos/.../pulls/{n}/files --paginate --jq <filter>
 # → configurable via MOCK_PR_FILES (the mock emits the already-jq'd
-# filename list, matching what forge_get_pr_files consumes). Uses
+# path list, matching what forge_get_pr_files consumes). Uses
 # \${VAR-default} (not \${VAR:-default}) so an explicitly-empty
 # MOCK_PR_FILES="" can simulate "no changed files" instead of falling
 # back to the default.
@@ -614,6 +614,10 @@ fi
 # forge data race in fullsend-ai/fullsend#2093 that the call-site retry
 # recovers from. MOCK_FILES_CALL_MARKER tracks whether the first call
 # has happened; the retry test resets it before running.
+#
+# MOCK_PR_FILES_JSON, when set, is the raw API array, for entries that
+# carry more than a filename (a rename's previous_filename). The caller's
+# --jq filter is applied to it, as gh does.
 if [[ "\$1" == "api" ]] && [[ "\$*" == *"/pulls/"* ]] && [[ "\$*" == *"/files"* ]]; then
   if [[ -n "\${MOCK_PR_FILES_FAIL:-}" ]]; then
     echo "src/partial-before-fetch-failure.go"
@@ -627,6 +631,15 @@ if [[ "\$1" == "api" ]] && [[ "\$*" == *"/pulls/"* ]] && [[ "\$*" == *"/files"* 
       : > "\${MOCK_FILES_CALL_MARKER:-${TMPDIR}/pr-files-call-marker}"
     fi
     exit 0
+  fi
+  if [[ -n "\${MOCK_PR_FILES_JSON:-}" ]]; then
+    JQ_FILTER="." PREV=""
+    for arg in "\$@"; do
+      [[ "\${PREV}" == "--jq" ]] && JQ_FILTER="\${arg}"
+      PREV="\${arg}"
+    done
+    jq -r "\${JQ_FILTER}" <<< "\${MOCK_PR_FILES_JSON}"
+    exit
   fi
   echo "\${MOCK_PR_FILES-src/main.go}"
   exit 0
@@ -881,6 +894,12 @@ if [[ "\${URL}" == *"/changes"* ]]; then
   if [[ -n "\${MOCK_MR_FILES_FAIL:-}" ]]; then
     echo "mock curl failure" >&2
     exit 1
+  fi
+  # MOCK_MR_CHANGES_JSON, when set, is the whole response, for changes that
+  # carry an old_path (a rename).
+  if [[ -n "\${MOCK_MR_CHANGES_JSON:-}" ]]; then
+    printf '%s\n' "\${MOCK_MR_CHANGES_JSON}"
+    exit 0
   fi
   echo '{"changes":[{"new_path":"'"\${MOCK_MR_FILES:-src/main.go}"'"}]}'
   exit 0
@@ -4837,6 +4856,303 @@ MOCK_PR_LABELS="risk/elevated" \
   run_label_test_no_pattern "risk-keep-legacy-when-canonical-missing" \
     "${RISK_RC_RESULT}" "--remove-label risk/elevated"
 
+# --- Security floor and degraded marker ---
+
+# Runs post-review.sh and greps the captured sticky risk comment body.
+run_risk_comment_test() {
+  local test_name="$1"
+  local json_content="$2"
+  local expected_pattern="$3"
+  local match_mode="${4:-substring}"
+
+  local run_dir="${TMPDIR}/run-${test_name}"
+  mkdir -p "${run_dir}/iteration-1/output"
+  echo "${json_content}" > "${run_dir}/iteration-1/output/agent-result.json"
+  : > "${GH_LOG}"
+  rm -f "${TMPDIR}/last-post-comment.txt"
+
+  local exit_code=0
+  # shellcheck disable=SC2030,SC2031
+  (
+    cd "${run_dir}"
+    export PATH="${MOCK_BIN}:${PATH}"
+    export REVIEW_TOKEN="fake-token"
+    export PR_NUMBER="99"
+    export REPO_FULL_NAME="test-org/test-repo"
+    export PR_URL="https://github.com/test-org/test-repo/pull/99"
+    export FULLSEND_FORGE="github"
+    export REVIEW_FINDING_SEVERITY_THRESHOLD="low"
+    bash "${POST_SCRIPT}"
+  ) > "${TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
+
+  if [[ ${exit_code} -ne 0 ]]; then
+    echo "FAIL: ${test_name} — exit code ${exit_code}"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  if [[ ! -f "${TMPDIR}/last-post-comment.txt" ]]; then
+    echo "FAIL: ${test_name} — no risk comment written"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  # substring: pattern appears anywhere. line: pattern is an entire line
+  # (so appended meta fails the check). absent: pattern must NOT appear.
+  case "${match_mode}" in
+    line)
+      if ! grep -qxF "${expected_pattern}" "${TMPDIR}/last-post-comment.txt"; then
+        echo "FAIL: ${test_name} — expected exact line '${expected_pattern}'"
+        cat "${TMPDIR}/last-post-comment.txt"; FAILURES=$((FAILURES + 1)); return
+      fi ;;
+    absent)
+      if grep -qF "${expected_pattern}" "${TMPDIR}/last-post-comment.txt"; then
+        echo "FAIL: ${test_name} — did not expect '${expected_pattern}'"
+        cat "${TMPDIR}/last-post-comment.txt"; FAILURES=$((FAILURES + 1)); return
+      fi ;;
+    *)
+      if ! grep -qF "${expected_pattern}" "${TMPDIR}/last-post-comment.txt"; then
+        echo "FAIL: ${test_name} — expected '${expected_pattern}' in risk comment"
+        cat "${TMPDIR}/last-post-comment.txt"; FAILURES=$((FAILURES + 1)); return
+      fi ;;
+  esac
+  echo "PASS: ${test_name}"
+}
+
+# The floor is computed in post-review from the changed files: the
+# sub-agent said low (1) on a security path → label and comment say
+# moderate, and the log says why.
+# shellcheck disable=SC2031 # set here for the helpers' subshells, unset below
+export MOCK_PR_FILES="internal/auth/token.go"
+run_label_test "risk-floor-raises-label" \
+  "${RISK_LOW_RESULT}" \
+  "gh label create fs:review:risk/moderate"
+run_label_test_no_pattern "risk-floor-no-low-label" \
+  "${RISK_LOW_RESULT}" \
+  "gh label create fs:review:risk/low"
+run_label_test_stdout "risk-floor-logged" \
+  "${RISK_LOW_RESULT}" \
+  "Risk raised to the security floor"
+run_risk_comment_test "risk-floor-comment-header" \
+  "${RISK_LOW_RESULT}" \
+  "**Risk Assessment: moderate (2/5)**" \
+  "line"
+# Floor never lowers a score
+RISK_ABOVE_FLOOR='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"LGTM","risk_assessment":{"score":3,"level":"elevated","rationale":"Bigger."}}'
+run_label_test "risk-floor-does-not-lower" \
+  "${RISK_ABOVE_FLOOR}" \
+  "gh label create fs:review:risk/elevated"
+# A non-approve action has no PR_FILES yet; the floor block fetches them.
+RISK_LOW_COMMENT='{"action":"comment","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"Looks fine.","risk_assessment":{"score":1,"level":"low","rationale":"Small auth tweak."}}'
+run_label_test "risk-floor-on-comment-action" \
+  "${RISK_LOW_COMMENT}" \
+  "gh label create fs:review:risk/moderate"
+# The label follows level, and post-review also runs on results the schema
+# did not validate, so the floor must hold on the level too: "low" beside a
+# score already at the floor, or beside an invalid score, cannot label low.
+RISK_FLOOR_LEVEL_MISMATCH='{"action":"comment","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"Looks fine.","risk_assessment":{"score":2,"level":"low","rationale":"Small auth tweak."}}'
+run_label_test "risk-floor-holds-on-mismatched-level" \
+  "${RISK_FLOOR_LEVEL_MISMATCH}" \
+  "gh label create fs:review:risk/moderate"
+RISK_FLOOR_INVALID_SCORE='{"action":"comment","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"Looks fine.","risk_assessment":{"score":0,"level":"low","rationale":"Small auth tweak."}}'
+run_label_test_no_pattern "risk-floor-holds-on-invalid-score" \
+  "${RISK_FLOOR_INVALID_SCORE}" \
+  "gh label create fs:review:risk/low"
+unset MOCK_PR_FILES
+# Default mock files (src/main.go) touch no security path: no floor.
+run_label_test "risk-floor-no-security-path-stays-low" \
+  "${RISK_LOW_RESULT}" \
+  "gh label create fs:review:risk/low"
+# The floor's own fetch fails closed. A non-approve action fetches the file
+# list in the floor block; when it is still empty after one retry, nothing
+# was measured, so the change is treated as security-sensitive instead of
+# being labelled on the sub-agent's word.
+# shellcheck disable=SC2031 # set here for the helpers' subshells, unset below
+export MOCK_PR_FILES_FAIL="1"
+run_label_test "risk-floor-fetch-failure-fails-closed-on-comment" \
+  "${RISK_LOW_COMMENT}" \
+  "gh label create fs:review:risk/moderate"
+run_label_test_no_pattern "risk-floor-fetch-failure-no-low-label-on-comment" \
+  "${RISK_LOW_COMMENT}" \
+  "gh label create fs:review:risk/low"
+run_label_test_stdout "risk-floor-fetch-failure-warns" \
+  "${RISK_LOW_COMMENT}" \
+  "treating the change as security-sensitive"
+RISK_LOW_REQUEST_CHANGES='{"action":"request-changes","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"Issues found","findings":[{"severity":"high","category":"bug","file":"main.go","description":"nil deref"}],"risk_assessment":{"score":1,"level":"low","rationale":"Small auth tweak."}}'
+run_label_test "risk-floor-fetch-failure-fails-closed-on-request-changes" \
+  "${RISK_LOW_REQUEST_CHANGES}" \
+  "gh label create fs:review:risk/moderate"
+# Unlike the approve path, this one does not abort: the review still posts.
+run_label_test "risk-floor-fetch-failure-still-posts-review" \
+  "${RISK_LOW_COMMENT}" \
+  "fullsend post-review"
+unset MOCK_PR_FILES_FAIL
+# A first-empty-then-populated list (the #2093 transient) recovers on the
+# retry, and the normal path match then decides — in both directions, so a
+# successful retry is neither ignored nor failed closed.
+# shellcheck disable=SC2031 # set here for the helpers' subshells, unset below
+export MOCK_FILES_CALL_MARKER="${TMPDIR}/marker-risk-floor-retry" \
+  MOCK_PR_FILES_ON_RETRY="internal/auth/token.go"
+rm -f "${MOCK_FILES_CALL_MARKER}"
+run_label_test "risk-floor-fetch-retry-recovers-security-path" \
+  "${RISK_LOW_COMMENT}" \
+  "gh label create fs:review:risk/moderate"
+export MOCK_PR_FILES_ON_RETRY="src/main.go"
+rm -f "${MOCK_FILES_CALL_MARKER}"
+run_label_test "risk-floor-fetch-retry-recovers-plain-path-stays-low" \
+  "${RISK_LOW_COMMENT}" \
+  "gh label create fs:review:risk/low"
+unset MOCK_PR_FILES_ON_RETRY MOCK_FILES_CALL_MARKER
+
+# A renamed file touches its old path as well as its new one. Both forges
+# name a changed file by its path after the change and carry a rename's old
+# path apart (GitHub previous_filename, GitLab old_path); both list a deleted
+# file under its own path. Runs post-review.sh once per forge on a one-file
+# PR: <old path> renamed to <new path>, or deleted when <new path> is empty.
+run_path_change_test() {
+  local test_name="$1" old_path="$2" new_path="$3" result="$4" expected_stdout="$5"
+  MOCK_PR_FILES_JSON=$(jq -nc --arg old "${old_path}" --arg new "${new_path}" '
+    if $new == "" then [{filename: $old, status: "removed"}]
+    else [{filename: $new, previous_filename: $old, status: "renamed"}] end') \
+    run_label_test_stdout "${test_name}-github" "${result}" "${expected_stdout}"
+  MOCK_MR_CHANGES_JSON=$(jq -nc --arg old "${old_path}" --arg new "${new_path}" '
+    {changes: [{old_path: $old, new_path: (if $new == "" then $old else $new end),
+                renamed_file: ($new != ""), deleted_file: ($new == "")}]}') \
+    run_gitlab_label_test_stdout "${test_name}-gitlab" "${result}" "${expected_stdout}"
+}
+for dir in mint auth oidc rbac permissions secrets crypto token tokens trust policies; do
+  run_path_change_test "risk-floor-rename-out-of-${dir}" "${dir}/policy.go" "legacy/policy.go" \
+    "${RISK_LOW_COMMENT}" "Applying fs:review:risk/moderate label"
+done
+run_path_change_test "risk-floor-rename-into-auth" "legacy/policy.go" "auth/policy.go" \
+  "${RISK_LOW_COMMENT}" "Applying fs:review:risk/moderate label"
+run_path_change_test "risk-floor-deletion-in-auth" "auth/policy.go" "" \
+  "${RISK_LOW_COMMENT}" "Applying fs:review:risk/moderate label"
+# The floor above comes from the path, not from a failed fetch: a move
+# between two plain directories stays low.
+run_path_change_test "risk-floor-plain-rename-stays-low" "lib/policy.go" "legacy/policy.go" \
+  "${RISK_LOW_COMMENT}" "Applying fs:review:risk/low label"
+# The protected-path check on the approve path reads the same list.
+run_path_change_test "protected-path-rename-out-downgrades" "scripts/deploy.sh" "legacy/deploy.sh" \
+  "${APPROVE_JSON}" "PR touches protected paths"
+run_path_change_test "protected-path-plain-rename-approves" "lib/deploy.sh" "legacy/deploy.sh" \
+  "${APPROVE_JSON}" "Approve disposition — applying fs:review:ready-for-merge label"
+
+# post-review.src.sh and risk-tier1.sh must carry the same pattern list.
+if diff \
+  <(sed -n '/^ *SECURITY_PATTERNS=(/,/^ *)/p' "${SCRIPT_DIR}/post-review.src.sh" | sed 's/^ *//') \
+  <(sed -n '/^ *SECURITY_PATTERNS=(/,/^ *)/p' "${SCRIPT_DIR}/../skills/pr-risk-assessment/scripts/risk-tier1.sh" | sed 's/^ *//') \
+  >/dev/null; then
+  echo "PASS: security-patterns-match-risk-tier1"
+else
+  echo "FAIL: security-patterns-match-risk-tier1 — SECURITY_PATTERNS differ between post-review.src.sh and risk-tier1.sh"
+  FAILURES=$((FAILURES + 1))
+fi
+
+# Degraded (tier-1-only fallback) is visible in the header
+RISK_DEGRADED_RESULT='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"LGTM","risk_assessment":{"score":2,"level":"moderate","rationale":"Risk sub-agent unavailable; tier-1 metadata only.","degraded":"tier1-only"}}'
+run_risk_comment_test "risk-degraded-header" \
+  "${RISK_DEGRADED_RESULT}" \
+  "· degraded: tier1-only"
+# The orchestrator reads this header back as the prior assessment and must
+# not anchor on a degraded one (pr-review step 3c-2 item 3), so the skill
+# has to describe the suffix written here.
+if grep -qF '**Risk Assessment: <level> (<score>/5)**[ · degraded: <reason>]' "${SCRIPT_DIR}/../skills/pr-review/SKILL.md" \
+  && grep -qF 'header line ends in `· degraded: <reason>`' "${SCRIPT_DIR}/../skills/pr-review/SKILL.md"; then
+  echo "PASS: risk-degraded-header-described-in-pr-review-skill"
+else
+  echo "FAIL: risk-degraded-header-described-in-pr-review-skill — skills/pr-review/SKILL.md step 3c-2 does not describe the degraded suffix"
+  FAILURES=$((FAILURES + 1))
+fi
+
+# A degraded score carries a fs:review:risk/degraded marker label so
+# consumers that gate on risk can treat it as "no score"; a computed score
+# does not. The legacy risk/degraded name is never written.
+run_label_test "risk-degraded-marker-label" \
+  "${RISK_DEGRADED_RESULT}" \
+  "gh label create fs:review:risk/degraded"
+run_label_test "risk-degraded-marker-label-added" \
+  "${RISK_DEGRADED_RESULT}" \
+  "--add-label fs:review:risk/degraded"
+# The marker is written before the level label, so a consumer triggered by
+# the level label's event already sees it.
+add_marker=$(grep -nF -- "--add-label fs:review:risk/degraded" "${GH_LOG}" | head -1 | cut -d: -f1)
+add_level=$(grep -nF -- "--add-label fs:review:risk/moderate" "${GH_LOG}" | head -1 | cut -d: -f1)
+if [[ -n "${add_marker}" && -n "${add_level}" && "${add_marker}" -lt "${add_level}" ]]; then
+  echo "PASS: risk-degraded-marker-before-level-label"
+else
+  echo "FAIL: risk-degraded-marker-before-level-label — marker at line '${add_marker}', level label at '${add_level}'"
+  FAILURES=$((FAILURES + 1))
+fi
+run_label_test_no_pattern "risk-degraded-no-legacy-marker-written" \
+  "${RISK_DEGRADED_RESULT}" \
+  "gh label create risk/degraded"
+run_label_test_no_pattern "risk-computed-no-degraded-marker" \
+  "${RISK_LOW_RESULT}" \
+  "gh label create fs:review:risk/degraded"
+# The next computed score sweeps the marker with the stale level labels. A score that is still degraded keeps it: removing and
+# re-adding the label would fire label events on every degraded review.
+run_label_test "risk-computed-removes-degraded-marker" \
+  "${RISK_LOW_RESULT}" \
+  "--remove-label fs:review:risk/degraded"
+run_label_test_no_pattern "risk-degraded-marker-kept-not-removed" \
+  "${RISK_DEGRADED_RESULT}" \
+  "--remove-label fs:review:risk/degraded"
+
+# Degraded follows the field being present; the reason is validated, not
+# trusted. A schema-valid free-form reason keeps the marker label and the
+# header marker, with a fixed reason in place of its text.
+RISK_DEGRADED_FREE_FORM='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"LGTM","risk_assessment":{"score":2,"level":"moderate","rationale":"Partial.","degraded":"Tier 2 history unavailable"}}'
+run_label_test "risk-degraded-free-form-reason-marker-label" \
+  "${RISK_DEGRADED_FREE_FORM}" \
+  "gh label create fs:review:risk/degraded"
+run_risk_comment_test "risk-degraded-free-form-reason-header-line" \
+  "${RISK_DEGRADED_FREE_FORM}" \
+  "**Risk Assessment: moderate (2/5)** · degraded: unspecified" \
+  "line"
+# Markup in the reason never reaches the comment.
+RISK_BAD_DEGRADED='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"LGTM","risk_assessment":{"score":1,"level":"low","rationale":"Typo.","degraded":"<b>x</b>"}}'
+run_risk_comment_test "risk-bad-degraded-header-line" \
+  "${RISK_BAD_DEGRADED}" \
+  "**Risk Assessment: low (1/5)** · degraded: unspecified" \
+  "line"
+run_risk_comment_test "risk-bad-degraded-no-markup" \
+  "${RISK_BAD_DEGRADED}" \
+  "<b>" \
+  "absent"
+# jq -r prints null and true as slug-shaped words, so a reason that is not
+# a string must be replaced too.
+RISK_NULL_DEGRADED='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"LGTM","risk_assessment":{"score":2,"level":"moderate","rationale":"Partial.","degraded":null}}'
+RISK_TRUE_DEGRADED='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"abc1234def","body":"LGTM","risk_assessment":{"score":2,"level":"moderate","rationale":"Partial.","degraded":true}}'
+run_risk_comment_test "risk-null-degraded-header-line" \
+  "${RISK_NULL_DEGRADED}" \
+  "**Risk Assessment: moderate (2/5)** · degraded: unspecified" \
+  "line"
+run_risk_comment_test "risk-true-degraded-header-line" \
+  "${RISK_TRUE_DEGRADED}" \
+  "**Risk Assessment: moderate (2/5)** · degraded: unspecified" \
+  "line"
+# The verdict gate's notice in the review body follows the same rule: a
+# plain slug is shown, anything else is replaced.
+# shellcheck disable=SC2031 # set here for the helper's subshell, unset below
+export REVIEW_RISK_ASSESSMENT_ENABLED="true"
+run_body_test "risk-degraded-notice-shows-slug" \
+  "${RISK_DEGRADED_RESULT}" \
+  "> (tier1-only). A human reviewer must evaluate this PR."
+run_body_test "risk-bad-degraded-notice-unspecified" \
+  "${RISK_BAD_DEGRADED}" \
+  "> (unspecified). A human reviewer must evaluate this PR."
+run_body_test "risk-null-degraded-notice-unspecified" \
+  "${RISK_NULL_DEGRADED}" \
+  "> (unspecified). A human reviewer must evaluate this PR."
+unset REVIEW_RISK_ASSESSMENT_ENABLED
+
+# A result that is not degraded keeps the plain header line, with no meta
+# appended.
+run_risk_comment_test "risk-plain-result-header-line" \
+  "${RISK_LOW_RESULT}" \
+  "**Risk Assessment: low (1/5)**" \
+  "line"
+
 # ---------------------------------------------------------------------------
 # Outdated review-thread resolution (#1413)
 # ---------------------------------------------------------------------------
@@ -5196,6 +5512,7 @@ run_risk_verdict_test() {
   local expect_no_pattern="${7:-}"
   local fetch_depth="${8:-}"
   local repo_mode="${9:-}"
+  local mock_files="${10:-README.md}"
 
   local run_dir="${TMPDIR}/run-risk-${test_name}"
   mkdir -p "${run_dir}/iteration-1/output"
@@ -5219,7 +5536,7 @@ run_risk_verdict_test() {
     export REVIEW_FINDING_SEVERITY_THRESHOLD="low"
     export REVIEW_RISK_ASSESSMENT_ENABLED="${risk_enabled}"
     export REVIEW_RISK_VERDICT_THRESHOLD="${threshold}"
-    export MOCK_PR_FILES="README.md"
+    export MOCK_PR_FILES="${mock_files}"
     if [[ "${fetch_depth}" == "EMPTY" ]]; then
       # Sentinel for an explicitly empty value ("" means leave unset).
       export REVIEW_GIT_FETCH_DEPTH=""
@@ -5293,6 +5610,16 @@ RISK_SCORE_3_RESULT='{"action":"approve","pr_number":99,"repo":"test-org/test-re
 run_risk_verdict_test "risk-verdict-score-below-threshold-passes" \
   "${RISK_SCORE_3_RESULT}" "true" "4" "false" \
   "" "downgrading approve to comment"
+
+# --- The security floor applies before the gate: a score of 1 on a
+# security-sensitive path outside the protected paths is gated as 2 ---
+run_risk_verdict_test "risk-verdict-security-floor-gates-at-threshold-2" \
+  "${RISK_LOW_RESULT}" "true" "2" "true" \
+  "Risk gate triggered (high)" "" "" "" "internal/auth/token.go"
+# The same result on a plain path is not floored and passes the gate.
+run_risk_verdict_test "risk-verdict-plain-path-passes-at-threshold-2" \
+  "${RISK_LOW_RESULT}" "true" "2" "false" \
+  "" "downgrading approve to comment" "" "" "src/main.go"
 
 # --- Missing risk_assessment triggers downgrade (fail-closed) ---
 APPROVE_NO_RISK='{"action":"approve","pr_number":99,"repo":"test-org/test-repo","head_sha":"a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2","body":"LGTM"}'
@@ -6023,6 +6350,34 @@ run_risk_verdict_test "risk-v-tier2-threshold6-shallow" \
   "${RISK_SCORE_3_RESULT}" "true" "6" "false" \
   "" "downgrading approve to comment" \
   "" "shallow"
+
+# --- The runner's own detection reaches the public markers too. The result
+# has no "degraded" key, so the fs:review:risk/degraded label and the header
+# suffix come from the shallow check alone — at threshold 6 as well, where
+# the gate is off and the markers are the only signal a consumer gets.
+TIER2_MARKER_DIR="${TMPDIR}/run-risk-tier2-markers"
+mkdir -p "${TIER2_MARKER_DIR}"
+make_risk_test_repo "${TIER2_MARKER_DIR}" "shallow"
+# shellcheck disable=SC2031 # set here for the helpers' subshells, unset below
+export REVIEW_RISK_ASSESSMENT_ENABLED="true" REPO_DIR="${TIER2_MARKER_DIR}/repo"
+run_label_test "risk-v-tier2-shallow-degraded-label" \
+  "${RISK_SCORE_3_RESULT}" \
+  "gh label create fs:review:risk/degraded"
+run_risk_comment_test "risk-v-tier2-shallow-degraded-header-line" \
+  "${RISK_SCORE_3_RESULT}" \
+  "**Risk Assessment: elevated (3/5)** · degraded: tier2-deepen-failed" \
+  "line"
+export REVIEW_RISK_VERDICT_THRESHOLD="6"
+run_label_test "risk-v-tier2-threshold6-shallow-degraded-label" \
+  "${RISK_SCORE_3_RESULT}" \
+  "gh label create fs:review:risk/degraded"
+unset REVIEW_RISK_VERDICT_THRESHOLD
+# Full history is a computed score: no marker.
+make_risk_test_repo "${TIER2_MARKER_DIR}" "full"
+run_label_test_no_pattern "risk-v-tier2-full-no-degraded-label" \
+  "${RISK_SCORE_3_RESULT}" \
+  "gh label create fs:review:risk/degraded"
+unset REVIEW_RISK_ASSESSMENT_ENABLED REPO_DIR
 
 # --- tier2-deepen-failed reason appears in the posted body ---
 run_risk_verdict_tier2_body_test() {

@@ -105,6 +105,7 @@ post-script applies a `fs:review:risk/*` label reflecting the composite risk sco
 | `fs:review:risk/elevated` | 3 | Touches sensitive areas or has notable blast radius |
 | `fs:review:risk/high` | 4 | Security-sensitive, large, or cross-cutting change |
 | `fs:review:risk/critical` | 5 | Highest risk — auth, RBAC, or critical infrastructure |
+| `fs:review:risk/degraded` | — | Added beside the level label when the score is degraded (a fallback or partial score); treat it as no score |
 
 Risk score gates the review outcome when risk assessment is enabled:
 - **Score ≥ threshold** (default threshold `4` = high/critical) — the review verdict is downgraded from `approve`
@@ -118,6 +119,22 @@ Risk score gates the review outcome when risk assessment is enabled:
   Unrecognized `REVIEW_RISK_ASSESSMENT_ENABLED` values also fail closed the same way.
 - **Downgraded reviews** receive the `fs:review:manual-review` outcome label
   (not `fs:review:ready-for-merge`), blocking auto-merge.
+
+The post-script holds the score at `moderate` or above whenever the PR
+touches a security-sensitive path (or the changed-file list cannot be
+fetched, so nothing was measured). Renaming a file into or out of such a
+path counts, as does deleting one. When the risk sub-agent is unavailable,
+the score comes from Tier 1 alone and the sticky risk comment carries a
+`degraded: tier1-only` marker. When the checkout is still shallow after
+the pre-script's deepen (`REVIEW_GIT_FETCH_DEPTH` unset or `0`), the
+post-script marks the score `degraded: tier2-deepen-failed` itself,
+whatever the sub-agent reported. Anything that routes or gates on the
+score must treat `degraded` as "no score".
+
+The post-script creates the `fs:review:risk/degraded` label on first use
+(color `EDEDED`). The label stays on the PR while each review's score is
+degraded, and the next review without a degraded score removes it
+together with the stale level labels.
 
 The `issue-labels` skill may also apply contextual labels (e.g., `area/api`,
 `priority/high`) but these are informational — they do not control agent

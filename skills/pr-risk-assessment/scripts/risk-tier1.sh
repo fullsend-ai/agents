@@ -144,7 +144,11 @@ main() {
   PR_FILES_JSON=$(gh api --paginate "repos/${REPO_FULL_NAME}/pulls/${PR_NUMBER}/files?per_page=100" 2>/dev/null \
     | jq -s 'add') || PR_FILES_JSON=""
 
-  if [ -z "${PR_FILES_JSON}" ] || ! echo "${PR_FILES_JSON}" | jq -e 'type == "array"' >/dev/null 2>&1; then
+  # Fail closed: no file list, a non-array, or a valid-but-empty array
+  # (seen on pi when env vars did not reach the sub-agent, agents#1227)
+  # all mean "nothing was measured" — never a PR with zero risky files.
+  if [ -z "${PR_FILES_JSON}" ] \
+    || ! echo "${PR_FILES_JSON}" | jq -e 'type == "array" and length > 0' >/dev/null 2>&1; then
     echo "FILES_CHANGED=UNKNOWN"
     echo "LINES_CHANGED=UNKNOWN"
     echo "BLAST_RADIUS=UNKNOWN"
@@ -164,19 +168,25 @@ main() {
   FILES_CHANGED=${#FILES[@]}
   LINES_CHANGED=$(echo "${PR_FILES_JSON}" | jq '[.[] | .additions + .deletions] | add // 0')
 
+  # A file renamed out of a protected or security-sensitive path changed
+  # that path, so the two path counts also take a rename's old path. It is
+  # added only when the new path does not count, so each file counts once.
+  local PROTECTED_FILES=("${FILES[@]}") SECURITY_FILES=("${FILES[@]}") new old
+  while IFS=$'\t' read -r new old; do
+    [ "$(count_protected_paths "${new}")" -eq 0 ] && PROTECTED_FILES+=("${old}")
+    [ "$(count_security_sensitive "${new}")" -eq 0 ] && SECURITY_FILES+=("${old}")
+  done < <(echo "${PR_FILES_JSON}" \
+    | jq -r '.[] | select(.previous_filename != null) | "\(.filename)\t\(.previous_filename)"')
+
   echo "FILES_CHANGED=${FILES_CHANGED}"
   echo "LINES_CHANGED=${LINES_CHANGED}"
   echo "BLAST_RADIUS=$(classify_blast_radius "${FILES_CHANGED}" "${LINES_CHANGED}")"
-  echo "PROTECTED_PATH_COUNT=$(count_protected_paths "${FILES[@]}")"
-  echo "SECURITY_SENSITIVE_COUNT=$(count_security_sensitive "${FILES[@]}")"
+  echo "PROTECTED_PATH_COUNT=$(count_protected_paths "${PROTECTED_FILES[@]}")"
+  echo "SECURITY_SENSITIVE_COUNT=$(count_security_sensitive "${SECURITY_FILES[@]}")"
   echo "CI_WORKFLOW_CHANGED=$(has_ci_files "${FILES[@]}")"
   echo "DEPENDENCY_FILES_CHANGED=$(find_dependency_files "${FILES[@]}")"
 
-  if [ "${FILES_CHANGED}" -eq 0 ]; then
-    echo "TEST_FILE_RATIO=0.00"
-  else
-    echo "TEST_FILE_RATIO=$(compute_test_ratio "${FILES[@]}")"
-  fi
+  echo "TEST_FILE_RATIO=$(compute_test_ratio "${FILES[@]}")"
 
   # --- Author signals ---
   local PR_META
