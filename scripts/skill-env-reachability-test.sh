@@ -79,6 +79,8 @@ NON_ENV_TOKENS=(
   HEAD SHA BRANCH COMMITS COMMIT MANIFEST
   # Review procedure output markers
   SCOPED FAILURE WROTE APPROVED CHANGES_REQUESTED CLOSED MERGED OPEN GIT
+  # docs-review extract-identifiers.sh output row kinds
+  FILE HUNK
   # File / directory / product names
   AGENTS CLAUDE CONTRIBUTING README SKILL TODO FILL STEP
   SYSTEM HARD CURLRC FILES WORK MESSAGES
@@ -119,7 +121,7 @@ SKILL_LOCAL_VARS=(
   COMMIT_MESSAGES_INCOMPLETE_FILE COMMITS_FILE
   COMPARE_COMPLETE_FILTER COMPARE_FILE COMPARE_INCOMPLETE_FILE
   BASE_SHA DEFAULT_BRANCH DEP_BASE DEP_HEAD DEP_N DEPENDENCY_FILES_CHANGED
-  DIFF_ACCEPT
+  DIFF_ACCEPT DIFF_FILE
   DISPATCH_FILE DISPATCH_ENCODED DISPATCH_REPO DISPATCH_REPO_ENCODED
   ELAPSED EXACT FEATURE_X_ENABLED
   FETCH_END FETCH_START FILE_COUNT FILES_CHANGED GITLAB_HOST
@@ -161,6 +163,11 @@ declare -A KNOWN_GAPS=(
   ["pr-risk-assessment:CLAUDE_CONFIG_DIR"]="#1672 — runtime-specific config dir; needs runtime-neutral skill path"
   ["pr-risk-assessment:CODEX_HOME"]="#1672 — runtime-specific config dir; needs runtime-neutral skill path"
   ["pr-risk-assessment:PI_CODING_AGENT_DIR"]="#1672 — runtime-specific config dir; needs runtime-neutral skill path"
+  # docs-review's extract-identifiers.sh invocation uses the same interim
+  # config-dir form as the pr-risk-assessment scripts.
+  ["docs-review:CLAUDE_CONFIG_DIR"]="#1672 — runtime-specific config dir; needs runtime-neutral skill path"
+  ["docs-review:CODEX_HOME"]="#1672 — runtime-specific config dir; needs runtime-neutral skill path"
+  ["docs-review:PI_CODING_AGENT_DIR"]="#1672 — runtime-specific config dir; needs runtime-neutral skill path"
   # pr-review's composer invocation (skills/pr-review/SKILL.md step 4)
   # references the runtime-specific config dir the same way the risk
   # skills' scripts do. No runtime-neutral skill path exists yet.

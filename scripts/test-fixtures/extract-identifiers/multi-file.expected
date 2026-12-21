@@ -1,0 +1,20 @@
+FILE	src/server.py	8
+HUNK	1	-8,3 +8,3
+ID	8080	-	1
+ID	9090	+	1
+ID	Server	@	1
+ID	class	@	1
+ID	def	-+	1
+ID	port	-+	1
+ID	self	-+	1
+ID	start	-+	1
+FILE	assets/logo.png	0
+FILE	scripts/run.sh	0
+FILE	src/legacy.py	4
+HUNK	1	-1,2 +0,0
+ID	LEGACY_FLAG	-	1
+ID	def	-	1
+ID	legacy_handler	-	1
+ID	return	-	1
+FILE	notes.txt	0
+HUNK	1	-1,3 +1,2

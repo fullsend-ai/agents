@@ -1,0 +1,15 @@
+diff --git a/docs/my guide.md b/docs/my guide.md
+index eeeeeee..fffffff 100644
+--- a/docs/my guide.md
++++ b/docs/my guide.md
+@@ -1,2 +1,2 @@ $(touch EXTRACT_PWNED_HEADER)
+-Pass -rf or --force; see `rm -rf /` and ../../etc/passwd.
++Pass $(touch EXTRACT_PWNED) `touch EXTRACT_PWNED_TICK` ; *glob* 'q' "dq" \n --
+ unchanged context with -e and --help
+diff --git a/-e b/-e
+index 0000001..0000002 100644
+--- a/-e
++++ b/-e
+@@ -1 +1 @@
+--n
++-n -- -E ...

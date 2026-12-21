@@ -1,0 +1,31 @@
+diff --git a/src/server.py b/src/server.py
+index 7777777..8888888 100644
+--- a/src/server.py
++++ b/src/server.py
+@@ -8,3 +8,3 @@ class Server:
+-    def start(self, port=8080):
++    def start(self, port=9090):
+         self.bind(port)
+diff --git a/assets/logo.png b/assets/logo.png
+new file mode 100644
+index 0000000..9999999
+Binary files /dev/null and b/assets/logo.png differ
+diff --git a/scripts/run.sh b/scripts/run.sh
+old mode 100644
+new mode 100755
+diff --git a/src/legacy.py b/src/legacy.py
+deleted file mode 100644
+index aaaaaaa..0000000
+--- a/src/legacy.py
++++ /dev/null
+@@ -1,2 +0,0 @@
+-def legacy_handler():
+-    return LEGACY_FLAG
+diff --git a/notes.txt b/notes.txt
+index bbbbbbb..ccccccc 100644
+--- a/notes.txt
++++ b/notes.txt
+@@ -1,3 +1,2 @@
+ first
+--
+ last
