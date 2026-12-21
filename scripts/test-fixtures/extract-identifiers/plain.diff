@@ -1,0 +1,21 @@
+diff --git a/internal/config/load.go b/internal/config/load.go
+index 3f2a1b4..8c9d0e1 100644
+--- a/internal/config/load.go
++++ b/internal/config/load.go
+@@ -12,6 +12,7 @@ import (
+ 	"os"
+ )
+-const DefaultTimeout = 30
++const DefaultTimeout = 60
++const MaxRetries = 5
+ // Config holds runtime settings.
+ type Config struct {
+ 	Path string
+@@ -40,6 +41,6 @@ func LoadConfig(path string) (*Config, error) {
+ 	if path == "" {
+ 		return nil, errEmptyPath
+ 	}
+-	cfg := &Config{Path: path}
++	cfg := &Config{Path: filepath.Clean(path)}
+ 	return cfg, nil
+ }

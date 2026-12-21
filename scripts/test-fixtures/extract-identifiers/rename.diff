@@ -1,0 +1,21 @@
+diff --git a/harness/review.yaml b/harness/review.yaml
+index 1111111..2222222 100644
+--- a/harness/review.yaml
++++ b/harness/review.yaml
+@@ -3,3 +3,3 @@ env:
+   sandbox:
+-    REVIEW_MAX_FILES: "50"
++    REVIEW_FILE_LIMIT: "50"
+     REVIEW_MODE: full
+diff --git a/cmd/root.go b/cmd/root.go
+index 3333333..4444444 100644
+--- a/cmd/root.go
++++ b/cmd/root.go
+@@ -20,2 +20,2 @@ func init() {
+-	rootCmd.Flags().Bool("dry-run", false, "print the plan only")
++	rootCmd.Flags().Bool("plan-only", false, "print the plan only")
+ 	rootCmd.Flags().String("output", "", "output path")
+diff --git a/docs/old-guide.md b/docs/new-guide.md
+similarity index 100%
+rename from docs/old-guide.md
+rename to docs/new-guide.md
