@@ -956,9 +956,36 @@ BRANCH="$(git branch --show-current)"
 
 if [ -z "${BRANCH}" ] || [ "${BRANCH}" = "main" ] || [ "${BRANCH}" = "master" ]; then
   fail_if_uncommitted_work "no feature branch (current: '${BRANCH:-detached HEAD}')"
-  gha_echo notice "Agent did not create a feature branch (current: '${BRANCH:-detached HEAD}') — nothing to do"
-  post_noop_comment "Agent did not create a feature branch (current: '${BRANCH:-detached HEAD}')"
-  exit 0
+
+  # The agent may have committed without creating a feature branch. Count
+  # the commits HEAD has beyond the freshly pinned target (never the
+  # sandbox's origin ref) and move them onto a feature branch instead of
+  # dropping them as a no-op. The sandbox starts on the default branch, so
+  # commits ahead of any other target would include that branch's own
+  # history: recover only when the target is the default branch.
+  AHEAD_COUNT=0
+  if [ "${TARGET_BRANCH}" = "${DEFAULT_BRANCH}" ]; then
+    trusted_target_fetch_pin post_fail_to_issue
+    if ! AHEAD_COUNT="$(git rev-list --count "${TRUSTED_TARGET_SHA}..HEAD" 2>/dev/null)" \
+       || [[ ! "${AHEAD_COUNT}" =~ ^[0-9]+$ ]]; then
+      post_fail_to_issue branch-validation \
+        "Could not count commits on '${BRANCH:-detached HEAD}' ahead of $(sanitize_gha_log_output "${TARGET_BRANCH}") (${TRUSTED_TARGET_SHA})."
+    fi
+  fi
+
+  if [ "${AHEAD_COUNT}" -eq 0 ]; then
+    gha_echo notice "Agent did not create a feature branch (current: '${BRANCH:-detached HEAD}') — nothing to do"
+    post_noop_comment "Agent did not create a feature branch (current: '${BRANCH:-detached HEAD}')"
+    exit 0
+  fi
+
+  RECOVERED_BRANCH="agent/${WORK_ITEM_KEY}-impl"
+  gha_echo warning "Agent committed ${AHEAD_COUNT} commit(s) on '${BRANCH:-detached HEAD}' without a feature branch — moving them to '${RECOVERED_BRANCH}'"
+  if ! git checkout -q -b "${RECOVERED_BRANCH}"; then
+    post_fail_to_issue branch-validation \
+      "Agent committed on '${BRANCH:-detached HEAD}' without a feature branch, and creating '${RECOVERED_BRANCH}' at HEAD failed."
+  fi
+  BRANCH="${RECOVERED_BRANCH}"
 fi
 
 # ---------------------------------------------------------------------------

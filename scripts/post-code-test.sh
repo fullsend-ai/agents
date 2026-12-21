@@ -1171,8 +1171,13 @@ detect_noop() {
   local branch="$1"
   local changed_files="$2"
 
-  # Step 1: branch check (mirrors lines 64-67 of post-code.sh)
+  # Step 1: branch check. Commits on main/master/detached HEAD are moved
+  # to a feature branch (#2535); here changed_files stands in for them.
   if [ -z "${branch}" ] || [ "${branch}" = "main" ] || [ "${branch}" = "master" ]; then
+    if [ -n "${changed_files}" ]; then
+      echo "proceed:recovered"
+      return 0
+    fi
     echo "noop:branch:Agent did not create a feature branch (current: '${branch:-detached HEAD}') — nothing to do"
     return 0
   fi
@@ -1231,9 +1236,9 @@ run_noop_test "noop-feature-branch-no-changes" \
 run_noop_test "proceed-feature-branch-with-changes" \
   "agent/42-fix-widget" "src/widget.go" "proceed"
 
-# On main but with changes → still noop (branch check comes first)
-run_noop_test "noop-on-main-with-changes" \
-  "main" "src/widget.go" "noop:branch"
+# On main with committed changes → recovered onto a feature branch (#2535)
+run_noop_test "proceed-on-main-with-changes" \
+  "main" "src/widget.go" "proceed"
 
 # ---------------------------------------------------------------------------
 # Test helper — reimplements uncommitted-work detection from post-code.src.sh
@@ -1294,6 +1299,10 @@ decide_uncommitted_work() {
     if [ -n "${dirty}" ]; then
       echo "fail:uncommitted:${dirty}"
       return 1
+    fi
+    if [ -n "${changed_files}" ]; then
+      echo "proceed:recovered"
+      return 0
     fi
     echo "noop:branch"
     return 0
@@ -2381,6 +2390,102 @@ else
   cat "${SEC_CODE_TMPDIR}/stdout-signed-commits-off.log"
   FAILURES=$((FAILURES + 1))
 fi
+
+# --- Commits on main without a feature branch are recovered (#2535) -------
+# The agent committed on main (or a detached HEAD) instead of creating a
+# feature branch. Commits ahead of the pinned target move to
+# agent/<key>-impl and a PR is created; with none ahead it stays a no-op.
+# Usage: run_main_recovery_test <name> <ahead|noop|detached|other-target>
+run_main_recovery_test() {
+  local test_name="$1" mode="$2"
+  local run_dir="${SEC_CODE_TMPDIR}/run-${test_name}"
+  local repo_dir="${run_dir}/repo"
+  local log="${SEC_CODE_TMPDIR}/stdout-${test_name}.log"
+
+  ${REAL_GIT} init -q --bare -b main "${run_dir}/remote.git"
+  ${REAL_GIT} clone -q "${run_dir}/remote.git" "${repo_dir}" 2>/dev/null
+  ${REAL_GIT} -C "${repo_dir}" config user.email "test@example.com"
+  ${REAL_GIT} -C "${repo_dir}" config user.name "Test"
+  echo "init" > "${repo_dir}/README.md"
+  ${REAL_GIT} -C "${repo_dir}" add README.md
+  ${REAL_GIT} -C "${repo_dir}" commit -q -m "init"
+  ${REAL_GIT} -C "${repo_dir}" push -q origin main
+  local base_sha
+  base_sha="$(${REAL_GIT} -C "${repo_dir}" rev-parse HEAD)"
+
+  local allowed=""
+  if [ "${mode}" != "noop" ]; then
+    echo "changed content" > "${repo_dir}/file.txt"
+    ${REAL_GIT} -C "${repo_dir}" add -f file.txt
+    ${REAL_GIT} -C "${repo_dir}" commit -q -m "fix: test change"
+  fi
+  if [ "${mode}" = "detached" ]; then
+    ${REAL_GIT} -C "${repo_dir}" checkout -q --detach
+  fi
+  if [ "${mode}" = "other-target" ]; then
+    ${REAL_GIT} -C "${repo_dir}" push -q origin "${base_sha}:refs/heads/release"
+    mkdir -p "${run_dir}/iteration-1/output"
+    echo '{"target_branch":"release"}' > "${run_dir}/iteration-1/output/agent-result.json"
+    allowed="*"
+  fi
+  local head_sha
+  head_sha="$(${REAL_GIT} -C "${repo_dir}" rev-parse HEAD)"
+
+  local rc=0
+  # shellcheck disable=SC2030,SC2031
+  (
+    cd "${run_dir}"
+    export HOME="${SEC_CODE_TMPDIR}"
+    export PATH="${SEC_CODE_MOCK_BIN}:${PATH}"
+    export PUSH_TOKEN="fake-token"
+    export REPO_FULL_NAME="test-org/test-repo"
+    export ISSUE_NUMBER="99"
+    export REPO_DIR="repo"
+    export FULLSEND_FORGE="github"
+    export GITHUB_SIGNED_COMMITS="false"
+    export CODE_ALLOWED_TARGET_BRANCHES="${allowed}"
+    bash "${POST_SCRIPT}"
+  ) > "${log}" 2>&1 || rc=$?
+
+  local remote_impl remote_main remote_agent
+  remote_impl="$(${REAL_GIT} -C "${run_dir}/remote.git" rev-parse --verify --quiet refs/heads/agent/99-impl || true)"
+  remote_main="$(${REAL_GIT} -C "${run_dir}/remote.git" rev-parse --verify --quiet refs/heads/main || true)"
+  remote_agent="$(${REAL_GIT} -C "${run_dir}/remote.git" branch --list 'agent/*')"
+
+  local why=""
+  if [ "${rc}" -ne 0 ]; then
+    why="expected exit 0, got ${rc}"
+  elif [ "${remote_main}" != "${base_sha}" ]; then
+    why="remote main moved: '${remote_main}' (want ${base_sha})"
+  elif [ "${mode}" = "ahead" ] || [ "${mode}" = "detached" ]; then
+    if [ "${remote_impl}" != "${head_sha}" ]; then
+      why="remote agent/99-impl is '${remote_impl}' (want ${head_sha})"
+    elif ! grep -q "PR created" "${log}"; then
+      why="no PR created"
+    elif grep -q "agent determined no changes needed" "${log}"; then
+      why="posted the no-op comment"
+    fi
+  else
+    if [ -n "${remote_agent}" ]; then
+      why="pushed an agent branch: '${remote_agent}'"
+    elif ! grep -q "Agent did not create a feature branch" "${log}"; then
+      why="missing the no-op reason"
+    fi
+  fi
+
+  if [ -z "${why}" ]; then
+    echo "PASS: ${test_name}"
+  else
+    echo "FAIL: ${test_name} — ${why}"
+    cat "${log}"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+
+run_main_recovery_test "main-commits-ahead-recovered-to-feature-branch" ahead
+run_main_recovery_test "detached-head-commits-ahead-recovered" detached
+run_main_recovery_test "main-no-commits-ahead-still-noop" noop
+run_main_recovery_test "main-commits-non-default-target-still-noop" other-target
 
 # --- ::add-mask:: only on GitHub Actions (#2058) ---------------------------
 # Other CI systems print the workflow command verbatim, so a token that is not
