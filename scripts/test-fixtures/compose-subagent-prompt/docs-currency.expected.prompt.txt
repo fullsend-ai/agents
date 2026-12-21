@@ -177,12 +177,12 @@ List every identifier candidate in one Bash call (on Pi replace
 bash "${CLAUDE_CONFIG_DIR}/skills/docs-review/scripts/extract-identifiers.sh" /sandbox/workspace/pr-diff.txt
 ```
 
-It prints tab-separated rows: a `FILE` row per changed file, its
-numbered `HUNK` ranges, and an unfiltered `ID` row per candidate with
-token, origin (`-` removed, `+` added, `@` hunk header) and hunk
-numbers, e.g. `ID dry-run - 1`. A non-zero exit means the diff could
-not be read: stop and report. Without a Bash tool, build the same
-list by hand from the `+`/`-` lines and `@@` headers.
+Each `FILE` row lists a path and candidate count, followed by numbered
+`HUNK` ranges. Each `ID` row groups space-separated tokens by origin
+(`-` removed, `+` added, `@` header) and hunk numbers. For example,
+`ID - 1,3 old_key old_flag` lists two removed tokens from hunks 1 and 3.
+Stop and report a non-zero exit. Without Bash, extract candidates from
+changed lines and hunk headers by hand.
 
 Every `FILE` row is a checklist entry; skip none. From its `ID` rows,
 pick the identifiers to search: the most specific forms (CLI flags,

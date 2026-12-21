@@ -16,10 +16,11 @@
 # Output (tab-separated, on stdout), one block per changed file in diff order:
 #   FILE <path> <candidate-count> [<old-path>]
 #   HUNK <n> -<old-start>[,<len>] +<new-start>[,<len>]
-#   ID   <token> <origins> <hunks>
+#   ID   <origins> <hunks> <space-separated tokens>
 # <old-path> appears only when the diff renames the file. HUNK rows number
-# the file's `@@` hunks from 1 in diff order. ID rows follow, sorted by
-# token (byte order). <origins> is the set of places the token occurs, in
+# the file's `@@` hunks from 1 in diff order. Tokens with the same origins
+# and hunk numbers share a row, sorted in byte order within each group.
+# <origins> is the set of places each token occurs, in
 # the fixed order `-` (removed line), `+` (added line), `@` (hunk header
 # context). <hunks> lists the HUNK numbers it occurs in, comma-separated.
 # A file with no candidates (binary, rename-only, mode change) still gets
@@ -184,15 +185,19 @@ function header(line,   p) {
     else if (c == "-") { tokens(substr($0, 2), "-"); ro-- }
     else if (c == " " || $0 == "") { ro--; rn-- }
     else if (c == "\\") { next }
-    else { inh = 0; header($0); next }
-    if (ro <= 0 && rn <= 0) inh = 0
+    else fail("incomplete hunk before input line " NR)
+    if (ro < 0 || rn < 0) fail("hunk exceeds declared length at input line " NR)
+    if (ro == 0 && rn == 0) inh = 0
     next
   }
+  if (nf && hunks[nf] && c ~ /^[ +-]$/)
+    fail("hunk exceeds declared length at input line " NR)
   header($0)
 }
 
 END {
   if (err) exit 1
+  if (inh) fail("incomplete hunk at end of input")
   if (NR == 0) fail("diff file is empty")
   if (nf == 0) fail("no file sections found (expected diff --git or ### File: headers)")
   for (i = 1; i <= nf; i++) {
@@ -206,7 +211,7 @@ END {
       if (index(orgs[key], "-")) o = o "-"
       if (index(orgs[key], "+")) o = o "+"
       if (index(orgs[key], "@")) o = o "@"
-      printf "%d\t2\t%s\tID\t%s\t%s\t%s\n", i, t, t, o, where[key]
+      printf "%d\t2\t\tID\t%s\t%s\t%s\n", i, o, where[key], t
     }
   }
 }
@@ -214,4 +219,22 @@ END {
 
 RAW="$(awk "${AWK_PROGRAM}" < "${DIFF_FILE}")" || exit 1
 
-printf '%s\n' "${RAW}" | sort -t "$(printf '\t')" -k1,1n -k2,2n -k3,3 | cut -f4-
+# Sort by file, row type and hunk order, then group identifiers by their
+# exact provenance. A space cannot occur in a token. Keep long rows readable.
+printf '%s\n' "${RAW}" |
+  sort -t "$(printf '\t')" -k1,1n -k2,2n -k3,3 -k5,5 -k6,6 -k7,7 |
+  cut -f4- |
+  awk -F '\t' '
+    function flush() {
+      if (row != "") print row
+      row = ""
+    }
+    $1 != "ID" { flush(); print; next }
+    {
+      if ($2 != origins || $3 != hunks || length(row) + length($4) >= 1000) flush()
+      origins = $2
+      hunks = $3
+      row = (row == "" ? $0 : row " " $4)
+    }
+    END { flush() }
+  '

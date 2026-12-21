@@ -66,18 +66,18 @@ done
 
 out="$(bash "${EXTRACT}" "${FIXTURES}/rename.diff")"
 run_test "rename: removed key reported as removed-only" \
-  "$(printf '%s\n' "${out}" | grep -c "^ID	REVIEW_MAX_FILES	-	1$")" "1"
+  "$(printf '%s\n' "${out}" | grep -c "^ID	-	1	REVIEW_MAX_FILES$")" "1"
 run_test "rename: added key reported as added-only" \
-  "$(printf '%s\n' "${out}" | grep -c "^ID	REVIEW_FILE_LIMIT	+	1$")" "1"
+  "$(printf '%s\n' "${out}" | grep -c "^ID	+	1	REVIEW_FILE_LIMIT$")" "1"
 run_test "rename: removed CLI flag value reported" \
-  "$(printf '%s\n' "${out}" | grep -c "^ID	dry-run	-	1$")" "1"
+  "$(printf '%s\n' "${out}" | grep -c "^ID	-	1	dry-run$")" "1"
 run_test "rename: renamed file carries old path" \
   "$(printf '%s\n' "${out}" | grep -c "^FILE	docs/new-guide.md	0	docs/old-guide.md$")" "1"
 
 out="$(bash "${EXTRACT}" "${FIXTURES}/generic-words.diff")"
 for word in a if is it on or the to; do
   run_test "generic-words: '${word}' kept (no stoplist)" \
-    "$(printf '%s\n' "${out}" | cut -f2 | grep -cx -e "${word}")" "1"
+    "$(printf '%s\n' "${out}" | cut -f4 | tr ' ' '\n' | grep -cx -e "${word}")" "1"
 done
 
 out="$(bash "${EXTRACT}" "${FIXTURES}/multi-file.diff")"
@@ -92,7 +92,7 @@ out="$(bash "${EXTRACT}" "${FIXTURES}/hostile.diff")"
 run_test "hostile: leading-dash path kept as data" \
   "$(printf '%s\n' "${out}" | grep -c "^FILE	-e	2$")" "1"
 run_test "hostile: leading-dash tokens kept as data" \
-  "$(printf '%s\n' "${out}" | cut -f2 | grep -cx -e "-rf" -e "--force" -e "-n" -e "-E")" "4"
+  "$(printf '%s\n' "${out}" | cut -f4 | tr ' ' '\n' | grep -cx -e "-rf" -e "--force" -e "-n" -e "-E")" "4"
 
 # ---------------------------------------------------------------------------
 # Generated inputs: CRLF line endings, quoted paths, no-newline marker
@@ -102,13 +102,22 @@ printf 'diff --git a/a.txt b/a.txt\r\n--- a/a.txt\r\n+++ b/a.txt\r\n@@ -1 +1 @@\
   > "${WORK}/crlf.diff"
 run_test "crlf: carriage returns stripped" \
   "$(bash "${EXTRACT}" "${WORK}/crlf.diff" | tr '\t\n' ':|')" \
-  "FILE:a.txt:2|HUNK:1:-1 +1|ID:new_name:+:1|ID:old_name:-:1|"
+  "FILE:a.txt:2|HUNK:1:-1 +1|ID:+:1:new_name|ID:-:1:old_name|"
 
 printf '%s\n' 'diff --git "a/caf\303\251.md" "b/caf\303\251.md"' '--- "a/caf\303\251.md"' \
   '+++ "b/caf\303\251.md"' '@@ -1 +1 @@' '-x' '+y' '\ No newline at end of file' > "${WORK}/quoted.diff"
 run_test "quoted path: kept in git's escaped form, no-newline marker skipped" \
   "$(bash "${EXTRACT}" "${WORK}/quoted.diff" | tr '\t\n' ':|')" \
-  'FILE:caf\303\251.md:2|HUNK:1:-1 +1|ID:x:-:1|ID:y:+:1|'
+  'FILE:caf\303\251.md:2|HUNK:1:-1 +1|ID:+:1:y|ID:-:1:x|'
+
+# The same origin alone is not enough to group tokens. The hunk lists
+# must match as well, and the same tokens in a new file stay separate.
+printf '%s\n' '### File: a' '@@ -0,0 +1 @@' '+red blue green' \
+  '@@ -3,0 +5 @@' '+blue red' '### File: b' '@@ -0,0 +1 @@' '+green' \
+  > "${WORK}/groups.diff"
+run_test "group by file, origins and hunk numbers" \
+  "$(bash "${EXTRACT}" "${WORK}/groups.diff" | tr '\t\n' ':|')" \
+  'FILE:a:3|HUNK:1:-0,0 +1|HUNK:2:-3,0 +5|ID:+:1:green|ID:+:1,2:blue red|FILE:b:1|HUNK:1:-0,0 +1|ID:+:1:green|'
 
 # ---------------------------------------------------------------------------
 # Error cases: diagnostic on stderr, nothing on stdout, documented exit code
@@ -139,6 +148,22 @@ check_error "malformed hunk header" 1 \
   "extract-identifiers.sh: malformed hunk header at input line 2" "${WORK}/malformed.diff"
 check_error "hunk without file header" 1 \
   "extract-identifiers.sh: hunk before any file header at input line 1" "${WORK}/headless.diff"
+# Reject a partial checklist even if an earlier file was complete.
+printf '%s\n' 'diff --git a/x b/x' '@@ -1 +1 @@' '-old' '+new' \
+  'diff --git a/y b/y' '@@ -1 +1 @@' '-before' > "${WORK}/short.diff"
+check_error "truncated rename" 1 \
+  "extract-identifiers.sh: incomplete hunk at end of input" "${WORK}/short.diff"
+for header in '### File: z' 'diff --git a/z b/z' '@@ -4 +4 @@'; do
+  printf '%s\n' '### File: y' '@@ -1 +1 @@' '-before' "${header}" > "${WORK}/interrupted.diff"
+  check_error "unfinished hunk before ${header}" 1 \
+    "extract-identifiers.sh: incomplete hunk before input line 4" "${WORK}/interrupted.diff"
+done
+printf '%s\n' '### File: x' '@@ -1 +1 @@' '-old' '-extra' > "${WORK}/overrun.diff"
+check_error "too many removals" 1 \
+  "extract-identifiers.sh: hunk exceeds declared length at input line 4" "${WORK}/overrun.diff"
+printf '%s\n' '### File: x' '@@ -1 +1 @@' '-old' '+new' '+extra' > "${WORK}/extra.diff"
+check_error "extra line after hunk" 1 \
+  "extract-identifiers.sh: hunk exceeds declared length at input line 5" "${WORK}/extra.diff"
 check_error "no arguments" 2 "usage: extract-identifiers.sh <diff-file>"
 check_error "two arguments" 2 "usage: extract-identifiers.sh <diff-file>" a b
 

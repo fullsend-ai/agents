@@ -2,7 +2,7 @@ diff --git a/src/server.py b/src/server.py
 index 7777777..8888888 100644
 --- a/src/server.py
 +++ b/src/server.py
-@@ -8,3 +8,3 @@ class Server:
+@@ -8,2 +8,2 @@ class Server:
 -    def start(self, port=8080):
 +    def start(self, port=9090):
          self.bind(port)
