@@ -1423,6 +1423,56 @@ for _lookup_tool in sed awk tail cat grep; do
   done
 done
 
+# report_post_failure_to_pr runs the caller's recovery hook (post-fix defines
+# one) with the failure category before building the PR comment, and the
+# recovery note reaches the comment.
+run_pr_recovery_hook_test() {
+  local test_name="fix-report-runs-recovery-hook"
+  local tmp mock_bin output rc=0
+  tmp="$(mktemp -d)"
+  mock_bin="${tmp}/bin"
+  mkdir -p "${mock_bin}"
+  cat > "${mock_bin}/gh" <<'MOCK'
+#!/usr/bin/env bash
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--body" ]; then printf '%s\n' "$2"; fi
+  shift
+done
+exit 0
+MOCK
+  chmod +x "${mock_bin}/gh"
+
+  output=$(
+    # shellcheck disable=SC2317
+    {
+      post_failure_capture_recovery() {
+        echo "hook category: $1"
+        # shellcheck disable=SC2034  # read by build_post_failure_comment
+        POST_FAILURE_RECOVERY_NOTE="**Recovered work:** saved as \`run/recovery/agent-work.patch\`"
+      }
+      # shellcheck disable=SC2034
+      POST_FAILURE_REPORTED=false
+      set_post_failure "push-workflow-permission" "refusing to allow a GitHub App"
+      PATH="${mock_bin}:${PATH}" PUSH_TOKEN="ghp_test" GH_TOKEN="" \
+        REPO_FULL_NAME="my-org/my-repo" PR_NUMBER="7" GITHUB_RUN_ID="99" \
+        report_post_failure_to_pr 1
+    } 2>&1
+  ) || rc=$?
+  rm -rf "${tmp}"
+
+  if [ "${rc}" -ne 0 ] \
+     || ! printf '%s\n' "${output}" | grep -qF "hook category: push-workflow-permission" \
+     || ! printf '%s\n' "${output}" | grep -qF "Post-fix script failed" \
+     || ! printf '%s\n' "${output}" | grep -qF "run/recovery/agent-work.patch"; then
+    echo "FAIL: ${test_name}"
+    echo "  exit ${rc}; output: ${output}"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  echo "PASS: ${test_name}"
+}
+run_pr_recovery_hook_test
+
 # Even a hostile PATH present before library loading must not select filters.
 _filter_tmp="$(mktemp -d)"
 for _filter in sed awk tail cat grep tr; do

@@ -4947,6 +4947,266 @@ run_fix_push_retry_test "push-api-not-a-fast-forward" \
 run_fix_push_retry_test "push-unexpected-error" \
   "fatal: repository not found" "false" 1
 
+# ---------------------------------------------------------------------------
+# Recovery patch when the final push fails (issue #2542), against the real
+# script. GITHUB_SIGNED_COMMITS=false so forge_push_branch is git push.
+# MOCK_PUSH_FAIL fails every plain push and MOCK_FORCE_PUSH_FAIL every
+# --force-with-lease retry. MOCK_GITLEAKS_TEXT_FINDING makes the no-git text
+# scan report a finding (exit 2) when the scanned text contains it.
+#
+# Usage: run_fix_recovery_test <name> <scenario>
+#   scenario: workflow-permission | retry-success | push-success |
+#             no-changes | rebased | unavailable-baseline | remote-moved |
+#             secret-withheld
+# Sets FR_BASE (fixture dir), FR_LOG (script output), FR_RC (exit code) and
+# FR_PR_HEAD (the PR head before the run, PRE_AGENT_HEAD by default).
+# ---------------------------------------------------------------------------
+run_fix_recovery_test() {
+  local test_name="$1" scenario="$2"
+  FR_BASE="${PUSH_REBASE_TMPDIR}/${test_name}"
+  FR_LOG="${PUSH_REBASE_TMPDIR}/stdout-${test_name}.log"
+  FR_RC=0
+  local base="${FR_BASE}"
+  mkdir -p "${base}"
+
+  git init -q --bare -b main "${base}/remote.git"
+  git init -q -b main "${base}/seed"
+  push_rebase_ident "${base}/seed"
+  echo "base" > "${base}/seed/file.txt"
+  git -C "${base}/seed" add file.txt
+  git -C "${base}/seed" commit -q -m "init"
+  git -C "${base}/seed" remote add origin "${base}/remote.git"
+  git -C "${base}/seed" push -q -u origin main
+  git -C "${base}/seed" checkout -q -b agent/99-test-fix
+  echo "pr only" > "${base}/seed/pr-only.txt"
+  git -C "${base}/seed" add pr-only.txt
+  git -C "${base}/seed" commit -q -m "pr A"
+  git -C "${base}/seed" push -q -u origin agent/99-test-fix
+  FR_PR_HEAD="$(git -C "${base}/seed" rev-parse HEAD)"
+
+  git clone -q "${base}/remote.git" "${base}/repo"
+  push_rebase_ident "${base}/repo"
+  git -C "${base}/repo" checkout -q agent/99-test-fix
+
+  local pre_agent_head="${FR_PR_HEAD}" text_finding=""
+  local plain_fail="! [remote rejected] agent/99-test-fix -> agent/99-test-fix (refusing to allow a GitHub App to create or update workflow \`.github/workflows/ci.yml\` without \`workflows\` permission)"
+  local force_fail="${plain_fail}"
+
+  if [ "${scenario}" != "no-changes" ]; then
+    echo "fixed" > "${base}/repo/file.txt"
+    git -C "${base}/repo" add file.txt
+    git -C "${base}/repo" commit -q -m "fix: agent change"
+  fi
+  case "${scenario}" in
+    workflow-permission)
+      mkdir -p "${base}/repo/.github/workflows"
+      echo "name: ci" > "${base}/repo/.github/workflows/ci.yml"
+      git -C "${base}/repo" add .github/workflows/ci.yml
+      git -C "${base}/repo" commit -q -m "ci: add workflow"
+      echo "notes" > "${base}/repo/notes.txt"
+      mkdir -p "${base}/repo/.agentready"
+      echo "agent state" > "${base}/repo/.agentready/state.json"
+      ;;
+    retry-success)
+      plain_fail="error: failed to push some refs: non-fast-forward"
+      force_fail=""
+      ;;
+    push-success|no-changes)
+      plain_fail=""
+      force_fail=""
+      ;;
+    rebased)
+      # The target advances and the agent rebases the PR onto it, so the
+      # PR head before the run is no longer in the agent's history.
+      git -C "${base}/seed" checkout -q main
+      echo "main moved" > "${base}/seed/main-only.txt"
+      git -C "${base}/seed" add main-only.txt
+      git -C "${base}/seed" commit -q -m "main moved"
+      git -C "${base}/seed" push -q origin main
+      git -C "${base}/repo" fetch -q origin main
+      git -C "${base}/repo" rebase -q origin/main
+      ;;
+    unavailable-baseline)
+      pre_agent_head="0123456789abcdef0123456789abcdef01234567"
+      ;;
+    remote-moved)
+      # Someone pushes to the PR branch while the agent runs.
+      echo "human" > "${base}/seed/human.txt"
+      git -C "${base}/seed" add human.txt
+      git -C "${base}/seed" commit -q -m "human change"
+      git -C "${base}/seed" push -q origin agent/99-test-fix
+      ;;
+    secret-withheld)
+      echo "value: MOCKLEAK-recovery-2542" > "${base}/repo/config.txt"
+      git -C "${base}/repo" add config.txt
+      git -C "${base}/repo" commit -q -m "fix: add config"
+      text_finding="MOCKLEAK-recovery-2542"
+      ;;
+  esac
+
+  local mock_bin="${base}/mock-bin"
+  mkdir -p "${mock_bin}"
+  cp "${PUSH_REBASE_MOCK_BIN}/gh" "${PUSH_REBASE_MOCK_BIN}/sleep" "${mock_bin}/"
+
+  cat > "${mock_bin}/gitleaks" <<'MOCKEOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
+if [[ " $* " == *" --no-git "* ]] && [ -n "${MOCK_GITLEAKS_TEXT_FINDING:-}" ]; then
+  _src="" _prev=""
+  for _a in "$@"; do
+    if [ "${_prev}" = "--source" ]; then _src="${_a}"; fi
+    _prev="${_a}"
+  done
+  if grep -qF -- "${MOCK_GITLEAKS_TEXT_FINDING}" "${_src}"; then
+    exit 2
+  fi
+fi
+exit 0
+MOCKEOF
+  chmod +x "${mock_bin}/gitleaks"
+
+  cat > "${mock_bin}/git" <<MOCKEOF
+#!/usr/bin/env bash
+if [[ "\$1" == "remote" && "\$2" == "set-url" ]]; then
+  exit 0
+fi
+if [[ "\$1" == "push" ]]; then
+  _force=false
+  for _a in "\$@"; do
+    if [[ "\$_a" == --force-with-lease* ]]; then
+      _force=true
+    fi
+  done
+  if [[ "\${_force}" == true && -n "\${MOCK_FORCE_PUSH_FAIL:-}" ]]; then
+    echo "\${MOCK_FORCE_PUSH_FAIL}" >&2
+    exit 1
+  fi
+  if [[ "\${_force}" == false && -n "\${MOCK_PUSH_FAIL:-}" ]]; then
+    echo "\${MOCK_PUSH_FAIL}" >&2
+    exit 1
+  fi
+  exec ${PUSH_REBASE_REAL_GIT} "\$@"
+fi
+# The target pin passes the credentialed URL explicitly; map it to the fixture remote.
+$(pin_shim_dispatch "${PUSH_REBASE_REAL_GIT}")
+exec ${PUSH_REBASE_REAL_GIT} "\$@"
+MOCKEOF
+  chmod +x "${mock_bin}/git"
+
+  # shellcheck disable=SC2030,SC2031
+  (
+    unset MOCK_PUSH_FAIL MOCK_FORCE_PUSH_FAIL MOCK_GITLEAKS_TEXT_FINDING
+    [ -z "${plain_fail}" ] || export MOCK_PUSH_FAIL="${plain_fail}"
+    [ -z "${force_fail}" ] || export MOCK_FORCE_PUSH_FAIL="${force_fail}"
+    [ -z "${text_finding}" ] || export MOCK_GITLEAKS_TEXT_FINDING="${text_finding}"
+    export PRE_AGENT_HEAD="${pre_agent_head}"
+    export GITHUB_SIGNED_COMMITS=false
+    run_push_rebase_postfix "${base}" "${FR_LOG}" "${mock_bin}"
+  ) || FR_RC=$?
+}
+
+# fr_fail <name> <reason> — fail a recovery test with diagnostics.
+fr_fail() {
+  echo "FAIL: $1 — $2"
+  cat "${FR_LOG}"
+  FAILURES=$((FAILURES + 1))
+}
+
+# --- Workflow-permission rejection: patch holds only this run's changes ----
+name="fix-recovery-workflow-permission"
+run_fix_recovery_test "${name}" workflow-permission
+_fr_patch="${FR_BASE}/recovery/agent-work.patch"
+_fr_verify="${FR_BASE}/verify"
+git clone -q "${FR_BASE}/remote.git" "${_fr_verify}"
+git -C "${_fr_verify}" checkout -q "${FR_PR_HEAD}"
+if [ "${FR_RC}" -ne 1 ]; then
+  fr_fail "${name}" "exit ${FR_RC}, want 1"
+elif [ ! -s "${_fr_patch}" ] || [ ! -s "${FR_BASE}/recovery/README.md" ]; then
+  fr_fail "${name}" "recovery patch or README not written"
+elif ! grep -q "^+++ b/.github/workflows/ci.yml" "${_fr_patch}" \
+     || ! grep -q "^+++ b/file.txt" "${_fr_patch}" \
+     || ! grep -q "^+++ b/notes.txt" "${_fr_patch}"; then
+  fr_fail "${name}" "agent's committed or untracked work missing from the patch"
+elif grep -q "pr-only.txt" "${_fr_patch}" || grep -q "agentready" "${_fr_patch}"; then
+  fr_fail "${name}" "patch replays existing PR changes or agent working directories"
+elif ! git -C "${_fr_verify}" apply --index "${_fr_patch}" >/dev/null 2>&1; then
+  fr_fail "${name}" "patch does not apply to the original PR head"
+elif [ "$(cat "${_fr_verify}/file.txt")" != "fixed" ] \
+     || [ "$(cat "${_fr_verify}/notes.txt")" != "notes" ] \
+     || [ "$(cat "${_fr_verify}/.github/workflows/ci.yml")" != "name: ci" ] \
+     || [ "$(cat "${_fr_verify}/pr-only.txt")" != "pr only" ]; then
+  fr_fail "${name}" "applied patch does not reproduce the agent's files"
+elif ! grep -qF "Push rejected — workflows permission (exit code 1)" "${FR_LOG}" \
+     || ! grep -qF "Workflow files:" "${FR_LOG}" \
+     || ! grep -qF "push it to the pull request manually" "${FR_LOG}" \
+     || ! grep -qF "recovery/agent-work.patch" "${FR_LOG}" \
+     || ! grep -qF "Starting commit:** \`${FR_PR_HEAD}\`" "${FR_LOG}" \
+     || ! grep -qF "git checkout -b recover-fix-99 ${FR_PR_HEAD}" "${FR_LOG}" \
+     || ! grep -qF "Untracked files included (1)" "${FR_LOG}" \
+     || ! grep -qF "Then push the commit to the pull request's branch." "${FR_LOG}"; then
+  fr_fail "${name}" "PR comment missing reason, paths or manual recovery steps"
+elif ! grep -qF "artifacts.content: all" "${FR_LOG}" \
+     || ! grep -qF "With \`artifacts.content: metadata\` or \`none\` the patch is saved on the runner but not uploaded" "${FR_LOG}"; then
+  fr_fail "${name}" "PR comment missing artifact availability under metadata/none"
+elif ! grep -qF "post-fix step failed" "${FR_BASE}/recovery/README.md" \
+     || ! grep -qF "pull request #99" "${FR_BASE}/recovery/README.md"; then
+  fr_fail "${name}" "README does not describe the post-fix failure"
+else
+  echo "PASS: ${name}"
+fi
+
+# --- No recovery artifact when nothing is lost ------------------------------
+for _fr_case in retry-success push-success no-changes; do
+  name="fix-recovery-none-${_fr_case}"
+  run_fix_recovery_test "${name}" "${_fr_case}"
+  if [ "${_fr_case}" != "no-changes" ] && [ "${FR_RC}" -ne 0 ]; then
+    fr_fail "${name}" "exit ${FR_RC}, want 0"
+  elif [ -e "${FR_BASE}/recovery" ]; then
+    fr_fail "${name}" "recovery files written although no push failed"
+  elif grep -qF "Recovered work" "${FR_LOG}"; then
+    fr_fail "${name}" "recovery note reported although no push failed"
+  else
+    echo "PASS: ${name}"
+  fi
+done
+
+# --- Baseline cannot be verified: no patch, explained -----------------------
+for _fr_case in "rebased:rebase or history rewrite" \
+  "unavailable-baseline:could not be resolved" \
+  "remote-moved:commits pushed to the pull request during this run"; do
+  name="fix-recovery-unsafe-${_fr_case%%:*}"
+  run_fix_recovery_test "${name}" "${_fr_case%%:*}"
+  if [ "${FR_RC}" -ne 1 ]; then
+    fr_fail "${name}" "exit ${FR_RC}, want 1"
+  elif [ -e "${FR_BASE}/recovery" ]; then
+    fr_fail "${name}" "recovery files written without a verified baseline"
+  elif ! grep -qF "Recovered work:** not saved" "${FR_LOG}" \
+       || ! grep -qF "${_fr_case#*:}" "${FR_LOG}"; then
+    fr_fail "${name}" "PR comment does not explain why recovery is unavailable"
+  elif ! grep -qF "Push rejected — workflows permission (exit code 1)" "${FR_LOG}"; then
+    fr_fail "${name}" "original push failure no longer reported"
+  else
+    echo "PASS: ${name}"
+  fi
+done
+
+# --- Secret in the changes: patch withheld, paths only ----------------------
+name="fix-recovery-secret-withheld"
+run_fix_recovery_test "${name}" secret-withheld
+if [ "${FR_RC}" -ne 1 ]; then
+  fr_fail "${name}" "exit ${FR_RC}, want 1"
+elif [ -e "${FR_BASE}/recovery" ]; then
+  fr_fail "${name}" "recovery files written despite a secret finding"
+elif grep -qF "MOCKLEAK-recovery-2542" "${FR_LOG}"; then
+  fr_fail "${name}" "secret value leaked into the log"
+elif ! grep -qF "Recovered work withheld:" "${FR_LOG}" \
+     || ! grep -qF "possible secret" "${FR_LOG}" \
+     || ! grep -qF "config.txt" "${FR_LOG}"; then
+  fr_fail "${name}" "PR comment missing withheld reason or changed paths"
+else
+  echo "PASS: ${name}"
+fi
+
 run_push_rebase_reconstructed_test
 run_push_rebase_matching_history_test
 run_push_rebase_fresh_branch_test
