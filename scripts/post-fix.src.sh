@@ -79,6 +79,8 @@ source "${SCRIPT_DIR_POST}/lib/fix-ops.lib.sh"
 source "${SCRIPT_DIR_POST}/lib/post-failure-report.lib.sh"
 # shellcheck source=lib/gitleaks-install.lib.sh
 source "${SCRIPT_DIR_POST}/lib/gitleaks-install.lib.sh"
+# shellcheck source=lib/recovery-patch.lib.sh
+source "${SCRIPT_DIR_POST}/lib/recovery-patch.lib.sh"
 # shellcheck source=lib/precommit-gate.lib.sh
 source "${SCRIPT_DIR_POST}/lib/precommit-gate.lib.sh"
 # shellcheck source=lib/branch-guard.lib.sh
@@ -192,6 +194,9 @@ fi
 # 0. Check for agent commits
 # ---------------------------------------------------------------------------
 BRANCH="$(git branch --show-current)"
+# The agent's HEAD before this script rebases or rewrites anything; read by
+# post_failure_capture_recovery to tell whether the agent rewrote history.
+FIX_AGENT_HEAD="$(git rev-parse -q --verify HEAD 2>/dev/null || true)"
 
 # Set by 1b, surfaced on the PR by process-fix-result.py. Declared here
 # because 1b only runs when NO_PUSH=false.
@@ -823,6 +828,70 @@ history_rewrite_preserves_remote_human_commits() {
 }
 
 # ---------------------------------------------------------------------------
+# Recovery patch (failure path)
+#
+# When the final push attempt fails (after the --force-with-lease retry,
+# where one runs), the fix agent's work exists only in the extracted repo,
+# which is discarded with the runner. report_post_failure_to_pr calls this
+# hook under `|| true`; it saves the work as a patch via recovery_capture
+# (lib/recovery-patch.lib.sh). No other failure saves a patch: a retry that
+# succeeds, a run with nothing to push, and any failure after the push leave
+# FIX_RECOVERY_PUSH_FAILED false.
+#
+# The baseline is PRE_AGENT_HEAD (the PR head before this run, set by the
+# workflow), only while it is an ancestor of both the agent's HEAD and the
+# HEAD the push tried to publish, the run added no merge commit, and HEAD
+# holds no remote PR commits it lacks. The patch then holds only this run's
+# changes and applies to that PR head. DIFF_BASE is not used: after a
+# rebase it falls back to the merge base with the target, which would
+# replay the PR's earlier commits. Otherwise no patch is written.
+# ---------------------------------------------------------------------------
+FIX_RECOVERY_PUSH_FAILED=false
+
+post_failure_capture_recovery() {
+  local category="$1" base="" remote_tip="" merges=""
+  # shellcheck disable=SC2034  # read by build_post_failure_comment
+  POST_FAILURE_RECOVERY_NOTE=""
+  # shellcheck disable=SC2034  # read by build_post_failure_comment
+  POST_FAILURE_RECOVERY_PATCH=""
+  if [ "${FIX_RECOVERY_PUSH_FAILED}" != "true" ]; then
+    return 0
+  fi
+
+  if [ -n "${PRE_AGENT_HEAD:-}" ]; then
+    base="$(git rev-parse -q --verify "${PRE_AGENT_HEAD}^{commit}" 2>/dev/null)" || base=""
+  fi
+  if [ -z "${base}" ]; then
+    recovery_unavailable "the pull request head before this run could not be resolved, so the patch could not be limited to this run's changes"
+    return 0
+  fi
+  if [ -z "${FIX_AGENT_HEAD}" ] \
+     || ! git merge-base --is-ancestor "${base}" "${FIX_AGENT_HEAD}" 2>/dev/null \
+     || ! git merge-base --is-ancestor "${base}" HEAD 2>/dev/null; then
+    recovery_unavailable "the pull request head before this run (\`${base}\`) is not an ancestor of the branch, as after a rebase or history rewrite, so the patch could not be limited to this run's changes"
+    return 0
+  fi
+  # A patch flattens a merge, replaying the merged-in changes as if this
+  # run had written them.
+  if ! merges="$(git rev-list --merges "${base}..HEAD" 2>/dev/null)" || [ -n "${merges}" ]; then
+    recovery_unavailable "this run's commits include a merge, which a patch cannot reproduce without replaying the merged changes"
+    return 0
+  fi
+  # The pre-push rebase onto origin/${BRANCH} brings in commits pushed to
+  # the PR during this run. They are already on the PR, so refuse rather
+  # than replay them. This check can only refuse a patch, never widen one.
+  remote_tip="$(git rev-parse -q --verify "refs/remotes/origin/${BRANCH}^{commit}" 2>/dev/null)" || remote_tip=""
+  if [ -n "${remote_tip}" ] \
+     && git merge-base --is-ancestor "${remote_tip}" HEAD 2>/dev/null \
+     && ! git merge-base --is-ancestor "${remote_tip}" "${base}" 2>/dev/null; then
+    recovery_unavailable "the branch includes commits pushed to the pull request during this run, so the patch could not be limited to this run's changes"
+    return 0
+  fi
+
+  recovery_capture "${category}" "${base}" fix "${PR_NUMBER}"
+}
+
+# ---------------------------------------------------------------------------
 # 4. Push branch (only if we have commits)
 # ---------------------------------------------------------------------------
 if [ "${NO_PUSH}" = "false" ]; then
@@ -1216,12 +1285,14 @@ ${REBASE_OUTPUT}"
         print_sanitized_gha_log "${FORCE_PUSH_OUTPUT}"
         PUSH_CATEGORY="$(categorize_push_failure "${PUSH_OUTPUT}
 ${FORCE_PUSH_OUTPUT}")"
+        FIX_RECOVERY_PUSH_FAILED=true
         post_fail_to_pr "${PUSH_CATEGORY}" "${PUSH_OUTPUT}
 ${FORCE_PUSH_OUTPUT}"
       fi
       print_sanitized_gha_log "${FORCE_PUSH_OUTPUT}"
     else
       PUSH_CATEGORY="$(categorize_push_failure "${PUSH_OUTPUT}")"
+      FIX_RECOVERY_PUSH_FAILED=true
       post_fail_to_pr "${PUSH_CATEGORY}" "${PUSH_OUTPUT}"
     fi
   fi

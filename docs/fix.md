@@ -242,6 +242,29 @@ The strip is recorded on the PR summary comment:
 _Removed a Signed-off-by trailer from 1 agent commit._
 ```
 
+### Recovering work when the push fails
+
+When the final push attempt fails, for example a rejection because the
+changes touch `.github/workflows/`, the post-script saves the fix agent's
+work the same way the [code agent](code.md#recovering-work-when-the-post-script-fails)
+does. The final attempt is the `--force-with-lease` retry when one runs. The
+post-script writes a patch of the agent's commits, staged, modified and
+untracked files to `recovery/agent-work.patch` (with a `README.md`) in the
+run's output directory. The secret, binary, path and artifact-availability
+rules are the same. The PR failure comment keeps the original failure
+category and exit code. It adds the starting commit, the changed paths, the
+commands to apply the patch, and whether the patch is in the uploaded
+artifacts (only with `artifacts.content: all`).
+
+The starting commit is the PR head before the run (`PRE_AGENT_HEAD`), so
+the patch holds only this run's changes and applies to that head without
+replaying the PR's earlier commits. If that head is no longer an ancestor
+of the branch (a rebase or history rewrite), the run added a merge commit,
+or the branch picked up commits pushed to the PR during the run, the
+comment says recovery is unavailable and no patch is written. Nothing is
+saved when a push retry succeeds, when there is nothing to push, or when a
+later step fails after the push.
+
 ### Rebasing a stale PR
 
 When a PR falls behind its target branch, comment `/fs-fix rebase` (or
