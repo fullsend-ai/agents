@@ -462,9 +462,10 @@ if [[ -n "${PRIOR_RISK_FILE:-}" ]]; then
     _prior_risk_verified=""
     _prior_risk_lookup_failed=false
     _prior_risk_pages=""
-    if ! _prior_risk_pages="$(GH_TOKEN="${REVIEW_TOKEN}" gh api --paginate \
+    if ! _prior_risk_pages="$(GH_TOKEN="${REVIEW_TOKEN}" gh api --paginate --slurp \
       "repos/${REPO}/issues/${PR_NUMBER}/comments" 2>/dev/null)"; then
       echo "::notice::Prior risk assessment author could not be verified — scoring without anchor"
+      _prior_risk_pages=""
     fi
     while IFS= read -r _prior_risk_comment; do
       _prior_risk_node_id="$(printf '%s' "${_prior_risk_comment}" | jq -r '.node_id')"
@@ -477,7 +478,7 @@ if [[ -n "${PRIOR_RISK_FILE:-}" ]]; then
         break
       fi
     done < <(printf '%s' "${_prior_risk_pages}" | jq -c --arg m '<!-- fullsend:risk-assessment -->' \
-        '[.[] | select(.body | contains($m))] | reverse | .[]')
+        'add // [] | [.[] | select(.body | contains($m))] | reverse | .[]')
     if [[ -n "${_prior_risk_verified}" ]]; then
       printf '%s\n' "${_prior_risk_verified}" > "${PRIOR_RISK_FILE}"
     elif [[ "${_prior_risk_lookup_failed}" == "true" ]]; then
