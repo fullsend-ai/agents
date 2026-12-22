@@ -94,8 +94,10 @@ assert_contains "prompt-size guard withholds low and info findings" \
   'the script also withholds `low` and `info` findings'
 assert_contains "prompt-size guard restores withheld findings" \
   're-appended unchallenged after step 3'
-assert_contains "withheld findings re-appended from the script's withheld set" \
-  'exactly as `challenger-withheld.json` lists them'
+assert_contains "withheld findings are re-appended from the validator's reappend output" \
+  're-append withheld findings from `reappend`'
+assert_contains "validator is told when the size guard triggered" \
+  'Add `--withhold-low-info` when the size guard triggered'
 assert_not_contains "no token-count instruction remains" \
   'tokens, withhold'
 assert_contains "sub-agent-failure findings are always withheld from the challenger" \
