@@ -60,6 +60,47 @@ gh run view <RUN_ID> --repo "$DISPATCH_REPO" --log 2>&1 \
 gh run download <RUN_ID> --repo "$DISPATCH_REPO"
 ```
 
+### Match a Review or Fix job to a PR
+
+The dispatch workflow uses `event_payload.pull_request.number` and
+`event_payload.pull_request.head.sha` to identify the PR and its head at
+dispatch. A search for `event_payload` can match echoed workflow code or
+expose comment text. Read the action inputs and environment instead.
+
+Set `run_repo` to the repository that hosts the run and `job_id` to the
+Review or Fix job ID from its Actions URL. The source repository is
+`$REPO_FULL_NAME`. Skip the job and step columns in the CLI output and read
+only the header of the Fullsend action.
+
+```bash
+set -o pipefail
+gh run view --repo "$run_repo" --job "$job_id" --log |
+  cut -f3- |
+  awk -v repo="$REPO_FULL_NAME" '
+    $2 == "##[group]Run" {
+      header = ($3 == "./.defaults/")
+      src = pr = sha = ""
+      next
+    }
+    !header { next }
+    { key = tolower($2) }
+    key == "repo_full_name:" { src = $3 }
+    key == "pr_number:"      { pr = $3 }
+    key == "pr-head-sha:"    { sha = $3 }
+    $2 == "##[endgroup]" {
+      header = 0
+      if (repo != "" && src == repo && pr ~ /^[1-9][0-9]*$/ &&
+          length(sha) == 40 && sha ~ /^[0-9a-f]+$/)
+        print pr, sha
+    }' | sort -u
+```
+
+Use the pair only if the command succeeds and returns one distinct row.
+If the logs are unavailable, incomplete or conflicting, report the mapping
+as unknown. Never infer it from a timestamp or branch name. For Fix, check
+the push result and the PR commit list separately to identify any commits
+the job produced.
+
 ## Discovering the agents repo
 
 ```bash
