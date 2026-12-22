@@ -66,6 +66,15 @@ host_files:
   - src: ${PRIOR_REVIEW_FILE}
     dest: /sandbox/workspace/prior-review.txt
     optional: true
+  # The protected-paths list pre-review resolved from env.runner's
+  # REVIEW_PROTECTED_PATHS with the resolver post-review enforces with
+  # (scripts/lib/review-protected-paths.lib.sh). The pr-review skill reads
+  # it for its protected-path check (step 6e). The src is ${VAR}-expanded
+  # because fullsend refuses a literal absolute path in a harness loaded
+  # from a URL or used as a `base:`.
+  - src: ${RUNNER_TEMP}/fullsend-review-protected-paths.json
+    dest: /sandbox/workspace/protected-paths.json
+    optional: true
 
 pre_script: scripts/pre-review.sh
 post_script: scripts/post-review.sh
@@ -84,6 +93,9 @@ env:
   # independently for runner and sandbox — they're allowed to differ, but
   # if they do, findings/enforcement may be inconsistent between the
   # agent's own output and the post-script's defense-in-depth filter.
+  # (The agent's protected-path check reads the runner value, staged by
+  # pre-review; the sandbox REVIEW_PROTECTED_PATHS feeds the security-triage
+  # governance paths and risk scoring.)
   # Best practice is to keep them in sync. Repos needing different values
   # override these keys via harness `base:` composition.
   runner:
