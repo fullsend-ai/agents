@@ -567,6 +567,51 @@ else
   cat "${TMP_ROOT}/prior-risk-mixed-nomatch.json"
 fi
 
+# (7) The default handoff path needs a job identity: with RUNNER_TEMP set
+# but neither GITHUB_RUN_ID nor CI_JOB_ID, the pre-script leaves
+# PRIOR_RISK_FILE unset (fail closed) instead of deriving the
+# run----/prior-risk.json path every such run would share under one
+# RUNNER_TEMP — the _triage_components_dir rule, and the behaviour
+# harness/review.yaml's host_files comment already documents.
+mkdir -p "${TMP_ROOT}/runner-temp-jobless"
+run_prereview jobless "${TMP_ROOT}/comments-nomarker.json" '{}' \
+  PRIOR_RISK_FILE="" RUNNER_TEMP="${TMP_ROOT}/runner-temp-jobless" \
+  GITHUB_RUN_ID="" GITHUB_RUN_ATTEMPT="" GITHUB_JOB="" CI_JOB_ID=""
+if [[ ${PREREVIEW_RC} -ne 0 ]]; then
+  fail "a jobless run derives no default handoff path — pre-review.sh exited ${PREREVIEW_RC}"
+  cat "${TMP_ROOT}/stdout-jobless.log"
+elif [[ -e "${TMP_ROOT}/runner-temp-jobless/fullsend-review-prior-risk" ]]; then
+  fail "a jobless run derives no default handoff path — RUNNER_TEMP holds a prior-risk path:"
+  find "${TMP_ROOT}/runner-temp-jobless" -print
+else
+  pass "a jobless run derives no default handoff path (fails closed)"
+fi
+if grep -qF "proceeding with review agent" "${TMP_ROOT}/stdout-jobless.log"; then
+  pass "the jobless run does not skip the review run"
+else
+  fail "the jobless run does not skip the review run — the run did not proceed:"
+  cat "${TMP_ROOT}/stdout-jobless.log"
+fi
+
+# (8) Companion: with a job identifier present the default path is still
+# derived, job-scoped under RUNNER_TEMP, and a run that verifies nothing
+# empties it — never leaves stale content in it.
+mkdir -p "${TMP_ROOT}/runner-temp-jobbed/fullsend-review-prior-risk/run-42---"
+printf 'stale\n' > "${TMP_ROOT}/runner-temp-jobbed/fullsend-review-prior-risk/run-42---/prior-risk.json"
+run_prereview jobbed "${TMP_ROOT}/comments-nomarker.json" '{}' \
+  PRIOR_RISK_FILE="" RUNNER_TEMP="${TMP_ROOT}/runner-temp-jobbed" \
+  GITHUB_RUN_ID="42" GITHUB_RUN_ATTEMPT="" GITHUB_JOB="" CI_JOB_ID=""
+if [[ ${PREREVIEW_RC} -ne 0 ]]; then
+  fail "a job-identified run derives its default handoff path — pre-review.sh exited ${PREREVIEW_RC}"
+  cat "${TMP_ROOT}/stdout-jobbed.log"
+elif [[ -f "${TMP_ROOT}/runner-temp-jobbed/fullsend-review-prior-risk/run-42---/prior-risk.json" &&
+        ! -s "${TMP_ROOT}/runner-temp-jobbed/fullsend-review-prior-risk/run-42---/prior-risk.json" ]]; then
+  pass "a job-identified run derives and empties its default handoff path"
+else
+  fail "a job-identified run derives and empties its default handoff path — run-42---/prior-risk.json is missing or stale:"
+  cat "${TMP_ROOT}/runner-temp-jobbed/fullsend-review-prior-risk/run-42---/prior-risk.json" 2>/dev/null
+fi
+
 if [[ ${FAILURES} -gt 0 ]]; then
   echo "${FAILURES} test(s) failed"
   exit 1
