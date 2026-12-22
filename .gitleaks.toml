@@ -1,8 +1,10 @@
 [extend]
 useDefault = true
 
+# targetRules is needed for folder scans: without it, `gitleaks dir` skips the listed files completely instead of allowing only the listed values.
 [[allowlists]]
 description = "Synthetic xtrace credentials in script tests"
 condition = "AND"
+targetRules = ["generic-api-key"]
 paths = ['''^scripts/(pre-code-jira|post-code)-test\.sh$''']
 regexes = ['''^xtrace-secret-''']
