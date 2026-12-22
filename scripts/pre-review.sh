@@ -2052,10 +2052,12 @@ fi
 # this CI job (the ${RUNNER_TEMP} pattern of harness/code.yaml: GitLab
 # defaults RUNNER_TEMP to /tmp, which concurrent jobs can share, so the job
 # identifiers keep one job from replacing or erasing another's file);
-# without RUNNER_TEMP it stays unset and everything fails closed. Emptied
-# here, before any early exit, so stale runner content never reaches the
-# sandbox unverified.
-if [[ -z "${PRIOR_RISK_FILE:-}" && -n "${RUNNER_TEMP:-}" ]]; then
+# without RUNNER_TEMP or a job identifier (GITHUB_RUN_ID or CI_JOB_ID, the
+# _triage_components_dir rule) it stays unset and everything fails closed,
+# so a jobless run never shares another's file. Emptied here, before any
+# early exit, so stale runner content never reaches the sandbox unverified.
+if [[ -z "${PRIOR_RISK_FILE:-}" && -n "${RUNNER_TEMP:-}" ]] &&
+  { [[ -n "${GITHUB_RUN_ID:-}" ]] || [[ -n "${CI_JOB_ID:-}" ]]; }; then
   PRIOR_RISK_FILE="${RUNNER_TEMP}/fullsend-review-prior-risk/run-${GITHUB_RUN_ID:-}-${GITHUB_RUN_ATTEMPT:-}-${GITHUB_JOB:-}-${CI_JOB_ID:-}/prior-risk.json"
   mkdir -p -- "$(dirname -- "${PRIOR_RISK_FILE}")" || PRIOR_RISK_FILE=""
 fi
