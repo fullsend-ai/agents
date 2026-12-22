@@ -11,8 +11,13 @@ permissions:
   contents: read
 
 jobs:
-  script-test:
+  script-tests:
+    name: script-tests (${{ matrix.target }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [source, bundled]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
@@ -40,10 +45,22 @@ jobs:
       - name: Verify bundled scripts are up to date
         run: make check-bundle
 
-      - name: Script tests (source)
-        run: make script-test
-
-      - name: Script tests (bundled)
+      - name: Script tests (${{ matrix.target }})
         run: make script-test
         env:
-          SCRIPT_TEST_TARGET: bundled
+          SCRIPT_TEST_TARGET: ${{ matrix.target }}
+
+  # The one check to require: green only when both legs passed.
+  script-test:
+    name: script-test
+    if: ${{ always() }}
+    needs: [script-tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Both legs passed
+        env:
+          LEGS: ${{ needs.script-tests.result }}
+        run: |
+          echo "legs: $LEGS"
+          [ "$LEGS" = success ]

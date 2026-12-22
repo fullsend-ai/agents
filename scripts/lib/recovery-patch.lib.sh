@@ -42,100 +42,88 @@ is_agent_artifact_path() {
   return 1
 }
 
-# Run git in the extracted repo with trusted config pinned: the extracted
-# tree is untrusted, and index/status/add commands would otherwise honor
-# repo-local config from that tree (fsmonitor hooks, hidden untracked
-# files) while PUSH_TOKEN is present in the environment. Ancestry rewrites
-# (replace refs, grafts, commit-graph) are handled separately and globally
-# by git_graph_policy_init; do not fold one into the other.
+# Run pinned git for recovery snapshots: git_sanitize already stripped repo
+# filter drivers and the exported pins disable hooks and fsmonitor. Empty the
+# LFS filter only when no trusted git-lfs is available; with a trusted git-lfs
+# the exported pins already route LFS through it.
 trusted_git() {
-  local trust_cfg=(-c core.fsmonitor=false -c core.useBuiltinFSMonitor=false -c core.hooksPath=/dev/null -c status.showUntrackedFiles=all)
-  # filter.<name>.clean/smudge/process drivers are a separate config
-  # namespace from hooks — core.hooksPath does not neutralize them. If
-  # .gitattributes in the untrusted tree maps a tracked file to a filter
-  # defined in the tree's own .git/config, update-index/status/add can invoke
-  # that filter's arbitrary command when the file's cached stat looks stale
-  # (routine after extraction, and certain for dirty files on the
-  # timeout-kill path). Discover any repo-local filter drivers, from both
-  # the local config and the per-worktree config (config.worktree, read when
-  # extensions.worktreeConfig is enabled; --local does not cover it),
-  # including ones pulled in through include.path / includeIf in either file
-  # (--includes), and neutralize each one; reading config values doesn't
-  # execute them, only invoking the filter does. Without
-  # extensions.worktreeConfig, --worktree behaves like --local. Overrides go
-  # through GIT_CONFIG_KEY_n/VALUE_n rather than -c so a driver name
-  # containing "=" cannot split the key. Emptying clean/smudge/process is
-  # not enough: filter.<name>.required=true (git lfs install --local sets
-  # this) then makes Git treat the empty command as a hard failure, so
-  # `git add -A` on the recovery path would abort and drop the patch.
-  # Set required=false for each neutralized driver. Fail closed when
-  # discovery itself fails in either scope (exit 1 only means no filter
-  # is configured).
-  local filter_names="" scope_names scope scope_rc filter_key
-  for scope in --local --worktree; do
-    scope_rc=0
-    scope_names="$(git config "${scope}" --includes --name-only \
-      --get-regexp '^filter\..*\.(clean|smudge|process)$' 2>/dev/null)" || scope_rc=$?
-    if [ "${scope_rc}" -gt 1 ]; then
-      echo "trusted_git: could not enumerate filter drivers in the repo config" >&2
-      return 1
-    fi
-    filter_names="${filter_names}${filter_names:+$'\n'}${scope_names}"
-  done
-  local cfg_count="${GIT_CONFIG_COUNT:-0}"
-  [[ "${cfg_count}" =~ ^[0-9]+$ ]] || cfg_count=0
-  local cfg_env=() required_seen="" req_key
-  while IFS= read -r filter_key; do
-    [ -z "${filter_key}" ] && continue
-    cfg_env+=("GIT_CONFIG_KEY_${cfg_count}=${filter_key}" "GIT_CONFIG_VALUE_${cfg_count}=")
-    cfg_count=$((cfg_count + 1))
-    if [[ "${filter_key}" =~ ^filter\.(.+)\.(clean|smudge|process)$ ]]; then
-      req_key="filter.${BASH_REMATCH[1]}.required"
-      case $'\n'"${required_seen}"$'\n' in
-        *$'\n'"${req_key}"$'\n'*) ;;
-        *)
-          required_seen="${required_seen}${required_seen:+$'\n'}${req_key}"
-          cfg_env+=("GIT_CONFIG_KEY_${cfg_count}=${req_key}" "GIT_CONFIG_VALUE_${cfg_count}=false")
-          cfg_count=$((cfg_count + 1))
-          ;;
-      esac
-    fi
-  done <<< "${filter_names}"
-  env "GIT_CONFIG_COUNT=${cfg_count}" ${cfg_env[@]+"${cfg_env[@]}"} git "${trust_cfg[@]}" "$@"
+  local -a cfg=(-c status.showUntrackedFiles=all)
+  if ! { declare -F trusted_tool_path >/dev/null 2>&1 && trusted_tool_path git-lfs >/dev/null 2>&1; }; then
+    cfg+=(-c filter.lfs.clean= -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false)
+  fi
+  git "${cfg[@]}" "$@"
 }
 
-# ---------------------------------------------------------------------------
-# Scan optional public text with built-in rules, not repository policy.
-# A file source skips .gitleaks.toml discovery; the private working directory
-# and explicit ignore path prevent .gitleaksignore discovery. The subshell
-# keeps these overrides local to public text, leaving commit scans unchanged.
-# Return 0 for clean text, 2 for findings, other nonzero for scan/setup errors.
-scan_public_text() (
-  local scan_dir rc=0
-  scan_dir="$(mktemp -d)" || return 1
-  trap 'rm -f "${scan_dir}/text"; rmdir "${scan_dir}"' EXIT
-  unset GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
-  printf '%s\n' "$1" > "${scan_dir}/text" || return 1
-  cd "${scan_dir}" || return 1
-  # Suppress both streams: even scanner failures may echo sensitive input.
-  "${GITLEAKS_BIN}" detect --source "${scan_dir}/text" --no-git --redact --exit-code 2 \
-    --ignore-gitleaks-allow --gitleaks-ignore-path "${scan_dir}" \
-    >/dev/null 2>&1 || rc=$?
-  return "${rc}"
-)
+_REC_INIT_RUN_DIR="" _REC_PRE_DIR=0 _REC_PRE_DIR_LINK=0 _REC_PRE_PATCH=0 _REC_PRE_README=0 _REC_WRITTEN=0
+
+recovery_init_run_dir() {
+  _REC_INIT_RUN_DIR="${RUN_DIR:-}"
+  _REC_PRE_DIR=0 _REC_PRE_DIR_LINK=0 _REC_PRE_PATCH=0 _REC_PRE_README=0 _REC_WRITTEN=0
+  [[ -n "${_REC_INIT_RUN_DIR}" ]] || return 0
+  local rec_dir="${_REC_INIT_RUN_DIR%/}/recovery"
+  if [[ -L "${rec_dir}" ]]; then
+    _REC_PRE_DIR=1 _REC_PRE_DIR_LINK=1
+    return 0
+  fi
+  if [[ -e "${rec_dir}" ]]; then _REC_PRE_DIR=1; fi
+  if [[ -e "${rec_dir}/agent-work.patch" || -L "${rec_dir}/agent-work.patch" ]]; then
+    _REC_PRE_PATCH=1
+  fi
+  if [[ -e "${rec_dir}/README.md" || -L "${rec_dir}/README.md" ]]; then
+    _REC_PRE_README=1
+  fi
+}
+
+recovery_cleanup_unwritten() {
+  [[ -n "${_REC_INIT_RUN_DIR}" && "${_REC_WRITTEN}" -eq 0 ]] || return 0
+  [[ ! -L "${_REC_INIT_RUN_DIR}" ]] || return 0
+  local real_run="" rec_dir="${_REC_INIT_RUN_DIR%/}/recovery" real_rec=""
+  real_run="$(cd -P -- "${_REC_INIT_RUN_DIR}" 2>/dev/null && pwd -P)" || return 0
+  [[ "${real_run}" == "${_REC_INIT_RUN_DIR}" ]] || return 0
+  if [[ -L "${rec_dir}" ]]; then
+    if (( ! _REC_PRE_DIR_LINK )); then rm -f -- "${rec_dir}" 2>/dev/null || true; fi
+    return 0
+  fi
+  [[ -d "${rec_dir}" ]] || return 0
+  real_rec="$(cd -P -- "${rec_dir}" 2>/dev/null && pwd -P)" || return 0
+  [[ "${real_rec}" == "${real_run%/}/recovery" ]] || return 0
+  local rm_patch=0 rm_readme=0
+  if (( ! _REC_PRE_PATCH )) && [[ -e "${rec_dir}/agent-work.patch" || -L "${rec_dir}/agent-work.patch" ]]; then
+    rm_patch=1
+  fi
+  if (( ! _REC_PRE_README )) && [[ -e "${rec_dir}/README.md" || -L "${rec_dir}/README.md" ]]; then
+    rm_readme=1
+  fi
+  (( rm_patch || rm_readme )) || return 0
+  chmod u+rwx -- "${rec_dir}" 2>/dev/null || true
+  if (( rm_patch )); then
+    if [[ -d "${rec_dir}/agent-work.patch" && ! -L "${rec_dir}/agent-work.patch" ]]; then
+      find "${rec_dir}/agent-work.patch" -type d -exec chmod u+rwx -- {} + 2>/dev/null || true
+    fi
+    rm -rf -- "${rec_dir}/agent-work.patch" 2>/dev/null || true
+  fi
+  if (( rm_readme )); then
+    if [[ -d "${rec_dir}/README.md" && ! -L "${rec_dir}/README.md" ]]; then
+      find "${rec_dir}/README.md" -type d -exec chmod u+rwx -- {} + 2>/dev/null || true
+    fi
+    rm -rf -- "${rec_dir}/README.md" 2>/dev/null || true
+  fi
+}
 
 # ---------------------------------------------------------------------------
 # Recovery patch (failure path)
 #
 # Until the branch reaches the remote, the agent's work exists only in the
 # extracted repo, which is discarded with the runner. On failure, snapshot
-# it (commits, staged, modified and untracked files, minus agent working
-# directories) as a binary-safe patch against the caller's baseline, written
-# to ${RUN_DIR}/recovery/. RUN_DIR is inside the run output directory, which
-# the workflow uploads as an artifact only when artifacts.content is all
-# (metadata and none exclude it). The patch is secret-scanned first;
-# when the scan does not pass, or the failure itself was a secret-scan
-# block, the patch is withheld and only the changed paths are reported.
+# it — commits, staged, modified and untracked files (minus agent working
+# directories) before any pre-commit hook runs, or committed HEAD only once
+# a hook has run — as a binary-safe patch against the caller's baseline,
+# written to ${RUN_DIR}/recovery/. RUN_DIR is inside the run output
+# directory, which the workflow uploads as an artifact only when
+# artifacts.content is all (metadata and none exclude it). The patch is
+# secret-scanned first; when the scan does not pass, or the failure itself
+# was a secret-scan block, the patch is withheld and only the changed paths
+# are reported.
 #
 # Callers' post_failure_capture_recovery hooks run under `|| true`, so set -e
 # is not in effect here and every step checks its own status. These helpers
@@ -174,7 +162,9 @@ recovery_path_block() {
 recovery_install_files() {
   local out_dir="$1" patch="$2" readme="$3"
   local real_run real_out name
+  [ ! -L "${RUN_DIR}" ] || return 1
   real_run="$(cd -P -- "${RUN_DIR}" 2>/dev/null && pwd -P)" || return 1
+  [ "${real_run}" = "${RUN_DIR}" ] || return 1
   [ ! -L "${out_dir}" ] || return 1
   mkdir -p -- "${out_dir}" || return 1
   [ ! -L "${out_dir}" ] || return 1
@@ -188,6 +178,7 @@ recovery_install_files() {
   done
   cp -- "${patch}" "${out_dir}/agent-work.patch" || return 1
   cp -- "${readme}" "${out_dir}/README.md" || return 1
+  _REC_WRITTEN=1
 }
 
 # Usage: recovery_snapshot <category> <base> <work_dir> <kind> <ref>
@@ -211,21 +202,28 @@ recovery_snapshot() {
     manual_publish="Apply the patch and open the pull request manually"
   fi
 
-  # Seed the temporary index from the repo's real index, not HEAD, so a
-  # force-added ignored file (git add -f) stays tracked and `add -A` keeps
-  # it. Fall back to HEAD when there is no usable index to copy.
-  local real_index
-  real_index="$(trusted_git rev-parse --git-path index 2>/dev/null)" || real_index=""
-  if [ -z "${real_index}" ] || [ ! -f "${real_index}" ] || ! cp "${real_index}" "${index}" 2>/dev/null; then
-    rm -f "${index}"
+  # After a gate has run (GATE_RAN=1), snapshot HEAD only so the patch holds
+  # solely what the push would have sent (never hook worktree or index edits).
+  # Before any gate ran (GATE_RAN=0), keep uncommitted and untracked work.
+  if [ "${GATE_RAN:-0}" = "1" ]; then
     if ! GIT_INDEX_FILE="${index}" trusted_git read-tree HEAD >/dev/null 2>&1; then
       recovery_unavailable "git could not snapshot the working tree"
       return 0
     fi
-  fi
-  if ! GIT_INDEX_FILE="${index}" trusted_git add -A -- . >/dev/null 2>&1; then
-    recovery_unavailable "git could not snapshot the working tree"
-    return 0
+  else
+    local real_index
+    real_index="$(trusted_git rev-parse --git-path index 2>/dev/null)" || real_index=""
+    if [ -z "${real_index}" ] || [ ! -f "${real_index}" ] || [ -L "${real_index}" ] || ! cp "${real_index}" "${index}" 2>/dev/null; then
+      rm -f "${index}"
+      if ! GIT_INDEX_FILE="${index}" trusted_git read-tree HEAD >/dev/null 2>&1; then
+        recovery_unavailable "git could not snapshot the working tree"
+        return 0
+      fi
+    fi
+    if ! GIT_INDEX_FILE="${index}" trusted_git add -A -- . >/dev/null 2>&1; then
+      recovery_unavailable "git could not snapshot the working tree"
+      return 0
+    fi
   fi
   while IFS= read -r -d '' path; do
     if is_agent_artifact_path "${path}"; then
@@ -258,13 +256,15 @@ recovery_snapshot() {
 
   local changed untracked="" line
   changed="$(git diff-tree -r --name-status "${base}" "${tree}")"
-  while IFS= read -r line; do
-    [ -z "${line}" ] && continue
-    path="${line#\"}"
-    path="${path%\"}"
-    is_agent_artifact_path "${path}" && continue
-    untracked="${untracked}${untracked:+$'\n'}${line}"
-  done < <(trusted_git ls-files --others --exclude-standard 2>/dev/null)
+  if [ "${GATE_RAN:-0}" != "1" ]; then
+    while IFS= read -r line; do
+      [ -z "${line}" ] && continue
+      path="${line#\"}"
+      path="${path%\"}"
+      is_agent_artifact_path "${path}" && continue
+      untracked="${untracked}${untracked:+$'\n'}${line}"
+    done < <(trusted_git ls-files --others --exclude-standard 2>/dev/null)
+  fi
 
   # Paths reach the public comment, log and README even when the patch is
   # withheld, and sanitize_failure_detail only redacts forge tokens. Scan the
@@ -337,9 +337,16 @@ ${untracked_list}"
     fi
     patch_text=""
   fi
+  local committed_only_note=""
+  if [ "${GATE_RAN:-0}" = "1" ]; then
+    committed_only_note="
+
+Only committed work is included: the pre-commit hooks had already run."
+  fi
+
   if [ -n "${withheld}" ]; then
     gha_echo warning "Recovery patch withheld: ${withheld}"
-    POST_FAILURE_RECOVERY_NOTE="**Recovered work withheld:** the branch was not pushed, and the agent's changes were not saved as a patch because ${withheld}.
+    POST_FAILURE_RECOVERY_NOTE="**Recovered work withheld:** the branch was not pushed, and the agent's changes were not saved as a patch because ${withheld}.${committed_only_note}
 
 ${paths_block}${untracked_block}"
     return 0
@@ -354,7 +361,7 @@ ${paths_block}${untracked_block}"
 
 The post-${kind} step failed before the branch was pushed
 ($(post_failure_category_label "${category}"), category \`${category}\`).
-This patch holds the agent's changes for ${subject}.
+This patch holds the agent's changes for ${subject}.${committed_only_note}
 
 ${paths_block}${untracked_block}
 
@@ -381,7 +388,7 @@ EOF
   fi
 
   POST_FAILURE_RECOVERY_PATCH="${out_dir}/agent-work.patch"
-  POST_FAILURE_RECOVERY_NOTE="**Recovered work:** the branch was not pushed, so the agent's changes were saved as \`${RUN_DIR##*/}/recovery/agent-work.patch\` in the run output directory.
+  POST_FAILURE_RECOVERY_NOTE="**Recovered work:** the branch was not pushed, so the agent's changes were saved as \`${RUN_DIR##*/}/recovery/agent-work.patch\` in the run output directory.${committed_only_note}
 
 **Availability:** the patch can be downloaded from the workflow run's artifacts only when the artifact policy uploads the full run output (\`artifacts.content: all\`). With \`artifacts.content: metadata\` or \`none\` the patch is saved on the runner but not uploaded, and it is discarded with the runner.
 
@@ -409,7 +416,7 @@ recovery_capture() {
   [[ $- == *x* ]] && restore_trace=true
   set +x
   recovery_snapshot "${category}" "${base}" "${work_dir}" "${kind}" "${ref}"
-  if [ "${restore_trace}" = true ]; then set -x; fi
+  if [ "${restore_trace}" = true ] && (( ! ${_CLEAN_ROOM_NO_XTRACE:-0} )); then set -x; fi
   rm -rf "${work_dir}"
   if [ -n "${POST_FAILURE_RECOVERY_NOTE}" ]; then
     print_sanitized_gha_log "${POST_FAILURE_RECOVERY_NOTE}"

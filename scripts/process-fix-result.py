@@ -2121,8 +2121,16 @@ def main(argv=None):
             print(f"::error::Cannot read schema {schema_path}: {e}", file=sys.stderr)
             return 1
 
+        validator_cls = getattr(jsonschema, "Draft202012Validator", None)
+        if validator_cls is None:
+            print(
+                "::error::the installed jsonschema has no Draft202012Validator; "
+                "fix-result.json cannot be validated",
+                file=sys.stderr,
+            )
+            return 1
         try:
-            jsonschema.validate(instance=data, schema=schema)
+            validator_cls(schema).validate(data)
         except jsonschema.ValidationError as e:
             msg = e.message.replace("\r", "").replace("\n", " ").replace("::", ": :")
             print(f"::error::fix-result.json failed schema validation: {msg}", file=sys.stderr)

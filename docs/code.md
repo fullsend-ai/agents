@@ -125,7 +125,8 @@ If the post-script fails before the branch is pushed, for example when the
 push is rejected because the changes touch `.github/workflows/` or the run
 was killed before committing, the agent's work would otherwise be lost with
 the runner. The post-script snapshots it first: commits, staged and modified
-files, and untracked files, excluding agent working directories. It writes a
+files, and untracked files, excluding agent working directories; once
+pre-commit hooks have run, only committed work is saved. It writes a
 binary-safe patch against the starting commit to `recovery/agent-work.patch`
 (with a `README.md`) in the run's output directory. Saving the patch there is
 separate from its availability in uploaded artifacts: it can be downloaded from
@@ -282,6 +283,50 @@ The validation loop does not fail on the trailer either: it soft-passes and
 leaves the repair to the post-script, so a trailer never costs a retry
 iteration.
 
+### Pre-commit hooks on the runner
+
+The validation loop (`scripts/validate-code-output.sh`) and both post-scripts (`scripts/post-code.sh`, `scripts/post-fix.sh`) run repository pre-commit hooks and tool installers in a restricted gate on the runner.
+
+| Change | Behaviour | What to do |
+|--------|-----------|------------|
+| **Allowlisted environment** | Hooks and installers receive only the [allowed hook environment variables](#allowed-hook-environment-variables) below. npm registry variables and `GOPROXY` are not passed. Withheld variable names are logged once; values are never logged. | Do not rely on arbitrary job environment variables inside hooks. For npm registries or `GOPROXY`, write user configuration under the job's `HOME` in a job step before the harness (`npm config set registry ...`, `go env -w GOPROXY=...`); hooks keep `HOME`. |
+| **No new privileges** | On non-root Linux runners, hooks and tool installers run under `setpriv --no-new-privs`, so `sudo` and `apt` installs inside the gate fail. | Pre-install required system packages in the runner image or in a job step before running the harness. |
+| **Required `pre-commit`** | In the post-scripts, when `.pre-commit-config.yaml` is present and `pre-commit` is missing and cannot be installed (or `setpriv` is missing on non-root Linux), the gate fails with category `setup-error` instead of skipping. | Install `pre-commit` (and `util-linux` for `setpriv` on non-root Linux) in the runner image or make `pip`/`pipx` available. |
+| **Jira writes need an absolute `FULLSEND_DIR`** | In a Jira-sourced run the post-script reads the tracker settings from the config files in `FULLSEND_DIR` and no longer from a path relative to the checked-out repository. With a relative `FULLSEND_DIR` the Jira update is not attempted: the log says why, and the post-script fails after the PR is opened or updated, as it does for any other failed Jira write. | Nothing with the stock harness. A custom harness sets `FULLSEND_DIR: "${FULLSEND_DIR}"` under `env.runner`. |
+| **Scan configuration from the target branch** | The post-scripts' secret scans of the agent's commits read `.gitleaks.toml` and `.gitleaksignore` from the target branch, not from the branch being scanned, so an edit to these files takes effect only after it is merged. Scans of commit messages and other text use the built-in rules only. A file that `.gitleaks.toml` loads with `[extend] path` is read from the target branch too: write the value as `path = "..."`, relative to the repository root and without `..`. Up to two nested `[extend]` files load, which is the gitleaks limit. Each of these files must be a regular file on the target branch, not a symlink. Otherwise the scan stops, and the job log says which file could not be loaded. | Merge a change to the scan configuration into the target branch before you start a run that relies on it. On the target branch, replace a symlinked `.gitleaks.toml`, `.gitleaksignore` or extended file with the file itself. |
+
+#### Allowed hook environment variables
+
+Source of truth: `GATE_ENV_ALLOWED_NAMES` (and `_gate_env_allowed`) in `scripts/lib/gate-run.lib.sh`. The scripts always set `PATH` (`~/.local/bin` plus the job's original `PATH`), `HOME` (the job's original `HOME`), and `TMPDIR` (a private temporary directory for the gate). All other forwarded variables come from these groups:
+
+- **Identity and shell:** `USER`, `LOGNAME`, `SHELL`, `TERM`, `TEMP`, `TMP`, `GIT_AUTHOR_*`, `GIT_COMMITTER_*`
+- **Locale and time:** `LANG`, `LANGUAGE`, `LC_*`, `TZ`, `NO_COLOR`, `XDG_*_HOME`
+- **Hook control:** `CI`, `SKIP`, `GITHUB_ACTIONS`, `PRE_COMMIT_HOME`
+- **Go:** `GOPATH`, `GOMODCACHE`, `GOCACHE`, `GOROOT`, `GOTOOLCHAIN`, `GOPRIVATE`, `GONOSUMDB`, `GONOPROXY`
+- **Rust:** `CARGO_HOME`, `RUSTUP_HOME`
+- **Python:** `VIRTUAL_ENV`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`
+- **Node:** `NPM_CONFIG_CACHE`, `NODE_PATH`
+- **Certificates:** `SSL_CERT_FILE`, `SSL_CERT_DIR`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO`, `GIT_SSL_CAPATH`
+- **Proxies:** `NO_PROXY`, `no_proxy`, and (passed with user and password removed; non-plain URLs are withheld) `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `http_proxy`, `https_proxy`, `all_proxy`
+- **Pip indexes:** `PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL` (passed with user and password removed; non-plain URLs are withheld)
+
+In the post-scripts, if a hook changes `.git/config`, refs, `HEAD`, `.git/config.worktree`, in-progress git operation files, or pinned inputs during the gate, the run stops with category **`gate-tamper`** and nothing is pushed. In the validation loop, a missing `pre-commit` is a warning and a `gate-tamper` fails that iteration.
+
+**Runner requirements:**
+- `bash` 4.3 or later and `git` 2.31 or later.
+- `setpriv` on non-root Linux runners.
+- `python3` with `jsonschema` 4.0 or later (`Draft202012Validator`) importable under `python3 -I` (isolated mode):
+
+| Runner | What to do |
+|--------|------------|
+| GitHub with the fullsend action (`v0.60.0-rc.1` or later, or a `main` commit from `733087b8c` on) | Nothing to do — provided by the action. |
+| GitLab with the fullsend runner image | Nothing to do — provided by the image. |
+| Other Fedora or RHEL 10 runner | Install the OS package `python3-jsonschema`. |
+| Other RHEL 9 runner | As root, run `python3 -m pip install --prefix=/usr 'jsonschema>=4'` (the OS package is 3.2.0 and too old; a plain root `pip install` writes to `/usr/local`, which `python3 -I` does not read on Fedora and RHEL). |
+
+- System-wide installations of `git`, `curl`, `jq`, `python3`, `gh` (on GitHub), and `git-lfs` (for LFS repositories): the tools themselves must be root-owned and not writable by the job user, in directories with the same property.
+- Tool directories (`git`, `jq`, `python3`, `curl`, `setpriv`, `gh`) and every parent directory up to `/` must be owned by root and not writable by the job user; if any directory fails, the script refuses the run and names the failing directory. On GitHub Actions runners with passwordless `sudo`, the pre-script restores root ownership of `/usr` when an earlier setup step changed it; a runner without passwordless `sudo` needs `sudo chown root:root /usr` once.
+
 ## Custom sandbox image
 
 The code agent runs inside a sandbox container built from the universal
@@ -312,7 +357,7 @@ profiles ([`profiles/`](https://github.com/fullsend-ai/agents/tree/main/profiles
 | **User/group** | The sandbox runs as `sandbox:sandbox`. Installed tools must be executable by this user. |
 | **Filesystem layout** | The working directory is `/sandbox/workspace`. Read-write access is limited to `/sandbox` and `/tmp`. System paths (`/usr`, `/lib`, `/etc`) are read-only at runtime — install packages at build time, not in an entrypoint. |
 | **Network access** | The sandbox restricts outbound network to specific hosts and binaries (Vertex AI, forge API, package registries). Arbitrary HTTP access is blocked. Tools that phone home at startup may fail. |
-| **Required binaries** | `git`, `scan-secrets`, `pre-commit` must remain on `PATH`. On GitHub, `gh` is also required; on GitLab, `curl` is used instead. Do not remove or shadow them. |
+| **Required binaries** | Sandbox: `git`, `scan-secrets`, `pre-commit` must remain on `PATH` (plus `gh` on GitHub, `curl` on GitLab). Runner: `git`, `curl`, `jq`, `python3`, `setpriv` (non-root Linux), `gh` (GitHub), and `git-lfs` (LFS repos) must themselves be root-owned and not writable by the job user, in directories with the same property on `PATH`. Do not remove or shadow them. |
 
 ### How to build
 

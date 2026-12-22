@@ -42,12 +42,15 @@ _gitlab_code_api() {
     return 1
   fi
   _validate_gitlab_host "${GITLAB_HOST}" || return 1
-  curl --fail --silent --show-error \
-    --connect-timeout 10 --max-time 30 \
-    --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
-    --request "${method}" \
-    "https://${GITLAB_HOST}/api/v4${endpoint}" \
-    "$@"
+  (
+    set +x
+    exec curl --fail --silent --show-error \
+      --connect-timeout 10 --max-time 30 \
+      --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
+      --request "${method}" \
+      "https://${GITLAB_HOST}/api/v4${endpoint}" \
+      "$@"
+  )
 }
 
 _gitlab_code_api_with_status() {
@@ -63,7 +66,7 @@ _gitlab_code_api_with_status() {
   local err_file
   err_file=$(mktemp)
   local raw
-  raw=$(curl --silent --show-error \
+  raw=$(set +x; curl --silent --show-error \
     --connect-timeout 10 --max-time 30 \
     --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
     --request "${method}" \
@@ -347,46 +350,39 @@ forge_get_default_branch() {
   echo "${project_json}" | jq -r '.default_branch // "main"' 2>/dev/null || echo 'main'
 }
 
-# forge_push_remote_url TOKEN — print the credentialed push URL.
+# forge_push_remote_url — print the push URL without userinfo.
 forge_push_remote_url() {
-  local token="$1" origin
+  local origin
   origin="$(_gitlab_trusted_origin)" || return 1
-  _forge_push_url_build oauth2 "${origin#https://}" "${token}"
+  printf '%s\n' "${origin}/${REPO_FULL_NAME}.git"
+}
+
+forge_set_push_auth() {
+  local origin
+  origin="$(_gitlab_trusted_origin)" || return 1
+  _forge_set_push_auth oauth2 "${origin}" "$1"
 }
 
 forge_set_push_remote() {
-  local url
-  url="$(forge_push_remote_url "$1")" || return 1
+  local origin url
+  origin="$(_gitlab_trusted_origin)" || return 1
+  url="$(_forge_push_url_build oauth2 "${origin#https://}" "$1")" || return 1
   git remote set-url origin "${url}"
 }
 
-# forge_push_branch BRANCH [--force-with-lease] — plain git push.
 forge_push_branch() {
-  local branch="$1" lease
-  shift
-  if [ "${1:-}" = "--force-with-lease" ]; then
-    # Lease on the tracking ref explicitly: a single-branch clone has no
-    # fetch refspec for BRANCH, so a bare --force-with-lease reports stale info.
-    lease="$(git rev-parse -q --verify "refs/remotes/origin/${branch}")" || {
-      echo "error: no remote-tracking ref origin/${branch} to lease on; refusing the non-fast-forward update" >&2
-      return 1
-    }
-    git push --force-with-lease="refs/heads/${branch}:${lease}" -u origin -- "${branch}"
-    return
-  fi
-  git push "$@" -u origin -- "${branch}"
+  _forge_plain_push_branch "$@"
 }
 
 forge_check_remote_branch() {
   local branch="$1"
-  git ls-remote origin "refs/heads/${branch}" 2>/dev/null | head -1 || true
+  git_net ls-remote origin "refs/heads/${branch}" 2>/dev/null | head -1 || true
 }
 
 forge_delete_remote_branch() {
   local branch="$1"
   local _del_output
-  _del_output="$(git push origin --delete "${branch}" 2>&1)" || {
-    # Sanitize before logging — git may echo the oauth2:<token>@ remote URL.
+  _del_output="$(git_net push origin --delete "${branch}" 2>&1)" || {
     if declare -F print_sanitized_gha_log >/dev/null 2>&1; then
       print_sanitized_gha_log "${_del_output}"
     fi
@@ -523,7 +519,7 @@ forge_has_sub_issues() {
     return 0
   }
   local body
-  body="$(curl --fail --silent --show-error \
+  body="$(set +x; curl --fail --silent --show-error \
     --connect-timeout 10 --max-time 30 \
     --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
     --header "Content-Type: application/json" \

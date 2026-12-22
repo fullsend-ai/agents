@@ -87,15 +87,6 @@ _pin_release_ca() {
   unset _PIN_CA_COUNT
 }
 
-# _pin_cleanup_temps — remove the probe's temporary directories and files.
-_pin_cleanup_temps() {
-  local d
-  for d in "$@"; do
-    [ -n "${d}" ] && rm -rf "${d}"
-  done
-  return 0
-}
-
 # _pin_declares_partial_clone <git -c args...> — succeed when the checkout's
 # config names a promisor remote (extensions.partialClone, any
 # remote.<name>.partialclonefilter with any value, or any
@@ -165,13 +156,7 @@ trusted_target_fetch_pin() {
   local pin_cfg=(-c core.hooksPath=/dev/null -c core.fsmonitor=false
     -c core.useBuiltinFSMonitor=false -c core.alternateRefsCommand=
     -c protocol.ext.allow=never)
-  # Remove the probe's temporary files even when the ERR trap in the caller
-  # stops the run mid-function; disarmed on the success path. Note the
-  # disarm drops any caller EXIT trap — callers set none at top level
-  # today (post-code's only EXIT trap lives inside a subshell).
-  trap '_pin_cleanup_temps "${ls_dir:-}" "${ls_err_file:-}" "${fetch_dir:-}"' EXIT
   if [ -n "${TRUSTED_TARGET_SHA}" ]; then
-    trap - EXIT
     return 0
   fi
   if ! git check-ref-format --branch "${TARGET_BRANCH}" >/dev/null 2>&1; then
@@ -179,32 +164,25 @@ trusted_target_fetch_pin() {
       "Target branch name is not valid for refs/heads/."
     exit 1
   fi
-  # The post-scripts already ran trusted_target_require_full_object_store at
-  # setup; this repeat keeps the pin safe for any caller that did not.
   if _pin_declares_partial_clone "${pin_cfg[@]}"; then
     "${fail_fn}" setup-error "${_PIN_PARTIAL_CLONE_DETAIL}"
     exit 1
   fi
   echo "Fetching target branch ${_safe_branch}..."
-  if ! remote_url="$(forge_push_remote_url "${PUSH_TOKEN}")" || [ -z "${remote_url}" ]; then
+  if ! remote_url="$(forge_push_remote_url)" || [ -z "${remote_url}" ]; then
     "${fail_fn}" setup-error \
       "Could not build the push remote URL to fetch target branch '${_safe_branch}'."
     exit 1
   fi
-  # Collect the CA keys Git resolves for the checkout — local plus the
-  # host's global/system config, where runner-provided private-CA settings
-  # typically live — for the isolated probes; nothing else that Git would
-  # read is passed on. Local-scope keys are deliberate: the fullsend
-  # download boundary verifies them — it rebuilds the checkout's local
-  # config from the trusted pre-upload snapshot, with http.* CA keys an
-  # explicit allowlist entry and nothing copied from the downloaded tree
-  # (fullsend internal/sandbox/snapshot.go), so the keys present in a
-  # supported pairing are host-restored, not agent-planted. On a pairing
-  # that skips that rebuild this trust does not hold; the probes forward
-  # whatever CA config the checkout resolves. The keys are stashed in
-  # _PIN_CA_* and appended inside the probe subshells only, so this
-  # shell's GIT_CONFIG_* — whatever git_graph_policy_init exported — is
-  # never modified.
+  local _pin_origin="${remote_url%"/${REPO_FULL_NAME}.git"}" _pin_user="x-access-token"
+  if [ "${FULLSEND_FORGE:-}" = "gitlab" ]; then _pin_user="oauth2"; fi
+  git_net_auth "${_pin_user}" "${PUSH_TOKEN}" "${_pin_origin}"
+  # Collect the CA keys Git resolves for the checkout — local config plus
+  # system config (the job user's ~/.gitconfig is not read inside the clean
+  # room) — for the isolated probes; nothing else is passed on. Local-scope
+  # keys are allowed by git_sanitize and preserved from the checkout snapshot.
+  # The keys are stashed in _PIN_CA_* and appended inside the probe subshells
+  # only, so this shell's GIT_CONFIG_* is never modified.
   local _ci_count=0 _ci_line
   while IFS= read -r -d '' _ci_line; do
     printf -v "_PIN_CA_KEY_${_ci_count}" '%s' "${_ci_line%%$'\n'*}"
@@ -223,7 +201,7 @@ trusted_target_fetch_pin() {
       # shellcheck disable=SC2030
       export GIT_CEILING_DIRECTORIES="${ls_dir%/*}"
       _pin_apply_ca_keys
-      forge_retry_transient git -C "${ls_dir}" "${pin_cfg[@]}" ls-remote -- \
+      forge_retry_transient git_net -C "${ls_dir}" "${pin_cfg[@]}" ls-remote -- \
         "${remote_url}" "refs/heads/${TARGET_BRANCH}" 2>"${ls_err_file}")"; then
     ls_rc=0
   else
@@ -265,7 +243,6 @@ trusted_target_fetch_pin() {
         "Could not update refs/remotes/origin/${_safe_branch} to the pinned target."
       exit 1
     fi
-    trap - EXIT
     _pin_release_ca
     TRUSTED_TARGET_SHA="${pinned}"
     echo "Target branch ${_safe_branch} pinned at ${TRUSTED_TARGET_SHA}"
@@ -297,21 +274,14 @@ trusted_target_fetch_pin() {
           {
             git -C "${fetch_dir}" "${pin_cfg[@]}" init -q --bare \
               --template= -b "${TARGET_BRANCH}" "${bare}" &&
-            forge_retry_transient git -C "${fetch_dir}" "${pin_cfg[@]}" \
+            forge_retry_transient git_net -C "${fetch_dir}" "${pin_cfg[@]}" \
               --git-dir "${bare}" fetch --no-tags --no-recurse-submodules -- \
               "${remote_url}" \
               "+refs/heads/${TARGET_BRANCH}:refs/heads/${TARGET_BRANCH}" &&
-            # Lock the in-repo object fetch to the file transport from here
-            # on: GIT_ALLOW_PROTOCOL overrides every protocol.*.allow key,
-            # including one planted by the checkout. Scoped to this subshell,
-            # so the credentialed fetch above (https) stays allowed.
             export GIT_ALLOW_PROTOCOL=file &&
-            # One-sided refspec: objects land and only the .git/FETCH_HEAD
-            # file is written — no ref is created or updated, so no planted
-            # symref is followed and no branch named FETCH_HEAD appears.
-            git "${pin_cfg[@]}" fetch --no-tags --no-recurse-submodules -- \
-              "${bare}" \
-              "refs/heads/${TARGET_BRANCH}"
+            ( _GIT_NET_AUTH_KEY="" _GIT_NET_AUTH_VAL="" \
+              git_net "${pin_cfg[@]}" fetch --no-tags --no-recurse-submodules -- \
+                "${bare}" "refs/heads/${TARGET_BRANCH}" )
           } 2>&1
         )"; then
       fetch_rc=0
@@ -359,7 +329,6 @@ trusted_target_fetch_pin() {
       "Could not update refs/remotes/origin/${_safe_branch} to the pinned target."
     exit 1
   fi
-  trap - EXIT
   _pin_release_ca
   TRUSTED_TARGET_SHA="${pinned}"
   echo "Target branch ${_safe_branch} pinned at ${TRUSTED_TARGET_SHA}"
