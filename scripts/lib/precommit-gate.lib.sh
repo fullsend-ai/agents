@@ -657,8 +657,9 @@ precommit_run_gate() {
 
     # Re-run secret scan on the amended commit.
     echo "Re-running secret scan on amended commit..."
-    local _pg_gl_output=""
-    if ! _pg_gl_output="$(gitleaks_range_scan "${_pg_scan_range}" 2>&1)"; then
+    local _pg_gl_output="" _pg_gl_rc=0
+    _pg_gl_output="$(gitleaks_range_scan "${_pg_scan_range}" 2>&1)" || _pg_gl_rc=$?
+    if (( _pg_gl_rc != 0 )); then
       print_sanitized_gha_log "${_pg_gl_output}" stderr
       # shellcheck disable=SC2034
       PRECOMMIT_GATE_SECRET_FAIL="true"
@@ -667,7 +668,7 @@ precommit_run_gate() {
       # shellcheck disable=SC2034
       PRECOMMIT_GATE_CATEGORY="secret-scan"
       # shellcheck disable=SC2034
-      PRECOMMIT_GATE_DETAIL="${POST_FAILURE_SECRET_SCAN_MESSAGE}"
+      PRECOMMIT_GATE_DETAIL="$(post_failure_secret_scan_message "${_pg_gl_rc}")"
       return 0
     fi
 

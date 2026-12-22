@@ -399,8 +399,11 @@ if [ -n "${gl_real}" ]; then
   _has_finding_out() {
     printf '%s\n' "$1" | grep -qF "leaks found" && ! printf '%s\n' "$1" | grep -qF "Failed to load config"
   }
-  _has_cfg_err_out() {
-    printf '%s\n' "$1" | grep -qF "failed to load extended config" && ! printf '%s\n' "$1" | grep -qF "leaks found"
+  # _has_cfg_err <rc> <output> <text>: configuration-error exit code, the
+  # output names the file, and gitleaks never ran.
+  _has_cfg_err() {
+    [ "$1" -eq "${GITLEAKS_CONFIG_ERROR_RC}" ] && printf '%s\n' "$2" | grep -qF -- "$3" \
+      && ! printf '%s\n' "$2" | grep -qF "leaks found"
   }
 
   _run_extend_path_tests() {
@@ -426,7 +429,7 @@ regex = "MYCUSTOM_SECRET_VALUE_[0-9]{10}"'
   printf 'val = "%s"\n' "${custom_secret}" > "${ge1}/secret.py"
   git -C "${ge1}" add secret.py && git -C "${ge1}" commit -q -m secret
   ge1_out="$(cd "${ge1}" && TRUSTED_TARGET_SHA="${ge1_base}" gitleaks_range_scan "${ge1_base}..HEAD" 2>&1)" || ge1_rc=$?
-  if [ "${ge1_rc}" -ne 0 ] && _has_finding_out "${ge1_out}"; then echo "PASS: history-scan-extend-path-rule-finds-secret"
+  if [ "${ge1_rc}" -eq 1 ] && _has_finding_out "${ge1_out}"; then echo "PASS: history-scan-extend-path-rule-finds-secret"
   else echo "FAIL: history-scan-extend-path-rule-finds-secret (rc=${ge1_rc} out=${ge1_out})"; FAILURES=$((FAILURES + 1)); fi
 
   # 3: history-scan-extend-path-ignores-checkout-copy
@@ -491,7 +494,8 @@ regex = "MYCUSTOM_SECRET_VALUE_[0-9]{10}"'
   printf 'ok = 1\n' > "${ge4}/ok.py"
   git -C "${ge4}" add ok.py && git -C "${ge4}" commit -q -m ok
   ge4_out="$(cd "${ge4}" && TMPDIR="${ge4_tmp}" TRUSTED_TARGET_SHA="${ge4_base}" gitleaks_range_scan "${ge4_base}..HEAD" 2>&1)" || ge4_rc=$?
-  if [ "${ge4_rc}" -ne 0 ] && [ ! -e "${ge4_tmp}/outside.toml" ] && _has_cfg_err_out "${ge4_out}"; then
+  if [ ! -e "${ge4_tmp}/outside.toml" ] \
+     && _has_cfg_err "${ge4_rc}" "${ge4_out}" "[extend] path ../outside.toml in .gitleaks.toml must be a relative path inside the repository"; then
     echo "PASS: history-scan-extend-path-dotdot-not-copied"
   else
     echo "FAIL: history-scan-extend-path-dotdot-not-copied (rc=${ge4_rc} out=${ge4_out})"
@@ -510,7 +514,8 @@ regex = "MYCUSTOM_SECRET_VALUE_[0-9]{10}"'
   printf 'ok = 1\n' > "${ge5}/ok.py"
   git -C "${ge5}" add ok.py && git -C "${ge5}" commit -q -m ok
   ge5_out="$(cd "${ge5}" && TMPDIR="${ge5_tmp}" TRUSTED_TARGET_SHA="${ge5_base}" gitleaks_range_scan "${ge5_base}..HEAD" 2>&1)" || ge5_rc=$?
-  if [ "${ge5_rc}" -ne 0 ] && [ -z "$(find "${ge5_tmp}" -name 'missing.toml' -o -name 'abs' 2>/dev/null)" ] && _has_cfg_err_out "${ge5_out}"; then
+  if [ -z "$(find "${ge5_tmp}" -name 'missing.toml' -o -name 'abs' 2>/dev/null)" ] \
+     && _has_cfg_err "${ge5_rc}" "${ge5_out}" "[extend] path /abs/dir/missing.toml in .gitleaks.toml must be a relative path inside the repository"; then
     echo "PASS: history-scan-extend-path-absolute-not-copied"
   else
     echo "FAIL: history-scan-extend-path-absolute-not-copied (rc=${ge5_rc} out=${ge5_out})"
@@ -530,7 +535,7 @@ regex = "MYCUSTOM_SECRET_VALUE_[0-9]{10}"'
   printf 'ok = 1\n' > "${ge6}/ok.py"
   git -C "${ge6}" add ok.py && git -C "${ge6}" commit -q -m ok
   ge6_out="$(cd "${ge6}" && TRUSTED_TARGET_SHA="${ge6_base}" gitleaks_range_scan "${ge6_base}..HEAD" 2>&1)" || ge6_rc=$?
-  if [ "${ge6_rc}" -ne 0 ] && _has_cfg_err_out "${ge6_out}"; then echo "PASS: history-scan-extend-path-symlink-not-copied"
+  if _has_cfg_err "${ge6_rc}" "${ge6_out}" "extra.toml, named by [extend] in .gitleaks.toml, must be a regular file on the target branch"; then echo "PASS: history-scan-extend-path-symlink-not-copied"
   else echo "FAIL: history-scan-extend-path-symlink-not-copied (rc=${ge6_rc} out=${ge6_out})"; FAILURES=$((FAILURES + 1)); fi
   rm -rf "${ge6}"
 
@@ -544,7 +549,7 @@ regex = "MYCUSTOM_SECRET_VALUE_[0-9]{10}"'
   printf '%s\n' "${gl_token}" > "${ge7}/app.py"
   git -C "${ge7}" add app.py && git -C "${ge7}" commit -q -m secret
   ge7_out="$(cd "${ge7}" && TRUSTED_TARGET_SHA="${ge7_base}" gitleaks_range_scan "${ge7_base}..HEAD" 2>&1)" || ge7_rc=$?
-  if [ "${ge7_rc}" -ne 0 ] && printf '%s\n' "${ge7_out}" | grep -qF ".gitleaks.toml must be a regular file on the target branch; replace a symlink with the file itself"; then
+  if _has_cfg_err "${ge7_rc}" "${ge7_out}" ".gitleaks.toml must be a regular file on the target branch; replace a symlink with the file itself"; then
     echo "PASS: history-scan-config-symlink-on-target-fails"
   else
     echo "FAIL: history-scan-config-symlink-on-target-fails (rc=${ge7_rc} out=${ge7_out})"
@@ -562,7 +567,7 @@ regex = "MYCUSTOM_SECRET_VALUE_[0-9]{10}"'
   printf 'ok = 1\n' > "${ge8}/ok.py"
   git -C "${ge8}" add ok.py && git -C "${ge8}" commit -q -m ok
   ge8_out="$(cd "${ge8}" && TRUSTED_TARGET_SHA="${ge8_base}" gitleaks_range_scan "${ge8_base}..HEAD" 2>&1)" || ge8_rc=$?
-  if [ "${ge8_rc}" -ne 0 ] && printf '%s\n' "${ge8_out}" | grep -qF ".gitleaksignore must be a regular file on the target branch; replace a symlink with the file itself"; then
+  if _has_cfg_err "${ge8_rc}" "${ge8_out}" ".gitleaksignore must be a regular file on the target branch; replace a symlink with the file itself"; then
     echo "PASS: history-scan-ignore-symlink-on-target-fails"
   else
     echo "FAIL: history-scan-ignore-symlink-on-target-fails (rc=${ge8_rc} out=${ge8_out})"
@@ -609,6 +614,61 @@ regex = "MYCUSTOM_SECRET_VALUE_[0-9]{10}"'
     FAILURES=$((FAILURES + 1))
   fi
   rm -rf "${ge10}"
+
+  # 13: history-scan-extend-path-missing-names-file
+  local ge11="" ge11_base="" ge11_rc=0 ge11_out=""
+  ge11="$(mktemp -d)"
+  _mk_ext_repo "${ge11}"
+  printf '[extend]\npath = "extra.toml"\n' > "${ge11}/.gitleaks.toml"
+  git -C "${ge11}" add .gitleaks.toml && git -C "${ge11}" commit -q -m base
+  ge11_base="$(git -C "${ge11}" rev-parse HEAD)"
+  printf 'ok = 1\n' > "${ge11}/ok.py"
+  git -C "${ge11}" add ok.py && git -C "${ge11}" commit -q -m ok
+  ge11_out="$(cd "${ge11}" && TRUSTED_TARGET_SHA="${ge11_base}" gitleaks_range_scan "${ge11_base}..HEAD" 2>&1)" || ge11_rc=$?
+  if _has_cfg_err "${ge11_rc}" "${ge11_out}" "extra.toml, named by [extend] in .gitleaks.toml, is not on the target branch"; then
+    echo "PASS: history-scan-extend-path-missing-names-file"
+  else
+    echo "FAIL: history-scan-extend-path-missing-names-file (rc=${ge11_rc} out=${ge11_out})"
+    FAILURES=$((FAILURES + 1))
+  fi
+  rm -rf "${ge11}"
+
+  # 14: history-scan-extend-path-second-level-missing-names-file
+  local ge12="" ge12_base="" ge12_rc=0 ge12_out=""
+  ge12="$(mktemp -d)"
+  _mk_ext_repo "${ge12}"
+  printf '[extend]\npath = "a.toml"\n' > "${ge12}/.gitleaks.toml"
+  printf '[extend]\npath = "b.toml"\n' > "${ge12}/a.toml"
+  git -C "${ge12}" add .gitleaks.toml a.toml && git -C "${ge12}" commit -q -m base
+  ge12_base="$(git -C "${ge12}" rev-parse HEAD)"
+  printf 'ok = 1\n' > "${ge12}/ok.py"
+  git -C "${ge12}" add ok.py && git -C "${ge12}" commit -q -m ok
+  ge12_out="$(cd "${ge12}" && TRUSTED_TARGET_SHA="${ge12_base}" gitleaks_range_scan "${ge12_base}..HEAD" 2>&1)" || ge12_rc=$?
+  if _has_cfg_err "${ge12_rc}" "${ge12_out}" "b.toml, named by [extend] in a.toml, is not on the target branch"; then
+    echo "PASS: history-scan-extend-path-second-level-missing-names-file"
+  else
+    echo "FAIL: history-scan-extend-path-second-level-missing-names-file (rc=${ge12_rc} out=${ge12_out})"
+    FAILURES=$((FAILURES + 1))
+  fi
+  rm -rf "${ge12}"
+
+  # 15: history-scan-rule-path-is-not-an-extend-file
+  local ge13="" ge13_base="" ge13_rc=0 ge13_out=""
+  ge13="$(mktemp -d)"
+  _mk_ext_repo "${ge13}"
+  printf '[extend]\nuseDefault = true\n[[rules]]\nid = "env-file"\npath = "no-such-file.env"\n' > "${ge13}/.gitleaks.toml"
+  git -C "${ge13}" add .gitleaks.toml && git -C "${ge13}" commit -q -m base
+  ge13_base="$(git -C "${ge13}" rev-parse HEAD)"
+  printf 'ok = 1\n' > "${ge13}/ok.py"
+  git -C "${ge13}" add ok.py && git -C "${ge13}" commit -q -m ok
+  ge13_out="$(cd "${ge13}" && TRUSTED_TARGET_SHA="${ge13_base}" gitleaks_range_scan "${ge13_base}..HEAD" 2>&1)" || ge13_rc=$?
+  if [ "${ge13_rc}" -eq 0 ]; then
+    echo "PASS: history-scan-rule-path-is-not-an-extend-file"
+  else
+    echo "FAIL: history-scan-rule-path-is-not-an-extend-file (rc=${ge13_rc} out=${ge13_out})"
+    FAILURES=$((FAILURES + 1))
+  fi
+  rm -rf "${ge13}"
   }
   _run_extend_path_tests
 
@@ -650,6 +710,25 @@ EOF
   rm -rf "${td}"
 }
 run_range_safe_dir_test
+
+# The configuration-error exit code comes only from gitleaks_code_scan's own
+# checks: a scanner that exits with it is reported as a plain failure.
+run_scanner_rc_not_config_error_test() {
+  local td rc=0
+  td="$(mktemp -d)"
+  printf '#!/usr/bin/env bash\nif [ "$1" = version ]; then echo %s; exit 0; fi\nexit %s\n' \
+    "${GITLEAKS_VERSION}" "${GITLEAKS_CONFIG_ERROR_RC}" > "${td}/gitleaks"
+  chmod +x "${td}/gitleaks"
+  (
+    cd "${td}"
+    unset TRUSTED_TARGET_SHA
+    _GITLEAKS_TRUSTED_BIN="${td}/gitleaks" gitleaks_code_scan detect --no-git --source . >/dev/null 2>&1
+  ) || rc=$?
+  if [ "${rc}" -eq 1 ]; then echo "PASS: code-scan-scanner-rc-not-config-error"
+  else echo "FAIL: code-scan-scanner-rc-not-config-error (rc=${rc})"; FAILURES=$((FAILURES + 1)); fi
+  rm -rf "${td}"
+}
+run_scanner_rc_not_config_error_test
 
 echo ""
 if [ "${FAILURES}" -gt 0 ]; then echo "${FAILURES} test(s) failed"; exit 1; fi
