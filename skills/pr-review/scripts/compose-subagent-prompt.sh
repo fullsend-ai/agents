@@ -198,9 +198,9 @@ JQ_MIN_MINOR=6
 JQ_MAX_MAJOR=2
 
 # --- Stock scope constraint texts (SKILL.md 3e, D6) ---
-STOCK_TRIVIAL='trivial: ≤5 tool calls. Read ONLY the diff, pr_body_path, and linked issue. Do NOT read project docs, surrounding files, git history, or directory listings. Return findings immediately after scope verification.'
-STOCK_SMALL='small: ≤15 tool calls. Read the diff, linked issue, and up to 3 context files directly relevant to the change.'
-STOCK_INTENT_TRIVIAL='trivial: ≤5 tool calls. Read ONLY `/sandbox/workspace/pr-incremental-diff.txt`, `pr_body_path`, supplied remediation candidates, and the linked issue. Do NOT read project docs, surrounding files, git history, or directory listings.'
+STOCK_TRIVIAL='trivial: mechanical change — keep exploration minimal. Read ONLY the diff, pr_body_path, and linked issue. Do NOT read project docs, surrounding files, git history, or directory listings. Return findings immediately after scope verification.'
+STOCK_SMALL='small: small change — keep exploration focused. Read the diff, linked issue, and only the context files directly relevant to the change.'
+STOCK_INTENT_TRIVIAL='trivial: re-review delta — keep exploration minimal. Read ONLY `/sandbox/workspace/pr-incremental-diff.txt`, `pr_body_path`, supplied remediation candidates, and the linked issue. Do NOT read project docs, surrounding files, git history, or directory listings.'
 
 # Global state for fail() cleanup
 MANIFEST=""
@@ -1518,6 +1518,14 @@ _render_dimension_prompt() {
       done
     fi
     printf '\n'
+
+    # Change size (whole PR, from changed_files_stats): sub-agents branch on
+    # these counts instead of measuring the diff themselves.
+    if jq -e '.sections.changed_files_stats | type == "array" and all(.[]; (.additions | type == "number") and (.deletions | type == "number"))' "$mf" >/dev/null 2>&1; then
+      printf '### Change size\n'
+      jq -r '.sections.changed_files_stats | "Files changed: \(length)\nChanged lines (additions + deletions): \(map(.additions + .deletions) | add // 0)"' "$mf" 2>/dev/null  # SH-009: the guard above validated the input
+      printf '\n'
+    fi
 
     # Dependency scope
     printf '### Dependency scope\n'

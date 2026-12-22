@@ -1,6 +1,6 @@
 ## Scope constraint (HARD LIMIT — set by orchestrator)
 
-small: ≤15 tool calls. Read the diff, linked issue, and up to 3 context files directly relevant to the change.
+small: small change — keep exploration focused. Read the diff, linked issue, and only the context files directly relevant to the change.
 
 # User Experience
 
@@ -175,6 +175,10 @@ src/app.go
 src/util.go
 src/auth/mint.go
 
+### Change size
+Files changed: 3
+Changed lines (additions + deletions): 68
+
 ### Dependency scope
 PR #128 depends on fullsend-ai/agents#127 [linked] (base: abc123def456), excludes deadbeef123456 via dependency scope
 
@@ -217,6 +221,6 @@ Issue #42: Widget fails when input is null. See linked design doc at docs/design
 /sandbox/workspace/commit-messages.txt; true; false
 
 ### Scope constraint
-small: ≤15 tool calls. Read the diff, linked issue, and up to 3 context files directly relevant to the change.
+small: small change — keep exploration focused. Read the diff, linked issue, and only the context files directly relevant to the change.
 
 REVIEW_SUB_AGENT_TRUE

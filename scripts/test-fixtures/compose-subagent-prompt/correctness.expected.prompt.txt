@@ -199,6 +199,10 @@ src/app.go
 src/util.go
 src/auth/mint.go
 
+### Change size
+Files changed: 3
+Changed lines (additions + deletions): 68
+
 ### Dependency scope
 PR #128 depends on fullsend-ai/agents#127 [linked] (base: abc123def456), excludes deadbeef123456 via dependency scope
 
