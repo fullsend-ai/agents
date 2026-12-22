@@ -18,7 +18,7 @@ export PIN_LS_REMOTE_SHIM="${SCRIPT_DIR}/test-fixtures/pin-ls-remote-shim.sh"
 TEST_DIR="$(mktemp -d)"
 trap 'rm -rf "${TEST_DIR}"' EXIT
 REAL_GIT="$(command -v git)"
-REAL_GITLEAKS="${GITLEAKS_TEST_BIN:-$(command -v gitleaks || true)}"
+REAL_GITLEAKS="${GITLEAKS_TEST_BIN:-$(type -P gitleaks || true)}"
 if [ -z "${REAL_GITLEAKS}" ]; then
   platform="$(resolve_platform)"
   curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_${platform}.tar.gz" \
@@ -38,8 +38,10 @@ mkdir -p "${TEST_HOME}/.local/bin" "${TEST_DIR}/bin"
 cat > "${TEST_DIR}/bin/git" <<'EOF'
 #!/usr/bin/env bash
 if [ "$1 $2" = "remote set-url" ]; then exit 0; fi
-# The target pin passes the credentialed URL explicitly; map it to the fixture remote.
-case " $* " in *" https://x-access-token:"*|*" https://oauth2:"*) exec bash "${PIN_LS_REMOTE_SHIM}" "${REAL_GIT}" "$@" ;; esac
+if [ "$1 $2 $3" = "config --replace-all remote.origin.url" ] && [ -n "${PIN_SHIM_ORIGIN_URL:-}" ]; then
+  exec "${REAL_GIT}" config --replace-all remote.origin.url "${PIN_SHIM_ORIGIN_URL}"
+fi
+case " $* " in *" https://x-access-token:"*|*" https://oauth2:"*|*" https://"*"/"*.git" "*) exec bash "${PIN_LS_REMOTE_SHIM}" "${REAL_GIT}" "$@" ;; esac
 exec "${REAL_GIT}" "$@"
 EOF
 cat > "${TEST_DIR}/bin/gh" <<'EOF'
@@ -183,6 +185,7 @@ Signed-off-by: Test <test@example.com>
     export PATH="${TEST_DIR}/bin:${PATH}"
     export HOME="${TEST_HOME}"
     export PUBLIC_TEXT_CAPTURE="${run_dir}/published.txt" TEST_REPO="${run_dir}/repo"
+    export PIN_SHIM_ORIGIN_URL="${run_dir}/remote.git"
     export UNTRUSTED_GITLEAKS_CALLS="${run_dir}/untrusted-gitleaks-called"
     export TEST_SCAN_MODE="${mode}" PUSH_TOKEN=fake-token
     export REPO_FULL_NAME=test-org/test-repo ISSUE_NUMBER=99 REPO_DIR=repo

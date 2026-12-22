@@ -46,12 +46,15 @@ _gitlab_api() {
     return 1
   fi
   _validate_gitlab_host "${GITLAB_HOST}" || return 1
-  curl --fail --silent --show-error \
-    --connect-timeout 10 --max-time 30 \
-    --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
-    --request "${method}" \
-    "https://${GITLAB_HOST}/api/v4${endpoint}" \
-    "$@"
+  (
+    set +x
+    exec curl --fail --silent --show-error \
+      --connect-timeout 10 --max-time 30 \
+      --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
+      --request "${method}" \
+      "https://${GITLAB_HOST}/api/v4${endpoint}" \
+      "$@"
+  )
 }
 
 # --- PR/MR operations ---
@@ -158,37 +161,44 @@ forge_get_pr_labels() {
 
 # --- Push operations ---
 
-# forge_push_remote_url TOKEN — print the credentialed push URL.
+# forge_push_remote_url — print the push URL without userinfo.
 forge_push_remote_url() {
-  local token="$1" origin
+  local origin
   [[ -n "${GITLAB_HOST:-}" ]] || { echo "ERROR: GITLAB_HOST is not set — call forge_parse_pr_url first" >&2; return 1; }
   _validate_gitlab_host "${GITLAB_HOST}" || return 1
   origin="$(_gitlab_trusted_origin)" || return 1
-  _forge_push_url_build oauth2 "${origin#https://}" "${token}"
+  printf '%s\n' "${origin}/${REPO_FULL_NAME}.git"
+}
+
+forge_set_push_auth() {
+  local origin
+  [[ -n "${GITLAB_HOST:-}" ]] || { echo "ERROR: GITLAB_HOST is not set — call forge_parse_pr_url first" >&2; return 1; }
+  _validate_gitlab_host "${GITLAB_HOST}" || return 1
+  origin="$(_gitlab_trusted_origin)" || return 1
+  _forge_set_push_auth oauth2 "${origin}" "$1"
 }
 
 forge_set_push_remote() {
-  local url
-  url="$(forge_push_remote_url "$1")" || return 1
+  local origin url
+  [[ -n "${GITLAB_HOST:-}" ]] || { echo "ERROR: GITLAB_HOST is not set — call forge_parse_pr_url first" >&2; return 1; }
+  _validate_gitlab_host "${GITLAB_HOST}" || return 1
+  origin="$(_gitlab_trusted_origin)" || return 1
+  url="$(_forge_push_url_build oauth2 "${origin#https://}" "$1")" || return 1
   git remote set-url origin "${url}"
 }
 
-# forge_push_branch BRANCH [--force-with-lease] — plain git push.
 forge_push_branch() {
-  local branch="$1"
-  shift
-  git push "$@" -u origin -- "${branch}"
+  _forge_plain_push_branch "$@"
 }
 
 forge_setup_push_token() {
-  local token="$1"
-  # shellcheck disable=SC2031
-  export GITLAB_TOKEN="${token}"
+  cred_set GITLAB_TOKEN "$1"
 }
 
 forge_mask_token() {
   # ::add-mask:: is GHA-specific; skip on GitLab CI to avoid printing tokens
   if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    # shellcheck disable=SC2031 # GITLAB_TOKEN is set in earlier subshells for one command on purpose
     local token="${1:-${GITLAB_TOKEN:-}}"
     echo "::add-mask::${token}"
   fi

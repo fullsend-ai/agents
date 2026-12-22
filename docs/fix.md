@@ -132,7 +132,7 @@ The fix agent follows a similar pipeline to the [code agent](code.md), with an a
 1. **Pre-script** validates inputs, checks the iteration cap (preventing infinite fix loops), and — when the forge reports a real merge conflict — fetches the latest target branch into the sandbox checkout.
 2. **Sandbox** — the agent inspects forge mergeability, reconciles a reported conflict, reads each review finding, inspects project CI, implements targeted fixes, and verifies them against tests and linters.
 3. **Validation loop** — the output is checked against a schema, with up to 2 retry iterations if the output is malformed.
-4. **Post-script** publishes the commit (on GitHub through the API when `GITHUB_SIGNED_COMMITS` is `true`, so it is signed — see [Signed commits](code.md#signed-commits)) and posts a summary comment on the PR.
+4. **Post-script** runs the runner-side pre-commit gate (see [Pre-commit hooks on the runner](code.md#pre-commit-hooks-on-the-runner) and the [allowed hook environment variables](code.md#allowed-hook-environment-variables)), publishes the commit (on GitHub through the API when `GITHUB_SIGNED_COMMITS` is `true`, so it is signed — see [Signed commits](code.md#signed-commits)), and posts a summary comment on the PR. The bundled `scripts/post-fix.sh` embeds `process-fix-result.py`, so it needs no second file beside it when pinned as a single file.
 
 ### Updating the PR title and description
 
@@ -250,7 +250,8 @@ work the same way the [code agent](code.md#recovering-work-when-the-post-script-
 does. The final attempt is the `--force-with-lease` retry when one runs. The
 post-script writes a patch of the agent's commits, staged, modified and
 untracked files to `recovery/agent-work.patch` (with a `README.md`) in the
-run's output directory. The secret, binary, path and artifact-availability
+run's output directory; once pre-commit hooks have run, only committed work is
+saved. The secret, binary, path and artifact-availability
 rules are the same. The PR failure comment keeps the original failure
 category and exit code. It adds the starting commit, the changed paths, the
 commands to apply the patch, and whether the patch is in the uploaded
