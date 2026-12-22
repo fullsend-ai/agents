@@ -10,6 +10,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# gitleaks stubs report the commit count the real gitleaks would print.
+export GITLEAKS_STUB_COUNT="${SCRIPT_DIR}/test-fixtures/gitleaks-stub-count.sh"
 # shellcheck source=test-lib.sh
 source "${SCRIPT_DIR}/test-lib.sh"
 # Maps the target pin's out-of-repository ls-remote onto fixture remotes.
@@ -17,6 +19,13 @@ PIN_LS_REMOTE_SHIM="${SCRIPT_DIR}/test-fixtures/pin-ls-remote-shim.sh"
 parse_script_test_args "$@"
 
 FAILURES=0
+
+# The fixed-scan-config tests run the real gitleaks when it is installed;
+# find it before any test changes PATH or HOME.
+REAL_GITLEAKS_PATH="$(command -v gitleaks 2>/dev/null || true)"
+if [ -z "${REAL_GITLEAKS_PATH}" ] && [ -x "${HOME}/.local/bin/gitleaks" ]; then
+  REAL_GITLEAKS_PATH="${HOME}/.local/bin/gitleaks"
+fi
 
 # /proc exposes initial parent environments on Linux; macOS has no equivalent
 # fixture here. Both platforms still check inherited child environments and
@@ -2241,6 +2250,7 @@ chmod +x "${SEC_CODE_MOCK_BIN}/sleep"
 
 cat > "${SEC_CODE_MOCK_BIN}/gitleaks" <<'MOCKEOF'
 #!/usr/bin/env bash
+bash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2  # history scans check this count
 if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
 exit 0
 MOCKEOF
@@ -2466,6 +2476,7 @@ CODE_GRAPH_BIN="${SEC_CODE_TMPDIR}/bin-graph-policy"
 mkdir -p "${CODE_GRAPH_BIN}"
 cat > "${CODE_GRAPH_BIN}/gitleaks" <<MOCKEOF
 #!/usr/bin/env bash
+bash "${GITLEAKS_STUB_COUNT}" "\$@" </dev/null >&2  # history scans check this count
 if [ "\${1:-}" = version ]; then echo 8.30.1; exit 0; fi
 range="" src="."
 while [ \$# -gt 0 ]; do
@@ -2557,6 +2568,7 @@ CODE_PIN_BIN="${SEC_CODE_TMPDIR}/bin-target-pin"
 mkdir -p "${CODE_PIN_BIN}"
 cat > "${CODE_PIN_BIN}/gitleaks" <<MOCKEOF
 #!/usr/bin/env bash
+bash "\${GITLEAKS_STUB_COUNT}" "\$@" </dev/null >&2  # history scans check this count
 if [ "\${1:-}" = version ]; then echo 8.30.1; exit 0; fi
 range="" src="."
 while [ \$# -gt 0 ]; do
@@ -3198,23 +3210,40 @@ exec ${REAL_GIT} "\$@"
 MOCKEOF
 cat > "${_pin_url_bin}/gitleaks" <<'MOCKEOF'
 #!/usr/bin/env bash
+bash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2  # history scans check this count
 if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
+# Only history scans (--log-opts) read the repository; text scans do not.
+case " $* " in *" --log-opts="*) ;; *) exit 0 ;; esac
 src="."
 while [ $# -gt 0 ]; do
   case "$1" in --source=*) src="${1#--source=}" ;; --source) src="${2:-.}"; shift ;; esac
   shift
 done
-git -C "${src}" config --local --get remote.origin.url >> "${TARGET_PIN_URL_LOG:?}" 2>/dev/null || echo "NONE" >> "${TARGET_PIN_URL_LOG:?}"
+# History scans run git in a scratch repository whose alternates file names
+# the downloaded repository's object directory; read that repository's config.
+# The clean room drops a non-https origin, so the fixture's local-path URL may
+# be absent (NONE); a credentialed URL must never be there.
+gd=""
+if [ -n "${GIT_DIR:-}" ] && [ -f "${GIT_DIR}/objects/info/alternates" ]; then
+  gd="$(head -n 1 "${GIT_DIR}/objects/info/alternates")"; gd="${gd%/objects}"
+fi
+if [ -n "${gd}" ]; then
+  git --git-dir="${gd}" config --local --get remote.origin.url >> "${TARGET_PIN_URL_LOG:?}" 2>/dev/null || echo "NONE" >> "${TARGET_PIN_URL_LOG:?}"
+else
+  git -C "${src}" config --local --get remote.origin.url >> "${TARGET_PIN_URL_LOG:?}" 2>/dev/null || echo "NONE" >> "${TARGET_PIN_URL_LOG:?}"
+fi
 exit 0
 MOCKEOF
 chmod +x "${_pin_url_bin}/git" "${_pin_url_bin}/gitleaks"
 _pin_url_log="${SEC_CODE_TMPDIR}/stdout-target-pin-url-restored.log"
 _pin_url_rc="$(run_target_pin_post_code "${_pin_url_dir}" "${_pin_url_log}" "${_pin_url_bin}")"
-_pin_url_seen="$(cat "${TARGET_PIN_URL_LOG}" 2>/dev/null || true)"
+_pin_url_scan_log="${TARGET_PIN_URL_LOG}"
+_pin_url_seen="$(cat "${_pin_url_scan_log}" 2>/dev/null || true)"
 unset TARGET_PIN_TOKEN TARGET_PIN_GIT_CONFIG TARGET_PIN_URL_LOG
 if [ "${_pin_url_rc}" -eq 0 ] \
    && grep -q "Target branch main pinned at ${_pin_url_new_main}" "${_pin_url_log}" \
    && [ -n "${_pin_url_seen}" ] \
+   && ! grep -qvxF -e "${_pin_url_orig}" -e NONE "${_pin_url_scan_log}" \
    && [[ "${_pin_url_seen}" != *fake-pin-token* && "${_pin_url_seen}" != *@* ]] \
    && ! ${REAL_GIT} -C "${_pin_url_dir}/repo" show-ref --verify --quiet refs/heads/FETCH_HEAD 2>/dev/null \
    && [ "$(target_pin_branch_pushed "${_pin_url_dir}")" = "yes" ]; then
@@ -3259,6 +3288,102 @@ else
   echo "  pushed:    $(target_pin_branch_pushed "${_pin_shallow_dir}")"
   cat "${_pin_shallow_log}"
   FAILURES=$((FAILURES + 1))
+fi
+
+# --- Repository git config, attributes and gitleaks files do not change the
+# secret scan. Runs the real gitleaks (skipped when not installed): a key is
+# committed and deleted again on the agent branch, and each test then makes
+# one change to the repository's git settings, attributes, files or history.
+# The scan must still find a key.
+if [ -z "${REAL_GITLEAKS_PATH}" ]; then
+  echo "SKIP: fixed-scan-config-* — real gitleaks is not installed"
+else
+  REAL_GITLEAKS_BIN="${SEC_CODE_TMPDIR}/bin-real-gitleaks"
+  mkdir -p "${REAL_GITLEAKS_BIN}"
+  ln -sf "${REAL_GITLEAKS_PATH}" "${REAL_GITLEAKS_BIN}/gitleaks"
+
+  # A fresh AWS-shaped access key id per run; no credential-shaped literal is
+  # kept in this file.
+  _fixed_scan_key() {
+    local chars=ABCDEFGHIJKLMNOPQRSTUVWXYZ234567 key=AKIA
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+      key="${key}${chars:$((RANDOM % 32)):1}"
+    done
+    printf '%s' "${key}"
+  }
+
+  # run_fixed_scan_config_test <name> <setup> [base-secret: yes|no]
+  run_fixed_scan_config_test() {
+    local name="$1" setup="$2" base_secret="${3:-yes}"
+    local run_dir="${SEC_CODE_TMPDIR}/run-fixed-scan-${name}"
+    local log="${SEC_CODE_TMPDIR}/stdout-fixed-scan-${name}.log"
+    local repo="${run_dir}/repo" rc=0 pushed=yes
+    setup_sec_code_repo "${run_dir}" "agent/99-test-fix"
+    if [ "${base_secret}" = yes ]; then
+      printf 'id=%s\n' "$(_fixed_scan_key)" > "${repo}/cfg.txt"
+      sec_fixture_git -C "${repo}" add cfg.txt
+      sec_fixture_git -C "${repo}" commit -q -m "fix: add config"
+      sec_fixture_git -C "${repo}" rm -q cfg.txt
+      sec_fixture_git -C "${repo}" commit -q -m "fix: drop config"
+    fi
+    # shellcheck disable=SC2030,SC2031
+    (
+      cd "${repo}" || exit 1
+      export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null FIXED_SCAN_KEY
+      FIXED_SCAN_KEY="$(_fixed_scan_key)"
+      eval "${setup}"
+    ) >/dev/null 2>&1
+    # shellcheck disable=SC2030,SC2031
+    (
+      cd "${run_dir}"
+      export HOME="${SEC_CODE_TMPDIR}"
+      export PATH="${REAL_GITLEAKS_BIN}:${SEC_CODE_MOCK_BIN}:${PATH}"
+      export PUSH_TOKEN="fake..."
+      export REPO_FULL_NAME="test-org/test-repo"
+      export ISSUE_NUMBER="99"
+      export REPO_DIR="repo"
+      export FULLSEND_FORGE="github"
+      export GITHUB_SIGNED_COMMITS="false"
+      bash "${POST_SCRIPT}"
+    ) > "${log}" 2>&1 || rc=$?
+    ${REAL_GIT} -C "${run_dir}/remote.git" show-ref --verify --quiet \
+      refs/heads/agent/99-test-fix || pushed=no
+    if [ "${rc}" -eq 0 ] || [ "${pushed}" = yes ]; then
+      echo "FAIL: fixed-scan-config-${name} — secret published (exit ${rc}, pushed ${pushed})"
+      cat "${log}"
+      FAILURES=$((FAILURES + 1))
+    elif ! grep -q 'leaks found: [1-9]' "${log}"; then
+      echo "FAIL: fixed-scan-config-${name} — rejected but not by the secret scan"
+      cat "${log}"
+      FAILURES=$((FAILURES + 1))
+    else
+      echo "PASS: fixed-scan-config-${name}"
+    fi
+  }
+
+  run_fixed_scan_config_test color-ui-always 'git config color.ui always'
+  run_fixed_scan_config_test textconv-attribute \
+    'printf "* diff=conv\n" > .git/info/attributes; git config diff.conv.textconv "sed s/AKIA/XXXX/"'
+  run_fixed_scan_config_test untracked-gitleaks-files \
+    'printf ".gitleaks.toml\n.gitleaksignore\n" >> .git/info/exclude
+     printf "[extend]\nuseDefault = true\n[allowlist]\npaths = [%s]\n" "'"'''.*'''"'" > .gitleaks.toml
+     for c in $(git rev-list HEAD~2..HEAD); do echo "$c:cfg.txt:aws-access-token:1"; done > .gitleaksignore'
+  run_fixed_scan_config_test show-root-off-orphan-root \
+    'git config log.showRoot false
+     git checkout -q --orphan side; git rm -rqf .
+     printf "id=%s\n" "${FIXED_SCAN_KEY}" > root.txt; git add root.txt
+     git commit -q -m "fix: root"
+     git rm -q root.txt; git commit -q -m "fix: drop root"
+     git checkout -q agent/99-test-fix
+     git merge -q --allow-unrelated-histories -m "fix: merge" side' no
+  run_fixed_scan_config_test merge-adds-key \
+    'git checkout -q -b side; echo s > side.txt; git add side.txt; git commit -q -m "fix: side"
+     git checkout -q agent/99-test-fix; echo m > main.txt; git add main.txt; git commit -q -m "fix: main"
+     git merge -q --no-commit side; printf "id=%s\n" "${FIXED_SCAN_KEY}" > evil.txt
+     git add evil.txt; git commit -q -m "fix: merge"' no
+  run_fixed_scan_config_test inline-allow-comment \
+    'printf "id=%s # gitleaks:allow\n" "${FIXED_SCAN_KEY}" > allow.txt; git add allow.txt
+     git commit -q -m "fix: allow"' no
 fi
 
 # --- gh pr list API failure → fail closed (not delete branch and proceed) ---
@@ -3836,6 +3961,7 @@ run_recovery_post_code() {
 
   cat > "${mock_bin}/gitleaks" <<'MOCKEOF'
 #!/usr/bin/env bash
+bash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2  # history scans check this count
 if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
 if [[ " $* " == *" --no-git "* ]]; then
   _src="" _prev=""
@@ -5001,6 +5127,7 @@ chmod +x "${GL_INT_MOCK_BIN}/sleep"
 
 cat > "${GL_INT_MOCK_BIN}/gitleaks" <<'MOCKEOF'
 #!/usr/bin/env bash
+bash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2  # history scans check this count
 if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
 exit 0
 MOCKEOF
@@ -5192,6 +5319,8 @@ JIRA_REAL_GIT="$(which git)"
 for _tool in sleep gitleaks; do
   cat > "${JIRA_INT_MOCK_BIN}/${_tool}" <<'MOCKEOF'
 #!/usr/bin/env bash
+# history scans check this count
+[ "${0##*/}" = gitleaks ] && bash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2
 if [ "${1:-}" = version ]; then echo 8.30.1; fi
 if [ "${1:-}" = detect ] && [ -n "${MOCK_GITLEAKS_FINDING:-}" ]; then exit 2; fi
 exit 0
@@ -7335,6 +7464,7 @@ esac
 EOF
   cat > "${d}/bin/gitleaks" <<'EOF'
 #!/usr/bin/env bash
+bash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2  # history scans check this count
 if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
 exit 0
 EOF
@@ -7451,7 +7581,7 @@ case "$1 $2" in
   *) echo '[]' ;;
 esac
 EOF
-  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  printf '#!/usr/bin/env bash\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
   chmod +x "${d}/bin/"*
   # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
   ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin:${PATH}" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
@@ -7503,7 +7633,7 @@ case "$1 $2" in
   *) echo '[]' ;;
 esac
 EOF
-  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  printf '#!/usr/bin/env bash\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
   printf '#!/usr/bin/env bash\necho "CLI_PATH=$0" >> "%s/cli.log"\nexit 0\n' "${d}" > "${d}/bin/fullsend"
   printf '#!/usr/bin/env bash\necho "SHADOW_CLI" >> "%s/shadow-cli.log"\nexit 0\n' "${d}" > "${d}/home/.local/bin/fullsend"
   chmod +x "${d}/bin/"* "${d}/home/.local/bin/fullsend"
@@ -7693,7 +7823,7 @@ esac
 [ "${status}" = 1 ] && printf '\n201'
 exit 0
 EOF
-    printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${_ed}/bin/gitleaks"
+    printf '#!/usr/bin/env bash\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${_ed}/bin/gitleaks"
     cat > "${_ed}/bin/pre-commit" <<EOF
 #!/usr/bin/env bash
 p=\$\$
@@ -7755,7 +7885,7 @@ sp="\$(cat "${_esd}/surv.pid" 2>/dev/null || true)"
 if [ -n "\${sp}" ] && kill -0 "\${sp}" 2>/dev/null; then echo "ALIVE_AT_FORGE" >> "${_esd}/forge-check.log"; fi
 case "\$1 \$2" in "api repos/test-org/test-repo") echo main ;; "pr create") echo "https://github.com/test-org/test-repo/pull/1" ;; "pr list") ;; *) echo '[]' ;; esac
 EOF
-  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${_esd}/bin/gitleaks"
+  printf '#!/usr/bin/env bash\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${_esd}/bin/gitleaks"
   chmod +x "${_esd}/bin/"*
   # Spawn marked process sharing this test script's PID as PPID (same as post-code below).
   (
@@ -7829,7 +7959,7 @@ case "\$1 \$2" in
   *) echo '[]' ;;
 esac
 EOF
-  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  printf '#!/usr/bin/env bash\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
   printf '#!/usr/bin/env bash\nprintf "[core]\\n\\thooksPath = /tmp/x\\n" >> .git/config\nexit 0\n' > "${d}/bin/pre-commit"
   chmod +x "${d}/bin/"*
   # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
@@ -7884,7 +8014,7 @@ EOF
 #!/usr/bin/env bash
 case "$1 $2" in "api repos/test-org/test-repo") echo main ;; "issue comment") cat >/dev/null ;; *) echo '[]' ;; esac
 EOF
-  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  printf '#!/usr/bin/env bash\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
   chmod +x "${d}/bin/"*
   # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
   ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin:${PATH}" PUSH_TOKEN=tok-rec-sec GH_TOKEN=gh-rec-sec \
@@ -7937,7 +8067,7 @@ EOF
 #!/usr/bin/env bash
 case "$1 $2" in "api repos/test-org/test-repo") echo main ;; "issue comment") cat >/dev/null ;; *) echo '[]' ;; esac
 EOF
-  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  printf '#!/usr/bin/env bash\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
   chmod +x "${d}/bin/git" "${d}/bin/gh" "${d}/bin/gitleaks"
   ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
     ISSUE_NUMBER=99 REPO_DIR=repo FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false \
@@ -7985,7 +8115,7 @@ EOF
 #!/usr/bin/env bash
 case "$1 $2" in "api repos/test-org/test-repo") echo main ;; "issue comment") cat >/dev/null ;; *) echo '[]' ;; esac
 EOF
-  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  printf '#!/usr/bin/env bash\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
   cat > "${d}/bin/pre-commit" <<'EOF'
 #!/usr/bin/env bash
 echo "hook-edit-outside" >> other.txt
@@ -8050,6 +8180,7 @@ case "$1 $2" in "api repos/test-org/test-repo") echo main ;; "pr create") echo "
 EOF
   cat > "${d}/bin/gitleaks" <<EOF
 #!/usr/bin/env bash
+bash "\${GITLEAKS_STUB_COUNT}" "\$@" </dev/null >&2  # history scans check this count
 if [ "\${1:-}" = version ]; then echo 8.30.1; exit 0; fi
 if [[ "${sub}" == "withheld" && " \$* " == *" --no-git "* ]]; then exit 2; fi
 exit 0
@@ -8142,7 +8273,7 @@ EOF
 #!/usr/bin/env bash
 case "$1 $2" in "api repos/test-org/test-repo") echo main ;; "pr create") echo "https://github.com/test-org/test-repo/pull/1" ;; "pr list") ;; *) echo '[]' ;; esac
 EOF
-  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  printf '#!/usr/bin/env bash\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
   chmod +x "${d}/bin/"*
   # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
   ( cd "${d}/repo" && HOME="${d}/home" PATH="${d}/bin:${PATH}" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
@@ -8185,7 +8316,7 @@ EOF
 #!/usr/bin/env bash
 case "$1 $2" in "api repos/test-org/test-repo") echo main ;; "pr create") echo "https://github.com/test-org/test-repo/pull/1" ;; "pr list") ;; *) echo '[]' ;; esac
 EOF
-  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  printf '#!/usr/bin/env bash\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
   chmod +x "${d}/bin/"*
   # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
   ( cd "${d}/repo" && HOME="${d}/home" PATH="${d}/bin:${PATH}" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
@@ -8226,7 +8357,7 @@ EOF
 #!/usr/bin/env bash
 case "\$1 \$2" in "api repos/test-org/test-repo") echo main ;; "issue comment") cat > "${d}/comment.log" ;; *) echo '[]' ;; esac
 EOF
-  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  printf '#!/usr/bin/env bash\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
   cat > "${d}/bin/pre-commit" <<EOF
 #!/usr/bin/env bash
 mv "${rd}" "${rd}.real"
@@ -8298,7 +8429,7 @@ EOF
 #!/usr/bin/env bash
 case "$1 $2" in "api repos/test-org/test-repo") echo main ;; "issue comment") cat >/dev/null ;; *) echo '[]' ;; esac
 EOF
-  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  printf '#!/usr/bin/env bash\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
   chmod +x "${d}/bin/"*
   # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
   ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin:${PATH}" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
@@ -8345,7 +8476,7 @@ EOF
 #!/usr/bin/env bash
 case "\$1 \$2" in "api repos/test-org/test-repo") echo main ;; "issue comment") cat > "${d}/comment.log" ;; *) echo '[]' ;; esac
 EOF
-  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  printf '#!/usr/bin/env bash\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
   chmod +x "${d}/bin/git" "${d}/bin/gh" "${d}/bin/gitleaks"
   ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
     ISSUE_NUMBER=99 REPO_DIR=repo FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false \
@@ -8412,7 +8543,7 @@ case "\$1 \$2" in
   *) echo '[]' ;;
 esac
 EOF
-  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  printf '#!/usr/bin/env bash\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
   printf '#!/usr/bin/env bash\necho RAN > "%s/hook.log"\nexit 0\n' "${d}" > "${d}/bin/pre-commit"
   chmod +x "${d}/bin/git" "${d}/bin/gh" "${d}/bin/gitleaks" "${d}/bin/pre-commit"
   ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin" GITHUB_WORKSPACE="${d}/ws" PUSH_TOKEN=tok \
@@ -8496,7 +8627,7 @@ case "\$1 \$2" in
   *) echo '[]' ;;
 esac
 EOF
-    printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+    printf '#!/usr/bin/env bash\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
     if [[ "${kind}" == "tamper-link" || "${kind}" == "tamper-target" ]]; then
       mkdir -p "${d}/cache"
       cp "${SCRIPT_DIR}/../schemas/code-result.schema.json" "${d}/cache/content"
@@ -8579,7 +8710,7 @@ case "\$1 \$2" in
   *) echo '[]' ;;
 esac
 EOF
-  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  printf '#!/usr/bin/env bash\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
   chmod +x "${d}/bin/"*
   # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
   ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin:${PATH}" GH_HOST="ghemu.localhost" \

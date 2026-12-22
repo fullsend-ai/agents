@@ -13,6 +13,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=test-lib.sh
 source "${SCRIPT_DIR}/test-lib.sh"
+# gitleaks stubs report the commit count the real gitleaks would print.
+export GITLEAKS_STUB_COUNT="${SCRIPT_DIR}/test-fixtures/gitleaks-stub-count.sh"
 
 # The test target is configurable: "source" runs the .src.sh directly,
 # "bundled" runs the bundled .sh artifact.  Default: "source" (consistent
@@ -478,6 +480,7 @@ exit 0
 STUB
   cat > "${bindir}/gitleaks" <<STUB
 #!/bin/sh
+bash "\${GITLEAKS_STUB_COUNT}" "\$@" </dev/null >&2  # history scans check this count
 if [ "\$1" = version ]; then echo 8.30.1; exit 0; fi
 exit ${gitleaks_rc}
 STUB
@@ -585,7 +588,7 @@ case "${mode}" in
 esac
 exit 0
 STUB
-  printf '#!/bin/sh\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bindir}/gitleaks"
+  printf '#!/bin/sh\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bindir}/gitleaks"
   chmod +x "${bindir}/pre-commit" "${bindir}/gitleaks"
 }
 
@@ -861,7 +864,7 @@ if [ ! -f "${bin}/.once" ]; then
 fi
 exit 0
 EOF
-  printf '#!/bin/sh\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin}/gitleaks"
+  printf '#!/bin/sh\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin}/gitleaks"
   chmod +x "${bin}/pre-commit" "${bin}/gitleaks"
   local base
   base="$(git -C "${repo}" rev-parse refs/remotes/origin/main)"
@@ -901,7 +904,7 @@ if [ ! -f "${bin2}/.once" ]; then
 fi
 exit 0
 EOF
-  printf '#!/bin/sh\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin2}/gitleaks"
+  printf '#!/bin/sh\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin2}/gitleaks"
   chmod +x "${bin2}/pre-commit" "${bin2}/gitleaks"
   base="$(git -C "${repo2}" rev-parse refs/remotes/origin/main)"
   out="$(cd "${repo2}" && PATH="${bin2}:${PATH}" bash -c '
@@ -936,7 +939,7 @@ echo hi > src.py/f
 git -C src.py add f && git -C src.py commit -q -m sub
 exit 1
 EOF
-  printf '#!/bin/sh\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin3}/gitleaks"
+  printf '#!/bin/sh\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin3}/gitleaks"
   chmod +x "${bin3}/pre-commit" "${bin3}/gitleaks"
   base="$(git -C "${repo3}" rev-parse refs/remotes/origin/main)"
   out="$(cd "${repo3}" && PATH="${bin3}:${PATH}" bash -c '
@@ -993,7 +996,7 @@ echo "formatted" >> src.py
 git checkout --detach HEAD >/dev/null 2>&1
 exit 1
 EOF
-  printf '#!/bin/sh\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin5}/gitleaks"
+  printf '#!/bin/sh\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin5}/gitleaks"
   chmod +x "${bin5}/pre-commit" "${bin5}/gitleaks"
   base="$(git -C "${repo5}" rev-parse refs/remotes/origin/main)"
   out="$(cd "${repo5}" && PATH="${bin5}:${PATH}" bash -c '
@@ -1043,7 +1046,7 @@ EOF
   make_repo_fixture "${repo7}" "true" "true" "false"
   mkdir -p "${bin7}"
   printf '#!/bin/sh\nrm -f src.py\nln -s /etc/hosts src.py\nexit 1\n' > "${bin7}/pre-commit"
-  printf '#!/bin/sh\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin7}/gitleaks"
+  printf '#!/bin/sh\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin7}/gitleaks"
   chmod +x "${bin7}/pre-commit" "${bin7}/gitleaks"
   base="$(git -C "${repo7}" rev-parse refs/remotes/origin/main)"
   out="$(cd "${repo7}" && PATH="${bin7}:${PATH}" bash -c '
@@ -1078,7 +1081,7 @@ if [ ! -f "${bin8}/.once" ]; then
 fi
 exit 0
 EOF
-  printf '#!/bin/sh\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin8}/gitleaks"
+  printf '#!/bin/sh\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin8}/gitleaks"
   chmod +x "${bin8}/pre-commit" "${bin8}/gitleaks"
   base="$(git -C "${repo8}" rev-parse refs/remotes/origin/main)"
   out="$(cd "${repo8}" && PATH="${bin8}:${PATH}" bash -c '
@@ -1137,7 +1140,7 @@ if [ ! -f "${bin10}/.once" ]; then
 fi
 exit 0
 EOF
-  printf '#!/bin/sh\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin10}/gitleaks"
+  printf '#!/bin/sh\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin10}/gitleaks"
   chmod +x "${bin10}/pre-commit" "${bin10}/gitleaks"
   base="$(git -C "${repo10}" rev-parse refs/remotes/origin/main)"
   out="$(cd "${repo10}" && PATH="${bin10}:${PATH}" bash -c '
@@ -1186,7 +1189,7 @@ if [ ! -f "${bin11}/.once" ]; then
 fi
 exit 0
 EOF
-  printf '#!/bin/sh\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin11}/gitleaks"
+  printf '#!/bin/sh\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin11}/gitleaks"
   chmod +x "${bin11}/pre-commit" "${bin11}/gitleaks"
   base="$(git -C "${repo11}" rev-parse refs/remotes/origin/main)"
   out="$(cd "${repo11}" && PATH="${bin11}:${PATH}" bash -c '
@@ -1233,7 +1236,7 @@ fi
 printf '%s\n' "\$@" > "${bin12}/retry-args.log"
 exit 0
 EOF
-  printf '#!/bin/sh\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin12}/gitleaks"
+  printf '#!/bin/sh\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin12}/gitleaks"
   chmod +x "${bin12}/pre-commit" "${bin12}/gitleaks"
   base="$(git -C "${repo12}" rev-parse refs/remotes/origin/main)"
   out="$(cd "${repo12}" && PATH="${bin12}:${PATH}" bash -c '
@@ -1272,7 +1275,7 @@ EOF
   )
   mkdir -p "${bin13}"
   printf '#!/bin/sh\nrm -f other.txt\nexit 1\n' > "${bin13}/pre-commit"
-  printf '#!/bin/sh\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin13}/gitleaks"
+  printf '#!/bin/sh\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin13}/gitleaks"
   chmod +x "${bin13}/pre-commit" "${bin13}/gitleaks"
   base="$(git -C "${repo13}" rev-parse refs/remotes/origin/main)"
   out="$(cd "${repo13}" && PATH="${bin13}:${PATH}" bash -c '
@@ -1304,7 +1307,7 @@ EOF
   )
   mkdir -p "${bin14}"
   printf '#!/bin/sh\nrm -f newfile.py\nexit 1\n' > "${bin14}/pre-commit"
-  printf '#!/bin/sh\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin14}/gitleaks"
+  printf '#!/bin/sh\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin14}/gitleaks"
   chmod +x "${bin14}/pre-commit" "${bin14}/gitleaks"
   base="$(git -C "${repo14}" rev-parse refs/remotes/origin/main)"
   out="$(cd "${repo14}" && PATH="${bin14}:${PATH}" bash -c '
@@ -1340,7 +1343,7 @@ EOF
   )
   mkdir -p "${bin15}"
   printf '#!/bin/sh\nprintf "orig\\n" > app.py\nexit 1\n' > "${bin15}/pre-commit"
-  printf '#!/bin/sh\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin15}/gitleaks"
+  printf '#!/bin/sh\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin15}/gitleaks"
   chmod +x "${bin15}/pre-commit" "${bin15}/gitleaks"
   base="$(git -C "${repo15}" rev-parse refs/remotes/origin/main)"
   out="$(cd "${repo15}" && PATH="${bin15}:${PATH}" bash -c '
@@ -1366,7 +1369,7 @@ EOF
   make_repo_fixture "${repo16}" "true" "true" "false"
   mkdir -p "${bin16}"
   printf '#!/bin/sh\nrm -f src.py\necho RUN >> "%s/runs.log"\nexit 1\n' "${bin16}" > "${bin16}/pre-commit"
-  printf '#!/bin/sh\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin16}/gitleaks"
+  printf '#!/bin/sh\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin16}/gitleaks"
   chmod +x "${bin16}/pre-commit" "${bin16}/gitleaks"
   base="$(git -C "${repo16}" rev-parse refs/remotes/origin/main)"
   out="$(cd "${repo16}" && PATH="${bin16}:${PATH}" bash -c '
@@ -1393,7 +1396,7 @@ EOF
   make_repo_fixture "${repo17}" "true" "true" "false"
   mkdir -p "${bin17}"
   printf '#!/bin/sh\necho RUN >> "%s/runs.log"\nif [ -e src.py ]; then rm -f src.py; exit 1; fi\nexit 0\n' "${bin17}" > "${bin17}/pre-commit"
-  printf '#!/bin/sh\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin17}/gitleaks"
+  printf '#!/bin/sh\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "$1" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${bin17}/gitleaks"
   chmod +x "${bin17}/pre-commit" "${bin17}/gitleaks"
   base="$(git -C "${repo17}" rev-parse refs/remotes/origin/main)"
   out="$(cd "${repo17}" && PATH="${bin17}:${PATH}" bash -c '

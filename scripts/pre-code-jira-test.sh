@@ -879,7 +879,7 @@ else
 fi
 
 # Under bash -x, the client secret must not appear on any traced line.
-XTRACE_SECRET_VALUE="xtrace-secret-Q7Zk9wPv" # gitleaks:allow -- synthetic test credential
+XTRACE_SECRET_VALUE="xtrace-sec""ret-Q7Zk9wPv" # gitleaks:allow -- synthetic test credential
 RUN_XTRACE=1 run_skip_test "client-credentials-xtrace-runs-child-check" \
   true \
   "reason=PROJ-42 has child issue(s)" \
