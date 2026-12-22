@@ -20,6 +20,10 @@
 GIT_GRAPH_POLICY_SH_LOADED=1
 
 git_graph_policy_init() {
+  if declare -F clean_room_git_pins_export >/dev/null 2>&1; then
+    clean_room_git_pins_export
+    return 0
+  fi
   local count="${GIT_CONFIG_COUNT:-0}"
   [[ -n "${_GIT_GRAPH_POLICY_READY:-}" ]] && return 0
   [[ "${count}" =~ ^[0-9]+$ ]] || count=0

@@ -1,5 +1,7 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # GENERATED from post-fix.src.sh — DO NOT EDIT. Run: make script-build
+{ # bundle-sh: parse-whole-file — the closing brace is the last line
+# bundle-sh: parse-whole-file
 # Post-script: push the fix agent's commit and process structured output.
 #
 # Runs on the GitHub Actions / GitLab CI runner AFTER the sandbox is destroyed.
@@ -68,6 +70,3330 @@
 #   1  — validation failure or error (nothing pushed)
 set -euo pipefail
 
+# shellcheck source=lib/gate-run.lib.sh
+# BEGIN bundled: lib/gate-run.lib.sh
+# shellcheck shell=bash
+# gate-run.lib.sh — Launcher, resource-limit mark, process reaper, and
+# allowlisted environment for repository-controlled commands.
+
+[[ -n "${GATE_RUN_SH_LOADED:-}" ]] && return 0
+GATE_RUN_SH_LOADED=1
+
+GATE_MARK_ENABLED=0 GATE_MARK_LOCKS="" GATE_MARK_RSS="" GATE_MARK_RSS_BYTES=""
+_GATE_PER_RUN_LOCKS="" _GATE_PER_RUN_RSS_BYTES=""
+GATE_ENV=() GATE_ENV_PATH="" GATE_ENV_WITHHELD="" GATE_ENV_NOTES=()
+GATE_ENV_READY=0 GATE_ENV_REPORTED=0 GATE_TMP="" GATE_REAP_DETAIL=""
+# shellcheck disable=SC2034
+GATE_OPEN=0 GATE_RAN=0 GATE_OUTPUT=""
+_GATE_MARK_NOTICED=0 _GATE_SETPRIV_WARNED=0
+
+GATE_ENV_ALLOWED_NAMES=(
+  USER LOGNAME SHELL TERM TEMP TMP LANG LANGUAGE TZ NO_COLOR CI SKIP GITHUB_ACTIONS
+  PRE_COMMIT_HOME GOPATH GOMODCACHE GOCACHE GOROOT GOTOOLCHAIN CARGO_HOME RUSTUP_HOME
+  GOPRIVATE GONOSUMDB GONOPROXY VIRTUAL_ENV PIP_CACHE_DIR UV_CACHE_DIR NPM_CONFIG_CACHE
+  NODE_PATH SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE REQUESTS_CA_BUNDLE
+  NODE_EXTRA_CA_CERTS GIT_SSL_CAINFO GIT_SSL_CAPATH
+  HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+  PIP_INDEX_URL PIP_EXTRA_INDEX_URL
+)
+
+_gate_fatal() {
+  if declare -F clean_room_fatal >/dev/null 2>&1; then clean_room_fatal "$1"; fi
+  printf '::error::%s\n' "$1" >&2; exit 1
+}
+
+_gate_notice_once() {
+  [[ -z "${_CLEAN_ROOM_FD:-}" && "${_GATE_MARK_NOTICED}" -eq 0 ]] || return 0
+  _GATE_MARK_NOTICED=1; printf 'gate-run: %s\n' "$1" >&2
+}
+
+gate_mark_init() {
+  local locks_h="" rss_h="" run_id="${PPID:-}"
+  GATE_MARK_ENABLED=0 GATE_MARK_LOCKS="" GATE_MARK_RSS="" GATE_MARK_RSS_BYTES=""
+  _GATE_PER_RUN_LOCKS="" _GATE_PER_RUN_RSS_BYTES=""
+  if [[ ! -r /proc/self/limits ]] || ! locks_h="$(ulimit -Hx 2>/dev/null)" || [[ -z "${locks_h}" ]]; then
+    if [[ "${OSTYPE:-}" == linux* && -n "${CI:-}${GITHUB_ACTIONS:-}" ]]; then
+      _gate_fatal "gate_mark_init: /proc/self/limits or ulimit -Hx unavailable on Linux in CI"
+    fi
+    _gate_notice_once "/proc/self/limits or ulimit -x unavailable — process containment disabled"
+    return 0
+  fi
+  rss_h="$(ulimit -Hm 2>/dev/null || true)"
+  if [[ "${run_id}" =~ ^[0-9]+$ ]] && (( run_id > 0 && run_id < 4194304 )); then
+    _GATE_PER_RUN_LOCKS=$((1048576 + run_id))
+    _GATE_PER_RUN_RSS_BYTES=$(((1048576 + 4194304 - run_id) * 1024))
+  fi
+  if [[ "${locks_h}" == "unlimited" && "${rss_h}" == "unlimited" && -n "${_GATE_PER_RUN_LOCKS}" ]]; then
+    GATE_MARK_LOCKS="${_GATE_PER_RUN_LOCKS}"
+    GATE_MARK_RSS=$((1048576 + 4194304 - run_id))
+    GATE_MARK_RSS_BYTES="${_GATE_PER_RUN_RSS_BYTES}"
+    GATE_MARK_ENABLED=1; return 0
+  fi
+  if [[ "${locks_h}" == "unlimited" ]]; then GATE_MARK_LOCKS=1048576
+  elif [[ "${locks_h}" =~ ^[0-9]+$ ]] && (( ${#locks_h} <= 18 && locks_h > 0 )); then GATE_MARK_LOCKS=$((locks_h - 1))
+  else
+    if [[ -n "${_GATE_PER_RUN_LOCKS}" ]]; then
+      GATE_MARK_LOCKS="${_GATE_PER_RUN_LOCKS}" GATE_MARK_RSS_BYTES="${_GATE_PER_RUN_RSS_BYTES}" GATE_MARK_ENABLED=1
+      gate_reap || true
+    fi
+    _gate_fatal "gate_mark_init: hard file-locks limit is zero or unusable (${locks_h})"
+  fi
+  GATE_MARK_ENABLED=1
+  _gate_notice_once "finite resource limit — using shared mark; concurrent jobs under this user are not kept apart"
+}
+
+_gate_proc_status() {
+  local line="" rest=""
+  _GPS_RUID="" _GPS_EUID="" _GPS_STATE="" _GPS_PPID="" _GPS_NAME=""
+  {
+    while IFS= read -r line; do
+      case "${line}" in
+        Name:*)  rest="${line#Name:}";  _GPS_NAME="${rest#"${rest%%[![:space:]]*}"}" ;;
+        State:*) rest="${line#State:}"; rest="${rest#"${rest%%[![:space:]]*}"}"; _GPS_STATE="${rest:0:1}" ;;
+        PPid:*)  read -r _GPS_PPID _ <<< "${line#PPid:}" ;;
+        Uid:*)   read -r _GPS_RUID _GPS_EUID _ <<< "${line#Uid:}" ;;
+      esac
+    done < "/proc/$1/status"
+  } 2>/dev/null || return 1
+  [[ -n "${_GPS_STATE}" && -n "${_GPS_RUID}" ]]
+}
+
+_gate_proc_matches_mark() {
+  local line="" _soft="" locks_h="" rss_h=""
+  {
+    while IFS= read -r line; do
+      case "${line}" in
+        "Max file locks"*) read -r _soft locks_h _ <<< "${line#Max file locks}" ;;
+        "Max resident set"*) read -r _soft rss_h _ <<< "${line#Max resident set}" ;;
+      esac
+    done < "/proc/$1/limits"
+  } 2>/dev/null || return 1
+  [[ "${locks_h}" =~ ^[0-9]+$ ]] && (( ${#locks_h} <= 18 )) || return 1
+  if (( locks_h <= GATE_MARK_LOCKS )); then
+    if [[ -z "${GATE_MARK_RSS_BYTES}" ]]; then return 0; fi
+    if [[ "${rss_h}" =~ ^[0-9]+$ ]] && (( ${#rss_h} <= 18 && rss_h <= GATE_MARK_RSS_BYTES )); then return 0; fi
+  fi
+  if [[ -n "${_GATE_PER_RUN_LOCKS}" && "${rss_h}" =~ ^[0-9]+$ ]] \
+     && (( ${#rss_h} <= 18 && locks_h <= _GATE_PER_RUN_LOCKS && rss_h <= _GATE_PER_RUN_RSS_BYTES )); then
+    return 0
+  fi
+  return 1
+}
+
+_gate_marked_pids_into() {
+  local -n _gmpi_out="$1"
+  _gmpi_out=()
+  [[ "${GATE_MARK_ENABLED:-0}" == "1" ]] || return 0
+  local anc=" $$ ${BASHPID} " cur="${BASHPID}" depth=0 entry="" pid="" tstatus="" line="" rest="" running=0
+  while [[ "${cur}" =~ ^[0-9]+$ ]] && (( cur > 1 && depth < 64 )); do
+    _gate_proc_status "${cur}" || break
+    cur="${_GPS_PPID}"; [[ -n "${cur}" ]] || break
+    anc+="${cur} "; depth=$((depth + 1))
+  done
+  for entry in /proc/[0-9]*; do
+    pid="${entry#/proc/}"
+    if [[ "${anc}" == *" ${pid} "* ]]; then continue; fi
+    _gate_proc_status "${pid}" || continue
+    [[ "${_GPS_RUID}" == "${EUID}" || "${_GPS_EUID}" == "${EUID}" ]] || continue
+    if [[ "${_GPS_STATE}" == "Z" ]]; then
+      running=0
+      for tstatus in "/proc/${pid}/task/"*/status; do
+        [[ -r "${tstatus}" ]] || continue
+        {
+          while IFS= read -r line; do
+            if [[ "${line}" == State:* ]]; then
+              rest="${line#State:}"; rest="${rest#"${rest%%[![:space:]]*}"}"
+              if [[ -n "${rest}" && "${rest:0:1}" != "Z" ]]; then running=1; fi
+              break
+            fi
+          done < "${tstatus}"
+        } 2>/dev/null || continue
+        if (( running )); then break; fi
+      done
+      if (( ! running )); then continue; fi
+    fi
+    _gate_proc_matches_mark "${pid}" || continue
+    _gmpi_out+=("${pid}")
+  done
+}
+
+gate_marked_pids() {
+  local -a pids=()
+  local pid=""
+  _gate_marked_pids_into pids
+  for pid in ${pids[@]+"${pids[@]}"}; do printf '%s\n' "${pid}"; done
+}
+
+_gate_pause() {
+  local rc=0
+  if [[ -r /proc/self/limits ]]; then
+    { read -r -t 0.1 <> <(:); } 2>/dev/null || rc=$?
+    if (( rc > 128 )); then return 0; fi
+  fi
+  command -p sleep 0.1 2>/dev/null || true
+}
+
+_gate_sanitized_name() {
+  if _gate_proc_status "$1"; then printf '%s' "${_GPS_NAME//[^A-Za-z0-9._-]/_}"; else printf 'unknown'; fi
+}
+
+gate_reap() {
+  GATE_REAP_DETAIL=""
+  [[ "${GATE_MARK_ENABLED:-0}" == "1" ]] || return 0
+  local round=0 empty_streak=0 pid="" seen=" "
+  local -a pids=() stopped_names=() left_names=()
+  for (( round = 1; round <= 50; round++ )); do
+    _gate_marked_pids_into pids
+    if (( ${#pids[@]} == 0 )); then
+      empty_streak=$((empty_streak + 1))
+      if (( empty_streak >= 2 )); then
+        if (( ${#stopped_names[@]} > 0 )); then printf 'gate_reap: stopped marked process(es): %s\n' "${stopped_names[*]}" >&2; fi
+        return 0
+      fi
+      _gate_pause; continue
+    fi
+    empty_streak=0
+    for pid in "${pids[@]}"; do
+      if [[ "${seen}" != *" ${pid} "* ]]; then seen+="${pid} "; stopped_names+=("$(_gate_sanitized_name "${pid}")"); fi
+    done
+    kill -STOP "${pids[@]}" 2>/dev/null || true
+    kill -KILL "${pids[@]}" 2>/dev/null || true
+    _gate_pause
+  done
+  _gate_marked_pids_into pids
+  for pid in ${pids[@]+"${pids[@]}"}; do left_names+=("$(_gate_sanitized_name "${pid}")"); done
+  GATE_REAP_DETAIL="marked process(es) could not be stopped: ${left_names[*]:-unknown}"
+  printf 'gate_reap: %s\n' "${GATE_REAP_DETAIL}" >&2
+  return 1
+}
+
+_gate_env_allowed() {
+  local n=""
+  case "$1" in LC_*|XDG_*_HOME|GIT_AUTHOR_*|GIT_COMMITTER_*|PATH|HOME|TMPDIR) return 0 ;; esac
+  for n in "${GATE_ENV_ALLOWED_NAMES[@]}"; do if [[ "$1" == "${n}" ]]; then return 0; fi; done
+  return 1
+}
+
+_gate_env_userinfo_free() {
+  local url="$1" allow_path="${2:-}" scheme="" rest="" authority="" suffix="" hostport=""
+  local scheme_re='^([A-Za-z][A-Za-z0-9+.-]*://)(.*)$'
+  local host_re='^(\[[0-9A-Fa-f:.]+(%25[A-Za-z0-9._-]+)?\]|[A-Za-z0-9][A-Za-z0-9._-]*)(:[0-9]+)?$'
+  if [[ "${url}" =~ ${scheme_re} ]]; then scheme="${BASH_REMATCH[1]}" rest="${BASH_REMATCH[2]}"; else rest="${url}"; fi
+  authority="${rest%%[/?#]*}"; suffix="${rest#"${authority}"}"
+  if [[ -n "${allow_path}" ]]; then [[ -z "${suffix}" || ( "${suffix}" == /* && "${suffix}" != *[@?#]* ) ]] || return 1
+  else [[ -z "${suffix}" || "${suffix}" == / ]] || return 1; fi
+  hostport="${authority##*@}"
+  [[ "${hostport}" =~ ${host_re} ]] || return 1
+  printf '%s%s%s' "${scheme}" "${hostport}" "${suffix}"
+}
+
+gate_env_build() {
+  local orig_home="${_CLEAN_ROOM_HOME:-${HOME:-}}" orig_path="${_CLEAN_ROOM_PATH:-${PATH:-}}"
+  local name="" val="" stripped="" u="" out="" ok=1
+  local -a withheld_names=() urls=()
+  GATE_ENV=() GATE_ENV_NOTES=()
+  GATE_ENV_PATH="${orig_home:+${orig_home}/.local/bin:}${orig_path}"
+  if [[ -n "${orig_home}" ]]; then GATE_ENV+=("HOME=${orig_home}"); fi
+  while IFS= read -r name; do
+    case "${name}" in PATH|HOME|TMPDIR|CLEAN_ROOM_*|_CLEAN_ROOM_*) continue ;; esac
+    if ! _gate_env_allowed "${name}"; then withheld_names+=("${name}"); continue; fi
+    val="${!name}"
+    case "${name}" in
+      HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|http_proxy|https_proxy|all_proxy)
+        if [[ -z "${val}" ]]; then GATE_ENV+=("${name}=")
+        elif stripped="$(_gate_env_userinfo_free "${val}")"; then
+          [[ "${stripped}" == "${val}" ]] || GATE_ENV_NOTES+=("gate environment: ${name} passed without userinfo")
+          GATE_ENV+=("${name}=${stripped}")
+        else GATE_ENV_NOTES+=("gate environment: ${name} withheld (not a plain proxy address)"); withheld_names+=("${name}"); fi ;;
+      PIP_INDEX_URL|PIP_EXTRA_INDEX_URL)
+        if [[ -z "${val}" ]]; then GATE_ENV+=("${name}=")
+        else
+          ok=1 out=""; read -r -a urls <<< "${val}"
+          for u in ${urls[@]+"${urls[@]}"}; do
+            if stripped="$(_gate_env_userinfo_free "${u}" path)"; then out+="${out:+ }${stripped}"; else ok=0; fi
+          done
+          if (( ok )); then
+            [[ "${out}" == "${val}" ]] || GATE_ENV_NOTES+=("gate environment: ${name} passed without userinfo")
+            GATE_ENV+=("${name}=${out}")
+          else GATE_ENV_NOTES+=("gate environment: ${name} withheld (not a plain index URL)"); withheld_names+=("${name}"); fi
+        fi ;;
+      *) GATE_ENV+=("${name}=${val}") ;;
+    esac
+  done < <(compgen -e)
+  GATE_ENV_WITHHELD="${withheld_names[*]:-}" GATE_ENV_READY=1
+}
+
+gate_env_report() {
+  if (( GATE_ENV_REPORTED )); then return 0; fi
+  GATE_ENV_REPORTED=1
+  local note=""
+  for note in ${GATE_ENV_NOTES[@]+"${GATE_ENV_NOTES[@]}"}; do printf '%s\n' "${note}" >&2; done
+  if [[ -n "${GATE_ENV_WITHHELD}" ]]; then
+    printf 'Pre-commit gate environment: these variables are not passed to repository hooks or installers: %s\n' "${GATE_ENV_WITHHELD}"
+  fi
+}
+
+gate_has() {
+  local cmd="$1" dir=""
+  local -a dirs=()
+  if [[ "${cmd}" == */* ]]; then [[ -f "${cmd}" && -x "${cmd}" ]]; return; fi
+  IFS=: read -r -a dirs <<< "${GATE_ENV_PATH:-${PATH:-}}"
+  for dir in ${dirs[@]+"${dirs[@]}"}; do
+    [[ -n "${dir}" ]] || dir="."
+    if [[ -f "${dir}/${cmd}" && -x "${dir}/${cmd}" ]]; then return 0; fi
+  done
+  return 1
+}
+
+_gate_exec_child() {
+  local setpriv_bin="$1" env_bin="$2" n_env="$3" entry="" fd="" fd_dir=""
+  shift 3
+  local -a run_env=("${@:1:${n_env}}")
+  shift "${n_env}"
+  if [[ "${GATE_MARK_ENABLED}" == "1" ]]; then
+    ulimit -x "${GATE_MARK_LOCKS}" || exit 126
+    if [[ -n "${GATE_MARK_RSS}" ]]; then ulimit -m "${GATE_MARK_RSS}" || exit 126; fi
+  fi
+  if [[ -d /proc/self/fd ]]; then fd_dir="/proc/self/fd"; elif [[ -d /dev/fd ]]; then fd_dir="/dev/fd"; fi
+  if [[ -n "${fd_dir}" ]]; then
+    for entry in "${fd_dir}"/*; do
+      fd="${entry##*/}"
+      if [[ "${fd}" =~ ^[0-9]+$ ]] && (( fd > 2 )); then eval "exec ${fd}>&-" 2>/dev/null || true; fi
+    done
+  else
+    for (( fd = 3; fd <= 64; fd++ )); do eval "exec ${fd}>&-" 2>/dev/null || true; done
+  fi
+  if [[ -n "${setpriv_bin}" ]]; then exec "${setpriv_bin}" --no-new-privs "${env_bin}" -i "${run_env[@]}" "$@" </dev/null; fi
+  exec "${env_bin}" -i "${run_env[@]}" "$@" </dev/null
+}
+
+_gate_find_setpriv() {
+  if declare -F trusted_tool_path >/dev/null 2>&1 && [[ -n "${TRUSTED_TOOLS_PATH:-}" ]]; then
+    trusted_tool_path setpriv 2>/dev/null || true
+  else
+    command -v setpriv 2>/dev/null || true
+  fi
+}
+
+gate_setpriv_missing() {
+  [[ "${OSTYPE:-}" == linux* ]] && (( EUID != 0 )) && [[ -z "$(_gate_find_setpriv)" ]]
+}
+
+gate_run() {
+  (( BASH_SUBSHELL == 0 )) || _gate_fatal "gate_run must not be called inside a subshell or command substitution"
+  [[ -z "${GATE_TAMPER:-}" ]] || return 125
+  if [[ "${GATE_MARK_ENABLED}" -eq 0 && -r /proc/self/limits ]]; then gate_mark_init; fi
+  if (( ! GATE_ENV_READY )); then gate_env_build; fi
+  gate_env_report
+  if [[ -z "${GATE_TMP}" || ! -d "${GATE_TMP}" || -L "${GATE_TMP}" ]]; then
+    local base="${_CLEAN_ROOM_TMPBASE:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}"
+    GATE_TMP="$(mktemp -d "${base%/}/gate.XXXXXX")" || _gate_fatal "gate_run: failed to create GATE_TMP"
+    chmod 700 "${GATE_TMP}" 2>/dev/null || true
+  fi
+  local setpriv_bin="" env_bin=""
+  if declare -F trusted_tool_path >/dev/null 2>&1 && [[ -n "${TRUSTED_TOOLS_PATH:-}" ]]; then
+    env_bin="$(trusted_tool_path env 2>/dev/null || true)"
+  else
+    env_bin="$(command -v env 2>/dev/null || true)"
+  fi
+  [[ -n "${env_bin}" ]] || { [[ -x /usr/bin/env ]] && env_bin=/usr/bin/env || env_bin=/bin/env; }
+  [[ -x "${env_bin}" ]] || _gate_fatal "gate_run: env binary not found"
+  if [[ "${OSTYPE:-}" == linux* ]]; then
+    setpriv_bin="$(_gate_find_setpriv)"
+    if [[ -z "${setpriv_bin}" ]]; then
+      if (( EUID != 0 )); then
+        _gate_fatal "setup-error: setpriv is required on Linux for non-root jobs"
+      elif (( ! _GATE_SETPRIV_WARNED )); then
+        _GATE_SETPRIV_WARNED=1
+        printf '::warning::setpriv not found on Linux; running gate without --no-new-privs (root job)\n' >&2
+      fi
+    fi
+  fi
+  local hook_path="${GATE_PATH_PREFIX:+${GATE_PATH_PREFIX}:}${GATE_ENV_PATH}"
+  local -a run_env=(${GATE_ENV[@]+"${GATE_ENV[@]}"} "PATH=${hook_path}" "TMPDIR=${GATE_TMP}")
+  if declare -F gate_baseline >/dev/null 2>&1; then gate_baseline; fi
+  # shellcheck disable=SC2034
+  GATE_OPEN=1 GATE_RAN=1 GATE_OUTPUT=""
+  local cap_file="" rc=0
+  if [[ "${GATE_STREAM:-0}" != "1" ]]; then
+    cap_file="$(mktemp "${TMPDIR:-/tmp}/gate-out.XXXXXX")" || _gate_fatal "gate_run: failed to create capture file"
+    ( _gate_exec_child "${setpriv_bin}" "${env_bin}" "${#run_env[@]}" "${run_env[@]}" "$@" ) >"${cap_file}" 2>&1 &
+    wait $! || rc=$?
+  else
+    ( _gate_exec_child "${setpriv_bin}" "${env_bin}" "${#run_env[@]}" "${run_env[@]}" "$@" ) &
+    wait $! || rc=$?
+  fi
+  if ! gate_reap; then
+    if [[ -n "${cap_file}" ]]; then rm -rf -- "${cap_file}" 2>/dev/null || true; fi
+    _gate_fatal "gate_run: ${GATE_REAP_DETAIL:-marked process could not be stopped}"
+  fi
+  if [[ -n "${cap_file}" ]]; then
+    # shellcheck disable=SC2034
+    if [[ -f "${cap_file}" && ! -L "${cap_file}" ]]; then GATE_OUTPUT="$(<"${cap_file}")"; fi
+    rm -rf -- "${cap_file}" 2>/dev/null || true
+  fi
+  if declare -F gate_barrier >/dev/null 2>&1; then gate_barrier
+  else
+    # shellcheck disable=SC2034
+    GATE_OPEN=0
+  fi
+  return "${rc}"
+}
+# END bundled: lib/gate-run.lib.sh
+# shellcheck source=lib/clean-room.lib.sh
+# BEGIN bundled: lib/clean-room.lib.sh
+# shellcheck shell=bash
+# clean-room.lib.sh — Entry, barrier, git pins & sanitize, file pins, and gh/git_net helpers.
+
+[[ -n "${CLEAN_ROOM_SH_LOADED:-}" ]] && return 0
+CLEAN_ROOM_SH_LOADED=1
+
+_CLEAN_ROOM_ACTIVE=0 _CLEAN_ROOM_NO_XTRACE=0 _CLEAN_ROOM_GIT_PINS_READY=0
+# shellcheck disable=SC2034
+CLEAN_ROOM_FATAL=0
+GATE_TAMPER="" TRUSTED_TOOLS_START_PATH="" TRUSTED_TOOLS_PATH=""
+_CR_PRIVATE_HOME="" _CR_REPO_DIR="" _CR_SAFE_DIRS=()
+_CR_ID_AUTHOR_NAME="" _CR_ID_AUTHOR_EMAIL="" _CR_ID_COMMITTER_NAME="" _CR_ID_COMMITTER_EMAIL=""
+_CR_ID_USER_NAME="" _CR_ID_USER_EMAIL=""
+_CR_BASE_SET=0 _CR_BASE_REFS="" _CR_BASE_SYMREF="" _CR_BASE_HEAD="" _CR_BASE_CFG_SHA="" _CR_BASE_OP_STATE=""
+_CR_LAST_PRE_CONFIG_SHA="" _CR_LAST_HAD_WORKTREE_CFG=0
+
+_CR_STASH_FIXED=" PUSH_TOKEN GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_WORKFLOW_TOKEN REVIEW_TOKEN GITLAB_TOKEN CI_JOB_TOKEN FULLSEND_JOB_TOKEN FULLSEND_FORGE_TOKEN FULLSEND_GITLAB_POLLER_TOKEN FULLSEND_GITLAB_ANALYST_TOKEN FULLSEND_GITLAB_CODER_TOKEN FULLSEND_BOT_ROLE_TOKEN FULLSEND_DISPATCH_SECRET FULLSEND_ID_TOKEN CI_REPOSITORY_URL CI_REGISTRY_PASSWORD CI_DEPENDENCY_PROXY_PASSWORD ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_RUNTIME_TOKEN GOOGLE_APPLICATION_CREDENTIALS GCP_OIDC_TOKEN_FILE FULLSEND_GCP_OIDC_URL FULLSEND_GCP_OIDC_AUTH_FILE CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE OTEL_EXPORTER_OTLP_HEADERS JIRA_TOKEN JIRA_USER_EMAIL FULLSEND_JIRA_TOKEN FULLSEND_JIRA_EMAIL FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET "
+
+clean_room_fatal() {
+  trap - ERR
+  # shellcheck disable=SC2034
+  CLEAN_ROOM_FATAL=1 POST_FAILURE_REPORTED=true
+  printf '::error::%s\n' "$1" >&2; exit 1
+}
+
+_cr_has_ctrl() { local LC_ALL=C; [[ "$1" =~ [[:cntrl:]] ]]; }
+
+_cr_pin_maps_init() {
+  if [[ "$(declare -p _CR_PIN_PATH 2>/dev/null || true)" != "declare -A "* ]]; then
+    declare -gA _CR_PIN_PATH=() _CR_PIN_HASH=()
+  fi
+}
+
+gh() {
+  local _x=0 _rc=0
+  if [[ $- == *x* ]]; then _x=1; set +x; fi
+  (
+    if [[ -n "${GH_TOKEN:-}" ]]; then
+      export GH_TOKEN
+      if [[ -n "${GH_HOST:-}" ]]; then
+        # shellcheck disable=SC2030 # enterprise token vars are scoped to this child gh call on purpose
+        export GH_ENTERPRISE_TOKEN="${GH_TOKEN}"
+        # shellcheck disable=SC2030 # enterprise token vars are scoped to this child gh call on purpose
+        export GITHUB_ENTERPRISE_TOKEN="${GH_TOKEN}"
+      else
+        unset GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+      fi
+    else
+      unset GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+    fi
+    command gh "$@"
+  ) || _rc=$?
+  if (( _x && ! _CLEAN_ROOM_NO_XTRACE )); then set -x; fi
+  return "${_rc}"
+}
+
+trusted_sha256() {
+  local tool="" hash=""
+  if tool="$(command -p -v sha256sum 2>/dev/null)" && [[ "${tool}" == /* ]]; then
+    read -r hash _ < <("${tool}" -- "$1" 2>/dev/null) || return 1
+  elif tool="$(command -p -v shasum 2>/dev/null)" && [[ "${tool}" == /* ]]; then
+    read -r hash _ < <("${tool}" -a 256 -- "$1" 2>/dev/null) || return 1
+  else return 1; fi
+  [[ "${hash}" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s\n' "${hash}"
+}
+
+_cr_path_root_unwritable() {
+  local p="$1" uid="" mode=""
+  if [[ "${OSTYPE:-}" == darwin* ]]; then read -r uid mode <<< "$(command -p stat -f '%u %Lp' -- "${p}" 2>/dev/null)" || return 1
+  else read -r uid mode <<< "$(command -p stat -c '%u %a' -- "${p}" 2>/dev/null)" || return 1; fi
+  [[ "${uid}" =~ ^[0-9]+$ && "${mode}" =~ ^[0-7]+$ ]] && (( uid == 0 && (8#${mode} & 0002) == 0 )) || return 1
+  if (( EUID != 0 )) && [[ -w "${p}" ]]; then return 1; fi
+}
+
+_cr_vouched() {
+  [[ "${TRUSTED_TOOLS_TEST_HARNESS:-}" == "agents-test-lib" ]] || return 1
+  local target="$1" target_p="" home="" home_p="" dir="" dir_p="" entry="" entry_p=""
+  local -a dirs=() path_dirs=()
+  target_p="$(cd -P -- "${target}" 2>/dev/null && pwd -P)" || target_p="${target}"
+  if [[ "${_CLEAN_ROOM_HOME:-${HOME:-}}" == /?* ]]; then
+    home="${_CLEAN_ROOM_HOME:-${HOME}}"; home="${home%/}"
+    home_p="$(cd -P -- "${home}" 2>/dev/null && pwd -P)" || home_p="${home}"
+  fi
+  IFS=: read -r -a dirs <<< "${TRUSTED_TOOLS_TEST_DIRS:-}"
+  IFS=: read -r -a path_dirs <<< "${TRUSTED_TOOLS_START_PATH:-${PATH}}"
+  for dir in ${dirs[@]+"${dirs[@]}"}; do
+    [[ "${dir}" == /?* ]] || continue
+    dir="${dir%/}"; dir_p="$(cd -P -- "${dir}" 2>/dev/null && pwd -P)" || dir_p="${dir}"
+    if ! [[ "${target}" == "${dir}" || "${target}" == "${dir}/"* || "${target_p}" == "${dir_p}" || "${target_p}" == "${dir_p}/"* ]]; then continue; fi
+    if [[ -n "${home}" ]] && [[ "${home}" == "${dir}" || "${home_p}" == "${dir_p}" ]]; then continue; fi
+    for entry in ${path_dirs[@]+"${path_dirs[@]}"}; do
+      entry="${entry%/}"; [[ -n "${entry}" ]] || continue
+      if [[ "${entry}" == "${dir}" ]]; then continue 2; fi
+      entry_p="$(cd -P -- "${entry}" 2>/dev/null && pwd -P)" || entry_p=""
+      if [[ -n "${entry_p}" && "${entry_p}" == "${dir_p}" ]]; then continue 2; fi
+    done
+    return 0
+  done
+  return 1
+}
+
+_cr_dir_trusted() {
+  local d="$1"
+  while :; do
+    [[ -d "${d}" ]] && _cr_path_root_unwritable "${d}" || return 1
+    [[ "${d}" == / ]] && return 0
+    d="${d%/*}"; [[ -n "${d}" ]] || d=/
+  done
+}
+
+_cr_file_trusted() {
+  local p="$1" parent="" target="" hops=0 rl="" c="" up=""
+  rl="$(command -p -v readlink 2>/dev/null)" || return 1
+  while :; do
+    parent="${p%/*}"; [[ -n "${parent}" ]] || parent=/
+    c="${parent}"
+    while [[ -n "${c}" && "${c}" != / ]]; do
+      if [[ -L "${c}" ]]; then up="${c%/*}"; _cr_path_root_unwritable "${up:-/}" || return 1; fi
+      c="${c%/*}"
+    done
+    parent="$(cd -P -- "${parent}" 2>/dev/null && pwd -P)" || return 1
+    _cr_dir_trusted "${parent}" || return 1
+    [[ -L "${p}" ]] || break
+    hops=$((hops + 1)); (( hops <= 40 )) || return 1
+    target="$("${rl}" -- "${p}")" || return 1
+    case "${target}" in /*) p="${target}" ;; *) p="${parent%/}/${target}" ;; esac
+  done
+  [[ -f "${p}" && -x "${p}" ]] && _cr_path_root_unwritable "${p}"
+}
+
+_cr_build_trusted_path() {
+  local start_path="$1" orig_home="$2" entry="" resolved="" out="" home="" home_p="" p="" up="" bad=0
+  local -a config_entries=()
+  TRUSTED_TOOLS_START_PATH="${start_path}"
+  if [[ "${orig_home}" == /?* ]]; then
+    home="${orig_home%/}"; home_p="$(cd -P -- "${home}" 2>/dev/null && pwd -P)" || home_p="${home}"
+  fi
+  IFS=: read -r -a config_entries <<< "${start_path}"
+  for entry in ${config_entries[@]+"${config_entries[@]}"}; do
+    [[ "${entry}" == /* ]] || continue
+    [[ "${entry}" == / ]] || entry="${entry%/}"
+    [[ -d "${entry}" ]] || continue
+    if [[ -n "${home}" ]] && [[ "${entry}" == "${home}/.local/bin" || "${entry}" == "${home}/.local/bin/"* ]]; then continue; fi
+    if _cr_vouched "${entry}"; then
+      if [[ ":${out}:" != *":${entry}:"* ]]; then out="${out:+${out}:}${entry}"; fi
+      continue
+    fi
+    if [[ -n "${home}" ]] && [[ "${entry}" == "${home}" || "${entry}" == "${home}/"* ]]; then continue; fi
+    p="${entry}" bad=0
+    while [[ -n "${p}" && "${p}" != / ]]; do
+      if [[ -L "${p}" ]]; then up="${p%/*}"; _cr_path_root_unwritable "${up:-/}" || { bad=1; break; }; fi
+      p="${p%/*}"
+    done
+    (( bad )) && continue
+    resolved="$(cd -P -- "${entry}" 2>/dev/null && pwd -P)" || continue
+    if [[ -n "${home_p}" ]] && [[ "${resolved}" == "${home_p}" || "${resolved}" == "${home_p}/"* ]]; then continue; fi
+    _cr_dir_trusted "${resolved}" || continue
+    if [[ ":${out}:" != *":${resolved}:"* ]]; then out="${out:+${out}:}${resolved}"; fi
+  done
+  TRUSTED_TOOLS_PATH="${out}"
+}
+
+trusted_tool_path() {
+  local dir=""
+  local -a dirs=()
+  IFS=: read -r -a dirs <<< "${TRUSTED_TOOLS_PATH}"
+  for dir in ${dirs[@]+"${dirs[@]}"}; do
+    [[ -n "${dir}" && -f "${dir}/$1" && -x "${dir}/$1" ]] || continue
+    if _cr_vouched "${dir}" || _cr_file_trusted "${dir}/$1"; then printf '%s\n' "${dir}/$1"; return 0; fi
+    return 1
+  done
+  return 1
+}
+
+_cr_path_untrusted_reason() {
+  local p="$1" uid="" mode=""
+  if [[ "${OSTYPE:-}" == darwin* ]]; then
+    read -r uid mode <<< "$(command -p stat -f '%u %Lp' -- "${p}" 2>/dev/null)" || { printf '%s cannot be inspected\n' "${p}"; return 0; }
+  else
+    read -r uid mode <<< "$(command -p stat -c '%u %a' -- "${p}" 2>/dev/null)" || { printf '%s cannot be inspected\n' "${p}"; return 0; }
+  fi
+  if ! [[ "${uid}" =~ ^[0-9]+$ && "${mode}" =~ ^[0-7]+$ ]]; then
+    printf '%s cannot be inspected\n' "${p}"; return 0
+  fi
+  if (( uid != 0 )); then
+    printf '%s is owned by uid %s, expected root\n' "${p}" "${uid}"; return 0
+  fi
+  if (( (8#${mode} & 0002) != 0 )); then
+    printf '%s is writable by others (mode %s)\n' "${p}" "${mode}"; return 0
+  fi
+  if (( EUID != 0 )) && [[ -w "${p}" ]]; then
+    printf '%s is writable by the job user\n' "${p}"; return 0
+  fi
+  return 1
+}
+
+_cr_dir_untrusted_reason() {
+  local entry="$1" orig_home="${_CLEAN_ROOM_HOME:-${HOME:-}}" home="" home_p="" p="" up="" resolved="" d="" reason=""
+  [[ "${entry}" == / ]] || entry="${entry%/}"
+  if [[ "${orig_home}" == /?* ]]; then
+    home="${orig_home%/}"; home_p="$(cd -P -- "${home}" 2>/dev/null && pwd -P)" || home_p="${home}"
+  fi
+  if [[ -n "${home}" ]] && [[ "${entry}" == "${home}" || "${entry}" == "${home}/"* ]]; then
+    printf "%s is inside the job user's home directory\n" "${entry}"; return 0
+  fi
+  p="${entry}"
+  while [[ -n "${p}" && "${p}" != / ]]; do
+    if [[ -L "${p}" ]]; then
+      up="${p%/*}"; [[ -n "${up}" ]] || up=/
+      if ! _cr_path_root_unwritable "${up}"; then
+        printf '%s is reached through a symlink in a directory the job user can write\n' "${entry}"; return 0
+      fi
+    fi
+    p="${p%/*}"
+  done
+  resolved="$(cd -P -- "${entry}" 2>/dev/null && pwd -P)" || { printf '%s cannot be resolved\n' "${entry}"; return 0; }
+  if [[ -n "${home_p}" ]] && [[ "${resolved}" == "${home_p}" || "${resolved}" == "${home_p}/"* ]]; then
+    printf "%s is inside the job user's home directory\n" "${entry}"; return 0
+  fi
+  d="${resolved}"
+  while :; do
+    if reason="$(_cr_path_untrusted_reason "${d}")"; then
+      printf '%s\n' "${reason}"; return 0
+    fi
+    [[ "${d}" == / ]] && break
+    d="${d%/*}"; [[ -n "${d}" ]] || d=/
+  done
+  return 1
+}
+
+trusted_tools_require() {
+  local name="" where="" reason="" missing=0 excluded=0
+  for name in "$@"; do
+    trusted_tool_path "${name}" >/dev/null && continue
+    where=""
+    if [[ -n "${TRUSTED_TOOLS_PATH}" ]]; then where="$(PATH="${TRUSTED_TOOLS_PATH}" command -v "${name}" 2>/dev/null || true)"; fi
+    if [[ "${where}" == /* ]]; then
+      printf 'ERROR: required tool %s resolves to %s, which fails trusted-tool checks\n' "${name}" "${where}" >&2
+    else
+      where=""
+      if [[ -n "${TRUSTED_TOOLS_START_PATH:-${PATH}}" ]]; then where="$(PATH="${TRUSTED_TOOLS_START_PATH:-${PATH}}" command -v "${name}" 2>/dev/null || true)"; fi
+      if [[ "${where}" == /* ]]; then
+        reason="$(_cr_dir_untrusted_reason "${where%/*}" || true)"
+        if [[ -n "${reason}" ]]; then
+          printf 'ERROR: required tool %s is only in %s, which is excluded from the trusted PATH: %s\n' "${name}" "${where%/*}" "${reason}" >&2
+        else
+          printf 'ERROR: required tool %s is only in %s, which is excluded from the trusted PATH\n' "${name}" "${where%/*}" >&2
+        fi
+        excluded=1
+      else printf 'ERROR: required tool %s is not on PATH\n' "${name}" >&2; fi
+    fi
+    missing=1
+  done
+  if (( excluded )); then
+    printf 'Tool directories and their parent directories must be owned by root and not writable by the job user. Fix the owner or mode (for example: sudo chown root:root /usr), or install the tools in such a directory.\n' >&2
+  fi
+  return "${missing}"
+}
+
+_cr_env_class() {
+  case "$1" in
+    HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy|PUSH_TOKEN_SOURCE|GIT_AUTHOR_*|GIT_COMMITTER_*|GIT_BOT_EMAIL|GIT_SSL_CAINFO|GIT_SSL_CAPATH)
+      printf 'pass'; return 0 ;;
+  esac
+  if [[ "${_CR_STASH_FIXED}" == *" $1 "* ]]; then printf 'stash'; return 0; fi
+  case "$1" in
+    *TOKEN*|*SECRET*|*PASSWORD*|*_API_KEY|*_PAT|*CREDENTIAL*|CI_JOB_JWT*|OTEL_EXPORTER_OTLP_*HEADERS) printf 'stash'; return 0 ;;
+    GIT_*|BASH_ENV|ENV|SHELLOPTS|BASHOPTS|XDG_*|GH_CONFIG_DIR|GLAB_CONFIG_DIR|CURL_HOME|NETRC|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|PYTHONUSERBASE|GITLEAKS_CONFIG|GITLEAKS_CONFIG_TOML|LD_*|DYLD_*|GCONV_PATH|OPENSSL_CONF|OPENSSL_MODULES|OPENSSL_ENGINES)
+      printf 'drop'; return 0 ;;
+  esac
+  if [[ "$2" =~ [A-Za-z][A-Za-z0-9+.-]*://[^/@[:space:]]+@ ]]; then printf 'stash'; return 0; fi
+  printf 'pass'
+}
+
+clean_room_git_pins_export() {
+  if (( _CLEAN_ROOM_GIT_PINS_READY )); then return 0; fi
+  _CLEAN_ROOM_GIT_PINS_READY=1
+  export GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null \
+    GIT_NO_LAZY_FETCH=1 GIT_LFS_SKIP_SMUDGE=1 GIT_ALLOW_PROTOCOL=https:file \
+    GIT_PAGER=cat GIT_EDITOR=: GIT_SEQUENCE_EDITOR=: GIT_SSH_COMMAND=false
+  local count="${GIT_CONFIG_COUNT:-0}" kv=""
+  [[ "${count}" =~ ^[0-9]+$ ]] || count=0
+  local lfs_bin="git-lfs"
+  if [[ -n "${TRUSTED_TOOLS_PATH:-}" ]]; then
+    lfs_bin="$(trusted_tool_path git-lfs 2>/dev/null || echo false)"
+  fi
+  local -a pairs=(
+    core.hooksPath=/dev/null core.fsmonitor=false core.useBuiltinFSMonitor=false
+    core.attributesFile=/dev/null core.commitGraph=false advice.graftFileDeprecated=false
+    commit.gpgSign=false tag.gpgSign=false log.showSignature=false
+    gc.auto=0 maintenance.auto=false protocol.ext.allow=never
+    credential.helper= core.askPass= safe.bareRepository=explicit
+    submodule.recurse=false fetch.recurseSubmodules=false push.recurseSubmodules=no
+    diff.ignoreSubmodules=dirty
+    "filter.lfs.clean=${lfs_bin} clean -- %f" "filter.lfs.smudge=${lfs_bin} smudge -- %f"
+    "filter.lfs.process=${lfs_bin} filter-process" filter.lfs.required=true
+  )
+  for kv in "${pairs[@]}"; do
+    export "GIT_CONFIG_KEY_${count}=${kv%%=*}" "GIT_CONFIG_VALUE_${count}=${kv#*=}"
+    count=$((count + 1))
+  done
+  export GIT_CONFIG_COUNT="${count}"
+}
+
+_cr_read_identity_file() {
+  local f="$1" k="" v="" var=""
+  [[ -f "${f}" && ! -L "${f}" ]] || return 0
+  for k in name email; do
+    var="_CR_ID_USER_${k^^}"
+    [[ -z "${!var}" ]] || continue
+    v="$(git config --file "${f}" --no-includes --get "user.${k}" 2>/dev/null || true)"
+    if [[ -n "${v}" ]]; then _cr_has_ctrl "${v}" && clean_room_fatal "git user.${k} contains control characters"; printf -v "${var}" '%s' "${v}"; fi
+  done
+}
+
+_cr_init_identity() {
+  local var=""
+  for var in GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL; do
+    if [[ -n "${!var:-}" ]]; then _cr_has_ctrl "${!var}" && clean_room_fatal "${var} contains control characters"; fi
+  done
+  _CR_ID_AUTHOR_NAME="${GIT_AUTHOR_NAME:-}" _CR_ID_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-}"
+  _CR_ID_COMMITTER_NAME="${GIT_COMMITTER_NAME:-}" _CR_ID_COMMITTER_EMAIL="${GIT_COMMITTER_EMAIL:-}"
+  if [[ ( -z "${_CR_ID_AUTHOR_NAME}" && -z "${_CR_ID_COMMITTER_NAME}" ) \
+     || ( -z "${_CR_ID_AUTHOR_EMAIL}" && -z "${_CR_ID_COMMITTER_EMAIL}" ) ]]; then
+    if [[ -n "${_CLEAN_ROOM_HOME:-}" ]]; then _cr_read_identity_file "${_CLEAN_ROOM_HOME}/.gitconfig"; fi
+  fi
+}
+
+_cr_write_global_gitconfig() {
+  local cfg="${HOME}/.gitconfig" d=""
+  local uname="${_CR_ID_COMMITTER_NAME:-${_CR_ID_AUTHOR_NAME:-${_CR_ID_USER_NAME}}}"
+  local uemail="${_CR_ID_COMMITTER_EMAIL:-${_CR_ID_AUTHOR_EMAIL:-${_CR_ID_USER_EMAIL}}}"
+  : > "${cfg}" || return 1
+  for d in ${_CR_SAFE_DIRS[@]+"${_CR_SAFE_DIRS[@]}"}; do if [[ -n "${d}" ]]; then git config --file "${cfg}" --add safe.directory "${d}" || return 1; fi; done
+  if [[ -n "${uname}" ]]; then git config --file "${cfg}" -- user.name "${uname}" || return 1; fi
+  if [[ -n "${uemail}" ]]; then git config --file "${cfg}" -- user.email "${uemail}" || return 1; fi
+}
+
+_cr_refresh_home() {
+  local base="${_CLEAN_ROOM_TMPBASE:-/tmp}" new_home="" old_home="${_CR_PRIVATE_HOME}"
+  new_home="$(mktemp -d "${base%/}/cr.XXXXXX")" || return 1
+  { chmod 700 "${new_home}" && mkdir -p "${new_home}/tmp"; } || { rm -rf "${new_home}"; return 1; }
+  _CR_PRIVATE_HOME="${new_home}"
+  export HOME="${new_home}" TMPDIR="${new_home}/tmp" GIT_CONFIG_GLOBAL="${new_home}/.gitconfig"
+  _cr_write_global_gitconfig || return 1
+  if [[ -n "${old_home}" && "${old_home}" != "${new_home}" ]]; then
+    chmod -R u+rwx "${old_home}" 2>/dev/null || true
+    rm -rf "${old_home}" 2>/dev/null || true
+  fi
+}
+
+_cr_gitconfig_allowed() {
+  local k="$1" v="$2" rest="" auth=""
+  if _cr_has_ctrl "${k}" || _cr_has_ctrl "${v}"; then return 1; fi
+  case "${k}" in
+    core.repositoryformatversion|core.filemode|core.bare|core.logallrefupdates|core.ignorecase|core.precomposeunicode|core.symlinks|core.autocrlf|core.eol|extensions.objectformat|extensions.refstorage|extensions.partialclone|remote.origin.fetch|remote.*.promisor|remote.*.partialclonefilter|http.sslcainfo|http.sslcapath|http.*.sslcainfo|http.*.sslcapath) return 0 ;;
+    remote.origin.url) [[ "${v}" == https://* ]] || return 1; rest="${v#https://}"; auth="${rest%%[/?#]*}"; [[ -n "${auth}" && "${auth}" != *@* ]] ;;
+    branch.*.remote) [[ "${v}" == "origin" ]] ;;
+    branch.*.merge)  [[ "${v}" == refs/heads/* ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+_git_sanitize_dir() {
+  local gd="$1" nested_wt="${2:-}" is_top="${3:-0}" p="" tmp_cfg="" rec="" key="" val="" rc=0 i=0
+  [[ -d "${gd}" && ! -L "${gd}" && -f "${gd}/config" && ! -L "${gd}/config" && -f "${gd}/HEAD" && ! -L "${gd}/HEAD" ]] || return 1
+  for p in "${gd}/refs" "${gd}/info" "${gd}/reftable"; do if [[ -e "${p}" || -L "${p}" ]]; then [[ -d "${p}" && ! -L "${p}" ]] || return 1; fi; done
+  for p in "${gd}/commondir" "${gd}/objects/info/alternates"; do [[ ! -e "${p}" && ! -L "${p}" ]] || return 1; done
+  for p in "${gd}/config.worktree" "${gd}/info/attributes"; do if [[ -d "${p}" && ! -L "${p}" ]]; then return 1; fi; done
+  if (( is_top )); then
+    _CR_LAST_PRE_CONFIG_SHA="$(trusted_sha256 "${gd}/config")" || return 1
+    if [[ -e "${gd}/config.worktree" || -L "${gd}/config.worktree" ]]; then _CR_LAST_HAD_WORKTREE_CFG=1; else _CR_LAST_HAD_WORKTREE_CFG=0; fi
+  fi
+  local -a kept_k=() kept_v=()
+  tmp_cfg="$(mktemp "${gd}/config.cr.XXXXXX")" || return 1
+  while IFS= read -r -d '' rec; do
+    if [[ "${rec}" == *$'\n'* ]]; then key="${rec%%$'\n'*}"; val="${rec#*$'\n'}"; else key="${rec}"; val="true"; fi
+    if _cr_gitconfig_allowed "${key}" "${val}"; then kept_k+=("${key}"); kept_v+=("${val}"); fi
+  done < <(git config --file "${gd}/config" --no-includes --null --list 2>/dev/null)
+  git config --file "${gd}/config" --no-includes --null --list >/dev/null 2>&1 || rc=$?
+  if (( rc != 0 )); then rm -f "${tmp_cfg}"; return 1; fi
+  : > "${tmp_cfg}"
+  for (( i = 0; i < ${#kept_k[@]}; i++ )); do
+    git config --file "${tmp_cfg}" --add -- "${kept_k[i]}" "${kept_v[i]}" || { rm -f "${tmp_cfg}"; return 1; }
+  done
+  if [[ -n "${nested_wt}" ]]; then git config --file "${tmp_cfg}" core.worktree "${nested_wt}" || { rm -f "${tmp_cfg}"; return 1; }; fi
+  mv -f -- "${tmp_cfg}" "${gd}/config" || { rm -f "${tmp_cfg}"; return 1; }
+  rm -f -- "${gd}/config.worktree" "${gd}/info/attributes" || return 1
+}
+
+_git_sanitize_nested_entry() {
+  local entry="$1" wt="${1%/.git}" line="" gpath="" resolved_gd="" modules_root=""
+  if [[ -d "${entry}" && ! -L "${entry}" ]]; then
+    [[ -e "${entry}/HEAD" || -L "${entry}/HEAD" ]] || return 0
+    _CR_SAFE_DIRS+=("${wt}"); _git_sanitize_dir "${entry}" "" 0 && return 0
+  elif [[ -f "${entry}" && ! -L "${entry}" ]]; then
+    _CR_SAFE_DIRS+=("${wt}")
+    local LC_ALL=C fsize="" saw_nl=0
+    if IFS= read -r line < "${entry}"; then saw_nl=1; fi
+    fsize="$(command -p wc -c < "${entry}")"; fsize="${fsize//[[:space:]]/}"
+    if [[ "${fsize}" =~ ^[0-9]+$ ]] && (( fsize == ${#line} + saw_nl )) && [[ "${line}" == "gitdir: "* ]]; then
+      gpath="${line#gitdir: }"
+      if [[ -n "${gpath}" ]] && ! _cr_has_ctrl "${gpath}" \
+         && [[ -d "${_CR_REPO_DIR}/.git/modules" && ! -L "${_CR_REPO_DIR}/.git/modules" ]] \
+         && modules_root="$(cd -P -- "${_CR_REPO_DIR}/.git/modules" 2>/dev/null && pwd -P)" \
+         && resolved_gd="$(cd -P -- "${wt}" 2>/dev/null && cd -P -- "${gpath}" 2>/dev/null && pwd -P)" \
+         && [[ "${resolved_gd}" == "${modules_root}/"* ]] && _git_sanitize_dir "${resolved_gd}" "${wt}" 0; then return 0; fi
+    fi
+  fi
+  if _cr_has_ctrl "${entry}"; then
+    printf 'git_sanitize: refused nested git entry (path has control characters)\n' >&2
+  else
+    printf 'git_sanitize: refused nested git entry: %s\n' "${entry}" >&2
+  fi
+  return 1
+}
+
+git_sanitize() {
+  [[ -n "${_CR_REPO_DIR:-}" ]] || return 0
+  _CR_SAFE_DIRS=("${_CR_REPO_DIR}")
+  _git_sanitize_dir "${_CR_REPO_DIR}/.git" "" 1 || return 1
+  local find_tmp="" entry=""
+  find_tmp="$(mktemp "${TMPDIR:-/tmp}/cr-find.XXXXXX")" || return 1
+  if ! find "${_CR_REPO_DIR}" -name .git -prune -print0 > "${find_tmp}" 2>/dev/null; then
+    rm -f "${find_tmp}"; return 1
+  fi
+  # shellcheck disable=SC2094 # file is removed only on the way out of the loop
+  while IFS= read -r -d '' entry; do
+    [[ "${entry}" == "${_CR_REPO_DIR}/.git" ]] && continue
+    _git_sanitize_nested_entry "${entry}" || { rm -f "${find_tmp}"; return 1; }
+  done < "${find_tmp}"
+  rm -f "${find_tmp}"
+}
+
+_CR_SCHEMA_LINK=""
+
+_cr_sibling_link_target() {
+  local p="$1" rl="" raw="" target="" dir="" resolved=""
+  [[ -L "${p}" ]] || return 1
+  rl="$(command -p -v readlink 2>/dev/null)" || return 1
+  [[ "${rl}" == /* ]] || return 1
+  raw="$("${rl}" -n -- "${p}" 2>/dev/null && printf x)" || return 1
+  target="${raw%x}"
+  [[ "${target}" != "${raw}" ]] || return 1
+  if [[ -z "${target}" || "${target}" == */* || "${target}" == "." || "${target}" == ".." || "${target}" == *[[:cntrl:]]* ]]; then
+    return 1
+  fi
+  if [[ "${p}" == */* ]]; then
+    dir="${p%/*}"
+    [[ -n "${dir}" ]] || dir=/
+    resolved="${dir%/}/${target}"
+  else
+    resolved="${target}"
+  fi
+  [[ -f "${resolved}" && ! -L "${resolved}" ]] || return 1
+  printf '%s\n' "${resolved}"
+}
+
+_cr_pin_type() {
+  if [[ "$1" == "/proc/${PPID}/exe" ]]; then [[ -f "$1" ]] && return 0 || return 1; fi
+  if [[ ! -e "$1" && ! -L "$1" ]]; then return 2; fi
+  if [[ -L "$1" || ! -f "$1" ]]; then return 1; fi
+}
+
+pin_file() {
+  _cr_pin_maps_init
+  local label="$1" path="$2" expected="${3:-}" rc=0 hash=""
+  [[ "${path}" == /* ]] || path="${PWD}/${path}"
+  _cr_pin_type "${path}" || rc=$?
+  if (( rc == 2 )); then [[ -z "${expected}" ]] || return 1; _CR_PIN_PATH["${label}"]="${path}"; _CR_PIN_HASH["${label}"]="absent"; return 0; fi
+  (( rc == 0 )) || return 1
+  hash="$(trusted_sha256 "${path}")" || return 1
+  [[ -z "${expected}" || "${hash}" == "${expected}" ]] || return 1
+  _CR_PIN_PATH["${label}"]="${path}"; _CR_PIN_HASH["${label}"]="${hash}"
+}
+
+pinned_path() {
+  _cr_pin_maps_init
+  local label="$1" src="" expected="" rc=0 dst="" actual="" cur_link=""
+  [[ -n "${_CR_PIN_HASH[${label}]+x}" ]] || return 1
+  src="${_CR_PIN_PATH[${label}]}"; expected="${_CR_PIN_HASH[${label}]}"
+  if [[ "${label}" == "schema" && -n "${_CR_SCHEMA_LINK:-}" ]]; then
+    cur_link="$(_cr_sibling_link_target "${_CR_SCHEMA_LINK}" 2>/dev/null || true)"
+    [[ "${cur_link}" == "${src}" ]] || return 1
+  fi
+  _cr_pin_type "${src}" || rc=$?
+  if [[ "${expected}" == "absent" ]]; then (( rc == 2 )) && return 0 || return 1; fi
+  (( rc == 0 )) || return 1
+  dst="$(mktemp "${HOME}/pin-${label//[^A-Za-z0-9._-]/_}.XXXXXX")" || return 1
+  { cp -- "${src}" "${dst}" && actual="$(trusted_sha256 "${dst}")" && [[ "${actual}" == "${expected}" ]]; } || { rm -f "${dst}"; return 1; }
+  printf '%s\n' "${dst}"
+}
+
+pins_changed() {
+  _cr_pin_maps_init
+  local label="" src="" expected="" rc=0 actual="" cur_link=""
+  if (( ${#_CR_PIN_HASH[@]} == 0 )); then return 0; fi
+  for label in "${!_CR_PIN_HASH[@]}"; do
+    src="${_CR_PIN_PATH[${label}]}"; expected="${_CR_PIN_HASH[${label}]}"; rc=0
+    if [[ "${label}" == "schema" && -n "${_CR_SCHEMA_LINK:-}" ]]; then
+      cur_link="$(_cr_sibling_link_target "${_CR_SCHEMA_LINK}" 2>/dev/null || true)"
+      if [[ "${cur_link}" != "${src}" ]]; then printf '%s\n' "${label}"; continue; fi
+    fi
+    _cr_pin_type "${src}" || rc=$?
+    if [[ "${expected}" == "absent" ]]; then (( rc == 2 )) || printf '%s\n' "${label}"
+    elif (( rc != 0 )); then printf '%s\n' "${label}"
+    else actual="$(trusted_sha256 "${src}" 2>/dev/null || true)"; [[ "${actual}" == "${expected}" ]] || printf '%s\n' "${label}"; fi
+  done
+}
+
+_cr_op_state() {
+  local f="" p="" out=""
+  for f in CHERRY_PICK_HEAD MERGE_HEAD REVERT_HEAD; do
+    p="${_CR_REPO_DIR}/.git/${f}"
+    if [[ ! -e "${p}" && ! -L "${p}" ]]; then out+="absent "
+    elif [[ -f "${p}" && ! -L "${p}" ]]; then out+="$(trusted_sha256 "${p}" 2>/dev/null || echo err) "
+    else out+="special "; fi
+  done
+  printf '%s' "${out}"
+}
+
+gate_baseline() {
+  if [[ -n "${_CR_REPO_DIR:-}" ]]; then
+    _CR_BASE_REFS="$(git -C "${_CR_REPO_DIR}" for-each-ref --format='%(refname) %(objectname) %(symref)' 2>/dev/null || true)"
+    _CR_BASE_SYMREF="$(git -C "${_CR_REPO_DIR}" symbolic-ref -q HEAD 2>/dev/null || true)"
+    _CR_BASE_HEAD="$(git -C "${_CR_REPO_DIR}" rev-parse -q --verify HEAD 2>/dev/null || true)"
+    _CR_BASE_CFG_SHA="$(trusted_sha256 "${_CR_REPO_DIR}/.git/config" 2>/dev/null || true)"
+    _CR_BASE_OP_STATE="$(_cr_op_state)"
+  fi
+  _CR_BASE_SET=1
+}
+
+gate_tampered() { [[ -n "${GATE_TAMPER:-}" ]]; }
+
+_cr_compare_refs() {
+  local line="" r=""
+  declare -A old_map=() new_map=()
+  while IFS= read -r line; do if [[ -n "${line}" ]]; then old_map["${line%% *}"]="${line#* }"; fi; done <<< "$1"
+  while IFS= read -r line; do if [[ -n "${line}" ]]; then new_map["${line%% *}"]="${line#* }"; fi; done <<< "$2"
+  local -a diff_refs=()
+  if (( ${#old_map[@]} > 0 )); then
+    for r in "${!old_map[@]}"; do if [[ "${new_map[${r}]-__M__}" != "${old_map[${r}]}" ]]; then diff_refs+=("${r}"); fi; done
+  fi
+  if (( ${#new_map[@]} > 0 )); then
+    for r in "${!new_map[@]}"; do if [[ -z "${old_map[${r}]+x}" ]]; then diff_refs+=("${r}"); fi; done
+  fi
+  if (( ${#diff_refs[@]} > 0 )); then printf '%s' "${diff_refs[*]}"; fi
+}
+
+gate_barrier() {
+  gate_reap || clean_room_fatal "gate_barrier: ${GATE_REAP_DETAIL:-marked process could not be stopped}"
+  _cr_refresh_home || clean_room_fatal "gate_barrier: failed to create private home"
+  if [[ -n "${_CR_REPO_DIR:-}" ]]; then
+    [[ . -ef "${_CR_REPO_DIR}" ]] || clean_room_fatal "gate_barrier: checkout directory was replaced during the gate"
+    git_sanitize || clean_room_fatal "gate_barrier: git_sanitize failed"
+    _cr_write_global_gitconfig || clean_room_fatal "gate_barrier: failed to write global git config"
+  fi
+  # shellcheck disable=SC2034
+  GATE_OPEN=0
+  if (( _CR_BASE_SET )); then
+    _CR_BASE_SET=0
+    local -a diffs=()
+    if [[ -n "${_CR_REPO_DIR:-}" ]]; then
+      local cur_refs="" cur_sym="" cur_head="" ref_diff=""
+      cur_refs="$(git -C "${_CR_REPO_DIR}" for-each-ref --format='%(refname) %(objectname) %(symref)' 2>/dev/null || true)"
+      ref_diff="$(_cr_compare_refs "${_CR_BASE_REFS}" "${cur_refs}")"
+      if [[ -n "${ref_diff}" ]]; then diffs+=("refs:${ref_diff}"); fi
+      cur_sym="$(git -C "${_CR_REPO_DIR}" symbolic-ref -q HEAD 2>/dev/null || true)"
+      cur_head="$(git -C "${_CR_REPO_DIR}" rev-parse -q --verify HEAD 2>/dev/null || true)"
+      if [[ "${cur_sym}" != "${_CR_BASE_SYMREF}" || "${cur_head}" != "${_CR_BASE_HEAD}" ]]; then diffs+=("HEAD"); fi
+      if [[ -n "${_CR_BASE_CFG_SHA}" && "${_CR_LAST_PRE_CONFIG_SHA}" != "${_CR_BASE_CFG_SHA}" ]]; then diffs+=(".git/config"); fi
+      if (( _CR_LAST_HAD_WORKTREE_CFG )); then diffs+=(".git/config.worktree"); fi
+      if [[ "$(_cr_op_state)" != "${_CR_BASE_OP_STATE}" ]]; then diffs+=("git-operation-state"); fi
+    fi
+    local changed_pins=""
+    changed_pins="$(pins_changed | tr '\n' ' ')"; changed_pins="${changed_pins% }"
+    if [[ -n "${changed_pins}" ]]; then diffs+=("pins:${changed_pins}"); fi
+    if (( ${#diffs[@]} > 0 )); then GATE_TAMPER="${GATE_TAMPER:+${GATE_TAMPER}; }${diffs[*]}"; fi
+  fi
+}
+
+_CR_EXITING=0
+_cr_on_exit() {
+  local rc=$?
+  (( _CR_EXITING )) && return "${rc}"
+  _CR_EXITING=1
+  gate_reap || true
+  if [[ -n "${_CR_REPO_DIR:-}" ]]; then git_sanitize || true; fi
+  if declare -F recovery_cleanup_unwritten >/dev/null 2>&1; then recovery_cleanup_unwritten || true; fi
+  if [[ -n "${_CR_PRIVATE_HOME:-}" ]]; then chmod -R u+rwx "${_CR_PRIVATE_HOME}" 2>/dev/null || true; rm -rf "${_CR_PRIVATE_HOME}" 2>/dev/null || true; fi
+  if [[ -n "${GATE_TMP:-}" ]]; then chmod -R u+rwx "${GATE_TMP}" 2>/dev/null || true; rm -rf "${GATE_TMP}" 2>/dev/null || true; fi
+  return "${rc}"
+}
+
+clean_room_repo() {
+  cd -- "$1" || clean_room_fatal "clean_room_repo: cannot enter $1"
+  _CR_REPO_DIR="$(pwd -P)" || clean_room_fatal "clean_room_repo: pwd failed"
+  unset GIT_DIR
+  if [[ ( -z "${_CR_ID_AUTHOR_NAME}" && -z "${_CR_ID_COMMITTER_NAME}" ) \
+     || ( -z "${_CR_ID_AUTHOR_EMAIL}" && -z "${_CR_ID_COMMITTER_EMAIL}" ) ]]; then
+    _cr_read_identity_file "${_CR_REPO_DIR}/.git/config"
+  fi
+  git_sanitize || clean_room_fatal "clean_room_repo: invalid git repository layout or config"
+  _cr_write_global_gitconfig || clean_room_fatal "clean_room_repo: failed to write global git config"
+}
+
+clean_room_validate_result_schema() {
+  local fail_fn="$1" res_copy="" sch_copy="" schema_src="" schema_abs=""
+  [[ -n "${FULLSEND_OUTPUT_SCHEMA:-}" ]] || return 0
+  schema_abs="${FULLSEND_OUTPUT_SCHEMA}"
+  [[ "${schema_abs}" == /* ]] || schema_abs="${PWD}/${schema_abs}"
+  if [[ -L "${schema_abs}" ]]; then
+    if ! schema_src="$(_cr_sibling_link_target "${schema_abs}")"; then
+      "${fail_fn}" setup-error "Cannot pin output schema '${FULLSEND_OUTPUT_SCHEMA}': it is a symlink that does not point to a regular file in the same directory"
+    fi
+    _CR_SCHEMA_LINK="${schema_abs}"
+  else
+    _CR_SCHEMA_LINK=""
+    schema_src="${schema_abs}"
+  fi
+  { [[ -f "${schema_src}" && ! -L "${schema_src}" ]] && pin_file schema "${schema_src}"; } \
+    || "${fail_fn}" setup-error "Cannot pin output schema '${FULLSEND_OUTPUT_SCHEMA}'"
+  python3 -I -c "import jsonschema; jsonschema.Draft202012Validator" 2>/dev/null \
+    || "${fail_fn}" setup-error "python3 -I does not have jsonschema.Draft202012Validator"
+  [[ -n "${RESULT_FILE:-}" ]] || return 0
+  { res_copy="$(pinned_path result)" && sch_copy="$(pinned_path schema)"; } \
+    || "${fail_fn}" setup-error "Cannot read pinned result or schema"
+  python3 -I -c 'import json,sys; from jsonschema import Draft202012Validator as V; V(json.load(open(sys.argv[2]))).validate(json.load(open(sys.argv[1])))' \
+    "${res_copy}" "${sch_copy}" 2>/dev/null || "${fail_fn}" setup-error "agent-result.json failed schema validation"
+}
+
+clean_room_enter() {
+  set +x +a
+  if ulimit -c >/dev/null 2>&1; then
+    ulimit -c 0 || clean_room_fatal "clean_room_enter: failed to set core limit to 0"
+  fi
+  if [[ -z "${_CLEAN_ROOM_FD:-}" ]]; then
+    if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 403 )); then
+      local _self="${BASH_SOURCE[${#BASH_SOURCE[@]}-1]##*/}"; _self="${_self%.src.sh}"; _self="${_self%.sh}"
+      printf '%s: needs bash 4.3 or later (running %s)\n' "${_self}" "${BASH_VERSION}" >&2; exit 1
+    fi
+    gate_mark_init
+    gate_reap || clean_room_fatal "clean_room_enter: ${GATE_REAP_DETAIL:-marked process could not be stopped}"
+    local orig_home="${HOME:-}" orig_path="${PATH:-}" orig_tmpbase="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+    orig_tmpbase="$(cd -P -- "${orig_tmpbase}" 2>/dev/null && pwd -P)" || clean_room_fatal "clean_room_enter: invalid temp base"
+    PATH=/usr/sbin:/usr/bin:/sbin:/bin
+    _cr_build_trusted_path "${orig_path}" "${orig_home}"
+    _CLEAN_ROOM_HOME="${orig_home}" _CLEAN_ROOM_PATH="${orig_path}" gate_env_build
+    local name="" stash_file="" fd="" wfd="" item=""
+    local -a pass_env=() stash_names=()
+    while IFS= read -r name; do
+      case "${name}" in PATH|HOME|_CLEAN_ROOM_FD|_CLEAN_ROOM_HOME|_CLEAN_ROOM_PATH|_CLEAN_ROOM_TMPBASE) continue ;; esac
+      case "$(_cr_env_class "${name}" "${!name}")" in
+        pass) pass_env+=("${name}=${!name}") ;;
+        stash) stash_names+=("${name}") ;;
+      esac
+    done < <(compgen -e)
+    stash_file="$(mktemp "${orig_tmpbase%/}/cr-stash.XXXXXX")" || clean_room_fatal "clean_room_enter: mktemp failed"
+    chmod 600 "${stash_file}" || { rm -f "${stash_file}"; clean_room_fatal "clean_room_enter: chmod failed"; }
+    # shellcheck disable=SC2094 # both descriptors are opened on purpose before unlinking the file
+    exec {wfd}>"${stash_file}" {fd}<"${stash_file}"
+    rm -f "${stash_file}"
+    {
+      for item in ${GATE_ENV[@]+"${GATE_ENV[@]}"}; do printf 'G\0%s\0' "${item}"; done
+      printf 'P\0%s\0W\0%s\0' "${GATE_ENV_PATH}" "${GATE_ENV_WITHHELD}"
+      for item in ${GATE_ENV_NOTES[@]+"${GATE_ENV_NOTES[@]}"}; do printf 'N\0%s\0' "${item}"; done
+      printf 'C\0'
+      for name in ${stash_names[@]+"${stash_names[@]}"}; do printf 'S\0%s\0%s\0' "${name}" "${!name}"; done
+      printf 'E\0'
+    } >&"${wfd}"
+    exec {wfd}>&-
+    exec env -i ${pass_env[@]+"${pass_env[@]}"} "HOME=/nonexistent-clean-room" "PATH=${TRUSTED_TOOLS_PATH}" \
+      "_CLEAN_ROOM_FD=${fd}" "_CLEAN_ROOM_HOME=${orig_home}" "_CLEAN_ROOM_PATH=${orig_path}" \
+      "_CLEAN_ROOM_TMPBASE=${orig_tmpbase}" "${BASH}" "${BASH_SOURCE[${#BASH_SOURCE[@]}-1]}" "$@"
+  fi
+
+  _cr_pin_maps_init
+  local fd="${_CLEAN_ROOM_FD}" tag="" sname="" sval="" saw_end=0 had_stash=0
+  if ! [[ "${fd}" =~ ^[0-9]+$ ]] || (( fd < 3 )); then clean_room_fatal "clean_room_enter: invalid stash descriptor"; fi
+  gate_mark_init
+  GATE_ENV=() GATE_ENV_NOTES=() GATE_ENV_PATH="" GATE_ENV_WITHHELD=""
+  while IFS= read -r -d '' -u "${fd}" tag; do
+    case "${tag}" in
+      G) IFS= read -r -d '' -u "${fd}" sval || clean_room_fatal "clean_room_enter: truncated stash"; GATE_ENV+=("${sval}") ;;
+      P) IFS= read -r -d '' -u "${fd}" GATE_ENV_PATH || clean_room_fatal "clean_room_enter: truncated stash" ;;
+      W) IFS= read -r -d '' -u "${fd}" GATE_ENV_WITHHELD || clean_room_fatal "clean_room_enter: truncated stash" ;;
+      N) IFS= read -r -d '' -u "${fd}" sval || clean_room_fatal "clean_room_enter: truncated stash"; GATE_ENV_NOTES+=("${sval}") ;;
+      C) if [[ "${CLEAN_ROOM_DISCARD:-0}" == "1" ]]; then saw_end=1; break; fi ;;
+      S) { IFS= read -r -d '' -u "${fd}" sname && IFS= read -r -d '' -u "${fd}" sval; } || clean_room_fatal "clean_room_enter: truncated stash"
+         [[ "${sname}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || clean_room_fatal "clean_room_enter: invalid stash name"
+         printf -v "${sname}" '%s' "${sval}"; had_stash=1 ;;
+      E) saw_end=1; break ;;
+      *) clean_room_fatal "clean_room_enter: invalid stash record" ;;
+    esac
+  done
+  eval "exec ${fd}<&-" 2>/dev/null || true; unset _CLEAN_ROOM_FD
+  (( saw_end )) || clean_room_fatal "clean_room_enter: incomplete stash"
+  # shellcheck disable=SC2034
+  GATE_ENV_READY=1 _CLEAN_ROOM_ACTIVE=1
+  if (( had_stash )); then _CLEAN_ROOM_NO_XTRACE=1; fi
+  TRUSTED_TOOLS_PATH="${PATH}" TRUSTED_TOOLS_START_PATH="${_CLEAN_ROOM_PATH:-${PATH}}"
+
+  local name=""
+  while IFS= read -r name; do
+    case "${name}" in PATH|HOME|_CLEAN_ROOM_HOME|_CLEAN_ROOM_PATH|_CLEAN_ROOM_TMPBASE) continue ;; esac
+    if [[ "$(_cr_env_class "${name}" "${!name}")" != "pass" ]]; then
+      clean_room_fatal "clean_room_enter: disallowed exported variable after re-exec: ${name}"
+    fi
+  done < <(compgen -e)
+  if [[ -n "$(declare -Fx)" ]]; then clean_room_fatal "clean_room_enter: exported shell function present after re-exec"; fi
+
+  local -a req_tools=("git")
+  if [[ -n "${CLEAN_ROOM_TOOLS[*]:-}" ]]; then
+    read -r -a req_tools <<< "${CLEAN_ROOM_TOOLS[*]}"
+  fi
+  if [[ "${CLEAN_ROOM_FORGE:-0}" == "1" && "${FULLSEND_FORGE:-}" == "github" ]]; then
+    req_tools+=(gh)
+  fi
+  trusted_tools_require "${req_tools[@]}" || clean_room_fatal "clean_room_enter: required tools unavailable on trusted PATH"
+
+  local gv="" gmaj=0 gmin=0
+  if command -v git >/dev/null 2>&1; then
+    gv="$(git --version 2>/dev/null || true)"
+    if [[ "${gv}" =~ ([0-9]+)\.([0-9]+) ]]; then gmaj="${BASH_REMATCH[1]}"; gmin="${BASH_REMATCH[2]}"; fi
+    if (( gmaj < 2 || (gmaj == 2 && gmin < 31) )); then clean_room_fatal "clean_room_enter: git 2.31 or later required (found: ${gv:-none})"; fi
+  fi
+
+  _cr_init_identity
+  clean_room_git_pins_export
+  export GIT_DIR=/nonexistent-clean-room
+  gate_reap || clean_room_fatal "clean_room_enter: ${GATE_REAP_DETAIL:-marked process could not be stopped}"
+  _cr_refresh_home || clean_room_fatal "clean_room_enter: failed to create private home"
+  trap '_cr_on_exit' EXIT
+  trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+}
+# END bundled: lib/clean-room.lib.sh
+CLEAN_ROOM_TOOLS="git jq curl python3" CLEAN_ROOM_FORGE=1 clean_room_enter "$@"
+
+PROCESS_FIX_RESULT_SHA256='8151a25ae2d34f133ca2fa71cde4e1e324716a1a0f0ea12ca9d2b0c9456f953d'
+process_fix_result_py() {
+cat <<'BUNDLE_EMBED_8151a25ae2d34f13'
+#!/usr/bin/env python3
+"""Process fix-result.json and post a summary comment on the PR.
+
+Reads the structured output from the fix agent and posts a summary comment
+documenting what was fixed and what was disagreed with. When the agent
+proposed a replacement PR/MR title or body (pr_title / pr_body), applies it
+after schema validation and the post-script's secret scan have passed.
+Metadata-update problems are reported as warnings and in the summary
+comment; they never change the exit code.
+
+Usage:
+    process-fix-result.py <fix-result.json> <owner/repo> <pr-number> [--dry-run]
+
+Environment:
+    FIX_RESULT_SECRET_SCAN — set to "passed" by post-fix.sh only when its
+                             gitleaks scan of the result file ran and passed;
+                             any other value blocks the metadata update
+                             and the finding-thread replies.
+    FIX_PUBLISHED_HEAD_SHA — GitHub: the PR head this run left behind. When
+                             set, finding dispositions are applied to their
+                             review threads and outdated review-bot threads
+                             are resolved (issue #2187).
+    FIX_PRE_PUSH_HEAD_SHA  — GitHub: the PR head this run's push replaced.
+                             While the PR still reports it, GitHub has not
+                             caught up with the push yet (issue #2195).
+    FIX_FINDING_THREADS_MANIFEST
+                           — GitHub: the finding-thread manifest pre-fix gave
+                             the agent; used to tell which human replies the
+                             agent read.
+    FULLSEND_APP_SET       — optional app-set prefix whose -review bot is
+                             also trusted as a finding-thread author.
+
+Exit codes:
+    0 — summary posted (or dry-run completed)
+    1 — invalid arguments or unreadable input file
+    2 — failed to post summary comment (push may have already succeeded)
+"""
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+try:
+    import jsonschema
+except ImportError:
+    jsonschema = None
+
+
+def _finding_tag(action):
+    """` [`f_…`, disposition]` for an action tied to a stable finding id."""
+    finding_id = action.get("finding_id")
+    if not finding_id:
+        return ""
+    disposition = action.get("disposition")
+    return f" [`{finding_id}`, {disposition}]" if disposition else f" [`{finding_id}`]"
+
+
+def build_summary_body(data):
+    """Build the markdown summary comment body."""
+    summary = data.get("summary", "Fix agent completed.")
+    decision_points = data.get("decision_points", [])
+    tests_passed = data.get("tests_passed", False)
+    trigger = data.get("trigger_source", "unknown")
+    iteration = data.get("iteration", 1)
+    actions = data.get("actions", [])
+
+    fixed = [a for a in actions if a.get("type") == "fix"]
+    disagreed = [a for a in actions if a.get("type") == "disagree"]
+
+    fixes_text = ""
+    if fixed:
+        items = []
+        for i, a in enumerate(fixed, 1):
+            finding = a.get("finding", "unknown")
+            desc = a.get("description", "")
+            path = a.get("path", "")
+            path_suffix = f" (`{path}`)" if path else ""
+            items.append(f"{i}. **{finding}**{path_suffix}{_finding_tag(a)}: {desc}")
+        fixes_text = "\n".join(items)
+
+    disagree_text = ""
+    if disagreed:
+        items = []
+        for i, a in enumerate(disagreed, 1):
+            finding = a.get("finding", "unknown")
+            reason = a.get("reason", "No reason provided.")
+            items.append(f"{i}. **{finding}**{_finding_tag(a)}: {reason}")
+        disagree_text = "\n".join(items)
+
+    dp_text = ""
+    if decision_points:
+        dp_items = []
+        for dp in decision_points:
+            desc = dp.get("description", "")
+            rationale = dp.get("rationale", "")
+            alts = dp.get("alternatives", [])
+            alt_text = ", ".join(alts) if alts else "none considered"
+            dp_items.append(f"- {desc} (alternatives: {alt_text}; rationale: {rationale})")
+        dp_text = (
+            "\n<details>\n<summary>Decision points</summary>\n\n"
+            + "\n".join(dp_items)
+            + "\n</details>\n"
+        )
+
+    tests_str = "passed" if tests_passed else "**failed**"
+
+    sections = [f"### \U0001f527 Fix agent — iteration {iteration} ({trigger}-triggered)\n"]
+    sections.append(f"{summary}\n")
+
+    if fixes_text:
+        sections.append(f"**Fixed ({len(fixed)}):**\n{fixes_text}\n")
+
+    if disagree_text:
+        sections.append(f"**Disagreed ({len(disagreed)}):**\n{disagree_text}\n")
+
+    sections.append(f"**Tests:** {tests_str}")
+
+    ci_inspections = data.get("ci_inspections") or []
+    if ci_inspections:
+        items = []
+        for i, job in enumerate(ci_inspections, 1):
+            name = job.get("job", "unknown")
+            status = job.get("status", "")
+            classification = job.get("classification", "")
+            diagnosis = job.get("diagnosis", "")
+            remediation = job.get("remediation", "")
+            status_bit = f", `{status}`" if status else ""
+            line = f"{i}. **{name}** ({classification}{status_bit})"
+            details = []
+            if diagnosis:
+                details.append(diagnosis)
+            if remediation:
+                details.append(remediation)
+            if details:
+                line += ": " + " ".join(details)
+            items.append(line)
+        sections.append(
+            f"\n**CI inspections ({len(ci_inspections)}):**\n" + "\n".join(items)
+        )
+
+    conflict_update = data.get("conflict_update") or {}
+    if conflict_update:
+        parts = []
+        outcome = conflict_update.get("outcome", "")
+        strategy = conflict_update.get("strategy", "")
+        forge_state = conflict_update.get("forge_state", "")
+        target_branch = conflict_update.get("target_branch", "")
+        target_sha = conflict_update.get("target_sha", "")
+        if outcome:
+            parts.append(outcome)
+        if strategy:
+            parts.append(f"strategy `{strategy}`")
+        if forge_state:
+            parts.append(f"forge `{forge_state}`")
+        if target_branch:
+            sha_bit = f"@{target_sha}" if target_sha else ""
+            parts.append(f"target `{target_branch}{sha_bit}`")
+        if parts:
+            sections.append("\n**Conflict update:** " + "; ".join(parts))
+
+    strategy_change = data.get("strategy_change", "")
+    if strategy_change:
+        sections.append(f"\n> **Strategy change:** {strategy_change}")
+
+    if dp_text:
+        sections.append(dp_text)
+
+    return "\n".join(sections)
+
+
+# GitHub API limit is 65536 chars; buffer for byte/char encoding discrepancies
+MAX_COMMENT_LENGTH = 62000
+
+FOOTER = (
+    "\n---\n"
+    "**Next steps:**\n"
+    "- `/fs-review` — request a re-review of the changes\n"
+    "- `/fs-fix <your instruction>` — run another fix pass with specific guidance\n"
+    "- Push commits directly — review re-runs automatically on push"
+)
+
+ATTRIBUTION = (
+    '\n\n<sub>Updated by <a href="https://github.com/fullsend-ai/fullsend">'
+    "fullsend</a> fix agent</sub>"
+)
+
+
+def _post_comment_github(repo, pr_number, full):
+    """Post a comment via the GitHub CLI."""
+    subprocess.run(
+        ["gh", "pr", "comment", str(pr_number), "--repo", repo, "--body-file", "-"],
+        input=full,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _get_allowed_gitlab_hosts():
+    """Build the allowed host set from CI_SERVER_HOST."""
+    ci_host = os.environ.get("CI_SERVER_HOST", "")
+    if not ci_host:
+        return set()
+    if not re.fullmatch(r"[a-zA-Z0-9._-]+", ci_host):
+        raise ValueError("CI_SERVER_HOST contains invalid characters")
+    return {ci_host.lower()}
+
+
+def _gitlab_host_and_token():
+    """Resolve and validate the GitLab API host and token from the environment."""
+    from urllib.parse import urlparse
+
+    gitlab_host = os.environ.get("GITLAB_HOST", "")
+    gitlab_token = os.environ.get("GITLAB_TOKEN", "")
+    if not gitlab_host:
+        pr_url = os.environ.get("PR_URL", "")
+        if pr_url:
+            parsed = urlparse(pr_url)
+            gitlab_host = parsed.hostname or ""
+        if not gitlab_host:
+            raise ValueError("GITLAB_HOST is not set and cannot be derived from PR_URL")
+    allowed_hosts = _get_allowed_gitlab_hosts()
+    if not allowed_hosts:
+        raise ValueError(
+            "No trusted GitLab host configured (CI_SERVER_HOST is not set)"
+        )
+    if gitlab_host.lower() not in allowed_hosts:
+        raise ValueError(
+            f"GITLAB_HOST '{gitlab_host}' is not in the allowed host list"
+        )
+    if not gitlab_token:
+        raise ValueError("GITLAB_TOKEN is not set")
+    return gitlab_host, gitlab_token
+
+
+def _gitlab_mr_request(repo, pr_number, method, suffix="", fields=()):
+    """Call the GitLab merge request API; return the CompletedProcess."""
+    from urllib.parse import quote
+
+    gitlab_host, gitlab_token = _gitlab_host_and_token()
+    repo_encoded = quote(repo, safe="")
+    api_url = (
+        f"https://{gitlab_host}/api/v4"
+        f"/projects/{repo_encoded}/merge_requests/{pr_number}{suffix}"
+    )
+    data_args = []
+    for name, value in fields:
+        data_args += ["--data-urlencode", f"{name}={value}"]
+    # Pass token via curl config on stdin so it never appears in
+    # CalledProcessError.cmd tracebacks.
+    config_stdin = f'header = "PRIVATE-TOKEN: {gitlab_token}"'
+    return subprocess.run(
+        [
+            "curl",
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "30",
+            "--config",
+            "-",
+            "--request",
+            method,
+            *data_args,
+            api_url,
+        ],
+        input=config_stdin,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _post_comment_gitlab(repo, pr_number, full):
+    """Post a comment via the GitLab REST API."""
+    _gitlab_mr_request(repo, pr_number, "POST", "/notes", [("body", full)])
+
+
+def post_summary(repo, pr_number, body, suffix="", dry_run=False):
+    """Post a summary comment on the PR."""
+    forge = os.environ.get("FULLSEND_FORGE", "github")
+    full = body + suffix
+    if len(full) > MAX_COMMENT_LENGTH:
+        truncation_notice = "\n\n*[truncated — output exceeded comment size limit]*"
+        original_len = len(full)
+        budget = MAX_COMMENT_LENGTH - len(suffix) - len(truncation_notice)
+        full = body[:budget] + truncation_notice + suffix
+        print(
+            f"::warning::Comment body truncated from {original_len} to {MAX_COMMENT_LENGTH} chars"
+        )
+    if dry_run:
+        print(f"  [dry-run] Would post PR summary ({len(full)} chars)")
+        return True
+    try:
+        if forge == "gitlab":
+            _post_comment_gitlab(repo, pr_number, full)
+        else:
+            _post_comment_github(repo, pr_number, full)
+        return True
+    except subprocess.CalledProcessError as e:
+        sanitized = e.stderr.replace("\r", "").replace("\n", " ").replace("::", ": :")
+        print(
+            f"::warning::Failed to post PR summary: {sanitized}",
+            file=sys.stderr,
+        )
+        return False
+    except ValueError as e:
+        print(
+            f"::warning::Failed to post PR summary: {e}",
+            file=sys.stderr,
+        )
+        return False
+
+
+# ---------------------------------------------------------------------------
+# PR/MR metadata update (pr_title / pr_body)
+# ---------------------------------------------------------------------------
+
+# post-code.sh ends every PR body it creates with "---", the issue reference,
+# and this heading. The block is post-script-owned and survives a body update.
+VERIFICATION_HEADING = "### Post-script verification"
+
+# Forge closing keywords plus the non-closing "Related to" that post-code.sh
+# writes, followed by an issue reference (#N, owner/repo#N, GH-N, or a URL).
+# GitLab's -ing forms (closing, fixing, resolving, implementing) are included.
+_REF_KEYWORD = (
+    r"(?:close[sd]?|closing|fix(?:e[sd]|ing)?|resolv(?:e[sd]?|ing)"
+    r"|implement(?:s|ed|ing)?|related\s+to)"
+)
+_REF_TARGET = r"(?:\S*#\d+|GH-\d+|https?://\S+)"
+# The keyword may be followed by "issue"/"issues" before the target.
+_REF_SEP = r"[\s:*_`]*(?:issues?\b[\s:*_`]*)?"
+_REF_BODY = rf"{_REF_KEYWORD}\b{_REF_SEP}{_REF_TARGET}"
+
+# A reference at the start of a line, optionally behind a list marker.
+ISSUE_REF_RE = re.compile(rf"^\s*(?:[-*+]\s+)?{_REF_BODY}", re.IGNORECASE)
+
+# _mask_code replaces every character of masked code with this placeholder
+# (newlines are kept). It is not whitespace, so a reference match cannot span it.
+_MASK_CHAR = "\x00"
+_EXISTING_TARGET = r"(?:[^\s\x00]*#\d+|GH-\d+|https?://[^\s\x00]+)"
+_EXISTING_TARGET_LIST = rf"{_EXISTING_TARGET}(?:\s*(?:,|\band\b)\s*{_EXISTING_TARGET})*"
+
+# A reference anywhere in the text, as forges recognize them in prose and lists;
+# a reference at the start of a line keeps its list marker. Used to carry
+# existing references over from text that went through _mask_code; the match
+# may span lines but never masked code.
+_EXISTING_REF_RE = re.compile(
+    rf"(?P<ref>(?:^[ \t]*[-*+][ \t]+|\b){_REF_KEYWORD}\b{_REF_SEP}{_EXISTING_TARGET_LIST})",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+# A line that holds nothing but closing references (optionally behind a list
+# marker), for text that went through _mask_live_text: a target never contains
+# masked text, and any prose after the references means the line is not only a
+# reference.
+_LIVE_ISSUE_REF_RE = re.compile(
+    rf"^\s*(?:[-*+]\s+)?{_REF_KEYWORD}\b{_REF_SEP}{_EXISTING_TARGET_LIST}[\s.;]*$", re.IGNORECASE
+)
+_LIVE_REF_ANYWHERE_RE = re.compile(
+    rf"\b(?P<ref>{_REF_KEYWORD}\b{_REF_SEP}(?P<target>{_EXISTING_TARGET_LIST}))", re.IGNORECASE
+)
+
+# An ATX "### Post-script verification" heading in any rendering-equivalent
+# form: up to three leading spaces, optional closing hashes.
+_VERIFICATION_HEADING_RE = re.compile(
+    rf"^ {{0,3}}###[ \t]+{re.escape(VERIFICATION_HEADING[4:])}[ \t]*(?:#+[ \t]*)?$"
+)
+
+# Include incomplete comments so an ambiguous origin record blocks an update.
+_WORK_ITEM_ORIGIN_RE = re.compile(
+    r"<!--\s*fullsend:work-item\b.*?(?:-->|$)", re.DOTALL | re.IGNORECASE
+)
+# Any work-item comment, however spaced, for stripping from agent text.
+_WORK_ITEM_COMMENT_RE = re.compile(r"<!--\s*fullsend:work-item\b.*?-->", re.DOTALL | re.IGNORECASE)
+_WORK_ITEM_OPENER_RE = re.compile(r"<!--\s*fullsend:work-item\b", re.IGNORECASE)
+
+
+# Markdown code that forges do not treat as live text. Block code (fenced and
+# indented) is found by a line-aware pass that follows list containers and
+# CommonMark tab stops; inline code spans are a backtick run closed by a run of
+# equal length within one paragraph.
+_BACKTICK_RUN_RE = re.compile(r"`+")
+_BLANK_LINE_RE = re.compile(r"\n[ \t]*\n")
+# As in CommonMark, the info string of a backtick fence cannot contain a backtick.
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})(?P<info>.*)$")
+_LIST_MARKER_RE = re.compile(r"^ {0,3}(?P<marker>[-*+]|\d{1,9}[.)])(?P<gap>[ \t]+|$)")
+_THEMATIC_BREAK_RE = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
+_ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
+# A setext underline; only a heading underline when it follows paragraph text.
+_SETEXT_UNDERLINE_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
+_BLOCKQUOTE_PREFIX_RE = re.compile(r"^ {0,3}>[ ]?")
+# An HTML comment runs to its closing "-->" or, when unclosed, to the end of
+# the text. Applied after code is masked, so "<!--" in code is not a comment.
+_HTML_COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
+# The line that opens a raw HTML block that runs to an explicit end condition
+# rather than to a blank line (CommonMark HTML block types 1, 3, 4 and 5), after
+# its blockquote and list prefixes are consumed. Its content is literal, not
+# live text, and it can interrupt a paragraph. One that is never closed absorbs
+# everything to the end of its container (or the text).
+_RAW_HTML_START_RE = re.compile(
+    r"^(?P<prefix>(?:[ \t]*>|[ \t]*(?:[-*+]|\d{1,9}[.)])(?=[ \t]))*[ \t]{0,3})"
+    r"<(?:(?P<raw>(?:pre|script|style|textarea)(?=[\s>]|$))|(?P<pi>\?)"
+    r"|(?P<cdata>!\[CDATA\[)|(?P<decl>![A-Za-z]))",
+    re.IGNORECASE,
+)
+_RAW_HTML_CLOSE_RE = {
+    "raw": re.compile(r"</(?:pre|script|style|textarea)>", re.IGNORECASE),
+    "pi": re.compile(r"\?>"),
+    "cdata": re.compile(r"\]\]>"),
+    "decl": re.compile(r">"),
+}
+_RAW_HTML_CONTAINER_RE = re.compile(
+    r"(?P<indent>[ \t]*)(?:(?P<quote>>[ ]?)|(?P<marker>[-*+]|\d{1,9}[.)])(?P<gap>[ \t]+))"
+)
+
+
+def _raw_html_containers(prefix):
+    """Return the containers a raw HTML opener sits in behind prefix, outermost
+    first: "q" for a blockquote, or the content offset of a list item."""
+    containers = []
+    for m in _RAW_HTML_CONTAINER_RE.finditer(prefix):
+        if m.group("quote"):
+            containers.append("q")
+        else:
+            gap = len(m.group("gap"))
+            width = gap if 1 <= gap <= 4 else 1
+            containers.append(len(m.group("indent")) + len(m.group("marker")) + width)
+    return containers
+
+
+def _raw_html_content(line, containers):
+    """Return line without the prefixes of the containers of an open raw HTML
+    block, or None when the line is outside them and so ends the block.
+
+    A blockquote needs its ">" prefix, so a blank or unmarked line ends it; a
+    list item takes blank lines and lines indented to its content.
+    """
+    rest = _expand_indent(line)
+    for container in containers:
+        if container == "q":
+            m = _BLOCKQUOTE_PREFIX_RE.match(rest)
+            if not m:
+                return None
+            rest = _expand_indent(rest[m.end() :])
+        elif rest.strip():
+            if len(rest) - len(rest.lstrip(" ")) < container:
+                return None
+            rest = rest[container:]
+    return rest
+
+
+def _normalize_newlines(text):
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _expand_indent(line):
+    """Expand the leading whitespace of line to spaces using 4-column tab stops."""
+    col = 0
+    i = 0
+    while i < len(line) and line[i] in " \t":
+        col += 1 if line[i] == " " else 4 - col % 4
+        i += 1
+    return " " * col + line[i:]
+
+
+def _mask_block_code(text, mask_raw_html=False, comment_fill=_MASK_CHAR):
+    """Mask fenced and indented code blocks, line by line.
+
+    Newlines are kept and line endings are normalized to "\\n", so line i of the
+    result is line i of the normalized text. Tracks list items so a fence or
+    code block inside one is recognized at the item's content indent, expands
+    tabs to 4-column stops, and lets indented code start at the beginning of
+    the text or after any non-paragraph block (blank line, heading, thematic
+    break, setext heading underline, fenced code); it cannot interrupt a
+    paragraph. A "> " blockquote prefix is stripped and the quoted text is
+    scanned on its own; list state restarts whenever the quote depth changes.
+    An open fence records the quote depth it opened at and consumes only that
+    many prefixes, so a ">" inside fence content stays content. A fence left
+    open runs to the end of its container (or the text). HTML comments are
+    masked in the same pass, outside code only: a fence marker inside a comment
+    does not open a block, and a comment marker inside code stays literal. A raw
+    HTML block (<pre>, <script>, ... see _RAW_HTML_START_RE) is tracked the same
+    way as a fence: it records its quote depth and content column, runs to its
+    end condition or the end of its container, and its content cannot open a
+    fence, comment or list item. Its lines are masked only when mask_raw_html is
+    set, so callers that must not trust the parse can still see their text.
+    HTML comments are masked with comment_fill, which lets a caller tell a
+    comment from code in the result.
+    """
+    lines = _normalize_newlines(text).split("\n")
+    # Inline code spans can cross lines within a paragraph, so a "<!--" is
+    # looked for on lines whose code spans were found over the whole text.
+    shown = _mask_inline_code("\n".join(lines)).split("\n")
+    out = list(lines)
+    stack = []  # content columns of the open list items
+    fence = None  # (closing-fence regex, content column, blockquote depth)
+    raw = None  # (type of the open raw HTML block, its containers)
+    para = False  # previous line was paragraph text
+    qdepth = 0  # blockquote depth of the previous line
+    comment = False  # inside an HTML comment that began on an earlier line
+    for i, line in enumerate(lines):
+        if comment:
+            # Comment text is raw HTML: a fence or list marker in it does not
+            # change the block state, so only the closing "-->" is looked for.
+            out[i], comment = _mask_html_comments(line, shown[i], True, comment_fill)
+            if not comment:
+                para = bool(out[i].replace(_MASK_CHAR, "").replace(comment_fill, "").strip())
+            continue
+        e = _expand_indent(line)
+        if fence is not None:
+            # An active fence is resolved first: only the quote prefixes of its own
+            # container are consumed, so a further ">" is fence content and cannot
+            # change the quote, list, paragraph or fence state.
+            close_re, base, fdepth = fence
+            fe = e
+            for _ in range(fdepth):
+                m = _BLOCKQUOTE_PREFIX_RE.match(fe)
+                if not m:
+                    break
+                fe = fe[m.end():]
+            else:
+                if not fe.strip(" "):
+                    continue
+                if len(fe) - len(fe.lstrip(" ")) >= base:
+                    out[i] = _MASK_CHAR * len(line)
+                    if close_re.match(fe[base:]):
+                        fence = None
+                        para = False
+                    continue
+            fence = None  # the container ended, and the unclosed fence with it
+        if raw is not None:
+            # Like a fence, an open raw HTML block is resolved first: its content
+            # is literal, so only its own containers' prefixes are consumed and
+            # a blank line, list marker or fence inside it changes nothing.
+            raw_kind, containers = raw
+            content = _raw_html_content(line, containers)
+            if content is not None:
+                if mask_raw_html:
+                    out[i] = _MASK_CHAR * len(line)
+                if _RAW_HTML_CLOSE_RE[raw_kind].search(content):
+                    raw = None
+                    para = False
+                continue
+            raw = None  # the container ended, and the unclosed block with it
+        depth = 0
+        while True:
+            m = _BLOCKQUOTE_PREFIX_RE.match(e)
+            if not m:
+                break
+            depth += 1
+            e = e[m.end():]
+        if depth != qdepth:
+            stack, para, qdepth = [], False, depth
+        if not e.strip(" "):
+            para = False
+            continue
+        indent = len(e) - len(e.lstrip(" "))
+        closed_item = False
+        while stack and indent < stack[-1]:
+            stack.pop()
+            closed_item = True
+        pos = stack[-1] if stack else 0
+        kind = "text"
+        # Paragraph text this line could interrupt: none when it leaves the item
+        # holding the paragraph, and none right after a list marker on the line.
+        in_para = para and not closed_item
+        while True:
+            rest = e[pos:]
+            if len(rest) - len(rest.lstrip(" ")) >= 4:
+                kind = "text" if para else "code"
+                break
+            if para and _SETEXT_UNDERLINE_RE.match(rest):
+                kind = "block"  # ends the heading, so indented code may follow
+                break
+            if _THEMATIC_BREAK_RE.match(rest):
+                kind = "block"
+                break
+            m = _LIST_MARKER_RE.match(rest)
+            if m and in_para and not _list_item_interrupts(m):
+                break  # e.g. "2. x" inside a paragraph is paragraph text
+            if m:
+                in_para = False
+                col = pos + m.end("marker")
+                gap = 0
+                for c in m.group("gap"):
+                    gap += 1 if c == " " else 4 - (col + gap) % 4
+                after = rest[m.end():]
+                e = e[:col] + " " * gap + after
+                pos = col + (gap if 1 <= gap <= 4 and after.strip() else 1)
+                stack.append(pos)
+                if not after.strip():
+                    kind = "block"
+                    break
+                continue
+            m = _FENCE_OPEN_RE.match(rest)
+            if m and not (m.group("fence")[0] == "`" and "`" in m.group("info")):
+                char = re.escape(m.group("fence")[0])
+                close_re = re.compile(rf"^ {{0,3}}{char}{{{len(m.group('fence'))},}}[ \t]*$")
+                fence = (close_re, pos, depth)
+                kind = "code"
+                break
+            m = _RAW_HTML_START_RE.match(rest)
+            if m:
+                raw_kind = next(name for name in _RAW_HTML_CLOSE_RE if m.group(name) is not None)
+                # The end condition is looked for past the "<" that opens the block.
+                if not _RAW_HTML_CLOSE_RE[raw_kind].search(rest, m.end("prefix") + 1):
+                    # The block sits in the enclosing quotes and list item, and
+                    # in any containers opened on its own line.
+                    containers = ["q"] * depth + ([pos] if pos else [])
+                    raw = (raw_kind, containers + _raw_html_containers(m.group("prefix")))
+                kind = "raw"
+                break
+            if _ATX_HEADING_RE.match(rest):
+                kind = "block"
+            break
+        if kind == "code" or (kind == "raw" and mask_raw_html):
+            out[i] = _MASK_CHAR * len(line)
+        elif kind != "raw":
+            out[i], comment = _mask_html_comments(line, shown[i], False, comment_fill)
+        para = kind == "text"
+    return "\n".join(out)
+
+
+_CONTAINER_PREFIX_RE = re.compile(
+    r"^(?:[ \t]*>|[ \t]*(?:[-*+]|\d{1,9}[.)])(?=[ \t]))*[ \t]*"
+)
+# A line that starts an HTML block (a comment, tag, processing instruction or
+# declaration). Such a block can interrupt a paragraph.
+_HTML_BLOCK_START_RE = re.compile(r"^<(?:!--|[A-Za-z/?!])")
+# The HTML block types (CommonMark 4.6, types 1-6) that can interrupt a
+# paragraph. Type 7, any other tag alone on a line, cannot: inside a paragraph
+# it is inline HTML.
+_HTML_BLOCK_NAMES = (
+    "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|"
+    "details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|"
+    "h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|"
+    "optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|"
+    "tr|track|ul"
+)
+_HTML_INTERRUPT_RE = re.compile(
+    r"^<(?:"
+    r"(?:pre|script|style|textarea)(?=[\s>]|$)"
+    r"|!--|\?|![A-Za-z]|!\[CDATA\["
+    rf"|/?(?:{_HTML_BLOCK_NAMES})(?=[\s>]|/>|$)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _paragraph_starts(lines):
+    """Return the indexes of lines that begin a new inline-code segment.
+
+    A code span never crosses a block boundary, so spans are matched within a
+    segment only. The check is deliberately conservative: anything that could
+    interrupt a paragraph (an ATX heading, thematic break, setext underline,
+    fence, list item, new blockquote or HTML block) splits the text, and a
+    single-line block also splits what follows it. Splitting too little would
+    let a span hide a real comment opener, and splitting too much can end a
+    real span early and expose text that is code, so a list item splits only
+    where it can start a block (see _list_item_interrupts). Leading blockquote
+    and list markers are skipped so a block inside a container is still seen.
+    """
+    starts = {0}
+    prev_quote = False
+    prev_para = False
+    # Content offsets of the open list items, outermost first: a line indented
+    # less than the innermost one is outside that item.
+    items = []
+    prev_blank = False
+    qdepth = 0
+    for i, line in enumerate(lines):
+        if not line.strip():
+            prev_blank = True
+            prev_para = False
+            prev_quote = False
+            continue
+        # The line inside its blockquote container(s): list markers and the
+        # indent that continues a list item are looked for here, not on the
+        # raw line, where a "> " prefix would hide them.
+        inner = _expand_indent(line)
+        depth = 0
+        while True:
+            m = _BLOCKQUOTE_PREFIX_RE.match(inner)
+            if not m:
+                break
+            depth += 1
+            inner = inner[m.end() :]
+        if depth != qdepth:
+            items = []  # list state restarts whenever the quote depth changes
+            if depth > qdepth:
+                # A nested blockquote is a new container: a span cannot open in
+                # the outer one and close inside it, so it starts a segment.
+                starts.add(i)
+                prev_para = False
+            qdepth = depth
+        if not inner.strip():
+            # A line holding only blockquote prefixes is blank inside its
+            # container, so it ends the quoted paragraph like a blank line, and
+            # a code span cannot cross it, whether or not the next paragraph is
+            # still inside the quote.
+            starts.add(i)
+            prev_blank = True
+            prev_para = False
+            prev_quote = False
+            continue
+        unindented = not inner[:1].isspace()
+        marker = _LIST_MARKER_RE.match(inner)
+        if items and unindented and (prev_blank and not marker or _ATX_HEADING_RE.match(inner)):
+            # An unindented paragraph after a blank line, or an unindented
+            # heading, ends the list.
+            items = []
+        prev_blank = False
+        item_text = False
+        content = _CONTAINER_PREFIX_RE.sub("", line)
+        if marker:
+            indent = len(inner) - len(inner.lstrip(" "))
+            # A marker outside the innermost open item (indented less than its
+            # content) is never inside a paragraph, so it always starts an item;
+            # inside an item's content the paragraph-interruption rule applies.
+            outside = bool(items) and indent < items[-1]
+            if outside or not prev_para or _list_item_interrupts(marker):
+                while items and items[-1] > indent:
+                    items.pop()
+                gap = marker.group("gap")
+                width = len(gap) if 1 <= len(gap) <= 4 and gap.strip() == "" else 1
+                items.append(indent + len(marker.group("marker")) + width)
+                item_text = bool(inner[marker.end() :].strip())
+            else:
+                # Plain paragraph text, e.g. "2. x" after a paragraph line: what
+                # follows the marker is text too, never the start of a block.
+                marker = None
+                content = inner
+        quote = bool(_BLOCKQUOTE_PREFIX_RE.match(line))
+        fence = _FENCE_OPEN_RE.match(content)
+        if fence and fence.group("fence")[0] == "`" and "`" in fence.group("info"):
+            fence = None  # an inline code span, not a fence
+        single = bool(
+            fence
+            or _ATX_HEADING_RE.match(content)
+            or _THEMATIC_BREAK_RE.match(content)
+            or _SETEXT_UNDERLINE_RE.match(content)
+        )
+        html = bool(_HTML_BLOCK_START_RE.match(content)) and (
+            not prev_para or bool(_HTML_INTERRUPT_RE.match(content))
+        )
+        if single or html or marker or (quote and not prev_quote):
+            starts.add(i)
+        if single:
+            starts.add(i + 1)
+        prev_quote = quote
+        prev_para = not (single or html) and (item_text or not marker)
+    return starts
+
+
+def _list_item_interrupts(marker):
+    """Say whether a list item may interrupt a paragraph (CommonMark 5.2).
+
+    Only a non-empty bullet item or an ordered item that starts at 1 and is
+    non-empty can; any other marker line in a paragraph is paragraph text.
+    """
+    if not marker.string[marker.end() :].strip():
+        return False  # an empty item
+    number = marker.group("marker")[:-1]
+    return not number.isdigit() or int(number) == 1
+
+
+def _mask_inline_code(text, source=None):
+    """Mask inline code spans, which may cross lines within one paragraph.
+
+    Spans are matched inside the segments found by _paragraph_starts. source is
+    the text to find the segments in when text already has its block code
+    masked (it must have the same lines); it defaults to text.
+    """
+    lines = text.split("\n")
+    src = text if source is None else source
+    starts = _paragraph_starts(src.split("\n"))
+    out = []
+    segment = []
+    for i, line in enumerate(lines):
+        if i in starts and segment:
+            out.append(_mask_span_segment("\n".join(segment)))
+            segment = []
+        segment.append(line)
+    out.append(_mask_span_segment("\n".join(segment)))
+    return "\n".join(out)
+
+
+# Inline raw HTML and autolinks (CommonMark 6.5 and 6.6). They bind tighter than
+# a code span when they start earlier, so a backtick inside one is literal text
+# and opens no span.
+_HTML_ATTR = (
+    r"\s+[A-Za-z_:][A-Za-z0-9_.:-]*"
+    r"(?:\s*=\s*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?"
+)
+_INLINE_HTML_RE = re.compile(
+    r"<!--.*?-->"
+    r"|<\?.*?\?>"
+    r"|<!\[CDATA\[.*?\]\]>"
+    r"|<![A-Za-z]+\s[^>]*>"
+    rf"|</[A-Za-z][A-Za-z0-9-]*\s*>"
+    rf"|<[A-Za-z][A-Za-z0-9-]*(?:{_HTML_ATTR})*\s*/?>"
+    r"|<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>"
+    r"|<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9]"
+    r"(?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*>",
+    re.DOTALL,
+)
+
+
+def _mask_span_segment(text):
+    """Mask the inline code spans of one segment.
+
+    A span is a backtick run closed by a run of equal length within one
+    paragraph. Outside a span a backslash escapes the next character, so an
+    escaped backtick is literal text and cannot open a span, and an HTML
+    comment, tag or autolink is skipped whole (see _INLINE_HTML_RE), so a
+    backtick inside one cannot open a span; this is why the scan is not a
+    single regex. A comment that is never closed is not skipped.
+    """
+    out = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        ch = text[pos]
+        if ch == "\\":
+            out.append(text[pos : pos + 2])
+            pos += 2
+            continue
+        if ch == "<":
+            html = _INLINE_HTML_RE.match(text, pos)
+            if html:
+                out.append(html.group(0))
+                pos = html.end()
+                continue
+        if ch != "`":
+            out.append(ch)
+            pos += 1
+            continue
+        run = _BACKTICK_RUN_RE.match(text, pos)
+        ticks = run.group(0)
+        limit = _BLANK_LINE_RE.search(text, run.end())
+        limit = limit.start() if limit else n
+        closer = re.compile(rf"(?<!`){ticks}(?!`)")
+        end = None
+        for m in closer.finditer(text, run.end() + 1, limit):
+            end = m.end()
+            break
+        if end is None:
+            out.append(ticks)
+            pos = run.end()
+        else:
+            out.append(re.sub(r"[^\n]", _MASK_CHAR, text[pos:end]))
+            pos = end
+    return "".join(out)
+
+
+def _mask_html_comments(line, shown, in_comment, fill=_MASK_CHAR):
+    """Mask the HTML comment text of one non-code line.
+
+    shown is the same line with its inline code spans masked, including spans
+    that began on an earlier line. Returns (masked line, still inside an
+    unclosed comment). in_comment says the line starts inside a comment from an
+    earlier line. A "<!--" inside a code span is not a comment start. A comment
+    runs to its "-->" or, when unclosed, to the end of the text.
+    """
+    masked = list(line)
+
+    def mask(start, stop):
+        masked[start:stop] = fill * (stop - start)
+
+    pos = 0
+    while True:
+        if in_comment:
+            end = line.find("-->", pos)
+            if end < 0:
+                mask(pos, len(line))
+                break
+            mask(pos, end + 3)
+            pos = end + 3
+            in_comment = False
+        else:
+            start = shown.find("<!--", pos)
+            if start < 0:
+                break
+            mask(start, start + 4)
+            pos = start + 4
+            in_comment = True
+    return "".join(masked), in_comment
+
+
+def _mask_code(text, mask_raw_html=False, comment_fill=_MASK_CHAR):
+    """Replace fenced, indented and inline code with a placeholder character.
+
+    Newlines are kept. The placeholder is not whitespace, so a keyword followed
+    by masked code is not mistaken for a keyword followed by a target. Raw HTML
+    blocks are masked as well when mask_raw_html is set (see _mask_block_code).
+    HTML comments are masked too, with comment_fill.
+    """
+    return _mask_inline_code(
+        _mask_block_code(text, mask_raw_html, comment_fill), _normalize_newlines(text)
+    )
+
+
+def _strip_closing_keywords(text):
+    """Remove closing keywords from live Markdown text, keeping their targets.
+
+    Matching runs on a copy with code and HTML comments masked (see
+    _mask_live_text) and each removal is applied to the same span of the
+    original text, so code is preserved exactly. Substitution repeats until the
+    text is stable: removing one keyword can expose another ("fixes fixes #1"
+    becomes "fixes #1"). Matching runs over the whole text, so a keyword and
+    target split across lines are caught.
+    """
+    text = _normalize_newlines(text)
+    while True:
+        live = _mask_live_text(text)
+        matches = list(_LIVE_REF_ANYWHERE_RE.finditer(live))
+        if not matches:
+            return text
+        for m in reversed(matches):
+            text = text[: m.start("ref")] + text[m.start("target"):]
+
+
+_CONTROL_CHARS_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]|[\x00-\x1f\x7f]")
+
+
+def _sanitize(text):
+    """Neutralize text for a ::warning:: annotation (mirrors _gha_sanitize)."""
+    text = _CONTROL_CHARS_RE.sub("", str(text))
+    return text.replace("%", "%25").replace("::", "%3A%3A")
+
+
+def _managed_tail_start(text, last=True):
+    """Return (lines, start): the normalized lines of text and the index where
+    the post-script verification block starts (len(lines) when there is none).
+
+    The block starts at the "---" rule before the heading when only blank or
+    issue-reference lines sit between them, otherwise at the heading itself.
+    The heading and rule are located in a copy with code and HTML comments
+    masked (see _mask_live_text), so an example of the heading is not the
+    block; the returned lines are the original text.
+    """
+    lines = _normalize_newlines(text).split("\n")
+    masked = _mask_live_text(text, mask_raw_html=True).split("\n")
+    indexes = [i for i, line in enumerate(masked) if _VERIFICATION_HEADING_RE.match(line)]
+    if not indexes:
+        return lines, len(lines)
+    idx = indexes[-1] if last else indexes[0]
+    j = idx - 1
+    while j >= 0 and (not masked[j].strip() or ISSUE_REF_RE.match(masked[j])):
+        j -= 1
+    start = j if j >= 0 and masked[j].strip() == "---" else j + 1
+    return lines, start
+
+
+def _managed_parts(current):
+    """Return (refs, tail_text): the issue references and the verification
+    block that a body update must preserve from the current body."""
+    lines, start = _managed_tail_start(current, last=True)
+    tail = lines[start:]
+    # Mask the whole body, not the head alone, so a fence or comment that opens in
+    # the head is closed (or not) exactly as the forge sees it; masking keeps
+    # line indexes.
+    masked_head = _mask_inline_markup(_mask_live_text(current, mask_raw_html=True)).split("\n")[:start]
+    refs = []
+    # Match over the whole head so references wrapped across lines keep every
+    # target; whitespace inside a reference is collapsed to single spaces.
+    # Code and HTML comments are masked first: a literal example or a commented
+    # reference there is not a live reference and must not become one in the
+    # replacement body, and a reference cannot match across masked text.
+    for m in _EXISTING_REF_RE.finditer("\n".join(masked_head)):
+        ref = re.sub(r"\s*\n\s*", " ", m.group("ref")).strip()
+        if ref not in refs:
+            refs.append(ref)
+    return refs, "\n".join(tail).strip()
+
+
+_COMMENT_FILL = "\x01"
+
+
+def _live_work_item_spans(text, pattern):
+    """Return the (start, end) spans of work-item comments in text that sit
+    outside Markdown code, found at each opener and matched with pattern; an
+    opener pattern cannot complete is a span of its own.
+
+    Code is found on a copy that keeps every offset (see _mask_code); an opener
+    is code when its "<" is masked as code rather than as a comment, so an
+    example in code is neither found nor removed. Raw HTML blocks stay visible:
+    a misparsed block must not shelter a comment. text must have normalized
+    newlines.
+    """
+    masked = _mask_code(text, comment_fill=_COMMENT_FILL)
+    spans = []
+    end = 0
+    for opener in _WORK_ITEM_OPENER_RE.finditer(text):
+        if opener.start() < end or masked[opener.start()] == _MASK_CHAR:
+            continue
+        m = pattern.match(text, opener.start())
+        span = m.span() if m else opener.span()
+        spans.append(span)
+        end = span[1]
+    return spans
+
+
+def _work_item_origins(text):
+    """Return the work-item comments in text outside Markdown code, as written.
+    An unclosed one counts, since it would hide what follows."""
+    text = _normalize_newlines(text)
+    return [text[a:b] for a, b in _live_work_item_spans(text, _WORK_ITEM_ORIGIN_RE)]
+
+
+def _strip_work_item_origin(text):
+    """Remove every fullsend:work-item comment from text, repeating until
+    stable. The record is post-script-owned, so an agent-written copy is
+    dropped; an unclosed opener, which would hide what follows, goes too.
+    A comment inside Markdown code is a literal example, not a record, and
+    stays."""
+    text = _normalize_newlines(text)
+    while True:
+        stripped = text
+        for a, b in reversed(_live_work_item_spans(text, _WORK_ITEM_COMMENT_RE)):
+            stripped = stripped[:a] + stripped[b:]
+        if stripped == text:
+            return text
+        text = stripped
+
+
+def _mask_live_text(text, mask_raw_html=False):
+    """Mask everything a forge does not render as live text: fenced, indented
+    and inline code, and HTML comments (an unclosed one runs to the end). Raw
+    HTML blocks too when mask_raw_html is set; callers that edit the text leave
+    them visible so a misparsed block cannot shield a closing keyword."""
+    return _HTML_COMMENT_RE.sub(
+        lambda m: re.sub(r"[^\n]", _MASK_CHAR, m.group(0)), _mask_code(text, mask_raw_html)
+    )
+
+
+# Inline markup whose text is not live prose: an HTML tag with its attributes,
+# and the destination and title of an inline link or image or of a link
+# reference definition. A closing reference there (<span title="Fixes #1">,
+# [x](/y "Fixes #1")) is not rendered as one.
+_HTML_ATTR = (
+    r"[A-Za-z_:][\w:.-]*(?:\s*=\s*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?"
+)
+_HTML_TAG_RE = re.compile(
+    rf"<[A-Za-z][A-Za-z0-9-]*(?:\s+{_HTML_ATTR})*\s*/?>|</[A-Za-z][A-Za-z0-9-]*\s*>"
+)
+_LINK_DEST = r"<(?:[^<>\n\\]|\\.)*>|(?:[^\s()<\\]|\\.|\((?:[^\s()\\]|\\.)*\))*"
+_LINK_TITLE = r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\)"
+_INLINE_LINK_META_RE = re.compile(rf"(?<=\])\(\s*(?:{_LINK_DEST})(?:\s+(?:{_LINK_TITLE}))?\s*\)")
+_LINK_DEFINITION_RE = re.compile(
+    rf"^ {{0,3}}\[[^\]\n]+\]:[ \t]*(?:{_LINK_DEST})(?:\s+(?:{_LINK_TITLE}))?[ \t]*$",
+    re.MULTILINE,
+)
+
+
+def _mask_inline_markup(live):
+    """Mask HTML tags and link destinations/titles in text that went through
+    _mask_live_text, so a reference inside them is not read as live text."""
+    for pattern in (_HTML_TAG_RE, _INLINE_LINK_META_RE, _LINK_DEFINITION_RE):
+        live = pattern.sub(lambda m: re.sub(r"[^\n]", _MASK_CHAR, m.group(0)), live)
+    return live
+
+
+# Raw HTML blocks that run to an explicit end condition rather than to a blank
+# line (CommonMark HTML block types 1, 3, 4 and 5). One that is never closed
+# absorbs everything after it as literal HTML.
+_RAW_HTML_OPEN_RE = re.compile(
+    r"<(?:(?P<raw>(?:pre|script|style|textarea)(?=[\s>]|$))|(?P<pi>\?)|(?P<cdata>!\[CDATA\[)|(?P<decl>![A-Za-z]))",
+    re.IGNORECASE | re.MULTILINE,
+)
+def _has_unclosed_raw_html(live):
+    """Return True when live text opens a raw HTML block it never closes.
+
+    Conservative: an opener anywhere in a line counts, so prose that merely
+    mentions such a tag outside code also fails the check.
+    """
+    for m in _RAW_HTML_OPEN_RE.finditer(live):
+        kind = next(name for name in _RAW_HTML_CLOSE_RE if m.group(name) is not None)
+        if not _RAW_HTML_CLOSE_RE[kind].search(live, m.end()):
+            return True
+    return False
+
+
+def managed_sections_exposed(merged, current):
+    """Return True when merged still shows the preserved parts of current.
+
+    The closing references and the "### Post-script verification" heading that
+    build_pr_body preserves from current must each be found outside code and
+    HTML comments in merged, as a forge would render it. A proposal that opens a
+    fence, comment or raw HTML block (<pre>, <script>, ...) it never closes
+    would absorb the appended sections, so this returns False when exposure
+    cannot be proven.
+    """
+    refs, tail_text = _managed_parts(current)
+    # Never relocate a record from the description or an earlier heading.
+    # If the selected footer cannot preserve every record, leave the body alone.
+    # Only records outside Markdown code count: an example in a code span is
+    # literal text, not a record.
+    origins = _work_item_origins(current)
+    if _work_item_origins(tail_text) != origins or _work_item_origins(merged) != origins:
+        return False
+    if (refs or tail_text) and _has_unclosed_raw_html(_mask_live_text(merged)):
+        return False
+    # Raw HTML blocks, tags and link titles are literal, so a heading or
+    # reference found only there is not exposed.
+    live = _mask_inline_markup(_mask_live_text(merged, mask_raw_html=True))
+    if tail_text and not any(_VERIFICATION_HEADING_RE.match(line) for line in live.split("\n")):
+        return False
+    found ={re.sub(r"\s*\n\s*", " ", m.group("ref")).strip() for m in _EXISTING_REF_RE.finditer(live)}
+    return all(ref in found for ref in refs)
+
+
+def build_pr_body(proposed, current):
+    """Merge the agent's proposed body with the post-script-owned parts of current.
+
+    Keeps the current issue references and verification block, and drops any
+    copies of them from the proposed text; closing keywords the proposal adds
+    anywhere in its text are removed. Returns "" when nothing of the
+    proposal remains. The result is not checked for Markdown that hides the
+    appended sections; callers use managed_sections_exposed for that.
+    """
+    refs, tail_text = _managed_parts(current)
+    lines, start = _managed_tail_start(proposed, last=False)
+    live_head = _mask_live_text(proposed).split("\n")[:start]
+    # Whole live reference lines are dropped; inline references lose their
+    # keyword so the proposal cannot add an issue-closing instruction. Code and
+    # HTML comments are never edited: a line holding any is kept, and only its
+    # live keyword is removed.
+    kept = [
+        line
+        for line, live in zip(lines, live_head)
+        if _MASK_CHAR in live or not _LIVE_ISSUE_REF_RE.match(live)
+    ]
+    # Trim before sanitizing, and repeat until the text is stable: trimming
+    # can turn an indented line (code at the start of the text) into live text,
+    # so the keyword removal must run on the final, trimmed form.
+    # The origin record comes out first: a removed comment can join the text
+    # around it into a keyword or a reference, so the whole pipeline repeats
+    # until none of its steps changes the text.
+    description = "\n".join(kept)
+    while True:
+        normalized = _strip_closing_keywords(_strip_work_item_origin(description.strip())).strip()
+        if normalized == description:
+            break
+        description = normalized
+    if not description:
+        return ""
+    parts = [description]
+    if refs:
+        parts.append("\n".join(refs))
+    if tail_text:
+        parts.append(tail_text)
+    return "\n\n".join(parts)
+
+
+# A GitLab quick action: a line that starts with "/" and a command name, such as
+# "/close" or "/label ~x". GitLab may run these from an issuable description.
+# The prefix is any non-newline whitespace, Unicode blanks included, so a
+# leading NBSP or em space cannot hide a command from the filter.
+_QUICK_ACTION_RE = re.compile(r"^[^\S\n]*/\w", re.MULTILINE)
+
+
+def has_quick_action(text):
+    """Say whether any line of text looks like a GitLab quick action.
+
+    Deliberately not Markdown-aware: a line in code or a comment is flagged too,
+    so a parsing mistake cannot let a command through.
+    """
+    return bool(_QUICK_ACTION_RE.search(_normalize_newlines(text)))
+
+
+def scan_public_text(text):
+    """Scan text bound for a public PR/MR description with gitleaks.
+
+    Returns "clean", "found" or "error" ("error" covers a missing scanner).
+    Built-in rules only, as in post-code's scan_public_text: a file source skips
+    .gitleaks.toml discovery, and the private working directory and explicit
+    ignore path prevent .gitleaksignore discovery. No scanner output is kept,
+    since even a failure may echo sensitive input.
+    """
+    binary = os.environ.get("GITLEAKS_BIN") or shutil.which("gitleaks")
+    if not binary:
+        return "error"
+    env = {k: v for k, v in os.environ.items() if k not in ("GITLEAKS_CONFIG", "GITLEAKS_CONFIG_TOML")}
+    try:
+        with tempfile.TemporaryDirectory() as scan_dir:
+            path = os.path.join(scan_dir, "text")
+            with open(path, "w") as f:
+                f.write(text + "\n")
+            result = subprocess.run(
+                [
+                    binary, "detect", "--source", path, "--no-git", "--redact",
+                    "--exit-code", "2", "--ignore-gitleaks-allow",
+                    "--gitleaks-ignore-path", scan_dir,
+                ],
+                cwd=scan_dir, env=env, capture_output=True, check=False,
+            )
+    except OSError:
+        return "error"
+    return {0: "clean", 2: "found"}.get(result.returncode, "error")
+
+
+def _sha256(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _get_pr_metadata(repo, pr_number, forge):
+    """Return the live (title, body) of the PR/MR."""
+    if forge == "gitlab":
+        result = _gitlab_mr_request(repo, pr_number, "GET")
+        data = json.loads(result.stdout)
+        return data.get("title") or "", data.get("description") or ""
+    result = subprocess.run(
+        ["gh", "pr", "view", str(pr_number), "--repo", repo, "--json", "title,body"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    data = json.loads(result.stdout)
+    return data.get("title") or "", data.get("body") or ""
+
+
+def _edit_pr_metadata(repo, pr_number, forge, title=None, body=None):
+    """Update only the given fields of the PR/MR."""
+    if forge == "gitlab":
+        fields = []
+        if title is not None:
+            fields.append(("title", title))
+        if body is not None:
+            fields.append(("description", body))
+        _gitlab_mr_request(repo, pr_number, "PUT", "", fields)
+        return
+    cmd = ["gh", "pr", "edit", str(pr_number), "--repo", repo]
+    if title is not None:
+        cmd.append(f"--title={title}")
+    if body is not None:
+        cmd += ["--body-file", "-"]
+    subprocess.run(cmd, input=body, check=True, capture_output=True, text=True)
+
+
+def apply_pr_metadata(data, repo, pr_number, schema_validated, secret_scan_passed, dry_run=False):
+    """Apply proposed pr_title / pr_body. Return outcome notes for the summary.
+
+    Returns [] when no metadata was proposed. Never raises for forge errors.
+    """
+    proposed_title = data.get("pr_title") or ""
+    proposed_body = data.get("pr_body") or ""
+    if not proposed_title and not proposed_body:
+        return []
+
+    def skipped(reason, detail=""):
+        # Forge error detail goes to the job log only, not the public comment.
+        suffix = f": {_sanitize(detail)}" if detail else ""
+        print(f"::warning::PR metadata not updated: {reason}{suffix}", file=sys.stderr)
+        return [f"proposed update not applied ({reason})"]
+
+    if not schema_validated:
+        return skipped("structured output was not schema-validated")
+    if not secret_scan_passed:
+        return skipped("structured output secret scan did not run or did not pass")
+
+    forge = os.environ.get("FULLSEND_FORGE", "github")
+    try:
+        live_title, live_body = _get_pr_metadata(repo, pr_number, forge)
+    except subprocess.CalledProcessError as e:
+        return skipped("could not read current metadata", e.stderr or e)
+    except (ValueError, OSError) as e:
+        return skipped("could not read current metadata", e)
+
+    notes = []
+    new_title = None
+    new_body = None
+    if proposed_title:
+        if _sha256(live_title) != data.get("pr_title_base_sha256"):
+            print(
+                "::warning::PR title changed since the fix agent read it — not overwriting",
+                file=sys.stderr,
+            )
+            notes.append("title not updated (changed since the agent read it)")
+        elif proposed_title == live_title:
+            notes.append("title already up to date")
+        else:
+            new_title = proposed_title
+    if proposed_body:
+        merged = build_pr_body(proposed_body, live_body)
+        if _sha256(live_body) != data.get("pr_body_base_sha256"):
+            print(
+                "::warning::PR body changed since the fix agent read it — not overwriting",
+                file=sys.stderr,
+            )
+            notes.append("body not updated (changed since the agent read it)")
+        elif forge == "gitlab" and has_quick_action(merged):
+            # Check the description actually submitted, not just the proposal:
+            # the preserved live verification tail is re-sent unchanged.
+            print(
+                "::warning::PR body not updated: the resulting description has a line that"
+                " starts with a GitLab quick action",
+                file=sys.stderr,
+            )
+            notes.append("body not updated (description contains a GitLab quick-action line)")
+        elif not merged:
+            print(
+                "::warning::Proposed PR body is empty after removing post-script-managed sections",
+                file=sys.stderr,
+            )
+            notes.append("body not updated (proposal empty after removing managed sections)")
+        elif merged == live_body:
+            notes.append("body already up to date")
+        elif not managed_sections_exposed(merged, live_body):
+            print(
+                "::warning::PR body not updated: the proposed Markdown (for example an"
+                " unclosed code fence or HTML comment) could hide the preserved closing"
+                " references or verification block, or the origin metadata is ambiguous",
+                file=sys.stderr,
+            )
+            notes.append(
+                "body not updated (proposed Markdown could hide the preserved"
+                " references or verification block, or origin metadata is ambiguous)"
+            )
+        else:
+            # The normalized description is what gets published, and removing
+            # an origin comment can join text the proposal's scan saw apart.
+            scan = scan_public_text(merged)
+            if scan == "clean":
+                new_body = merged
+            else:
+                reason = "a secret was detected" if scan == "found" else "the scan did not run"
+                print(
+                    f"::warning::PR body not updated: the final description secret scan"
+                    f" did not pass ({reason})",
+                    file=sys.stderr,
+                )
+                notes.append("body not updated (final description secret scan did not pass)")
+
+    if new_title is None and new_body is None:
+        return notes
+
+    changed = [name for name, value in (("title", new_title), ("body", new_body)) if value is not None]
+    if dry_run:
+        print(f"  [dry-run] Would update PR {' and '.join(changed)}")
+        return notes + [f"{name} updated" for name in changed]
+    try:
+        _edit_pr_metadata(repo, pr_number, forge, title=new_title, body=new_body)
+    except subprocess.CalledProcessError as e:
+        print(
+            f"::warning::Failed to update PR {' and '.join(changed)}: {_sanitize(e.stderr or e)}",
+            file=sys.stderr,
+        )
+        return notes + [f"{name} update failed" for name in changed]
+    except (ValueError, OSError) as e:
+        print(
+            f"::warning::Failed to update PR {' and '.join(changed)}: {_sanitize(e)}",
+            file=sys.stderr,
+        )
+        return notes + [f"{name} update failed" for name in changed]
+    print(f"Updated PR {' and '.join(changed)}")
+    return notes + [f"{name} updated" for name in changed]
+
+
+# ---------------------------------------------------------------------------
+# Finding threads (GitHub, issue #2187)
+#
+# Each review-bot inline finding comment carries a <!-- finding:f_... -->
+# stamp. A fix action with a finding_id and a disposition is applied to the
+# finding's current thread, the newest one whose first comment is a trusted
+# review-bot comment with that stamp: an explanatory reply first, then resolve
+# for fixed / declined; needs_human gets the reply and stays open. Each review
+# run posts an open finding again, so older open copies of the thread get a
+# reply pointing at the current one and are resolved (issue #2210). Anything
+# uncertain is left open and listed in the PR summary. A disposition's reply
+# and resolve are always attempted: viewerCanResolve is an unreliable proxy
+# for bot tokens, so the mutation response decides the outcome. Outdated
+# threads made only of outdated review-bot comments are resolved with the same
+# conditions post-review uses; that sweep attempts the resolve the same way,
+# without the viewerCanResolve lookup.
+# Forge failures never change the exit code.
+# ---------------------------------------------------------------------------
+
+FINDING_ID_RE = re.compile(r"^f_[A-Za-z0-9]+$")
+FINDING_STAMP_RE = re.compile(r"<!--\s+finding:(f_[A-Za-z0-9]+)\s+-->")
+THREAD_PAGE_CAP = 20
+# GitHub moves a PR's head some seconds after a push. While the PR still
+# reports the head the push replaced, the threads are re-read after each delay.
+HEAD_SETTLE_DELAYS = (2, 4, 8, 16)
+
+_THREADS_QUERY = """query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      headRefOid
+      reviewThreads(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          isResolved
+          isOutdated
+          comments(first: 100) {
+            pageInfo { hasNextPage }
+            nodes { databaseId url body outdated viewerDidAuthor createdAt author { __typename login } }
+          }
+        }
+      }
+    }
+  }
+}"""
+
+_THREAD_STATE_QUERY = """query($threadId: ID!) {
+  node(id: $threadId) { ... on PullRequestReviewThread { isResolved } }
+}"""
+
+_ISO_UTC_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?Z$")
+
+_REPLY_MUTATION = """mutation($threadId: ID!, $body: String!) {
+  addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $threadId, body: $body}) {
+    comment { id }
+  }
+}"""
+
+_RESOLVE_MUTATION = """mutation($threadId: ID!) {
+  resolveReviewThread(input: {threadId: $threadId}) { thread { isResolved } }
+}"""
+
+_RERUN = "rerun `/fs-fix <instructions>`"
+
+# status -> (what happened, suggested next step or None when nothing is needed)
+THREAD_STATUS = {
+    "resolved": ("replied and resolved", None),
+    "already-resolved": ("thread was already resolved", None),
+    "replied": (
+        "replied; left open for a human decision",
+        f"read the reply, then resolve the thread or {_RERUN}",
+    ),
+    "missing": (
+        "no open review-bot thread carries this ID",
+        "check whether the finding still applies; nothing was changed",
+    ),
+    "ambiguous": (
+        "more than one open review-bot thread carries this ID and their history does not show which is newest;"
+        " none was changed",
+        f"resolve the duplicate threads manually or {_RERUN}",
+    ),
+    "human-owned": (
+        "the ID only appears in a thread the review bot did not start; it was not changed",
+        "resolve the thread manually if it is addressed",
+    ),
+    "incomplete": (
+        "the review threads could not be read completely; nothing was changed",
+        f"read the thread, then resolve it manually or {_RERUN}",
+    ),
+    "changed-head": (
+        "the PR head changed after this run; the thread was left open",
+        f"check the thread against the latest commit, then resolve it manually or {_RERUN}",
+    ),
+    "new-reply": (
+        "the thread has a human reply the fix agent did not read; it was left open",
+        f"read the reply, then resolve the thread manually or {_RERUN}",
+    ),
+    "duplicate-action": (
+        "the fix result gave this ID more than one action; the thread was left open",
+        f"resolve the thread manually or {_RERUN}",
+    ),
+    "not-posted": (
+        "the fix result was not schema-validated and secret-scanned; the thread was left open",
+        f"resolve the thread manually or {_RERUN}",
+    ),
+    "fetch-failed": (
+        "the review threads could not be read; the thread was left open",
+        f"resolve the thread manually or {_RERUN}",
+    ),
+    "reply-failed": (
+        "the explanation could not be posted; the thread was left open",
+        f"resolve the thread manually or {_RERUN}",
+    ),
+    "resolve-failed": (
+        "the explanation was posted but the thread could not be resolved",
+        "resolve the thread manually",
+    ),
+    "superseded": ("older copy of the thread; pointed to the newest thread and resolved", None),
+    "stale-kept": (
+        "older copy of the thread; left open because the newest thread was not settled",
+        f"settle the newest thread, then resolve this copy manually or {_RERUN}",
+    ),
+    "stale-current-resolved": (
+        "older copy of the thread; left open because the newest thread is resolved or gone"
+        " and the finding needs a human",
+        f"read the thread, then resolve it manually or {_RERUN}",
+    ),
+    "stale-current-unreadable": (
+        "older copy of the thread; left open because the newest thread could not be re-read",
+        f"resolve the thread manually or {_RERUN}",
+    ),
+    "stale-incomplete": (
+        "older copy of the thread could not be read completely; it was left open",
+        f"read the thread, then resolve it manually or {_RERUN}",
+    ),
+    "stale-new-reply": (
+        "older copy of the thread has a human reply the fix agent did not read; it was left open",
+        f"read the reply, then resolve the thread manually or {_RERUN}",
+    ),
+    "stale-reply-failed": (
+        "the pointer to the newest thread could not be posted in this older copy; it was left open",
+        f"resolve the thread manually or {_RERUN}",
+    ),
+    "stale-resolve-failed": (
+        "the pointer to the newest thread was posted but this older copy could not be resolved",
+        "resolve the thread manually",
+    ),
+    "outdated-resolve-failed": (
+        "outdated review-bot thread could not be resolved",
+        "resolve the thread manually",
+    ),
+}
+
+
+def trusted_review_logins(repo):
+    """Logins of the review bots whose stamps are trusted (as post-review)."""
+    names = [f"{repo.split('/', 1)[0]}-review", "fullsend-ai-review"]
+    app_set = os.environ.get("FULLSEND_APP_SET", "")
+    if app_set:
+        names.append(f"{app_set}-review")
+    return {n.lower() for name in names for n in (name, f"{name}[bot]")}
+
+
+def _gh_graphql(query, **variables):
+    cmd = ["gh", "api", "graphql", "-f", f"query={query}"]
+    for key, value in variables.items():
+        if value is None:
+            continue
+        flag = "-F" if isinstance(value, int) else "-f"
+        cmd += [flag, f"{key}={value}"]
+    result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    data = json.loads(result.stdout)
+    if not isinstance(data, dict) or data.get("errors"):
+        raise ValueError(_graphql_errors_text(data) or "GraphQL request returned errors")
+    return data.get("data") or {}
+
+
+def _graphql_errors_text(data):
+    """'TYPE: message' for each GraphQL error in a response, joined by '; '."""
+    if not isinstance(data, dict) or not isinstance(data.get("errors"), list):
+        return ""
+    parts = []
+    for err in data["errors"]:
+        if not isinstance(err, dict) or not err.get("message"):
+            continue
+        kind = err.get("type")
+        message = str(err["message"])
+        parts.append(f"{kind}: {message}" if isinstance(kind, str) and kind else message)
+    return "; ".join(parts)
+
+
+FAILURE_REASON_MAX = 300
+_SECRET_PATTERNS = (
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----.*", re.I), "[REDACTED PRIVATE KEY]"),
+    (re.compile(r"gh[pousr]_[A-Za-z0-9_]{20,}"), "[REDACTED]"),
+    (re.compile(r"github_pat_[A-Za-z0-9_]+"), "[REDACTED]"),
+    (re.compile(r"glpat-[A-Za-z0-9_-]{20,}"), "[REDACTED]"),
+    (re.compile(r"(x-access-token|oauth2):[^@\s]+"), r"\1:[REDACTED]"),
+    (re.compile(r"(://[^/:@\s]+):[^@\s/]+@"), r"\1:[REDACTED]@"),
+    (re.compile(r"\b(Bearer|Basic)\s+\S+", re.I), r"\1 [REDACTED]"),
+    (re.compile(r"\b(token)\s+[A-Za-z0-9._-]{20,}", re.I), r"\1 [REDACTED]"),
+)
+
+
+def _failure_reason(exc):
+    """A one-line, credential-free reason for a failed gh GraphQL call.
+
+    gh exits non-zero on GraphQL errors and still prints the response, so its
+    errors (with their type, such as FORBIDDEN) come first; otherwise what gh
+    printed on stderr (an HTTP status or transport error), then the exception.
+    """
+    text = ""
+    if isinstance(exc, subprocess.CalledProcessError):
+        try:
+            text = _graphql_errors_text(json.loads(exc.stdout or ""))
+        except ValueError:
+            text = ""
+        text = text or exc.stderr or f"gh exited with status {exc.returncode}"
+    text = str(text or exc)
+    # Control characters become spaces rather than being deleted: deleting one
+    # could join the halves of a token the redaction below would then miss.
+    text = " ".join(_CONTROL_CHARS_RE.sub(" ", text).split())
+    text = text.removeprefix("gh: ")
+    for pattern, replacement in _SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
+    for name in ("GH_TOKEN", "GITHUB_TOKEN", "PUSH_TOKEN"):
+        token = os.environ.get(name, "")
+        if token:
+            text = text.replace(token, "[REDACTED]")
+    if len(text) > FAILURE_REASON_MAX:
+        text = text[:FAILURE_REASON_MAX] + "..."
+    return text
+
+
+def fetch_review_threads(repo, pr_number):
+    """Return (threads, head_sha, complete). Raises when a page cannot be read."""
+    owner, name = repo.split("/", 1)
+    threads, head_sha, cursor = [], "", None
+    for _ in range(THREAD_PAGE_CAP):
+        data = _gh_graphql(
+            _THREADS_QUERY, owner=owner, name=name, number=int(pr_number), cursor=cursor
+        )
+        pr = (data.get("repository") or {}).get("pullRequest") or {}
+        review_threads = pr.get("reviewThreads") or {}
+        nodes = review_threads.get("nodes")
+        if not isinstance(nodes, list):
+            raise ValueError("review threads missing from the response")
+        threads.extend(n for n in nodes if isinstance(n, dict))
+        head_sha = pr.get("headRefOid") or head_sha
+        page = review_threads.get("pageInfo") or {}
+        if not page.get("hasNextPage"):
+            return threads, head_sha, True
+        cursor = page.get("endCursor")
+        if not cursor:
+            return threads, head_sha, False
+    return threads, head_sha, False
+
+
+def _thread_comments(thread):
+    nodes = (thread.get("comments") or {}).get("nodes") or []
+    return [c for c in nodes if isinstance(c, dict)]
+
+
+def _thread_comments_complete(thread):
+    return not ((thread.get("comments") or {}).get("pageInfo") or {}).get("hasNextPage", False)
+
+
+def _thread_url(thread):
+    comments = _thread_comments(thread)
+    return (comments[0].get("url") or "") if comments else ""
+
+
+def _is_review_bot(comment, trusted):
+    author = comment.get("author") or {}
+    return author.get("__typename") == "Bot" and (author.get("login") or "").lower() in trusted
+
+
+def _is_own_bot_comment(comment):
+    """A comment written by the token's own account, and only when that account is a Bot.
+
+    viewerDidAuthor alone means "the API token's owner wrote it". With a
+    human-owned PAT that is a person whose replies the agent still has to read.
+    """
+    author = comment.get("author") or {}
+    return bool(comment.get("viewerDidAuthor")) and author.get("__typename") == "Bot"
+
+
+def _owned_finding_id(thread, trusted):
+    """The id stamped on the thread's first comment when the review bot wrote it."""
+    comments = _thread_comments(thread)
+    if not comments or not _is_review_bot(comments[0], trusted):
+        return None
+    ids = set(FINDING_STAMP_RE.findall(comments[0].get("body") or ""))
+    return ids.pop() if len(ids) == 1 else None
+
+
+def _stamped_ids(thread):
+    ids = set()
+    for comment in _thread_comments(thread):
+        ids.update(FINDING_STAMP_RE.findall(comment.get("body") or ""))
+    return ids
+
+
+def load_seen_comment_ids(path):
+    """Map finding id -> {comment id: body} the fix agent was given, or None if unknown.
+
+    The body is kept so a comment edited after the manifest was built (same
+    id, new text) is not mistaken for one the agent read. A manifest comment
+    without a string body maps to None, which never matches a live comment.
+    """
+    if not path:
+        return None
+    try:
+        with open(path) as f:
+            manifest = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("threads"), list):
+        return None
+    seen = {}
+    for thread in manifest["threads"]:
+        if not isinstance(thread, dict) or not isinstance(thread.get("finding_id"), str):
+            continue
+        ids = seen.setdefault(thread["finding_id"], {})
+        for comment in thread.get("comments") or []:
+            if isinstance(comment, dict) and isinstance(comment.get("id"), int):
+                body = comment.get("body")
+                ids[comment["id"]] = body if isinstance(body, str) else None
+    return seen
+
+
+def _reply_marker(finding_id, disposition, head_sha):
+    return f"<!-- fullsend:fix-reply finding={finding_id} disposition={disposition} head={head_sha} -->"
+
+
+def _reply_body(action, disposition, marker, commit_url):
+    """The explanation posted in the thread, led by the idempotency marker."""
+    first, second = ("reason", "description") if disposition == "declined" else ("description", "reason")
+    # Convert carriage returns to newlines rather than deleting them: removing a
+    # character after the secret scan could rejoin a token the scan saw split.
+    detail = _normalize_newlines(action.get(first) or action.get(second) or "").strip()
+    if disposition == "declined":
+        text = f"**Declined by the fix agent:** {detail}\n\n_Resolving this thread. Reply or {_RERUN} if you disagree._"
+    elif disposition == "needs_human":
+        text = (
+            f"**Needs a human decision:** {detail}\n\n"
+            f"_The fix agent is leaving this thread open. Resolve it when settled, or {_RERUN}._"
+        )
+    else:
+        text = f"**Fixed by the fix agent** in {commit_url}: {detail}\n\n_Resolving this thread._"
+    return f"{marker}\n{text}"
+
+
+def _stale_marker(finding_id, disposition, head_sha, current_id):
+    # current_id binds the marker to the thread the pointer links, so a newer
+    # current thread at the same head gets a fresh pointer instead of reusing one.
+    return (
+        f"<!-- fullsend:fix-stale finding={finding_id} disposition={disposition}"
+        f" head={head_sha} current={current_id} -->"
+    )
+
+
+def _stale_body(disposition, marker, current_url, commit_url):
+    """The pointer posted in an older copy of a finding's thread."""
+    where = f": {current_url}" if current_url else "."
+    if disposition == "needs_human":
+        outcome = "The finding still needs a human decision. Follow up in the newer thread."
+    elif disposition == "declined":
+        outcome = "The fix agent declined this finding."
+    else:
+        outcome = f"The fix agent marked this finding fixed in {commit_url}."
+    return (
+        f"{marker}\n**Superseded:** this is an older copy of a finding that a newer review thread"
+        f" also carries{where}\n\n{outcome}\n\n_Resolving this duplicate. Reply or {_RERUN} if you disagree._"
+    )
+
+
+def _started_at(thread):
+    """Sortable time of the thread's first comment, or None when it is unreadable."""
+    comments = _thread_comments(thread)
+    created = comments[0].get("createdAt") if comments else None
+    match = _ISO_UTC_RE.match(created) if isinstance(created, str) else None
+    return (match.group(1), float("0" + (match.group(2) or ""))) if match else None
+
+
+def _current_thread(owned):
+    """The owned thread the latest review run started, or None when unclear.
+
+    Same rule as the review post-script (_FINDING_THREAD_CLASSIFY in
+    scripts/lib/review-ops.lib.sh): the current thread is the one, resolved or
+    not, whose first comment is strictly newer than every other owned thread's.
+    A missing or unreadable time, or a tie, singles out none.
+    """
+    times = [_started_at(t) for t in owned]
+    if not times or None in times:
+        return None
+    newest = max(times)
+    if times.count(newest) != 1:
+        return None
+    return owned[times.index(newest)]
+
+
+def _unread_replies(comments, trusted, known):
+    """Comments by anyone but the review bot or this bot that the agent did not read.
+
+    known maps comment id -> body from the manifest, or is None when unknown.
+    """
+    return [
+        c
+        for c in comments
+        if not _is_review_bot(c, trusted)
+        and not _is_own_bot_comment(c)
+        and (
+            known is None
+            or c.get("databaseId") not in known
+            or known[c.get("databaseId")] != (c.get("body") or "")
+        )
+    ]
+
+
+def _reply_and_resolve(thread, marker, body, resolve, what, dry_run, pr_url=""):
+    """Post body unless a reply with marker exists, then resolve when asked.
+
+    Returns (None, "") when done, or ("reply-failed" / "resolve-failed", reason);
+    the reason is non-empty only for a failed resolve.
+    """
+    comments = _thread_comments(thread)
+    replied = any(c.get("viewerDidAuthor") and marker in (c.get("body") or "") for c in comments)
+    if not replied:
+        if dry_run:
+            print(f"  [dry-run] Would reply to {what}")
+        else:
+            try:
+                _gh_graphql(_REPLY_MUTATION, threadId=thread.get("id"), body=body)
+            except (subprocess.CalledProcessError, ValueError, OSError) as e:
+                detail = _sanitize(getattr(e, "stderr", None) or e)
+                print(f"::warning::Could not reply to {what}: {detail}", file=sys.stderr)
+                return "reply-failed", ""
+    if not resolve:
+        return None, ""
+    if dry_run:
+        print(f"  [dry-run] Would resolve {what}")
+        return None, ""
+    try:
+        _gh_graphql(_RESOLVE_MUTATION, threadId=thread.get("id"))
+    except (subprocess.CalledProcessError, ValueError, OSError) as e:
+        reason = _failure_reason(e)
+        print(
+            f"::warning::Could not resolve {what} ({_sanitize(_thread_url(thread) or pr_url)}): {_sanitize(reason)}",
+            file=sys.stderr,
+        )
+        return "resolve-failed", reason
+    return None, ""
+
+
+def _current_left_open(thread):
+    """None while the thread is still open; otherwise why its older copies stay open."""
+    try:
+        node = _gh_graphql(_THREAD_STATE_QUERY, threadId=thread.get("id")).get("node")
+    except (subprocess.CalledProcessError, ValueError, OSError) as e:
+        detail = _sanitize(getattr(e, "stderr", None) or e)
+        print(f"::warning::Could not re-read a finding thread: {detail}", file=sys.stderr)
+        return "stale-current-unreadable"
+    if not isinstance(node, dict) or node.get("isResolved") is not False:
+        return "stale-current-resolved"
+    return None
+
+
+def reconcile_finding_threads(
+    data, repo, pr_number, head_sha, can_post, manifest_path=None, dry_run=False, pre_push_head=""
+):
+    """Apply finding dispositions and sweep outdated threads.
+
+    pre_push_head is the PR head this run's push replaced; while GitHub still
+    reports it, the threads are re-read for a bounded time.
+
+    Returns (entries, outdated_resolved). Each entry is a dict with
+    finding_id, disposition, status and url.
+    """
+    trusted = trusted_review_logins(repo)
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+    pr_url = f"{server}/{repo}/pull/{pr_number}"
+    commit_url = f"{server}/{repo}/commit/{head_sha}"
+
+    requested = [
+        a
+        for a in data.get("actions") or []
+        if isinstance(a, dict)
+        and isinstance(a.get("finding_id"), str)
+        and FINDING_ID_RE.match(a["finding_id"])
+        and a.get("disposition") in ("fixed", "declined", "needs_human")
+    ]
+    counts = {}
+    for a in requested:
+        counts[a["finding_id"]] = counts.get(a["finding_id"], 0) + 1
+
+    try:
+        threads, live_head, complete = fetch_review_threads(repo, pr_number)
+        for delay in HEAD_SETTLE_DELAYS:
+            if not pre_push_head or live_head != pre_push_head or live_head == head_sha:
+                break
+            time.sleep(delay)
+            threads, live_head, complete = fetch_review_threads(repo, pr_number)
+        fetch_error = None
+    except (subprocess.CalledProcessError, ValueError, OSError) as e:
+        threads, live_head, complete = [], "", False
+        fetch_error = e
+        detail = _sanitize(getattr(e, "stderr", None) or e)
+        print(f"::warning::Could not read review threads: {detail}", file=sys.stderr)
+
+    seen = load_seen_comment_ids(manifest_path)
+    # Every thread a disposition names, whatever its outcome. The outdated
+    # sweep must not resolve these: the run may have deliberately left one open.
+    targeted = {
+        t.get("id")
+        for t in threads
+        if any(fid in _stamped_ids(t) for fid in counts)
+    }
+    entries = []
+    done = set()
+
+    for action in requested:
+        fid = action["finding_id"]
+        if fid in done:
+            continue
+        done.add(fid)
+        disposition = action["disposition"]
+
+        def entry(status, thread=None, reason="", *, fid=fid, disposition=disposition):
+            url = _thread_url(thread) if thread else ""
+            entries.append(
+                {
+                    "finding_id": fid,
+                    "disposition": disposition,
+                    "status": status,
+                    "url": url or pr_url,
+                    "reason": reason,
+                }
+            )
+
+        if counts[fid] > 1:
+            entry("duplicate-action")
+            continue
+        if not can_post:
+            entry("not-posted")
+            continue
+        if fetch_error is not None:
+            entry("fetch-failed")
+            continue
+        candidates = [t for t in threads if fid in _stamped_ids(t)]
+        owned = [t for t in candidates if _owned_finding_id(t, trusted) == fid]
+        if not complete:
+            # Other copies of the thread may be unread: list each one seen.
+            listed = [t for t in owned if not t.get("isResolved")]
+            for t in listed or [owned[0] if len(owned) == 1 else None]:
+                entry("incomplete", t)
+            continue
+        if not candidates:
+            entry("missing")
+            continue
+        if not owned:
+            entry("human-owned", candidates[0])
+            continue
+        unresolved = [t for t in owned if not t.get("isResolved")]
+        if not unresolved:
+            entry("already-resolved", owned[0])
+            continue
+        # Each review run posts an open finding again, so one id can own one
+        # thread per run. The newest is the current thread; the other open
+        # ones are stale copies. Resolved historical threads count towards
+        # the history but are never acted on.
+        thread = _current_thread(owned)
+        if thread is None and len(unresolved) > 1:
+            for t in unresolved:
+                entry("ambiguous", t)
+            continue
+        thread = thread or unresolved[0]
+        stale = [t for t in unresolved if t is not thread]
+        head_ok = bool(head_sha) and live_head == head_sha
+        known = None if seen is None else seen.get(fid, {})
+        reason = ""
+
+        if thread.get("isResolved"):
+            current = "already-resolved"
+        elif not _thread_comments_complete(thread):
+            current = "incomplete"
+        elif not head_ok:
+            current = "changed-head"
+        elif disposition in ("fixed", "declined") and _unread_replies(_thread_comments(thread), trusted, known):
+            current = "new-reply"
+        else:
+            marker = _reply_marker(fid, disposition, head_sha)
+            failed, reason = _reply_and_resolve(
+                thread,
+                marker,
+                _reply_body(action, disposition, marker, commit_url),
+                disposition != "needs_human",
+                f"the thread for {fid}",
+                dry_run,
+                pr_url,
+            )
+            current = failed or ("replied" if disposition == "needs_human" else "resolved")
+        entry(current, thread, reason)
+
+        # A stale copy is resolved only once the current thread is settled as
+        # the disposition asks. For needs_human the current thread must also
+        # still be open just before each copy is resolved, so the finding
+        # always keeps an open thread.
+        settled = ("replied",) if disposition == "needs_human" else ("resolved", "already-resolved")
+        keep = None
+        for t in stale:
+            if not head_ok:
+                entry("changed-head", t)
+                continue
+            if current not in settled:
+                entry("stale-current-resolved" if current == "already-resolved" else "stale-kept", t)
+                continue
+            if disposition == "needs_human" and keep is None:
+                keep = _current_left_open(thread)
+            if keep:
+                entry(keep, t)
+                continue
+            if not _thread_comments_complete(t):
+                entry("stale-incomplete", t)
+                continue
+            if _unread_replies(_thread_comments(t), trusted, known):
+                entry("stale-new-reply", t)
+                continue
+            marker = _stale_marker(fid, disposition, head_sha, thread.get("id"))
+            failed, reason = _reply_and_resolve(
+                t,
+                marker,
+                _stale_body(disposition, marker, _thread_url(thread), commit_url),
+                True,
+                f"an older thread for {fid}",
+                dry_run,
+                pr_url,
+            )
+            entry(f"stale-{failed}" if failed else "superseded", t, reason)
+
+    # The sweep is bound by the same global gates as the dispositions: it acts
+    # only on a validated result, a complete read, and an unchanged head.
+    sweep_ok = can_post and fetch_error is None and complete and bool(head_sha) and live_head == head_sha
+    outdated_resolved = 0
+    for thread in threads if sweep_ok else []:
+        comments = _thread_comments(thread)
+        if (
+            thread.get("id") is None
+            or thread.get("id") in targeted
+            or thread.get("isResolved") is not False
+            or thread.get("isOutdated") is not True
+            or not _thread_comments_complete(thread)
+            or not comments
+            or not all(c.get("outdated") is True for c in comments)
+            or not all(_is_review_bot(c, trusted) for c in comments)
+        ):
+            continue
+        if dry_run:
+            print("  [dry-run] Would resolve an outdated review-bot thread")
+            outdated_resolved += 1
+            continue
+        try:
+            _gh_graphql(_RESOLVE_MUTATION, threadId=thread["id"])
+            outdated_resolved += 1
+        except (subprocess.CalledProcessError, ValueError, OSError) as e:
+            reason = _failure_reason(e)
+            url = _thread_url(thread) or pr_url
+            print(
+                f"::warning::Could not resolve an outdated review thread ({_sanitize(url)}): {_sanitize(reason)}",
+                file=sys.stderr,
+            )
+            stamped = _owned_finding_id(thread, trusted) or ""
+            entries.append(
+                {
+                    "finding_id": stamped,
+                    "disposition": "",
+                    "status": "outdated-resolve-failed",
+                    "url": url,
+                    "reason": reason,
+                }
+            )
+    if outdated_resolved:
+        print(f"Resolved {outdated_resolved} outdated review-bot thread(s)")
+    return entries, outdated_resolved
+
+
+def render_finding_threads(entries, outdated_resolved):
+    """Markdown for the PR summary; empty when there is nothing to report."""
+    if not entries and not outdated_resolved:
+        return ""
+    done, attention = [], []
+    for e in entries:
+        what, next_step = THREAD_STATUS[e["status"]]
+        label = f"`{e['finding_id']}`" if e["finding_id"] else "Outdated thread"
+        disposition = f" ({e['disposition']})" if e["disposition"] else ""
+        link = f"[thread]({e['url']})"
+        # A code span keeps the forge's error text from rendering as Markdown or HTML.
+        reason = (e.get("reason") or "").replace("`", "'")
+        reason = f" **Reason:** `{reason}`." if reason else ""
+        if next_step is None:
+            done.append(f"- {label}{disposition}: {what} — {link}")
+        else:
+            attention.append(
+                f"{len(attention) + 1}. {label}{disposition}: {what} — {link}.{reason} **Next step:** {next_step}."
+            )
+    sections = []
+    if done or outdated_resolved:
+        lines = list(done)
+        if outdated_resolved:
+            lines.append(f"- Resolved {outdated_resolved} outdated review-bot thread(s)")
+        sections.append("**Finding threads:**\n" + "\n".join(lines))
+    if attention:
+        sections.append(f"**Finding threads that need attention ({len(attention)}):**\n" + "\n".join(attention))
+    return "\n\n".join(sections)
+
+
+def main(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+
+    if len(argv) < 3:
+        print(
+            "Usage: process-fix-result.py <fix-result.json> <owner/repo> <pr-number> [--dry-run]",
+            file=sys.stderr,
+        )
+        return 1
+
+    result_file = argv[0]
+    repo = argv[1]
+    pr_number = argv[2]
+    dry_run = "--dry-run" in argv
+
+    try:
+        with open(result_file) as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, OSError) as e:
+        print(f"::error::Cannot read {result_file}: {e}", file=sys.stderr)
+        return 1
+
+    schema_validated = False
+    if jsonschema is not None:
+        schema_path = os.environ.get("FULLSEND_OUTPUT_SCHEMA")
+        if not schema_path:
+            print(
+                "::error::Cannot resolve schema path: FULLSEND_OUTPUT_SCHEMA environment variable is not set",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            with open(schema_path) as f:
+                schema = json.load(f)
+        except (json.JSONDecodeError, OSError) as e:
+            print(f"::error::Cannot read schema {schema_path}: {e}", file=sys.stderr)
+            return 1
+
+        validator_cls = getattr(jsonschema, "Draft202012Validator", None)
+        if validator_cls is None:
+            print(
+                "::error::the installed jsonschema has no Draft202012Validator; "
+                "fix-result.json cannot be validated",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            validator_cls(schema).validate(data)
+        except jsonschema.ValidationError as e:
+            msg = e.message.replace("\r", "").replace("\n", " ").replace("::", ": :")
+            print(f"::error::fix-result.json failed schema validation: {msg}", file=sys.stderr)
+            return 1
+        schema_validated = True
+    else:
+        print("::warning::jsonschema not installed — skipping schema validation")
+
+    actions = data.get("actions", [])
+    valid_types = {"fix", "disagree"}
+    for a in actions:
+        atype = a.get("type", "")
+        if atype not in valid_types:
+            safe_atype = atype.replace("\r", "").replace("\n", " ").replace("::", ": :")
+            print(f"::warning::Unknown action type '{safe_atype}' — ignored", file=sys.stderr)
+    fixed = sum(1 for a in actions if a.get("type") == "fix")
+    disagreed = sum(1 for a in actions if a.get("type") == "disagree")
+    print(f"Processed: {fixed} fixed, {disagreed} disagreed")
+
+    summary_body = build_summary_body(data)
+    try:
+        metadata_notes = apply_pr_metadata(
+            data,
+            repo,
+            pr_number,
+            schema_validated=schema_validated,
+            secret_scan_passed=os.environ.get("FIX_RESULT_SECRET_SCAN") == "passed",
+            dry_run=dry_run,
+        )
+    except Exception as e:  # never let a metadata problem block the summary
+        print(f"::warning::PR metadata update failed: {_sanitize(e)}", file=sys.stderr)
+        metadata_notes = ["proposed update failed"]
+    if metadata_notes:
+        summary_body += "\n\n**PR metadata:** " + "; ".join(metadata_notes)
+    # Finding threads: only on GitHub, and only when post-fix says which head
+    # this run left the PR at (it is what the replies describe).
+    head_sha = os.environ.get("FIX_PUBLISHED_HEAD_SHA", "")
+    if os.environ.get("FULLSEND_FORGE", "github") == "github" and head_sha:
+        try:
+            entries, outdated_resolved = reconcile_finding_threads(
+                data,
+                repo,
+                pr_number,
+                head_sha,
+                can_post=schema_validated and os.environ.get("FIX_RESULT_SECRET_SCAN") == "passed",
+                manifest_path=os.environ.get("FIX_FINDING_THREADS_MANIFEST", ""),
+                dry_run=dry_run,
+                pre_push_head=os.environ.get("FIX_PRE_PUSH_HEAD_SHA", ""),
+            )
+            threads_text = render_finding_threads(entries, outdated_resolved)
+        except Exception as e:  # never let a thread problem block the summary
+            print(f"::warning::Finding-thread reconciliation failed: {_sanitize(e)}", file=sys.stderr)
+            threads_text = ""
+        if threads_text:
+            summary_body += "\n\n" + threads_text
+    # Record the post-script's trailer strip so the rewrite is visible.
+    signoff_note = ""
+    try:
+        stripped = int(os.environ.get("SIGNOFF_STRIPPED_COUNT", "0") or "0")
+    except ValueError:
+        stripped = 0
+    if stripped > 0:
+        plural = "s" if stripped != 1 else ""
+        signoff_note = (
+            f"\n\n_Removed a Signed-off-by trailer from {stripped} agent commit{plural}._"
+        )
+    suffix = signoff_note + FOOTER + ATTRIBUTION
+    success = post_summary(repo, pr_number, summary_body, suffix=suffix, dry_run=dry_run)
+
+    return 0 if success else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+BUNDLE_EMBED_8151a25ae2d34f13
+}
+
 SCRIPT_DIR_POST="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC2034
 SCRIPT_DIR="${SCRIPT_DIR_POST}"
@@ -95,6 +3421,10 @@ SCRIPT_DIR="${SCRIPT_DIR_POST}"
 GIT_GRAPH_POLICY_SH_LOADED=1
 
 git_graph_policy_init() {
+  if declare -F clean_room_git_pins_export >/dev/null 2>&1; then
+    clean_room_git_pins_export
+    return 0
+  fi
   local count="${GIT_CONFIG_COUNT:-0}"
   [[ -n "${_GIT_GRAPH_POLICY_READY:-}" ]] && return 0
   [[ "${count}" =~ ^[0-9]+$ ]] || count=0
@@ -127,23 +3457,89 @@ FIX_OPS_SH_LOADED=1
 
 # shellcheck source=forge-push-url.lib.sh
 # BEGIN bundled: lib/forge-push-url.lib.sh
-# forge-push-url.lib.sh — Shared builder for the credentialed push URL.
-#
-# GitHub uses x-access-token with the server URL; GitLab uses oauth2 with the
-# trusted origin. The shape is identical otherwise, so both forge families
-# build through _forge_push_url_build instead of duplicating the format.
-
 # shellcheck shell=bash
+# forge-push-url.lib.sh — Push URL builder, per-command git auth, cred_set.
 
 [[ -n "${FORGE_PUSH_URL_SH_LOADED:-}" ]] && return 0
 FORGE_PUSH_URL_SH_LOADED=1
+_GIT_NET_AUTH_KEY="" _GIT_NET_AUTH_VAL=""
 
-# _forge_push_url_build <user> <host> <token> — print
-#   https://<user>:<token>@<host>/<REPO_FULL_NAME>.git
-# <host> must carry no scheme. REPO_FULL_NAME comes from the environment.
 _forge_push_url_build() {
-  local user="$1" host="$2" token="$3"
-  printf '%s\n' "https://${user}:${token}@${host}/${REPO_FULL_NAME}.git"
+  printf '%s\n' "https://${1}:${3}@${2}/${REPO_FULL_NAME}.git"
+}
+
+cred_set() {
+  local _x=0
+  if [[ $- == *x* ]]; then _x=1; set +x; fi
+  printf -v "$1" '%s' "$2"
+  if [[ -z "${_CLEAN_ROOM_ACTIVE:-}" ]]; then export "${1?}"; fi
+  if (( _x && ! ${_CLEAN_ROOM_NO_XTRACE:-0} )); then set -x; fi
+}
+
+git_net_auth() {
+  local _x=0 b64=""
+  if [[ $- == *x* ]]; then _x=1; set +x; fi
+  if [[ -z "$1" || -z "$2" || -z "${3%/}" ]]; then
+    _GIT_NET_AUTH_KEY="" _GIT_NET_AUTH_VAL=""
+  else
+    b64="$(printf '%s:%s' "$1" "$2" | base64 | tr -d '\r\n')"
+    _GIT_NET_AUTH_KEY="http.${3%/}/.extraHeader"
+    _GIT_NET_AUTH_VAL="Authorization: Basic ${b64}"
+  fi
+  if (( _x && ! ${_CLEAN_ROOM_NO_XTRACE:-0} )); then set -x; fi
+}
+
+git_net() {
+  local _x=0 _rc=0
+  if [[ $- == *x* ]]; then _x=1; set +x; fi
+  if [[ -n "${_GIT_NET_AUTH_KEY:-}" && -n "${_GIT_NET_AUTH_VAL:-}" ]]; then
+    (
+      set +x
+      local c="${GIT_CONFIG_COUNT:-0}"
+      [[ "${c}" =~ ^[0-9]+$ ]] || c=0
+      export "GIT_CONFIG_KEY_${c}=${_GIT_NET_AUTH_KEY}" "GIT_CONFIG_VALUE_${c}=${_GIT_NET_AUTH_VAL}" "GIT_CONFIG_COUNT=$((c + 1))"
+      exec git "$@"
+    ) || _rc=$?
+  else git "$@" || _rc=$?; fi
+  if (( _x && ! ${_CLEAN_ROOM_NO_XTRACE:-0} )); then set -x; fi
+  return "${_rc}"
+}
+
+_forge_set_push_auth() {
+  local user="$1" origin="${2%/}" token="$3" url=""
+  url="${origin}/${REPO_FULL_NAME}.git"
+  git_net_auth "${user}" "${token}" "${origin}"
+  git config --replace-all remote.origin.url "${url}" || return 1
+  git config --get remote.origin.fetch >/dev/null 2>&1 \
+    || git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*' || return 1
+}
+
+_forge_require_head_branch() {
+  local branch="$1" cur=""
+  cur="$(git symbolic-ref -q HEAD 2>/dev/null || true)"
+  if [[ "${cur}" != "refs/heads/${branch}" ]]; then
+    echo "error: HEAD is '${cur:-detached}', expected refs/heads/${branch}" >&2
+    return 1
+  fi
+}
+
+_forge_plain_push_branch() {
+  local branch="$1" sha="" lease=""
+  shift
+  _forge_require_head_branch "${branch}" || return 1
+  sha="$(git rev-parse HEAD)" || return 1
+  if [[ "${1:-}" == "--force-with-lease" ]]; then
+    lease="$(git rev-parse -q --verify "refs/remotes/origin/${branch}")" || {
+      echo "error: no remote-tracking ref origin/${branch} to lease on; refusing the non-fast-forward update" >&2
+      return 1
+    }
+    git_net push --force-with-lease="refs/heads/${branch}:${lease}" origin "${sha}:refs/heads/${branch}" || return
+  else
+    git_net push "$@" origin "${sha}:refs/heads/${branch}" || return
+  fi
+  git update-ref --no-deref "refs/remotes/origin/${branch}" "${sha}" 2>/dev/null || true
+  git config "branch.${branch}.remote" origin || return 1
+  git config "branch.${branch}.merge" "refs/heads/${branch}" || return 1
 }
 # END bundled: lib/forge-push-url.lib.sh
 
@@ -207,6 +3603,9 @@ GITHUB_FIX_OPS_SH_LOADED=1
 
 [[ -n "${GITHUB_SIGNED_PUSH_SH_LOADED:-}" ]] && return 0
 GITHUB_SIGNED_PUSH_SH_LOADED=1
+
+# shellcheck source=forge-push-url.lib.sh
+# (already bundled: lib/forge-push-url.lib.sh)
 
 _SIGNED_PUSH_ZERO="0000000000000000000000000000000000000000"
 
@@ -408,7 +3807,7 @@ _signed_push_update_ref() {
   if _signed_push_api POST graphql "${payload}" > /dev/null; then
     return 0
   fi
-  current="$(git ls-remote --heads origin "refs/heads/${branch}")" || return 1
+  current="$(git_net ls-remote --heads origin "refs/heads/${branch}")" || return 1
   current="${current%%[[:space:]]*}"
   current="${current:-${_SIGNED_PUSH_ZERO}}"
   if [ "${current}" = "${after}" ]; then
@@ -431,21 +3830,8 @@ _signed_push_update_ref() {
 forge_push_branch() {
   local rc=0 _SIGNED_PUSH_DIR _SIGNED_PUSH_MAP _SIGNED_PUSH_BLOBS
   if [ "${GITHUB_SIGNED_COMMITS:-false}" != "true" ]; then
-    local branch="$1" lease
-    shift
-    if [ "${1:-}" = "--force-with-lease" ]; then
-      # Lease on the tracking ref explicitly: a single-branch clone has no
-      # fetch refspec for BRANCH, so a bare --force-with-lease reports stale info.
-      lease="$(git rev-parse -q --verify "refs/remotes/origin/${branch}")" || {
-        echo "error: no remote-tracking ref origin/${branch} to lease on; refusing the non-fast-forward update" >&2
-        return 1
-      }
-      git push --force-with-lease="refs/heads/${branch}:${lease}" -u origin -- "${branch}" || return
-      _forge_record_pushed "$(git rev-parse "refs/heads/${branch}")"
-      return
-    fi
-    git push "$@" -u origin -- "${branch}" || return
-    _forge_record_pushed "$(git rev-parse "refs/heads/${branch}")"
+    _forge_plain_push_branch "$@" || return
+    _forge_record_pushed "$(git rev-parse HEAD)"
     return
   fi
   _SIGNED_PUSH_DIR="$(mktemp -d)"
@@ -460,7 +3846,8 @@ forge_push_branch() {
 _forge_push_branch() {
   local branch="$1" mode="${2:-}"
   local remote_sha lease tip commit commits fetched
-  remote_sha="$(git ls-remote --heads origin "refs/heads/${branch}")" || {
+  _forge_require_head_branch "${branch}" || return 1
+  remote_sha="$(git_net ls-remote --heads origin "refs/heads/${branch}")" || {
     echo "error: could not read origin/${branch}" >&2
     return 1
   }
@@ -498,7 +3885,7 @@ _forge_push_branch() {
 
   # The push is complete once the ref moved; failing to move the local
   # branch is a warning, not a failed push.
-  git fetch -q origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" || {
+  git_net fetch -q origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" || {
     echo "warning: origin/${branch} is at ${tip} but could not be fetched; the local branch was not moved" >&2
     return 0
   }
@@ -637,22 +4024,28 @@ forge_get_pr_labels() {
 
 # --- Push operations ---
 
-# forge_push_remote_url TOKEN — print the credentialed push URL.
+# forge_push_remote_url — print the push URL without userinfo.
 forge_push_remote_url() {
-  local token="$1" server
+  local server
   server=$(_github_server_url) || return 1
-  _forge_push_url_build x-access-token "${server#https://}" "${token}"
+  printf '%s\n' "${server}/${REPO_FULL_NAME}.git"
+}
+
+forge_set_push_auth() {
+  local server
+  server=$(_github_server_url) || return 1
+  _forge_set_push_auth x-access-token "${server}" "$1"
 }
 
 forge_set_push_remote() {
-  local url
-  url="$(forge_push_remote_url "$1")" || return 1
+  local server url
+  server=$(_github_server_url) || return 1
+  url="$(_forge_push_url_build x-access-token "${server#https://}" "$1")" || return 1
   git remote set-url origin "${url}"
 }
 
 forge_setup_push_token() {
-  local token="$1"
-  export GH_TOKEN="${token}"
+  cred_set GH_TOKEN "$1"
 }
 
 forge_mask_token() {
@@ -982,12 +4375,15 @@ _gitlab_api() {
     return 1
   fi
   _validate_gitlab_host "${GITLAB_HOST}" || return 1
-  curl --fail --silent --show-error \
-    --connect-timeout 10 --max-time 30 \
-    --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
-    --request "${method}" \
-    "https://${GITLAB_HOST}/api/v4${endpoint}" \
-    "$@"
+  (
+    set +x
+    exec curl --fail --silent --show-error \
+      --connect-timeout 10 --max-time 30 \
+      --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
+      --request "${method}" \
+      "https://${GITLAB_HOST}/api/v4${endpoint}" \
+      "$@"
+  )
 }
 
 # --- PR/MR operations ---
@@ -1094,37 +4490,44 @@ forge_get_pr_labels() {
 
 # --- Push operations ---
 
-# forge_push_remote_url TOKEN — print the credentialed push URL.
+# forge_push_remote_url — print the push URL without userinfo.
 forge_push_remote_url() {
-  local token="$1" origin
+  local origin
   [[ -n "${GITLAB_HOST:-}" ]] || { echo "ERROR: GITLAB_HOST is not set — call forge_parse_pr_url first" >&2; return 1; }
   _validate_gitlab_host "${GITLAB_HOST}" || return 1
   origin="$(_gitlab_trusted_origin)" || return 1
-  _forge_push_url_build oauth2 "${origin#https://}" "${token}"
+  printf '%s\n' "${origin}/${REPO_FULL_NAME}.git"
+}
+
+forge_set_push_auth() {
+  local origin
+  [[ -n "${GITLAB_HOST:-}" ]] || { echo "ERROR: GITLAB_HOST is not set — call forge_parse_pr_url first" >&2; return 1; }
+  _validate_gitlab_host "${GITLAB_HOST}" || return 1
+  origin="$(_gitlab_trusted_origin)" || return 1
+  _forge_set_push_auth oauth2 "${origin}" "$1"
 }
 
 forge_set_push_remote() {
-  local url
-  url="$(forge_push_remote_url "$1")" || return 1
+  local origin url
+  [[ -n "${GITLAB_HOST:-}" ]] || { echo "ERROR: GITLAB_HOST is not set — call forge_parse_pr_url first" >&2; return 1; }
+  _validate_gitlab_host "${GITLAB_HOST}" || return 1
+  origin="$(_gitlab_trusted_origin)" || return 1
+  url="$(_forge_push_url_build oauth2 "${origin#https://}" "$1")" || return 1
   git remote set-url origin "${url}"
 }
 
-# forge_push_branch BRANCH [--force-with-lease] — plain git push.
 forge_push_branch() {
-  local branch="$1"
-  shift
-  git push "$@" -u origin -- "${branch}"
+  _forge_plain_push_branch "$@"
 }
 
 forge_setup_push_token() {
-  local token="$1"
-  # shellcheck disable=SC2031
-  export GITLAB_TOKEN="${token}"
+  cred_set GITLAB_TOKEN "$1"
 }
 
 forge_mask_token() {
   # ::add-mask:: is GHA-specific; skip on GitLab CI to avoid printing tokens
   if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    # shellcheck disable=SC2031 # GITLAB_TOKEN is set in earlier subshells for one command on purpose
     local token="${1:-${GITLAB_TOKEN:-}}"
     echo "::add-mask::${token}"
   fi
@@ -1668,6 +5071,7 @@ sanitize_failure_detail() {
   if [ -n "${GH_TOKEN:-}" ] && [ "${GH_TOKEN}" != "${PUSH_TOKEN:-}" ]; then
     detail="$(_redact_literal_token "${detail}" "${GH_TOKEN}")"
   fi
+  # shellcheck disable=SC2031 # GITLAB_TOKEN is set in a subshell for one command on purpose
   if [ -n "${GITLAB_TOKEN:-}" ] && [ "${GITLAB_TOKEN}" != "${PUSH_TOKEN:-}" ]; then
     detail="$(_redact_literal_token "${detail}" "${GITLAB_TOKEN}")"
   fi
@@ -1716,6 +5120,7 @@ post_failure_category_label() {
     pr-creation-failed) echo "PR creation failed" ;;
     branch-validation) echo "Branch validation failed" ;;
     setup-error) echo "Setup error" ;;
+    gate-tamper) echo "Gate tamper detected" ;;
     process-output-failed) echo "Structured output processing failed" ;;
     uncommitted-work) echo "Killed before committing" ;;
     *) echo "Post-script failed" ;;
@@ -1836,12 +5241,15 @@ EOF
 
 _post_failure_ensure_token() {
   if [ "${FULLSEND_FORGE:-}" = "gitlab" ]; then
+    # shellcheck disable=SC2031 # GITLAB_TOKEN is set in a subshell for one command on purpose
     if [ -z "${GITLAB_TOKEN:-}" ]; then
-      export GITLAB_TOKEN="${PUSH_TOKEN:-}"
+      if declare -F cred_set >/dev/null 2>&1; then cred_set GITLAB_TOKEN "${PUSH_TOKEN:-}"
+      else export GITLAB_TOKEN="${PUSH_TOKEN:-}"; fi
     fi
   else
     if [ -z "${GH_TOKEN:-}" ]; then
-      export GH_TOKEN="${PUSH_TOKEN:-}"
+      if declare -F cred_set >/dev/null 2>&1; then cred_set GH_TOKEN "${PUSH_TOKEN:-}"
+      else export GH_TOKEN="${PUSH_TOKEN:-}"; fi
     fi
   fi
 }
@@ -1968,8 +5376,11 @@ report_post_failure_to_issue() {
   local exit_code="${1:-$?}"
   local safe_issue_number
 
-  if [ "${POST_FAILURE_REPORTED}" = "true" ]; then
+  if [ "${CLEAN_ROOM_FATAL:-0}" = "1" ] || [ "${POST_FAILURE_REPORTED}" = "true" ]; then
     return 0
+  fi
+  if [ "${GATE_OPEN:-0}" = "1" ] && declare -F gate_barrier >/dev/null 2>&1; then
+    gate_barrier
   fi
   POST_FAILURE_REPORTED=true
 
@@ -2038,8 +5449,11 @@ report_post_failure_to_pr() {
   local exit_code="${1:-$?}"
   local safe_pr_number
 
-  if [ "${POST_FAILURE_REPORTED}" = "true" ]; then
+  if [ "${CLEAN_ROOM_FATAL:-0}" = "1" ] || [ "${POST_FAILURE_REPORTED}" = "true" ]; then
     return 0
+  fi
+  if [ "${GATE_OPEN:-0}" = "1" ] && declare -F gate_barrier >/dev/null 2>&1; then
+    gate_barrier
   fi
   POST_FAILURE_REPORTED=true
 
@@ -2096,26 +5510,15 @@ post_fail_to_pr() {
 # END bundled: lib/post-failure-report.lib.sh
 # shellcheck source=lib/gitleaks-install.lib.sh
 # BEGIN bundled: lib/gitleaks-install.lib.sh
-# gitleaks-install.lib.sh — Platform-aware gitleaks download and verification.
-#
-# Source from post-code.src.sh / post-fix.src.sh:
-#   source "${SCRIPT_DIR_POST}/lib/gitleaks-install.lib.sh"
-#
-# Provides:
-#   resolve_platform   — detect OS/arch and print a platform key (e.g. linux_x64)
-#   gitleaks_sha256    — print the SHA-256 checksum for a given platform key
-#   verify_checksum    — verify a file against an expected SHA-256 hash
-#   install_gitleaks   — select the expected version or checksum-install it; export GITLEAKS_BIN
-#
-# Uses case statements (not declare -A / mapfile) so the script runs on
-# bash 3.2 (macOS system bash).
-
+# gitleaks-install.lib.sh — Verified gitleaks install and scan helpers.
 # shellcheck shell=bash
 
 [[ -n "${GITLEAKS_INSTALL_SH_LOADED:-}" ]] && return 0
 GITLEAKS_INSTALL_SH_LOADED=1
 
 GITLEAKS_VERSION="8.30.1"
+_GITLEAKS_TRUSTED_BIN=""
+_GITLEAKS_WORKDIR=""
 
 gitleaks_sha256() {
   case "$1" in
@@ -2128,103 +5531,318 @@ gitleaks_sha256() {
 }
 
 resolve_platform() {
-  local os arch
-  os="$(uname -s)"
-  arch="$(uname -m)"
-
-  case "${os}" in
-    Linux)  os="linux" ;;
-    Darwin) os="darwin" ;;
-    *)
-      echo "::error::Unsupported OS for gitleaks: ${os}" >&2
-      return 1
-      ;;
-  esac
-
-  case "${arch}" in
-    x86_64|amd64) arch="x64" ;;
-    aarch64|arm64) arch="arm64" ;;
-    *)
-      echo "::error::Unsupported architecture for gitleaks: ${arch}" >&2
-      return 1
-      ;;
-  esac
-
+  local os="" arch=""
+  os="$(uname -s)"; arch="$(uname -m)"
+  case "${os}" in Linux) os="linux" ;; Darwin) os="darwin" ;; *) echo "::error::Unsupported OS for gitleaks: ${os}" >&2; return 1 ;; esac
+  case "${arch}" in x86_64|amd64) arch="x64" ;; aarch64|arm64) arch="arm64" ;; *) echo "::error::Unsupported architecture for gitleaks: ${arch}" >&2; return 1 ;; esac
   echo "${os}_${arch}"
 }
 
 verify_checksum() {
-  local file="$1"
-  local expected="$2"
-
-  if command -v sha256sum >/dev/null 2>&1; then
-    echo "${expected}  ${file}" | sha256sum -c -
-  elif command -v shasum >/dev/null 2>&1; then
-    echo "${expected}  ${file}" | shasum -a 256 -c -
+  local file="$1" expected="$2" hash="" tool=""
+  [[ -f "${file}" && ! -L "${file}" ]] || return 1
+  if tool="$(command -p -v sha256sum 2>/dev/null)" && [[ "${tool}" == /* ]]; then
+    read -r hash _ < <("${tool}" -- "${file}" 2>/dev/null) || return 1
+  elif tool="$(command -p -v shasum 2>/dev/null)" && [[ "${tool}" == /* ]]; then
+    read -r hash _ < <("${tool}" -a 256 -- "${file}" 2>/dev/null) || return 1
   else
     echo "::error::Neither sha256sum nor shasum found — cannot verify gitleaks checksum" >&2
     return 1
   fi
+  [[ "${hash}" == "${expected}" ]]
 }
 
-install_gitleaks() {
-  local install_dir="${HOME}/.local/bin"
-  local installed_version path_bin path_dir
-  path_bin="$(command -v gitleaks 2>/dev/null || true)"
-  case "${path_bin}" in
-    /*) ;;
-    "") ;;
-    *) path_bin="${PWD}/${path_bin}" ;;
-  esac
-
-  if [ -n "${path_bin}" ] && [ -x "${path_bin}" ] \
-    && installed_version="$("${path_bin}" version 2>/dev/null)" \
-    && [ "${installed_version}" = "${GITLEAKS_VERSION}" ]; then
-    GITLEAKS_BIN="${path_bin}"
-    export GITLEAKS_BIN
-    path_dir="${path_bin%/*}"
-    export PATH="${path_dir}:${PATH}"
-    return 0
+_gitleaks_trusted_path_bin() {
+  local bin=""
+  if declare -F trusted_tool_path >/dev/null 2>&1; then
+    bin="$(trusted_tool_path gitleaks 2>/dev/null || true)"
+  else
+    bin="$(type -P gitleaks 2>/dev/null || true)"
+    case "${bin}" in /*) ;; *) return 1 ;; esac
+    if (( EUID != 0 )) && [[ -O "${bin}" || -w "${bin}" || -w "${bin%/*}" ]]; then return 1; fi
   fi
+  [[ -n "${bin}" && -x "${bin}" ]] || return 1
+  printf '%s\n' "${bin}"
+}
 
-  GITLEAKS_BIN="${install_dir}/gitleaks"
-  if [ -x "${GITLEAKS_BIN}" ] \
-    && installed_version="$("${GITLEAKS_BIN}" version 2>/dev/null)" \
-    && [ "${installed_version}" = "${GITLEAKS_VERSION}" ]; then
-    export GITLEAKS_BIN
-    export PATH="${install_dir}:${PATH}"
-    return 0
-  fi
-
-  echo "Installing gitleaks v${GITLEAKS_VERSION}..."
-  local platform checksum tarball
-  platform="$(resolve_platform)"
-  checksum="$(gitleaks_sha256 "${platform}" || true)"
-  if [ -z "${checksum}" ]; then
-    echo "::error::No gitleaks checksum for platform: ${platform}" >&2
-    return 1
-  fi
-  mkdir -p "${install_dir}"
-  tarball="$(mktemp)"
-  if ! curl -fsSL \
-       "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_${platform}.tar.gz" \
-       -o "${tarball}" \
-     || ! verify_checksum "${tarball}" "${checksum}" \
-     || ! tar xzf "${tarball}" -C "${install_dir}" gitleaks; then
-    rm -f "${tarball}"
+_gitleaks_download_tarball() {
+  local platform="$1" checksum="$2" dest="$3" tmp=""
+  tmp="$(mktemp "${TMPDIR:-/tmp}/gitleaks-dl.XXXXXX")" || return 1
+  if ! curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_${platform}.tar.gz" -o "${tmp}" \
+     || ! verify_checksum "${tmp}" "${checksum}"; then
+    rm -f "${tmp}"
     echo "::error::Failed to download and verify gitleaks v${GITLEAKS_VERSION} (${platform})" >&2
     return 1
   fi
-  rm -f "${tarball}"
+  mv -f -- "${tmp}" "${dest}" || { rm -f "${tmp}"; return 1; }
+}
 
-  if ! installed_version="$("${GITLEAKS_BIN}" version 2>/dev/null)" \
-    || [ "${installed_version}" != "${GITLEAKS_VERSION}" ]; then
-    echo "::error::Installed gitleaks does not report expected version ${GITLEAKS_VERSION}" >&2
-    return 1
+gitleaks_bin() {
+  if [[ -n "${_GITLEAKS_TRUSTED_BIN}" && -x "${_GITLEAKS_TRUSTED_BIN}" ]]; then
+    printf '%s\n' "${_GITLEAKS_TRUSTED_BIN}"; return 0
+  fi
+  local path_bin="" ver=""
+  path_bin="$(_gitleaks_trusted_path_bin || true)"
+  if [[ -n "${path_bin}" ]] && ver="$("${path_bin}" version 2>/dev/null)" && [[ "${ver}" == "${GITLEAKS_VERSION}" ]]; then
+    _GITLEAKS_TRUSTED_BIN="${path_bin}"; printf '%s\n' "${path_bin}"; return 0
+  fi
+  local out_dir="${HOME}/.gitleaks-bin" out="${HOME}/.gitleaks-bin/gitleaks"
+  if [[ -f "${out}" && ! -L "${out}" && -x "${out}" ]]; then
+    printf '%s\n' "${out}"; return 0
+  fi
+  local platform="" checksum="" cache_dir="" cached="" dl_tmp="" tar_src="" ver=""
+  platform="$(resolve_platform)" || return 1
+  checksum="$(gitleaks_sha256 "${platform}" || true)"
+  [[ -n "${checksum}" ]] || { echo "::error::No gitleaks checksum for platform: ${platform}" >&2; return 1; }
+
+  local cache_root="${_CLEAN_ROOM_HOME:-${HOME}}/.cache"
+  cache_dir="${cache_root}/fullsend"
+  cached="${cache_dir}/gitleaks_${GITLEAKS_VERSION}_${platform}.tar.gz"
+  dl_tmp="$(mktemp "${TMPDIR:-/tmp}/gitleaks-tb.XXXXXX")" || return 1
+  if [[ -f "${cached}" && ! -L "${cached}" ]] && cp -- "${cached}" "${dl_tmp}" 2>/dev/null && verify_checksum "${dl_tmp}" "${checksum}"; then
+    tar_src="${dl_tmp}"
+  else
+    _gitleaks_download_tarball "${platform}" "${checksum}" "${dl_tmp}" || { rm -f "${dl_tmp}"; return 1; }
+    tar_src="${dl_tmp}"
+    if [[ ! -L "${cache_root}" && ! -L "${cache_dir}" ]] && mkdir -p "${cache_dir}" 2>/dev/null && [[ -d "${cache_dir}" && ! -L "${cache_dir}" ]]; then
+      local _ctmp=""
+      if _ctmp="$(mktemp "${cache_dir}/gitleaks.XXXXXX" 2>/dev/null)"; then
+        { cp -- "${dl_tmp}" "${_ctmp}" 2>/dev/null && mv -f -- "${_ctmp}" "${cached}" 2>/dev/null; } || rm -f "${_ctmp}"
+      fi
+    fi
   fi
 
-  export GITLEAKS_BIN
-  export PATH="${install_dir}:${PATH}"
+  { mkdir -p "${out_dir}" && chmod 700 "${out_dir}" 2>/dev/null; } || true
+  if ! tar xzf "${tar_src}" -C "${out_dir}" gitleaks || [[ ! -f "${out}" || -L "${out}" || ! -x "${out}" ]]; then
+    if [[ -n "${dl_tmp}" ]]; then rm -f "${dl_tmp}"; fi
+    rm -f "${out}"
+    echo "::error::Failed to extract gitleaks v${GITLEAKS_VERSION}" >&2
+    return 1
+  fi
+  if [[ -n "${dl_tmp}" ]]; then rm -f "${dl_tmp}"; fi
+  ver="$("${out}" version 2>/dev/null || true)"
+  if [[ "${ver}" != "${GITLEAKS_VERSION}" ]]; then
+    rm -f "${out}"
+    echo "::error::Extracted gitleaks reports '${ver}', expected ${GITLEAKS_VERSION}" >&2
+    return 1
+  fi
+  printf '%s\n' "${out}"
+}
+
+install_gitleaks() {
+  local path_bin="" ver="" bin=""
+  _GITLEAKS_TRUSTED_BIN=""
+  path_bin="$(_gitleaks_trusted_path_bin || true)"
+  if [[ -n "${path_bin}" ]] && ver="$("${path_bin}" version 2>/dev/null)" && [[ "${ver}" == "${GITLEAKS_VERSION}" ]]; then
+    _GITLEAKS_TRUSTED_BIN="${path_bin}"
+    GITLEAKS_BIN="${path_bin}"
+    return 0
+  fi
+  echo "Installing gitleaks v${GITLEAKS_VERSION}..."
+  bin="$(gitleaks_bin)" || return 1
+  # shellcheck disable=SC2034
+  GITLEAKS_BIN="${bin}"
+}
+
+_gitleaks_abs_source() {
+  local s="$1" d=""
+  if [[ "${s}" == /* ]]; then printf '%s' "${s}"; return 0; fi
+  if [[ -d "${s}" ]]; then cd -- "${s}" 2>/dev/null && pwd -P; return; fi
+  case "${s}" in */*) d="${s%/*}" ;; *) d="." ;; esac
+  d="$(cd -- "${d}" 2>/dev/null && pwd -P)" || return 1
+  printf '%s/%s' "${d%/}" "${s##*/}"
+}
+
+_gitleaks_has_ctrl() {
+  if declare -F _cr_has_ctrl >/dev/null 2>&1; then _cr_has_ctrl "$1"; return; fi
+  [[ "$1" == *[[:cntrl:]]* ]]
+}
+
+# Look up a path in a git commit tree from the repository root. Prints the blob
+# OID and returns 0 when the entry exists and is a regular blob (100644 or
+# 100755); returns 2 when the entry is absent; returns 1 when the entry exists
+# with any non-regular mode (symlink, tree, gitlink); returns 3 when git ls-tree
+# itself fails.
+_gitleaks_target_blob() {
+  local repo="$1" sha="$2" path="$3" rec="" extra="" mode="" type="" oid="" found=""
+  local _ls_tmp=""
+  _ls_tmp="$(mktemp "${TMPDIR:-/tmp}/gl-ls.XXXXXX")" || return 3
+  if ! git -C "${repo}" --literal-pathspecs ls-tree --full-tree -z "${sha}" -- "${path}" > "${_ls_tmp}" 2>/dev/null; then
+    rm -f "${_ls_tmp}"; return 3
+  fi
+  if ! IFS= read -r -d '' rec < "${_ls_tmp}"; then
+    rm -f "${_ls_tmp}"; return 2
+  fi
+  if IFS= read -r -d '' _ && IFS= read -r -d '' extra; then
+    :
+  fi < "${_ls_tmp}"
+  rm -f "${_ls_tmp}"
+  [[ -z "${extra}" ]] || return 1
+  found="${rec#*$'\t'}"
+  [[ "${found}" == "${path}" ]] || return 1
+  read -r mode type oid <<< "${rec%%$'\t'*}"
+  [[ "${type}" == "blob" && ( "${mode}" == "100644" || "${mode}" == "100755" ) ]] || return 1
+  printf '%s\n' "${oid}"
+}
+
+_gitleaks_extract_extend_paths() {
+  local cfg="$1" line="" val=""
+  local dq_re='^[[:space:]]*path[[:space:]]*=[[:space:]]*"([^"]*)"'
+  local sq_re="^[[:space:]]*path[[:space:]]*=[[:space:]]*'([^']*)'"
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    if [[ "${line}" =~ ${dq_re} ]]; then
+      val="${BASH_REMATCH[1]}"
+      [[ -n "${val}" ]] && printf '%s\n' "${val}"
+    elif [[ "${line}" =~ ${sq_re} ]]; then
+      val="${BASH_REMATCH[1]}"
+      [[ -n "${val}" ]] && printf '%s\n' "${val}"
+    fi
+  done < "${cfg}"
+}
+
+_gitleaks_valid_extend_path() {
+  local p="$1"
+  [[ -n "${p}" && "${p}" != /* ]] || return 1
+  _gitleaks_has_ctrl "${p}" && return 1
+  case "/${p}/" in */../*) return 1 ;; esac
+  return 0
+}
+
+_gitleaks_stage_extend_blob() {
+  local repo="$1" sha="$2" rel="$3" ext_dir="$4" oid=""
+  while [[ "${rel}" == ./* ]]; do rel="${rel#./}"; done
+  _gitleaks_valid_extend_path "${rel}" || return 1
+  oid="$(_gitleaks_target_blob "${repo}" "${sha}" "${rel}")" || return 1
+  if [[ "${rel}" == */* ]]; then
+    mkdir -p -- "${ext_dir}/${rel%/*}" || return 1
+  fi
+  git -C "${repo}" cat-file blob "${oid}" > "${ext_dir}/${rel}" || return 1
+}
+
+gitleaks() {
+  local bin="" wd="" run_wd="" has_cfg=0 has_ign=0 i=0 rc=0 src=""
+  bin="$(gitleaks_bin)" || return 1
+  if [[ "${1:-}" == "version" ]]; then "${bin}" "$@"; return; fi
+  local -a args=("$@")
+  for (( i = 0; i < ${#args[@]}; i++ )); do
+    case "${args[i]}" in
+      --config|-c|--config=*) has_cfg=1 ;;
+      --gitleaks-ignore-path|--gitleaks-ignore-path=*) has_ign=1 ;;
+      --source)
+        if (( i + 1 < ${#args[@]} )) && src="$(_gitleaks_abs_source "${args[i+1]}")"; then args[i+1]="${src}"; fi ;;
+      --source=*)
+        if src="$(_gitleaks_abs_source "${args[i]#--source=}")"; then args[i]="--source=${src}"; fi ;;
+    esac
+  done
+  wd="$(mktemp -d "${TMPDIR:-/tmp}/gl-wd.XXXXXX")" || return 1
+  if (( ! has_cfg )); then printf '[extend]\nuseDefault = true\n' > "${wd}/default.toml"; args+=(--config "${wd}/default.toml"); fi
+  if (( ! has_ign )); then : > "${wd}/empty.ignore"; args+=(--gitleaks-ignore-path "${wd}/empty.ignore"); fi
+  run_wd="${_GITLEAKS_WORKDIR:-${wd}}"
+  ( cd "${run_wd}" && "${bin}" "${args[@]}" ) || rc=$?
+  rm -rf "${wd}"
+  return "${rc}"
+}
+
+gitleaks_code_scan() {
+  local cd_tmp="" ext_dir="" repo="${_GITLEAKS_POLICY_REPO:-.}" i=0 rc=0
+  local cfg_oid="" cfg_rc=0 ign_oid="" ign_rc=0 rel="" l1=""
+  local -a args=("$@") extra=() l1_files=()
+  if [[ -z "${_GITLEAKS_POLICY_REPO:-}" ]]; then
+    for (( i = 0; i < ${#args[@]}; i++ )); do
+      case "${args[i]}" in
+        --source) if (( i + 1 < ${#args[@]} )); then repo="${args[i+1]}"; fi ;;
+        --source=*) repo="${args[i]#--source=}" ;;
+      esac
+    done
+  fi
+  if [[ "${TRUSTED_TARGET_SHA:-}" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+    cd_tmp="$(mktemp -d "${TMPDIR:-/tmp}/gl-cfg.XXXXXX")" || return 1
+    ext_dir="${cd_tmp}/wd"
+    mkdir -p "${ext_dir}" || { rm -rf "${cd_tmp}"; return 1; }
+    cfg_oid="$(_gitleaks_target_blob "${repo}" "${TRUSTED_TARGET_SHA}" ".gitleaks.toml")" || cfg_rc=$?
+    if (( cfg_rc == 0 )); then
+      if ! git -C "${repo}" cat-file blob "${cfg_oid}" > "${cd_tmp}/repo.toml"; then
+        rm -rf "${cd_tmp}"; return 1
+      fi
+      extra+=(--config "${cd_tmp}/repo.toml")
+      while IFS= read -r rel; do
+        while [[ "${rel}" == ./* ]]; do rel="${rel#./}"; done
+        if _gitleaks_stage_extend_blob "${repo}" "${TRUSTED_TARGET_SHA}" "${rel}" "${ext_dir}"; then
+          l1_files+=("${rel}")
+        fi
+      done < <(_gitleaks_extract_extend_paths "${cd_tmp}/repo.toml")
+      for l1 in ${l1_files[@]+"${l1_files[@]}"}; do
+        while IFS= read -r rel; do
+          while [[ "${rel}" == ./* ]]; do rel="${rel#./}"; done
+          if [[ ! -e "${ext_dir}/${rel}" ]]; then
+            _gitleaks_stage_extend_blob "${repo}" "${TRUSTED_TARGET_SHA}" "${rel}" "${ext_dir}" || true
+          fi
+        done < <(_gitleaks_extract_extend_paths "${ext_dir}/${l1}")
+      done
+    elif (( cfg_rc == 3 )); then
+      printf 'could not read .gitleaks.toml from the target branch commit\n' >&2
+      rm -rf "${cd_tmp}"; return 1
+    elif (( cfg_rc != 2 )); then
+      printf '.gitleaks.toml must be a regular file on the target branch; replace a symlink with the file itself\n' >&2
+      rm -rf "${cd_tmp}"; return 1
+    fi
+    ign_oid="$(_gitleaks_target_blob "${repo}" "${TRUSTED_TARGET_SHA}" ".gitleaksignore")" || ign_rc=$?
+    if (( ign_rc == 0 )); then
+      if ! git -C "${repo}" cat-file blob "${ign_oid}" > "${cd_tmp}/repo.ignore"; then
+        rm -rf "${cd_tmp}"; return 1
+      fi
+      extra+=(--gitleaks-ignore-path "${cd_tmp}/repo.ignore")
+    elif (( ign_rc == 3 )); then
+      printf 'could not read .gitleaksignore from the target branch commit\n' >&2
+      rm -rf "${cd_tmp}"; return 1
+    elif (( ign_rc != 2 )); then
+      printf '.gitleaksignore must be a regular file on the target branch; replace a symlink with the file itself\n' >&2
+      rm -rf "${cd_tmp}"; return 1
+    fi
+  fi
+  _GITLEAKS_WORKDIR="${ext_dir}" gitleaks "$@" ${extra[@]+"${extra[@]}"} || rc=$?
+  if [[ -n "${cd_tmp}" ]]; then rm -rf "${cd_tmp}"; fi
+  return "${rc}"
+}
+
+gitleaks_range_scan() {
+  local log_opts="$1" repo="${2:-.}" repo_abs="" scan_src="" out="" rc=0
+  local -a opt_arr=()
+  repo_abs="$(cd -- "${repo}" 2>/dev/null && pwd -P)" || return 1
+  read -r -a opt_arr <<< "${log_opts}"
+  if ! git -C "${repo_abs}" log -p --text ${opt_arr[@]+"${opt_arr[@]}"} >/dev/null 2>&1; then
+    echo "::error::gitleaks_range_scan: git log failed for ${log_opts}" >&2
+    return 1
+  fi
+  scan_src="$(mktemp -d "${TMPDIR:-/tmp}/gl-src.XXXXXX")" || return 1
+  printf 'gitdir: %s/.git\n' "${repo_abs}" > "${scan_src}/.git"
+  out="$(
+    c="${GIT_CONFIG_COUNT:-0}"; [[ "${c}" =~ ^[0-9]+$ ]] || c=0
+    export "GIT_CONFIG_KEY_${c}=safe.directory" "GIT_CONFIG_VALUE_${c}=${scan_src}"
+    export "GIT_CONFIG_KEY_$((c + 1))=safe.directory" "GIT_CONFIG_VALUE_$((c + 1))=${repo_abs}/.git"
+    export "GIT_CONFIG_COUNT=$((c + 2))"
+    _GITLEAKS_POLICY_REPO="${repo_abs}" \
+      gitleaks_code_scan detect --source "${scan_src}" --log-opts="--text ${log_opts}" --redact 2>&1
+  )" || rc=$?
+  rm -rf "${scan_src}"
+  if [[ -n "${out}" ]]; then printf '%s\n' "${out}"; fi
+  if (( rc != 0 )) || [[ "${out}" == *"stderr is not empty"* ]]; then return 1; fi
+  return 0
+}
+
+# Scan optional public text with built-in rules, not repository policy.
+# Uses gitleaks() (private working directory, explicit default config and
+# empty ignore path) and discards both streams so errors never echo input.
+# Return 0 for clean text, 2 for findings, other nonzero for scan/setup errors.
+scan_public_text() {
+  local scan_dir="" rc=0
+  scan_dir="$(mktemp -d "${TMPDIR:-/tmp}/pub-scan.XXXXXX")" || return 1
+  printf '%s\n' "$1" > "${scan_dir}/text" || { rm -rf "${scan_dir}"; return 1; }
+  gitleaks detect --source "${scan_dir}/text" --no-git --redact --exit-code 2 \
+    --ignore-gitleaks-allow >/dev/null 2>&1 || rc=$?
+  rm -rf "${scan_dir}"
+  return "${rc}"
 }
 # END bundled: lib/gitleaks-install.lib.sh
 # shellcheck source=lib/recovery-patch.lib.sh
@@ -2272,100 +5890,88 @@ is_agent_artifact_path() {
   return 1
 }
 
-# Run git in the extracted repo with trusted config pinned: the extracted
-# tree is untrusted, and index/status/add commands would otherwise honor
-# repo-local config from that tree (fsmonitor hooks, hidden untracked
-# files) while PUSH_TOKEN is present in the environment. Ancestry rewrites
-# (replace refs, grafts, commit-graph) are handled separately and globally
-# by git_graph_policy_init; do not fold one into the other.
+# Run pinned git for recovery snapshots: git_sanitize already stripped repo
+# filter drivers and the exported pins disable hooks and fsmonitor. Empty the
+# LFS filter only when no trusted git-lfs is available; with a trusted git-lfs
+# the exported pins already route LFS through it.
 trusted_git() {
-  local trust_cfg=(-c core.fsmonitor=false -c core.useBuiltinFSMonitor=false -c core.hooksPath=/dev/null -c status.showUntrackedFiles=all)
-  # filter.<name>.clean/smudge/process drivers are a separate config
-  # namespace from hooks — core.hooksPath does not neutralize them. If
-  # .gitattributes in the untrusted tree maps a tracked file to a filter
-  # defined in the tree's own .git/config, update-index/status/add can invoke
-  # that filter's arbitrary command when the file's cached stat looks stale
-  # (routine after extraction, and certain for dirty files on the
-  # timeout-kill path). Discover any repo-local filter drivers, from both
-  # the local config and the per-worktree config (config.worktree, read when
-  # extensions.worktreeConfig is enabled; --local does not cover it),
-  # including ones pulled in through include.path / includeIf in either file
-  # (--includes), and neutralize each one; reading config values doesn't
-  # execute them, only invoking the filter does. Without
-  # extensions.worktreeConfig, --worktree behaves like --local. Overrides go
-  # through GIT_CONFIG_KEY_n/VALUE_n rather than -c so a driver name
-  # containing "=" cannot split the key. Emptying clean/smudge/process is
-  # not enough: filter.<name>.required=true (git lfs install --local sets
-  # this) then makes Git treat the empty command as a hard failure, so
-  # `git add -A` on the recovery path would abort and drop the patch.
-  # Set required=false for each neutralized driver. Fail closed when
-  # discovery itself fails in either scope (exit 1 only means no filter
-  # is configured).
-  local filter_names="" scope_names scope scope_rc filter_key
-  for scope in --local --worktree; do
-    scope_rc=0
-    scope_names="$(git config "${scope}" --includes --name-only \
-      --get-regexp '^filter\..*\.(clean|smudge|process)$' 2>/dev/null)" || scope_rc=$?
-    if [ "${scope_rc}" -gt 1 ]; then
-      echo "trusted_git: could not enumerate filter drivers in the repo config" >&2
-      return 1
-    fi
-    filter_names="${filter_names}${filter_names:+$'\n'}${scope_names}"
-  done
-  local cfg_count="${GIT_CONFIG_COUNT:-0}"
-  [[ "${cfg_count}" =~ ^[0-9]+$ ]] || cfg_count=0
-  local cfg_env=() required_seen="" req_key
-  while IFS= read -r filter_key; do
-    [ -z "${filter_key}" ] && continue
-    cfg_env+=("GIT_CONFIG_KEY_${cfg_count}=${filter_key}" "GIT_CONFIG_VALUE_${cfg_count}=")
-    cfg_count=$((cfg_count + 1))
-    if [[ "${filter_key}" =~ ^filter\.(.+)\.(clean|smudge|process)$ ]]; then
-      req_key="filter.${BASH_REMATCH[1]}.required"
-      case $'\n'"${required_seen}"$'\n' in
-        *$'\n'"${req_key}"$'\n'*) ;;
-        *)
-          required_seen="${required_seen}${required_seen:+$'\n'}${req_key}"
-          cfg_env+=("GIT_CONFIG_KEY_${cfg_count}=${req_key}" "GIT_CONFIG_VALUE_${cfg_count}=false")
-          cfg_count=$((cfg_count + 1))
-          ;;
-      esac
-    fi
-  done <<< "${filter_names}"
-  env "GIT_CONFIG_COUNT=${cfg_count}" ${cfg_env[@]+"${cfg_env[@]}"} git "${trust_cfg[@]}" "$@"
+  local -a cfg=(-c status.showUntrackedFiles=all)
+  if ! { declare -F trusted_tool_path >/dev/null 2>&1 && trusted_tool_path git-lfs >/dev/null 2>&1; }; then
+    cfg+=(-c filter.lfs.clean= -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false)
+  fi
+  git "${cfg[@]}" "$@"
 }
 
-# ---------------------------------------------------------------------------
-# Scan optional public text with built-in rules, not repository policy.
-# A file source skips .gitleaks.toml discovery; the private working directory
-# and explicit ignore path prevent .gitleaksignore discovery. The subshell
-# keeps these overrides local to public text, leaving commit scans unchanged.
-# Return 0 for clean text, 2 for findings, other nonzero for scan/setup errors.
-scan_public_text() (
-  local scan_dir rc=0
-  scan_dir="$(mktemp -d)" || return 1
-  trap 'rm -f "${scan_dir}/text"; rmdir "${scan_dir}"' EXIT
-  unset GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
-  printf '%s\n' "$1" > "${scan_dir}/text" || return 1
-  cd "${scan_dir}" || return 1
-  # Suppress both streams: even scanner failures may echo sensitive input.
-  "${GITLEAKS_BIN}" detect --source "${scan_dir}/text" --no-git --redact --exit-code 2 \
-    --ignore-gitleaks-allow --gitleaks-ignore-path "${scan_dir}" \
-    >/dev/null 2>&1 || rc=$?
-  return "${rc}"
-)
+_REC_INIT_RUN_DIR="" _REC_PRE_DIR=0 _REC_PRE_DIR_LINK=0 _REC_PRE_PATCH=0 _REC_PRE_README=0 _REC_WRITTEN=0
+
+recovery_init_run_dir() {
+  _REC_INIT_RUN_DIR="${RUN_DIR:-}"
+  _REC_PRE_DIR=0 _REC_PRE_DIR_LINK=0 _REC_PRE_PATCH=0 _REC_PRE_README=0 _REC_WRITTEN=0
+  [[ -n "${_REC_INIT_RUN_DIR}" ]] || return 0
+  local rec_dir="${_REC_INIT_RUN_DIR%/}/recovery"
+  if [[ -L "${rec_dir}" ]]; then
+    _REC_PRE_DIR=1 _REC_PRE_DIR_LINK=1
+    return 0
+  fi
+  if [[ -e "${rec_dir}" ]]; then _REC_PRE_DIR=1; fi
+  if [[ -e "${rec_dir}/agent-work.patch" || -L "${rec_dir}/agent-work.patch" ]]; then
+    _REC_PRE_PATCH=1
+  fi
+  if [[ -e "${rec_dir}/README.md" || -L "${rec_dir}/README.md" ]]; then
+    _REC_PRE_README=1
+  fi
+}
+
+recovery_cleanup_unwritten() {
+  [[ -n "${_REC_INIT_RUN_DIR}" && "${_REC_WRITTEN}" -eq 0 ]] || return 0
+  [[ ! -L "${_REC_INIT_RUN_DIR}" ]] || return 0
+  local real_run="" rec_dir="${_REC_INIT_RUN_DIR%/}/recovery" real_rec=""
+  real_run="$(cd -P -- "${_REC_INIT_RUN_DIR}" 2>/dev/null && pwd -P)" || return 0
+  [[ "${real_run}" == "${_REC_INIT_RUN_DIR}" ]] || return 0
+  if [[ -L "${rec_dir}" ]]; then
+    if (( ! _REC_PRE_DIR_LINK )); then rm -f -- "${rec_dir}" 2>/dev/null || true; fi
+    return 0
+  fi
+  [[ -d "${rec_dir}" ]] || return 0
+  real_rec="$(cd -P -- "${rec_dir}" 2>/dev/null && pwd -P)" || return 0
+  [[ "${real_rec}" == "${real_run%/}/recovery" ]] || return 0
+  local rm_patch=0 rm_readme=0
+  if (( ! _REC_PRE_PATCH )) && [[ -e "${rec_dir}/agent-work.patch" || -L "${rec_dir}/agent-work.patch" ]]; then
+    rm_patch=1
+  fi
+  if (( ! _REC_PRE_README )) && [[ -e "${rec_dir}/README.md" || -L "${rec_dir}/README.md" ]]; then
+    rm_readme=1
+  fi
+  (( rm_patch || rm_readme )) || return 0
+  chmod u+rwx -- "${rec_dir}" 2>/dev/null || true
+  if (( rm_patch )); then
+    if [[ -d "${rec_dir}/agent-work.patch" && ! -L "${rec_dir}/agent-work.patch" ]]; then
+      find "${rec_dir}/agent-work.patch" -type d -exec chmod u+rwx -- {} + 2>/dev/null || true
+    fi
+    rm -rf -- "${rec_dir}/agent-work.patch" 2>/dev/null || true
+  fi
+  if (( rm_readme )); then
+    if [[ -d "${rec_dir}/README.md" && ! -L "${rec_dir}/README.md" ]]; then
+      find "${rec_dir}/README.md" -type d -exec chmod u+rwx -- {} + 2>/dev/null || true
+    fi
+    rm -rf -- "${rec_dir}/README.md" 2>/dev/null || true
+  fi
+}
 
 # ---------------------------------------------------------------------------
 # Recovery patch (failure path)
 #
 # Until the branch reaches the remote, the agent's work exists only in the
 # extracted repo, which is discarded with the runner. On failure, snapshot
-# it (commits, staged, modified and untracked files, minus agent working
-# directories) as a binary-safe patch against the caller's baseline, written
-# to ${RUN_DIR}/recovery/. RUN_DIR is inside the run output directory, which
-# the workflow uploads as an artifact only when artifacts.content is all
-# (metadata and none exclude it). The patch is secret-scanned first;
-# when the scan does not pass, or the failure itself was a secret-scan
-# block, the patch is withheld and only the changed paths are reported.
+# it — commits, staged, modified and untracked files (minus agent working
+# directories) before any pre-commit hook runs, or committed HEAD only once
+# a hook has run — as a binary-safe patch against the caller's baseline,
+# written to ${RUN_DIR}/recovery/. RUN_DIR is inside the run output
+# directory, which the workflow uploads as an artifact only when
+# artifacts.content is all (metadata and none exclude it). The patch is
+# secret-scanned first; when the scan does not pass, or the failure itself
+# was a secret-scan block, the patch is withheld and only the changed paths
+# are reported.
 #
 # Callers' post_failure_capture_recovery hooks run under `|| true`, so set -e
 # is not in effect here and every step checks its own status. These helpers
@@ -2404,7 +6010,9 @@ recovery_path_block() {
 recovery_install_files() {
   local out_dir="$1" patch="$2" readme="$3"
   local real_run real_out name
+  [ ! -L "${RUN_DIR}" ] || return 1
   real_run="$(cd -P -- "${RUN_DIR}" 2>/dev/null && pwd -P)" || return 1
+  [ "${real_run}" = "${RUN_DIR}" ] || return 1
   [ ! -L "${out_dir}" ] || return 1
   mkdir -p -- "${out_dir}" || return 1
   [ ! -L "${out_dir}" ] || return 1
@@ -2418,6 +6026,7 @@ recovery_install_files() {
   done
   cp -- "${patch}" "${out_dir}/agent-work.patch" || return 1
   cp -- "${readme}" "${out_dir}/README.md" || return 1
+  _REC_WRITTEN=1
 }
 
 # Usage: recovery_snapshot <category> <base> <work_dir> <kind> <ref>
@@ -2441,21 +6050,28 @@ recovery_snapshot() {
     manual_publish="Apply the patch and open the pull request manually"
   fi
 
-  # Seed the temporary index from the repo's real index, not HEAD, so a
-  # force-added ignored file (git add -f) stays tracked and `add -A` keeps
-  # it. Fall back to HEAD when there is no usable index to copy.
-  local real_index
-  real_index="$(trusted_git rev-parse --git-path index 2>/dev/null)" || real_index=""
-  if [ -z "${real_index}" ] || [ ! -f "${real_index}" ] || ! cp "${real_index}" "${index}" 2>/dev/null; then
-    rm -f "${index}"
+  # After a gate has run (GATE_RAN=1), snapshot HEAD only so the patch holds
+  # solely what the push would have sent (never hook worktree or index edits).
+  # Before any gate ran (GATE_RAN=0), keep uncommitted and untracked work.
+  if [ "${GATE_RAN:-0}" = "1" ]; then
     if ! GIT_INDEX_FILE="${index}" trusted_git read-tree HEAD >/dev/null 2>&1; then
       recovery_unavailable "git could not snapshot the working tree"
       return 0
     fi
-  fi
-  if ! GIT_INDEX_FILE="${index}" trusted_git add -A -- . >/dev/null 2>&1; then
-    recovery_unavailable "git could not snapshot the working tree"
-    return 0
+  else
+    local real_index
+    real_index="$(trusted_git rev-parse --git-path index 2>/dev/null)" || real_index=""
+    if [ -z "${real_index}" ] || [ ! -f "${real_index}" ] || [ -L "${real_index}" ] || ! cp "${real_index}" "${index}" 2>/dev/null; then
+      rm -f "${index}"
+      if ! GIT_INDEX_FILE="${index}" trusted_git read-tree HEAD >/dev/null 2>&1; then
+        recovery_unavailable "git could not snapshot the working tree"
+        return 0
+      fi
+    fi
+    if ! GIT_INDEX_FILE="${index}" trusted_git add -A -- . >/dev/null 2>&1; then
+      recovery_unavailable "git could not snapshot the working tree"
+      return 0
+    fi
   fi
   while IFS= read -r -d '' path; do
     if is_agent_artifact_path "${path}"; then
@@ -2488,13 +6104,15 @@ recovery_snapshot() {
 
   local changed untracked="" line
   changed="$(git diff-tree -r --name-status "${base}" "${tree}")"
-  while IFS= read -r line; do
-    [ -z "${line}" ] && continue
-    path="${line#\"}"
-    path="${path%\"}"
-    is_agent_artifact_path "${path}" && continue
-    untracked="${untracked}${untracked:+$'\n'}${line}"
-  done < <(trusted_git ls-files --others --exclude-standard 2>/dev/null)
+  if [ "${GATE_RAN:-0}" != "1" ]; then
+    while IFS= read -r line; do
+      [ -z "${line}" ] && continue
+      path="${line#\"}"
+      path="${path%\"}"
+      is_agent_artifact_path "${path}" && continue
+      untracked="${untracked}${untracked:+$'\n'}${line}"
+    done < <(trusted_git ls-files --others --exclude-standard 2>/dev/null)
+  fi
 
   # Paths reach the public comment, log and README even when the patch is
   # withheld, and sanitize_failure_detail only redacts forge tokens. Scan the
@@ -2567,9 +6185,16 @@ ${untracked_list}"
     fi
     patch_text=""
   fi
+  local committed_only_note=""
+  if [ "${GATE_RAN:-0}" = "1" ]; then
+    committed_only_note="
+
+Only committed work is included: the pre-commit hooks had already run."
+  fi
+
   if [ -n "${withheld}" ]; then
     gha_echo warning "Recovery patch withheld: ${withheld}"
-    POST_FAILURE_RECOVERY_NOTE="**Recovered work withheld:** the branch was not pushed, and the agent's changes were not saved as a patch because ${withheld}.
+    POST_FAILURE_RECOVERY_NOTE="**Recovered work withheld:** the branch was not pushed, and the agent's changes were not saved as a patch because ${withheld}.${committed_only_note}
 
 ${paths_block}${untracked_block}"
     return 0
@@ -2584,7 +6209,7 @@ ${paths_block}${untracked_block}"
 
 The post-${kind} step failed before the branch was pushed
 ($(post_failure_category_label "${category}"), category \`${category}\`).
-This patch holds the agent's changes for ${subject}.
+This patch holds the agent's changes for ${subject}.${committed_only_note}
 
 ${paths_block}${untracked_block}
 
@@ -2611,7 +6236,7 @@ EOF
   fi
 
   POST_FAILURE_RECOVERY_PATCH="${out_dir}/agent-work.patch"
-  POST_FAILURE_RECOVERY_NOTE="**Recovered work:** the branch was not pushed, so the agent's changes were saved as \`${RUN_DIR##*/}/recovery/agent-work.patch\` in the run output directory.
+  POST_FAILURE_RECOVERY_NOTE="**Recovered work:** the branch was not pushed, so the agent's changes were saved as \`${RUN_DIR##*/}/recovery/agent-work.patch\` in the run output directory.${committed_only_note}
 
 **Availability:** the patch can be downloaded from the workflow run's artifacts only when the artifact policy uploads the full run output (\`artifacts.content: all\`). With \`artifacts.content: metadata\` or \`none\` the patch is saved on the runner but not uploaded, and it is discarded with the runner.
 
@@ -2639,7 +6264,7 @@ recovery_capture() {
   [[ $- == *x* ]] && restore_trace=true
   set +x
   recovery_snapshot "${category}" "${base}" "${work_dir}" "${kind}" "${ref}"
-  if [ "${restore_trace}" = true ]; then set -x; fi
+  if [ "${restore_trace}" = true ] && (( ! ${_CLEAN_ROOM_NO_XTRACE:-0} )); then set -x; fi
   rm -rf "${work_dir}"
   if [ -n "${POST_FAILURE_RECOVERY_NOTE}" ]; then
     print_sanitized_gha_log "${POST_FAILURE_RECOVERY_NOTE}"
@@ -2672,6 +6297,11 @@ recovery_capture() {
 
 [[ -n "${PRECOMMIT_GATE_SH_LOADED:-}" ]] && return 0
 PRECOMMIT_GATE_SH_LOADED=1
+
+# shellcheck source=gate-run.lib.sh
+# (already bundled: lib/gate-run.lib.sh)
+# shellcheck source=gitleaks-install.lib.sh
+# (already bundled: lib/gitleaks-install.lib.sh)
 
 # ---------------------------------------------------------------------------
 # Signed-off-by trailer helpers
@@ -2899,23 +6529,54 @@ precommit_install_deps() {
     return 0
   fi
 
-  local _pid_manifest _pid_local_reg
-  _pid_manifest="$(mktemp)"
-  _pid_local_reg="$(mktemp)"
+  if gate_setpriv_missing; then
+    gha_echo warning "Pre-commit tool auto-install skipped: setpriv is not available"
+    return 0
+  fi
+
+  if [[ -z "${GATE_TMP:-}" || ! -d "${GATE_TMP}" || -L "${GATE_TMP}" ]]; then
+    local _pid_base="${_CLEAN_ROOM_TMPBASE:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}"
+    GATE_TMP="$(mktemp -d "${_pid_base%/}/gate.XXXXXX")" || return 1
+    chmod 700 "${GATE_TMP}" 2>/dev/null || true
+  fi
+  local _pid_manifest="${GATE_TMP}/precommit-manifest.json"
+  local _pid_local_reg="${GATE_TMP}/precommit-tools.yaml"
+  rm -rf -- "${_pid_manifest}" "${_pid_local_reg}"
   local _pid_args=(".")
-  if git show "${_pid_target_rev}:.pre-commit-tools.yaml" \
+  if git show --text "${_pid_target_rev}:.pre-commit-tools.yaml" \
        > "${_pid_local_reg}" 2>/dev/null; then
     _pid_args+=("--local-registry" "${_pid_local_reg}")
   fi
-  if python3 "${_pid_resolve}" "${_pid_args[@]}" > "${_pid_manifest}"; then
-    if [ -s "${_pid_manifest}" ] \
-       && jq -e '.tools | length > 0' "${_pid_manifest}" >/dev/null 2>&1; then
-      bash "${_pid_install}" "${_pid_manifest}"
+  local _pid_rc=0 _pid_jq_rc=0 _pid_inst_rc=0
+  gate_run sh -c 'out="$1"; shift; exec python3 "$@" > "$out"' _ \
+    "${_pid_manifest}" "${_pid_resolve}" "${_pid_args[@]}" || _pid_rc=$?
+  if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then
+    rm -rf -- "${_pid_manifest}" "${_pid_local_reg}"
+    return 1
+  fi
+  if [ "${_pid_rc}" -eq 0 ]; then
+    gate_run sh -c 'test -s "$1" && jq -e ".tools | length > 0" "$1" >/dev/null 2>&1' _ "${_pid_manifest}" || _pid_jq_rc=$?
+    if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then
+      rm -rf -- "${_pid_manifest}" "${_pid_local_reg}"
+      return 1
+    fi
+    if [ "${_pid_jq_rc}" -eq 0 ]; then
+      gate_run bash "${_pid_install}" "${_pid_manifest}" || _pid_inst_rc=$?
+      if [ -n "${GATE_OUTPUT:-}" ]; then print_sanitized_gha_log "${GATE_OUTPUT}"; fi
+      if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then
+        rm -rf -- "${_pid_manifest}" "${_pid_local_reg}"
+        return 1
+      fi
+      if [ "${_pid_inst_rc}" -ne 0 ]; then
+        rm -rf -- "${_pid_manifest}" "${_pid_local_reg}"
+        return "${_pid_inst_rc}"
+      fi
     fi
   else
+    if [ -n "${GATE_OUTPUT:-}" ]; then print_sanitized_gha_log "${GATE_OUTPUT}" stderr; fi
     gha_echo warning "Pre-commit tool resolution failed — continuing without auto-install"
   fi
-  rm -f "${_pid_manifest}" "${_pid_local_reg}"
+  rm -rf -- "${_pid_manifest}" "${_pid_local_reg}"
 }
 
 # ---------------------------------------------------------------------------
@@ -2946,16 +6607,23 @@ precommit_install_deps() {
 # PRECOMMIT_PYTHON_TOOLCACHE_DIR overrides the tool-cache root (tests).
 # ---------------------------------------------------------------------------
 _precommit_cached_python() {
-  local raw="" spec minor arch candidate version version_dir
+  PRECOMMIT_CACHED_PYTHON=""
+  local raw="" spec minor arch candidate version version_dir probe_rc=0
   local -a version_dirs
   local cache_dir="${PRECOMMIT_PYTHON_TOOLCACHE_DIR:-${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}/Python}"
 
   if [ -f .pre-commit-config.yaml ]; then
+    local yq_bin=""
+    if declare -F trusted_tool_path >/dev/null 2>&1 && [[ -n "${TRUSTED_TOOLS_PATH:-}" ]]; then
+      yq_bin="$(trusted_tool_path yq 2>/dev/null || true)"
+    else
+      yq_bin="$(command -v yq 2>/dev/null || true)"
+    fi
     if ! raw="$(
-      if [[ "$(yq --version 2>/dev/null)" == *mikefarah/yq*" version v4."* ]]; then
-        yq -r '.default_language_version.python | select(tag == "!!str")' .pre-commit-config.yaml 2>/dev/null
-      elif python3 -P -c 'import yaml' >/dev/null 2>&1; then
-        python3 -P - 2>/dev/null <<'PY'
+      if [[ -n "${yq_bin}" && "$("${yq_bin}" --version 2>/dev/null)" == *mikefarah/yq*" version v4."* ]]; then
+        "${yq_bin}" -r '.default_language_version.python | select(tag == "!!str")' .pre-commit-config.yaml 2>/dev/null
+      elif python3 -I -c 'import yaml' >/dev/null 2>&1; then
+        python3 -I - 2>/dev/null <<'PY'
 import yaml
 
 with open(".pre-commit-config.yaml", encoding="utf-8") as config_file:
@@ -3013,14 +6681,17 @@ PY
 
   [[ "${cache_dir}" == /* ]] || cache_dir="${PWD}/${cache_dir}"
   if [ "${spec}" = "${minor}" ]; then
-    if command -v "python${minor}" >/dev/null 2>&1; then
+    if gate_has "python${minor}"; then
       return 0
     fi
     version_dirs=("${cache_dir}/${minor}".*)
   else
     for candidate in "python${spec}" "python${minor}"; do
-      if version="$(command "${candidate}" --version 2>/dev/null)" &&
-           [ "${version}" = "Python ${spec}" ]; then
+      gate_has "${candidate}" || continue
+      probe_rc=0
+      gate_run "${candidate}" -I --version || probe_rc=$?
+      if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then return 1; fi
+      if [ "${probe_rc}" -eq 0 ] && [ "${GATE_OUTPUT}" = "Python ${spec}" ]; then
         return 0
       fi
     done
@@ -3039,10 +6710,14 @@ PY
   for version_dir in "${version_dirs[@]}"; do
     candidate="${version_dir}/${arch}/bin/python${minor}"
     [ -x "${candidate}" ] || continue
-    version="$("${candidate}" --version 2>/dev/null)" || continue
+    probe_rc=0
+    gate_run "${candidate}" -I --version || probe_rc=$?
+    if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then return 1; fi
+    [ "${probe_rc}" -eq 0 ] || continue
+    version="${GATE_OUTPUT}"
     if [[ "${version}" == "Python ${spec}" ||
           ( "${spec}" == "${minor}" && "${version}" == "Python ${minor}."* ) ]]; then
-      printf '%s\n' "${candidate}"
+      PRECOMMIT_CACHED_PYTHON="${candidate}"
       return 0
     fi
   done
@@ -3052,23 +6727,30 @@ PY
 }
 
 # Give virtualenv the versioned executable without shadowing the runner's
-# python or pip. The subshell owns both PATH and the temporary directory.
-_precommit_run_with_python() (
-  local interpreter="$1" link_dir="" hook_path="${PATH}"
+# python or pip. Runs in the current shell and leaves output in GATE_OUTPUT.
+_precommit_run_with_python() {
+  local interpreter="$1" link_dir="" rc=0
   shift
   if [ -n "${interpreter}" ]; then
-    if link_dir="$(mktemp -d)"; then
-      trap 'rm -rf -- "${link_dir}"' EXIT
+    if [[ -z "${GATE_TMP:-}" || ! -d "${GATE_TMP}" || -L "${GATE_TMP}" ]]; then
+      local _base="${_CLEAN_ROOM_TMPBASE:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}"
+      GATE_TMP="$(mktemp -d "${_base%/}/gate.XXXXXX")" || return 1
+      chmod 700 "${GATE_TMP}" 2>/dev/null || true
     fi
+    link_dir="$(mktemp -d "${GATE_TMP}/pylink.XXXXXX" 2>/dev/null || true)"
     if [ -n "${link_dir}" ] && ln -s "${interpreter}" "${link_dir}/${interpreter##*/}"; then
       echo "Pre-commit interpreter: using ${interpreter}"
-      hook_path="${link_dir}:${PATH}"
+      GATE_PATH_PREFIX="${link_dir}" gate_run pre-commit run --files "$@" || rc=$?
+      rm -rf -- "${link_dir}"
+      return "${rc}"
     else
+      if [ -n "${link_dir}" ]; then rm -rf -- "${link_dir}"; fi
       gha_echo warning "Could not expose ${interpreter} to pre-commit"
     fi
   fi
-  PATH="${hook_path}" pre-commit run --files "$@"
-)
+  gate_run pre-commit run --files "$@" || rc=$?
+  return "${rc}"
+}
 
 # ---------------------------------------------------------------------------
 # precommit_run_gate <changed_files_var> <scan_range> <target_branch> <merge_base> [<target_rev>]
@@ -3125,23 +6807,59 @@ precommit_run_gate() {
     return 0
   fi
 
-  if ! command -v pre-commit >/dev/null 2>&1; then
-    echo "Installing pre-commit..."
-    pip install "pre-commit==4.5.1" 2>/dev/null \
-      || pip3 install "pre-commit==4.5.1" 2>/dev/null \
-      || pipx install "pre-commit==4.5.1" 2>/dev/null \
-      || gha_echo warning "Failed to install pre-commit"
+  if gate_setpriv_missing; then
+    # shellcheck disable=SC2034 # output contract read by callers
+    PRECOMMIT_GATE_RESULT="fail"
+    # shellcheck disable=SC2034 # output contract read by callers
+    PRECOMMIT_GATE_CATEGORY="setup-error"
+    # shellcheck disable=SC2034 # output contract read by callers
+    PRECOMMIT_GATE_DETAIL="setpriv is not available. On non-root Linux jobs the pre-commit hooks need it (package util-linux)."
+    return 0
   fi
 
-  if ! command -v pre-commit >/dev/null 2>&1; then
-    gha_echo warning "pre-commit not available — skipping authoritative check"
+  _pg_set_tamper() {
+    # shellcheck disable=SC2034
+    PRECOMMIT_GATE_RESULT="fail" PRECOMMIT_GATE_CATEGORY="gate-tamper"
+    # shellcheck disable=SC2034
+    PRECOMMIT_GATE_DETAIL="${1:-${GATE_TAMPER:-repository state changed during pre-commit gate}}"
+  }
+
+  if ! gate_has pre-commit; then
+    echo "Installing pre-commit..."
+    local _pg_installer="" _pg_irc=0
+    for _pg_installer in pip pip3 pipx; do
+      gate_has "${_pg_installer}" || continue
+      _pg_irc=0
+      gate_run "${_pg_installer}" install "pre-commit==4.5.1" || _pg_irc=$?
+      if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then
+        _pg_set_tamper; return 0
+      fi
+      if [ "${_pg_irc}" -eq 0 ] && gate_has pre-commit; then break; fi
+    done
+  fi
+
+  if ! gate_has pre-commit; then
+    # shellcheck disable=SC2034
+    PRECOMMIT_GATE_RESULT="fail" PRECOMMIT_GATE_CATEGORY="setup-error"
+    # shellcheck disable=SC2034
+    PRECOMMIT_GATE_DETAIL="pre-commit is not available and could not be installed."
     return 0
   fi
 
   echo "Running pre-commit on changed files..."
-  local _pg_output="" _pg_python
-  _pg_python="$(_precommit_cached_python)"
-  if _pg_output="$(_precommit_run_with_python "${_pg_python}" "${_pg_files[@]}" 2>&1)"; then
+  local _pg_output="" _pg_python="" _pg_run_rc=0
+  _precommit_cached_python || true
+  if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then
+    _pg_set_tamper; return 0
+  fi
+  _pg_python="${PRECOMMIT_CACHED_PYTHON:-}"
+  _precommit_run_with_python "${_pg_python}" "${_pg_files[@]}" || _pg_run_rc=$?
+  _pg_output="${GATE_OUTPUT}"
+  if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then
+    print_sanitized_gha_log "${_pg_output}"
+    _pg_set_tamper; return 0
+  fi
+  if [ "${_pg_run_rc}" -eq 0 ]; then
     print_sanitized_gha_log "${_pg_output}"
     echo "Pre-commit passed — all hooks clean"
     # shellcheck disable=SC2034
@@ -3152,32 +6870,69 @@ precommit_run_gate() {
   print_sanitized_gha_log "${_pg_output}"
 
   # --- Auto-fix retry (only when PRECOMMIT_GATE_AUTOFIX is not "false") ---
-  if [ "${PRECOMMIT_GATE_AUTOFIX:-true}" != "false" ] \
-     && git diff --name-only -- "${_pg_files[@]}" | grep -q .; then
+  local -a _pg_dirty=()
+  local _pg_p=""
+  if [ "${PRECOMMIT_GATE_AUTOFIX:-true}" != "false" ]; then
+    while IFS= read -r -d '' _pg_p; do
+      if [ -n "${_pg_p}" ]; then _pg_dirty+=("${_pg_p}"); fi
+    done < <(git --literal-pathspecs diff --ignore-submodules=all HEAD --name-only -z -- "${_pg_files[@]}")
+  fi
+  if [ "${PRECOMMIT_GATE_AUTOFIX:-true}" != "false" ] && [ "${#_pg_dirty[@]}" -gt 0 ]; then
     gha_echo warning "Pre-commit hooks auto-fixed files — re-staging and retrying"
     echo "Auto-fixed files:"
-    git diff --name-only -- "${_pg_files[@]}" | sed 's/^/  /'
-    git diff --name-only -z -- "${_pg_files[@]}" | xargs -0 -r git add --
-    # HEAD can be a forge-conflict resolution merge (issue #1518). Amending
-    # it would change the merge's tree, but the per-merge `--pipe` secret
-    # scan that covers merge-introduced content (post-fix.src.sh section 1)
-    # only runs once, before this gate — the `--log-opts` re-scan just below
-    # emits no patch at all for a "Merge:" commit, so an amended merge tree
-    # would never be scanned by anything. Create a new non-merge commit for
-    # the autofix instead: the merge commit's already-scanned tree stays
-    # untouched, and the new commit is an ordinary first-parent commit the
-    # `--log-opts` re-scan below can see.
-    if git rev-parse -q --verify HEAD^2 >/dev/null 2>&1; then
-      git commit -m "pre-commit: autofix forge-conflict resolution"
+    printf '  %s\n' "${_pg_dirty[@]}"
+    local _pg_old_head="" _pg_old_parents="" _pg_is_merge=0 _pg_expected_parents="" _pg_new_parents=""
+    _pg_old_head="$(git rev-parse HEAD)"
+    _pg_old_parents="$(git rev-parse 'HEAD^@' 2>/dev/null || true)"
+    if git rev-parse -q --verify HEAD^2 >/dev/null 2>&1; then _pg_is_merge=1; fi
+
+    if ! git read-tree HEAD; then
+      _pg_set_tamper "auto-fix could not reset index to HEAD"; return 0
+    fi
+    if ! git --literal-pathspecs add -- "${_pg_dirty[@]}"; then
+      git read-tree HEAD >/dev/null 2>&1 || true
+      _pg_set_tamper "auto-fix could not stage hook-modified files"; return 0
+    fi
+
+    local _pg_di_tmp=""
+    _pg_di_tmp="$(mktemp "${TMPDIR:-/tmp}/pg-di.XXXXXX")" || { _pg_set_tamper "auto-fix could not create diff-index temp file"; return 0; }
+    if ! git diff-index --cached --raw -z HEAD > "${_pg_di_tmp}"; then
+      rm -f "${_pg_di_tmp}"
+      git read-tree HEAD >/dev/null 2>&1 || true
+      _pg_set_tamper "auto-fix git diff-index failed"; return 0
+    fi
+    declare -A _pg_allowed=()
+    for _pg_p in "${_pg_dirty[@]}"; do _pg_allowed["k:${_pg_p}"]=1; done
+    local _pg_meta="" _pg_path="" _pg_sm="" _pg_dm=""
+    # shellcheck disable=SC2094 # file is removed only on the way out of the loop
+    while IFS= read -r -d '' _pg_meta && IFS= read -r -d '' _pg_path; do
+      read -r _pg_sm _pg_dm _ <<< "${_pg_meta#:}"
+      if [[ -z "${_pg_allowed["k:${_pg_path}"]+x}" ]] \
+         || ! { [[ "${_pg_dm}" == "100644" || "${_pg_dm}" == "100755" ]] \
+                || [[ "${_pg_dm}" == "000000" && ( "${_pg_sm}" == "100644" || "${_pg_sm}" == "100755" ) ]]; }; then
+        rm -f "${_pg_di_tmp}"
+        git read-tree HEAD >/dev/null 2>&1 || true
+        _pg_set_tamper "auto-fix staged unexpected path or mode (${_pg_dm} ${_pg_path})"; return 0
+      fi
+    done < "${_pg_di_tmp}"
+    rm -f "${_pg_di_tmp}"
+
+    if (( _pg_is_merge )); then
+      git commit -m "pre-commit: autofix forge-conflict resolution" || { _pg_set_tamper "auto-fix commit failed"; return 0; }
+      _pg_expected_parents="${_pg_old_head}"
     else
-      git commit --amend --no-edit
+      git commit --amend --no-edit --allow-empty || { _pg_set_tamper "auto-fix amend failed"; return 0; }
+      _pg_expected_parents="${_pg_old_parents}"
+    fi
+    _pg_new_parents="$(git rev-parse 'HEAD^@' 2>/dev/null || true)"
+    if [[ "${_pg_new_parents}" != "${_pg_expected_parents}" ]]; then
+      _pg_set_tamper "auto-fix commit parent mismatch"; return 0
     fi
 
     # Re-run secret scan on the amended commit.
     echo "Re-running secret scan on amended commit..."
     local _pg_gl_output=""
-    if ! _pg_gl_output="$(gitleaks detect --source . \
-           --log-opts="${_pg_scan_range}" --redact 2>&1)"; then
+    if ! _pg_gl_output="$(gitleaks_range_scan "${_pg_scan_range}" 2>&1)"; then
       print_sanitized_gha_log "${_pg_gl_output}" stderr
       # shellcheck disable=SC2034
       PRECOMMIT_GATE_SECRET_FAIL="true"
@@ -3191,8 +6946,6 @@ precommit_run_gate() {
     fi
 
     # Re-check signed-off-by trailers — strip if present (defense-in-depth).
-    # The auto-fix amend above can only have re-added a trailer to HEAD (a repo
-    # commit-msg hook); section 3b already cleaned the rest of the range.
     if signoff_present_in_range "${_pg_plain_range}"; then
       gha_echo warning "Signed-off-by trailer found after auto-fix amend — stripping"
       if ! signoff_strip_range "${_pg_plain_range}"; then
@@ -3206,7 +6959,6 @@ precommit_run_gate() {
         PRECOMMIT_GATE_DETAIL="Could not strip the Signed-off-by trailer added after pre-commit auto-fix."
         return 0
       fi
-      # Re-scan: fail only if a trailer survives a rewrite that reported success
       if signoff_present_in_range "${_pg_plain_range}"; then
         # shellcheck disable=SC2034
         PRECOMMIT_GATE_SIGNOFF_FAIL="true"
@@ -3227,7 +6979,6 @@ precommit_run_gate() {
       _pg_new_changed="$(git -c core.quotePath=false diff --name-only "${_pg_merge_base}..HEAD")"
     else
       if [ "${_pg_target_pinned}" = "true" ]; then
-        # A pinned target leaves no reason to guess a narrower range.
         _pg_new_changed="$(git -c core.quotePath=false diff --name-only "${_pg_target_rev}..HEAD" 2>/dev/null || true)"
       else
         _pg_new_changed="$(git -c core.quotePath=false diff --name-only \
@@ -3246,17 +6997,22 @@ precommit_run_gate() {
       return 0
     fi
 
-    # Rebuild the caller's array with the updated file list.
     _pg_files=()
     while IFS= read -r _pg_line; do
       _pg_files+=("${_pg_line}")
     done <<< "${_pg_new_changed}"
 
     # Single retry.
-    local _pg_retry_output=""
-    if _pg_retry_output="$(_precommit_run_with_python "${_pg_python}" "${_pg_files[@]}" 2>&1)"; then
+    local _pg_retry_output="" _pg_retry_rc=0
+    _precommit_run_with_python "${_pg_python}" "${_pg_files[@]}" || _pg_retry_rc=$?
+    _pg_retry_output="${GATE_OUTPUT}"
+    if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then
       print_sanitized_gha_log "${_pg_retry_output}"
-      if git diff --name-only -- "${_pg_files[@]}" | grep -q .; then
+      _pg_set_tamper; return 0
+    fi
+    if [ "${_pg_retry_rc}" -eq 0 ]; then
+      print_sanitized_gha_log "${_pg_retry_output}"
+      if git --literal-pathspecs diff --ignore-submodules=all HEAD --name-only -- "${_pg_files[@]}" | grep -q .; then
         # shellcheck disable=SC2034
         PRECOMMIT_GATE_RESULT="fail"
         # shellcheck disable=SC2034
@@ -3431,15 +7187,6 @@ _pin_release_ca() {
   unset _PIN_CA_COUNT
 }
 
-# _pin_cleanup_temps — remove the probe's temporary directories and files.
-_pin_cleanup_temps() {
-  local d
-  for d in "$@"; do
-    [ -n "${d}" ] && rm -rf "${d}"
-  done
-  return 0
-}
-
 # _pin_declares_partial_clone <git -c args...> — succeed when the checkout's
 # config names a promisor remote (extensions.partialClone, any
 # remote.<name>.partialclonefilter with any value, or any
@@ -3509,13 +7256,7 @@ trusted_target_fetch_pin() {
   local pin_cfg=(-c core.hooksPath=/dev/null -c core.fsmonitor=false
     -c core.useBuiltinFSMonitor=false -c core.alternateRefsCommand=
     -c protocol.ext.allow=never)
-  # Remove the probe's temporary files even when the ERR trap in the caller
-  # stops the run mid-function; disarmed on the success path. Note the
-  # disarm drops any caller EXIT trap — callers set none at top level
-  # today (post-code's only EXIT trap lives inside a subshell).
-  trap '_pin_cleanup_temps "${ls_dir:-}" "${ls_err_file:-}" "${fetch_dir:-}"' EXIT
   if [ -n "${TRUSTED_TARGET_SHA}" ]; then
-    trap - EXIT
     return 0
   fi
   if ! git check-ref-format --branch "${TARGET_BRANCH}" >/dev/null 2>&1; then
@@ -3523,32 +7264,25 @@ trusted_target_fetch_pin() {
       "Target branch name is not valid for refs/heads/."
     exit 1
   fi
-  # The post-scripts already ran trusted_target_require_full_object_store at
-  # setup; this repeat keeps the pin safe for any caller that did not.
   if _pin_declares_partial_clone "${pin_cfg[@]}"; then
     "${fail_fn}" setup-error "${_PIN_PARTIAL_CLONE_DETAIL}"
     exit 1
   fi
   echo "Fetching target branch ${_safe_branch}..."
-  if ! remote_url="$(forge_push_remote_url "${PUSH_TOKEN}")" || [ -z "${remote_url}" ]; then
+  if ! remote_url="$(forge_push_remote_url)" || [ -z "${remote_url}" ]; then
     "${fail_fn}" setup-error \
       "Could not build the push remote URL to fetch target branch '${_safe_branch}'."
     exit 1
   fi
-  # Collect the CA keys Git resolves for the checkout — local plus the
-  # host's global/system config, where runner-provided private-CA settings
-  # typically live — for the isolated probes; nothing else that Git would
-  # read is passed on. Local-scope keys are deliberate: the fullsend
-  # download boundary verifies them — it rebuilds the checkout's local
-  # config from the trusted pre-upload snapshot, with http.* CA keys an
-  # explicit allowlist entry and nothing copied from the downloaded tree
-  # (fullsend internal/sandbox/snapshot.go), so the keys present in a
-  # supported pairing are host-restored, not agent-planted. On a pairing
-  # that skips that rebuild this trust does not hold; the probes forward
-  # whatever CA config the checkout resolves. The keys are stashed in
-  # _PIN_CA_* and appended inside the probe subshells only, so this
-  # shell's GIT_CONFIG_* — whatever git_graph_policy_init exported — is
-  # never modified.
+  local _pin_origin="${remote_url%"/${REPO_FULL_NAME}.git"}" _pin_user="x-access-token"
+  if [ "${FULLSEND_FORGE:-}" = "gitlab" ]; then _pin_user="oauth2"; fi
+  git_net_auth "${_pin_user}" "${PUSH_TOKEN}" "${_pin_origin}"
+  # Collect the CA keys Git resolves for the checkout — local config plus
+  # system config (the job user's ~/.gitconfig is not read inside the clean
+  # room) — for the isolated probes; nothing else is passed on. Local-scope
+  # keys are allowed by git_sanitize and preserved from the checkout snapshot.
+  # The keys are stashed in _PIN_CA_* and appended inside the probe subshells
+  # only, so this shell's GIT_CONFIG_* is never modified.
   local _ci_count=0 _ci_line
   while IFS= read -r -d '' _ci_line; do
     printf -v "_PIN_CA_KEY_${_ci_count}" '%s' "${_ci_line%%$'\n'*}"
@@ -3567,7 +7301,7 @@ trusted_target_fetch_pin() {
       # shellcheck disable=SC2030
       export GIT_CEILING_DIRECTORIES="${ls_dir%/*}"
       _pin_apply_ca_keys
-      forge_retry_transient git -C "${ls_dir}" "${pin_cfg[@]}" ls-remote -- \
+      forge_retry_transient git_net -C "${ls_dir}" "${pin_cfg[@]}" ls-remote -- \
         "${remote_url}" "refs/heads/${TARGET_BRANCH}" 2>"${ls_err_file}")"; then
     ls_rc=0
   else
@@ -3609,7 +7343,6 @@ trusted_target_fetch_pin() {
         "Could not update refs/remotes/origin/${_safe_branch} to the pinned target."
       exit 1
     fi
-    trap - EXIT
     _pin_release_ca
     TRUSTED_TARGET_SHA="${pinned}"
     echo "Target branch ${_safe_branch} pinned at ${TRUSTED_TARGET_SHA}"
@@ -3641,21 +7374,14 @@ trusted_target_fetch_pin() {
           {
             git -C "${fetch_dir}" "${pin_cfg[@]}" init -q --bare \
               --template= -b "${TARGET_BRANCH}" "${bare}" &&
-            forge_retry_transient git -C "${fetch_dir}" "${pin_cfg[@]}" \
+            forge_retry_transient git_net -C "${fetch_dir}" "${pin_cfg[@]}" \
               --git-dir "${bare}" fetch --no-tags --no-recurse-submodules -- \
               "${remote_url}" \
               "+refs/heads/${TARGET_BRANCH}:refs/heads/${TARGET_BRANCH}" &&
-            # Lock the in-repo object fetch to the file transport from here
-            # on: GIT_ALLOW_PROTOCOL overrides every protocol.*.allow key,
-            # including one planted by the checkout. Scoped to this subshell,
-            # so the credentialed fetch above (https) stays allowed.
             export GIT_ALLOW_PROTOCOL=file &&
-            # One-sided refspec: objects land and only the .git/FETCH_HEAD
-            # file is written — no ref is created or updated, so no planted
-            # symref is followed and no branch named FETCH_HEAD appears.
-            git "${pin_cfg[@]}" fetch --no-tags --no-recurse-submodules -- \
-              "${bare}" \
-              "refs/heads/${TARGET_BRANCH}"
+            ( _GIT_NET_AUTH_KEY="" _GIT_NET_AUTH_VAL="" \
+              git_net "${pin_cfg[@]}" fetch --no-tags --no-recurse-submodules -- \
+                "${bare}" "refs/heads/${TARGET_BRANCH}" )
           } 2>&1
         )"; then
       fetch_rc=0
@@ -3703,7 +7429,6 @@ trusted_target_fetch_pin() {
       "Could not update refs/remotes/origin/${_safe_branch} to the pinned target."
     exit 1
   fi
-  trap - EXIT
   _pin_release_ca
   TRUSTED_TARGET_SHA="${pinned}"
   echo "Target branch ${_safe_branch} pinned at ${TRUSTED_TARGET_SHA}"
@@ -3715,7 +7440,8 @@ trusted_target_fetch_pin() {
 # Setup
 # ---------------------------------------------------------------------------
 REPO_DIR="${REPO_DIR:-repo}"
-RUN_DIR="$(pwd)"
+RUN_DIR="$(pwd -P)"
+recovery_init_run_dir
 
 : "${PUSH_TOKEN:?PUSH_TOKEN is required}"
 : "${REPO_FULL_NAME:?REPO_FULL_NAME is required}"
@@ -3736,18 +7462,6 @@ fi
 [[ ! "${REPO_FULL_NAME}" =~ (^|/)\.\.?(/|$) ]] || \
   post_fail_to_pr setup-error "REPO_FULL_NAME must not contain '.' or '..' path segments, got '${REPO_FULL_NAME}'"
 
-if [ "${REPO_DIR}" != "." ]; then
-  if [ ! -d "${REPO_DIR}" ]; then
-    gha_echo error "Extracted repo not found at ${REPO_DIR}" >&2
-    post_fail_to_pr setup-error "Extracted repo not found at ${REPO_DIR}"
-  fi
-  cd "${REPO_DIR}"
-fi
-
-# The checkout came from the agent's sandbox and can rewrite ancestry
-# (refs/replace, grafts, commit-graph); pin Git to the stored graph first.
-git_graph_policy_init
-
 TARGET_BRANCH="${TARGET_BRANCH:-main}"
 
 forge_mask_token "${PUSH_TOKEN}"
@@ -3755,10 +7469,7 @@ if [ -n "${GITLAB_TOKEN:-}" ]; then
   forge_mask_token "${GITLAB_TOKEN}"
 fi
 
-# GitLab needs REPO_ENCODED and GITLAB_HOST for API calls.
-# Always derive GITLAB_HOST from the validated PR_URL. If GITLAB_HOST is
-# already set (e.g. by the harness), verify it matches the URL to prevent
-# token exfiltration to a mismatched host.
+# GitLab host validation before any forge call or repository work.
 if [ "${FULLSEND_FORGE:-}" = "gitlab" ]; then
   if [[ -z "${PR_URL:-}" ]]; then
     gha_echo error "PR_URL is required for GitLab forge"
@@ -3788,10 +7499,47 @@ if [ "${FULLSEND_FORGE:-}" = "gitlab" ]; then
   export GITLAB_HOST REPO_ENCODED
 fi
 
-# A partial clone fetches missing objects on demand through the transport
-# its config names. Refuse one before the first repository Git read, on
-# every path, and turn lazy fetch off for the rest of the run. Placed after
-# the GitLab block so the failure comment has its API host.
+if [ "${REPO_DIR}" != "." ] && [ ! -d "${REPO_DIR}" ]; then
+  gha_echo error "Extracted repo not found at ${REPO_DIR}" >&2
+  post_fail_to_pr setup-error "Extracted repo not found at ${REPO_DIR}"
+fi
+clean_room_repo "${REPO_DIR}"
+
+# In bundled runs, process_fix_result_py is embedded in post-fix.sh and no
+# companion file beside the script is read; in source mode, pin it at entry.
+if ! declare -F process_fix_result_py >/dev/null 2>&1; then
+  PROCESS_SCRIPT="${SCRIPT_DIR_POST}/process-fix-result.py"
+  if [[ ! -f "${PROCESS_SCRIPT}" || -L "${PROCESS_SCRIPT}" ]] \
+     || ! pin_file companion "${PROCESS_SCRIPT}" "${PROCESS_FIX_RESULT_SHA256:-}"; then
+    post_fail_to_pr setup-error "process-fix-result.py is missing, non-regular, or failed SHA-256 verification"
+  fi
+fi
+
+_manifest_src=""
+if [ "${FULLSEND_FORGE}" = "github" ] && _manifest_src="$(finding_threads_manifest_path 2>/dev/null)" && [ -n "${_manifest_src}" ]; then
+  pin_file manifest "${_manifest_src}" || post_fail_to_pr setup-error "Cannot pin finding-thread manifest"
+fi
+
+if [ -n "${FULLSEND_VALIDATED_ITERATION_DIR:-}" ]; then
+  if [ -f "${FULLSEND_VALIDATED_ITERATION_DIR}/agent-result.json" ]; then
+    RESULT_FILE="${FULLSEND_VALIDATED_ITERATION_DIR}/agent-result.json"
+  else
+    gha_echo error "FULLSEND_VALIDATED_ITERATION_DIR is set but does not contain agent-result.json"
+    exit 1
+  fi
+else
+  RESULT_FILE=""
+  for dir in "${RUN_DIR}"/iteration-*/output; do
+    if [ -f "${dir}/agent-result.json" ]; then
+      RESULT_FILE="${dir}/agent-result.json"
+    fi
+  done
+fi
+if [ -n "${RESULT_FILE}" ]; then
+  pin_file result "${RESULT_FILE}" || post_fail_to_pr setup-error "Cannot pin result file '${RESULT_FILE}'"
+fi
+clean_room_validate_result_schema post_fail_to_pr
+
 trusted_target_require_full_object_store post_fail_to_pr
 
 # Prefer the change request's actual base branch over a hardcoded default,
@@ -4023,7 +7771,7 @@ if [ "${NO_PUSH}" = "false" ]; then
   # Always walk all parent paths — the only way to see commits on merged side
   # branches, including a secret added then deleted before the merge. Exclude
   # trusted target ancestry: target-branch secrets are not this PR's content.
-  if ! GITLEAKS_OUTPUT="$(gitleaks detect --source . --log-opts="${SCAN_RANGE} ^${TRUSTED_TARGET_SHA}" --redact 2>&1)"; then
+  if ! GITLEAKS_OUTPUT="$(gitleaks_range_scan "${SCAN_RANGE} ^${TRUSTED_TARGET_SHA}" 2>&1)"; then
     print_sanitized_gha_log "${GITLEAKS_OUTPUT}" stderr
     post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
   fi
@@ -4092,7 +7840,7 @@ if [ "${NO_PUSH}" = "false" ]; then
         MERGE_SHOW_ARGS=(--cc)
         _any_merge_used_cc=true
       fi
-      if ! git show --no-color --no-ext-diff "${MERGE_SHOW_ARGS[@]}" "${_merge_sha}" > "${MERGE_DIFF_TMP}" 2>&1; then
+      if ! git show --text --no-color --no-ext-diff "${MERGE_SHOW_ARGS[@]}" "${_merge_sha}" > "${MERGE_DIFF_TMP}" 2>&1; then
         MERGE_SHOW_OUTPUT="$(cat "${MERGE_DIFF_TMP}")"
         rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
         print_sanitized_gha_log "${MERGE_SHOW_OUTPUT}" stderr
@@ -4102,24 +7850,15 @@ if [ "${NO_PUSH}" = "false" ]; then
         rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
         post_fail_to_pr setup-error "Could not extract added lines of merge commit ${_merge_sha} for the authoritative secret scan"
       fi
-      if ! MERGE_GITLEAKS_OUTPUT="$(gitleaks detect --pipe --redact < "${MERGE_ADDED_TMP}" 2>&1)"; then
+      if ! MERGE_GITLEAKS_OUTPUT="$(gitleaks_code_scan detect --pipe --redact < "${MERGE_ADDED_TMP}" 2>&1)"; then
         rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
         print_sanitized_gha_log "${MERGE_GITLEAKS_OUTPUT}" stderr
         post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
       fi
     done <<< "${MERGE_COMMITS_IN_RANGE}"
-    # `--cc` omits any path whose merge-result blob matches *any* parent —
-    # including an older-but-still-trusted target commit whose tree already
-    # differs from the current TRUSTED_TARGET_SHA tip (e.g. a secret since
-    # deleted from the tip). The ancestor check above only proves each extra
-    # parent is *somewhere* in the target's history, not that its content
-    # matches the current tip, so a resurrected blob can hide behind `--cc`.
-    # Close that gap with a direct diff of the current tip against HEAD:
-    # anything HEAD carries that the tip does not (including a resurrected
-    # blob) shows up here regardless of which parent's content it matches.
     if [ "${_any_merge_used_cc}" = true ]; then
       echo "Combined-diff (--cc) used for at least one merge — additionally scanning content in HEAD not on the current target tip"
-      if ! git diff --no-color --no-ext-diff "${TRUSTED_TARGET_SHA}" HEAD > "${MERGE_DIFF_TMP}" 2>&1; then
+      if ! git diff --text --no-color --no-ext-diff "${TRUSTED_TARGET_SHA}" HEAD > "${MERGE_DIFF_TMP}" 2>&1; then
         MERGE_SHOW_OUTPUT="$(cat "${MERGE_DIFF_TMP}")"
         rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
         print_sanitized_gha_log "${MERGE_SHOW_OUTPUT}" stderr
@@ -4129,7 +7868,7 @@ if [ "${NO_PUSH}" = "false" ]; then
         rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
         post_fail_to_pr setup-error "Could not extract added lines of HEAD against the trusted target for the authoritative secret scan"
       fi
-      if ! MERGE_GITLEAKS_OUTPUT="$(gitleaks detect --pipe --redact < "${MERGE_ADDED_TMP}" 2>&1)"; then
+      if ! MERGE_GITLEAKS_OUTPUT="$(gitleaks_code_scan detect --pipe --redact < "${MERGE_ADDED_TMP}" 2>&1)"; then
         rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
         print_sanitized_gha_log "${MERGE_GITLEAKS_OUTPUT}" stderr
         post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
@@ -4194,10 +7933,16 @@ if [ "${NO_PUSH}" = "false" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 2. Auto-install pre-commit tool dependencies
+# 2. Auto-install pre-commit tool dependencies (push and no-push paths)
 # ---------------------------------------------------------------------------
-precommit_install_deps "${TARGET_BRANCH}" "${TRUSTED_TARGET_SHA:-origin/${TARGET_BRANCH}}"
-export PATH="${HOME}/.local/bin:${PATH}"
+_inst_rc=0
+precommit_install_deps "${TARGET_BRANCH}" "${TRUSTED_TARGET_SHA:-origin/${TARGET_BRANCH}}" || _inst_rc=$?
+if gate_tampered; then
+  post_fail_to_pr gate-tamper "${GATE_TAMPER}"
+fi
+if [ "${_inst_rc}" -ne 0 ]; then
+  post_fail_to_pr setup-error "Pre-commit tool installer failed (exit ${_inst_rc})"
+fi
 
 # ---------------------------------------------------------------------------
 # 3. Authoritative pre-commit check (only if pushing)
@@ -4212,16 +7957,15 @@ if [ "${NO_PUSH}" = "false" ]; then
 
   SCAN_RANGE="${DIFF_BASE}..HEAD"
 
-  # Use a first-parent range for the autofix re-scan: a forge-conflict merge
-  # (issue #1518) keeps DIFF_BASE an ancestor of HEAD, so the re-scan would
-  # otherwise walk the merge's second parent and can fail on historical
-  # target-branch secrets unrelated to this PR.
   PRECOMMIT_SCAN_RANGE="${SCAN_RANGE}"
   if [ -n "${MERGE_COMMITS_IN_RANGE}" ]; then
     PRECOMMIT_SCAN_RANGE="--first-parent ${SCAN_RANGE}"
   fi
   precommit_run_gate changed_array "${PRECOMMIT_SCAN_RANGE}" "${TARGET_BRANCH}" "${MERGE_BASE}" "${TRUSTED_TARGET_SHA}"
 
+  if gate_tampered; then
+    post_fail_to_pr gate-tamper "${GATE_TAMPER}"
+  fi
   if [ "${PRECOMMIT_GATE_SECRET_FAIL}" = "true" ]; then
     post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
   fi
@@ -4233,55 +7977,17 @@ if [ "${NO_PUSH}" = "false" ]; then
   fi
 fi
 
-# Find agent-result.json — prefer the validated iteration when set.
-# RUN_DIR is the original cwd (runDir = <outputBase>/<sandboxName>), saved
-# before we cd'd into REPO_DIR. The agent writes its structured output to
-# iteration-<N>/output/agent-result.json within runDir.
-#
-# Trust boundary: FULLSEND_VALIDATED_ITERATION_DIR is set by the fullsend CLI
-# on the runner — not by the sandbox or the agent. No containment check
-# (realpath / prefix guard) is applied here; the value is trusted from the
-# external harness. If the trust model changes, add a realpath prefix check.
-#
-# Located here (before the push section) rather than down in "5. Process
-# structured output" because the rebase-skip check below needs
-# rebased_onto_target from this same file — see issue #565.
-if [ -n "${FULLSEND_VALIDATED_ITERATION_DIR:-}" ]; then
-  if [ -f "${FULLSEND_VALIDATED_ITERATION_DIR}/agent-result.json" ]; then
-    RESULT_FILE="${FULLSEND_VALIDATED_ITERATION_DIR}/agent-result.json"
-  else
-    gha_echo error "FULLSEND_VALIDATED_ITERATION_DIR is set but does not contain agent-result.json"
-    exit 1
-  fi
-else
-  # Backward compatibility: scan iteration-N/ subdirectories for the last
-  # iteration's output (glob order = naturally ascending iteration numbers).
-  RESULT_FILE=""
-  for dir in "${RUN_DIR}"/iteration-*/output; do
-    if [ -f "${dir}/agent-result.json" ]; then
-      RESULT_FILE="${dir}/agent-result.json"
-    fi
-  done
-fi
-
-# Did this run's fix agent actually execute `git rebase origin/<target>` to
-# completion (agents/fix.md's "How to rebase" step 4/5, human-requested only)?
-# Read straight from agent-result.json rather than inferring from branch
-# topology: a GitLab MR reconstruction produces the exact same ancestry
-# (target branch reachable from HEAD, HEAD diverged from the real remote PR
-# tip) whenever the target has moved past the commit the remote branch was
-# built from — the ordinary "stale PR" case — with no rebase ever requested.
-# jq failures (missing file, invalid JSON, field absent) all fall through to
-# "false", the fail-closed default — see issue #565.
+# Read rebase/rewrite flags from the pinned copy of agent-result.json.
 AGENT_REBASED_ONTO_TARGET=false
 AGENT_HISTORY_REWRITTEN=false
 AGENT_MERGED_TARGET=false
-if [ -n "${RESULT_FILE}" ] && [ -f "${RESULT_FILE}" ]; then
-  AGENT_REBASED_ONTO_TARGET="$(jq -r 'if .rebased_onto_target == true then "true" else "false" end' "${RESULT_FILE}" 2>/dev/null || echo false)"
+if [ -n "${RESULT_FILE}" ]; then
+  _pinned_res="$(pinned_path result)" || post_fail_to_pr gate-tamper "result file pin verification failed"
+  AGENT_REBASED_ONTO_TARGET="$(jq -r 'if .rebased_onto_target == true then "true" else "false" end' "${_pinned_res}" 2>/dev/null || echo false)"
   [ "${AGENT_REBASED_ONTO_TARGET}" = "true" ] || AGENT_REBASED_ONTO_TARGET=false
-  AGENT_HISTORY_REWRITTEN="$(jq -r 'if .history_rewritten == true then "true" else "false" end' "${RESULT_FILE}" 2>/dev/null || echo false)"
+  AGENT_HISTORY_REWRITTEN="$(jq -r 'if .history_rewritten == true then "true" else "false" end' "${_pinned_res}" 2>/dev/null || echo false)"
   [ "${AGENT_HISTORY_REWRITTEN}" = "true" ] || AGENT_HISTORY_REWRITTEN=false
-  AGENT_MERGED_TARGET="$(jq -r 'if .merged_target == true then "true" else "false" end' "${RESULT_FILE}" 2>/dev/null || echo false)"
+  AGENT_MERGED_TARGET="$(jq -r 'if .merged_target == true then "true" else "false" end' "${_pinned_res}" 2>/dev/null || echo false)"
   [ "${AGENT_MERGED_TARGET}" = "true" ] || AGENT_MERGED_TARGET=false
 fi
 
@@ -4419,7 +8125,7 @@ history_rewrite_preserves_remote_human_commits() {
           continue 2
         done < <(git log --format='%H%x09%T' "${target_ref}..HEAD" 2>/dev/null)
       fi
-      patch_id="$(git show "${sha}" 2>/dev/null | git patch-id --stable 2>/dev/null | awk '{print $1}')"
+      patch_id="$(git show --text "${sha}" 2>/dev/null | git patch-id --stable 2>/dev/null | awk '{print $1}')"
       if [ -n "${patch_id}" ]; then
         # Candidates are restricted to the range being published
         # (target_ref..HEAD), not all of HEAD's ancestry: HEAD also
@@ -4435,7 +8141,7 @@ history_rewrite_preserves_remote_human_commits() {
           IFS=$'\t' read -r candidate_name candidate_email <<< "$(commit_author_identity "${candidate}")"
           [ "${candidate_name}" = "${author_name}" ] || continue
           [ "${candidate_email}" = "${author_email}" ] || continue
-          candidate_patch_id="$(git show "${candidate}" 2>/dev/null | git patch-id --stable 2>/dev/null | awk '{print $1}')"
+          candidate_patch_id="$(git show --text "${candidate}" 2>/dev/null | git patch-id --stable 2>/dev/null | awk '{print $1}')"
           if [ -n "${candidate_patch_id}" ] && [ "${candidate_patch_id}" = "${patch_id}" ]; then
             HISTORY_REWRITE_PATCH_ID_ONLY_MATCH=true
             continue 2
@@ -4476,7 +8182,14 @@ post_failure_capture_recovery() {
   POST_FAILURE_RECOVERY_NOTE=""
   # shellcheck disable=SC2034  # read by build_post_failure_comment
   POST_FAILURE_RECOVERY_PATCH=""
+  if [ "${CLEAN_ROOM_FATAL:-0}" = "1" ] || [ "${GATE_OPEN:-0}" = "1" ]; then
+    return 0
+  fi
   if [ "${FIX_RECOVERY_PUSH_FAILED}" != "true" ]; then
+    return 0
+  fi
+  if [ "${category}" = "gate-tamper" ] || gate_tampered; then
+    recovery_unavailable "the repository state changed during the pre-commit checks"
     return 0
   fi
 
@@ -4517,21 +8230,10 @@ post_failure_capture_recovery() {
 # 4. Push branch (only if we have commits)
 # ---------------------------------------------------------------------------
 if [ "${NO_PUSH}" = "false" ]; then
-  forge_set_push_remote "${PUSH_TOKEN}"
+  forge_set_push_auth "${PUSH_TOKEN}"
 
-  # Ensure local branch is up-to-date with the remote. On GitLab, the
-  # sandbox cannot git-fetch the source branch, so the agent reconstructs
-  # it from API content — the resulting commit history diverges from the
-  # remote. Fetching and rebasing here makes the push a fast-forward.
-  # Fetching also gives --force-with-lease a valid remote-tracking baseline
-  # (without it the lease has stale/empty info and is rejected).
-  # On GitHub this is a no-op when history already matches.
-  #
-  # The + refspec force-updates the tracking ref: a reconstructed local
-  # origin/<branch> is not an ancestor of the real remote tip, so a
-  # non-forced fetch of the tracking ref would fail.
   echo "Fetching remote branch ${BRANCH} before push..."
-  FETCH_OUTPUT="$(git fetch origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" 2>&1)" && FETCH_RC=0 || FETCH_RC=$?
+  FETCH_OUTPUT="$(git_net fetch origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" 2>&1)" && FETCH_RC=0 || FETCH_RC=$?
   if [ "${FETCH_RC}" -eq 0 ]; then
     print_sanitized_gha_log "${FETCH_OUTPUT}"
     # If the agent already rebased onto the PR target (issue #565), replaying
@@ -4926,27 +8628,6 @@ fi
 # ---------------------------------------------------------------------------
 forge_setup_push_token "${PUSH_TOKEN}"
 
-# Locate process-fix-result.py relative to this script, with workspace fallback
-# (see the "Auto-install pre-commit tool dependencies" comment above — this
-# companion script was never migrated into this repo either).
-PROCESS_SCRIPT="${SCRIPT_DIR_POST}/process-fix-result.py"
-
-if [ ! -f "${PROCESS_SCRIPT}" ]; then
-  if [ -n "${WORKSPACE_DIR:-}" ]; then
-    for _ws_candidate in "${WORKSPACE_DIR}/scripts" "${WORKSPACE_DIR}/.fullsend/scripts"; do
-      if [ -f "${_ws_candidate}/process-fix-result.py" ]; then
-        PROCESS_SCRIPT="${_ws_candidate}/process-fix-result.py"
-        break
-      fi
-    done
-  fi
-fi
-
-# RESULT_FILE was already located above (before section 4) so the rebase-skip
-# check could consult rebased_onto_target — see issue #565.
-
-# The summary comment normally carries the strip note; when it is skipped, post
-# the note on its own so the rewrite still leaves a trace on the PR.
 signoff_note_fallback() {
   if [ "${SIGNOFF_STRIPPED}" = "true" ] && declare -F forge_post_pr_comment >/dev/null; then
     forge_retry_transient forge_post_pr_comment "${PR_NUMBER}" \
@@ -4955,38 +8636,49 @@ signoff_note_fallback() {
   fi
 }
 
-if [ -z "${RESULT_FILE}" ] || [ ! -f "${RESULT_FILE}" ]; then
+if [ -z "${RESULT_FILE}" ]; then
   gha_echo warning "No agent-result.json found — skipping summary comment"
   signoff_note_fallback
-elif [ ! -f "${PROCESS_SCRIPT}" ]; then
-  gha_echo warning "process-fix-result.py not found at ${PROCESS_SCRIPT} — skipping"
-  signoff_note_fallback
 else
-  # Scan agent-result.json for secrets before posting content as a PR comment.
-  # The agent could have been tricked into embedding sensitive data in the
-  # structured output via prompt injection in the review body.
-  #
-  # A proposed pr_title / pr_body is only applied when this scan actually ran
-  # and passed (FIX_RESULT_SECRET_SCAN=passed). gitleaks is only installed on
-  # push runs, so install it for a metadata-only (no-push) run that proposes
-  # metadata; if that fails the summary is still posted without the update.
-  # Finding-thread replies (issue #2187) carry agent text too, so a run that
-  # recorded finding dispositions needs the scan as well.
-  if ! command -v gitleaks >/dev/null 2>&1 \
-    && jq -e '(.pr_title // "") != "" or (.pr_body // "") != "" or any(.actions[]?; (.disposition // "") != "")' "${RESULT_FILE}" >/dev/null 2>&1; then
+  if declare -F process_fix_result_py >/dev/null 2>&1; then
+    _pfr_companion="$(mktemp "${HOME}/pin-companion.XXXXXX")" \
+      || post_fail_to_pr setup-error "embedded process-fix-result.py: mktemp failed"
+    process_fix_result_py > "${_pfr_companion}" \
+      || post_fail_to_pr setup-error "embedded process-fix-result.py: write failed"
+    _pfr_actual_sha="$(trusted_sha256 "${_pfr_companion}" 2>/dev/null || true)"
+    if [[ -z "${PROCESS_FIX_RESULT_SHA256:-}" || "${_pfr_actual_sha}" != "${PROCESS_FIX_RESULT_SHA256}" ]]; then
+      rm -f "${_pfr_companion}"
+      post_fail_to_pr setup-error "embedded process-fix-result.py: SHA-256 verification failed"
+    fi
+  else
+    _pfr_companion="$(pinned_path companion)" || post_fail_to_pr gate-tamper "companion pin verification failed"
+  fi
+  _pfr_result="$(pinned_path result)" || post_fail_to_pr gate-tamper "result pin verification failed"
+  _pfr_schema=""
+  if [ -n "${FULLSEND_OUTPUT_SCHEMA:-}" ]; then
+    _pfr_schema="$(pinned_path schema)" || post_fail_to_pr gate-tamper "schema pin verification failed"
+  fi
+  _pfr_manifest=""
+  if [ -n "${_manifest_src}" ]; then
+    _pfr_manifest="$(pinned_path manifest)" || post_fail_to_pr gate-tamper "manifest pin verification failed"
+  fi
+
+  if [ "${NO_PUSH}" = "false" ]; then
+    gitleaks_bin >/dev/null 2>&1 || install_gitleaks || post_fail_to_pr setup-error "gitleaks unavailable for result-file secret scan"
+  elif jq -e '(.pr_title // "") != "" or (.pr_body // "") != "" or any(.actions[]?; (.disposition // "") != "")' "${_pfr_result}" >/dev/null 2>&1 \
+    && ! gitleaks_bin >/dev/null 2>&1; then
     install_gitleaks || gha_echo warning "Could not install gitleaks — proposed PR metadata and finding-thread replies will not be applied"
   fi
+
   FIX_RESULT_SECRET_SCAN=skipped
-  if command -v gitleaks >/dev/null 2>&1; then
+  _pfr_gl_bin=""
+  if _pfr_gl_bin="$(gitleaks_bin 2>/dev/null)" && [ -n "${_pfr_gl_bin}" ]; then
     echo "Scanning agent-result.json for secrets before posting..."
     SCAN_DIR="$(mktemp -d)"
-    cp "${RESULT_FILE}" "${SCAN_DIR}/agent-result.json"
-    # The publisher applies the JSON-decoded pr_title / pr_body, so scan those
-    # too: a secret written with \uXXXX escapes does not match in the raw file.
-    jq -r '(.pr_title // "") | strings' "${RESULT_FILE}" > "${SCAN_DIR}/pr_title.txt" 2>/dev/null || true
-    jq -r '(.pr_body // "") | strings' "${RESULT_FILE}" > "${SCAN_DIR}/pr_body.txt" 2>/dev/null || true
-    # Finding-thread replies post the decoded action text the same way.
-    jq -r '.actions[]? | (.description // ""), (.reason // "") | strings' "${RESULT_FILE}" \
+    cp "${_pfr_result}" "${SCAN_DIR}/agent-result.json"
+    jq -r '(.pr_title // "") | strings' "${_pfr_result}" > "${SCAN_DIR}/pr_title.txt" 2>/dev/null || true
+    jq -r '(.pr_body // "") | strings' "${_pfr_result}" > "${SCAN_DIR}/pr_body.txt" 2>/dev/null || true
+    jq -r '.actions[]? | (.description // ""), (.reason // "") | strings' "${_pfr_result}" \
       > "${SCAN_DIR}/actions.txt" 2>/dev/null || true
     if ! gitleaks detect --source "${SCAN_DIR}" --no-git --redact 2>/dev/null; then
       rm -rf "${SCAN_DIR}"
@@ -4994,16 +8686,11 @@ else
     fi
     rm -rf "${SCAN_DIR}"
     FIX_RESULT_SECRET_SCAN=passed
+  elif [ "${NO_PUSH}" = "false" ]; then
+    post_fail_to_pr setup-error "gitleaks unavailable for result-file secret scan"
   fi
 
-  # Finding threads (GitHub, issue #2187): the processor replies to and
-  # resolves review-bot finding threads only while the live PR head is the
-  # commit this run left behind, and compares thread replies with the
-  # manifest pre-fix gave the agent. After a push that is the commit the push
-  # published (issue #2195), not HEAD: a signed push can leave the local
-  # branch on the unsigned commits.
   FIX_PUBLISHED_HEAD_SHA=""
-  FIX_FINDING_THREADS_MANIFEST=""
   if [ "${FULLSEND_FORGE}" = "github" ]; then
     if [ "${NO_PUSH}" = "true" ]; then
       FIX_PUBLISHED_HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
@@ -5013,17 +8700,36 @@ else
       [ -n "${FIX_PUBLISHED_HEAD_SHA}" ] \
         || gha_echo warning "Could not tell which commit the push published — finding threads are not reconciled"
     fi
-    FIX_FINDING_THREADS_MANIFEST="$(finding_threads_manifest_path || true)"
   fi
 
   echo "Processing agent-result.json: ${RESULT_FILE}"
   PROCESS_EXIT=0
-  SIGNOFF_STRIPPED_COUNT="${SIGNOFF_STRIPPED_COUNT}" \
-  FIX_RESULT_SECRET_SCAN="${FIX_RESULT_SECRET_SCAN}" \
-  FIX_PUBLISHED_HEAD_SHA="${FIX_PUBLISHED_HEAD_SHA}" \
-  FIX_PRE_PUSH_HEAD_SHA="${FIX_PRE_PUSH_HEAD_SHA:-}" \
-  FIX_FINDING_THREADS_MANIFEST="${FIX_FINDING_THREADS_MANIFEST}" \
-    python3 "${PROCESS_SCRIPT}" "${RESULT_FILE}" "${REPO_FULL_NAME}" "${PR_NUMBER}" || PROCESS_EXIT=$?
+  (
+    set +x
+    if [ "${FULLSEND_FORGE}" = "github" ]; then
+      if [ -n "${GH_TOKEN:-}" ]; then
+        export GH_TOKEN
+        if [ -n "${GH_HOST:-}" ]; then
+          # shellcheck disable=SC2030,SC2031 # enterprise token vars are scoped to process-fix-result.py on purpose
+          export GH_ENTERPRISE_TOKEN="${GH_TOKEN}"
+          # shellcheck disable=SC2030,SC2031 # enterprise token vars are scoped to process-fix-result.py on purpose
+          export GITHUB_ENTERPRISE_TOKEN="${GH_TOKEN}"
+        else
+          unset GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+        fi
+      else
+        unset GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+      fi
+    else
+      export GITLAB_TOKEN
+    fi
+    export SIGNOFF_STRIPPED_COUNT FIX_RESULT_SECRET_SCAN FIX_PUBLISHED_HEAD_SHA
+    export FIX_PRE_PUSH_HEAD_SHA="${FIX_PRE_PUSH_HEAD_SHA:-}"
+    export FIX_FINDING_THREADS_MANIFEST="${_pfr_manifest}"
+    export GITLEAKS_BIN="${_pfr_gl_bin}"
+    if [ -n "${_pfr_schema}" ]; then export FULLSEND_OUTPUT_SCHEMA="${_pfr_schema}"; fi
+    exec python3 -I "${_pfr_companion}" "${_pfr_result}" "${REPO_FULL_NAME}" "${PR_NUMBER}"
+  ) || PROCESS_EXIT=$?
   if [ "${PROCESS_EXIT}" -eq 1 ]; then
     post_fail_to_pr process-output-failed \
       "process-fix-result.py failed with exit code 1 (bad input) for PR #${PR_NUMBER} in ${REPO_FULL_NAME}"
@@ -5082,3 +8788,5 @@ elif is_bot_user "${TRIGGER_SOURCE}"; then
 else
   echo "  Iteration: ${ITERATION} of ${ITERATION_CAP_HUMAN:-10} (human cap, total across bot+human)"
 fi
+exit
+}

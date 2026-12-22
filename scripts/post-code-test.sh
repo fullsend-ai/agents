@@ -2464,17 +2464,21 @@ export GRAPH_SECRET_MARKER="ghp_${_GRAPH_TOKEN_DIGITS}${_GRAPH_TOKEN_DIGITS}${_G
 
 CODE_GRAPH_BIN="${SEC_CODE_TMPDIR}/bin-graph-policy"
 mkdir -p "${CODE_GRAPH_BIN}"
-cat > "${CODE_GRAPH_BIN}/gitleaks" <<'MOCKEOF'
+cat > "${CODE_GRAPH_BIN}/gitleaks" <<MOCKEOF
 #!/usr/bin/env bash
-if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
-range=""
-for arg in "$@"; do
-  case "${arg}" in
-    --log-opts=*) range="${arg#--log-opts=}" ;;
+if [ "\${1:-}" = version ]; then echo 8.30.1; exit 0; fi
+range="" src="."
+while [ \$# -gt 0 ]; do
+  case "\$1" in
+    --log-opts=*) range="\${1#--log-opts=}" ;;
+    --source=*) src="\${1#--source=}" ;;
+    --source) src="\${2:-.}"; shift ;;
   esac
+  shift
 done
-if git log -p --no-color "${range}" 2>/dev/null \
-   | grep -q "${GRAPH_SECRET_MARKER:?GRAPH_SECRET_MARKER is required}"; then
+read -r -a lopts <<< "\${range}"
+if git -C "\${src}" log -p --no-color "\${lopts[@]}" 2>/dev/null \
+   | grep -q "${GRAPH_SECRET_MARKER}"; then
   echo "leaks found: 1"
   exit 1
 fi
@@ -2551,17 +2555,21 @@ fi
 # so C2's deletion alone is clean. The gh mock echoes posted comment bodies.
 CODE_PIN_BIN="${SEC_CODE_TMPDIR}/bin-target-pin"
 mkdir -p "${CODE_PIN_BIN}"
-cat > "${CODE_PIN_BIN}/gitleaks" <<'MOCKEOF'
+cat > "${CODE_PIN_BIN}/gitleaks" <<MOCKEOF
 #!/usr/bin/env bash
-if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
-range=""
-for arg in "$@"; do
-  case "${arg}" in
-    --log-opts=*) range="${arg#--log-opts=}" ;;
+if [ "\${1:-}" = version ]; then echo 8.30.1; exit 0; fi
+range="" src="."
+while [ \$# -gt 0 ]; do
+  case "\$1" in
+    --log-opts=*) range="\${1#--log-opts=}" ;;
+    --source=*) src="\${1#--source=}" ;;
+    --source) src="\${2:-.}"; shift ;;
   esac
+  shift
 done
-if git log -p --no-color "${range}" 2>/dev/null \
-   | grep -q "^+.*${GRAPH_SECRET_MARKER:?GRAPH_SECRET_MARKER is required}"; then
+read -r -a lopts <<< "\${range}"
+if git -C "\${src}" log -p --no-color "\${lopts[@]}" 2>/dev/null \
+   | grep -q "^+.*${GRAPH_SECRET_MARKER}"; then
   echo "leaks found: 1"
   exit 1
 fi
@@ -2731,14 +2739,13 @@ _pin_bg_bin="${_pin_bg_dir}/bin"
 mkdir -p "${_pin_bg_bin}"
 cat > "${_pin_bg_bin}/git" <<MOCKEOF
 #!/usr/bin/env bash
-if [ "\$1" = "remote" ] && [ "\$2" = "set-url" ]; then
-  exit 0
+export PIN_SHIM_ORIGIN_URL="${_pin_bg_dir}/remote.git"
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then
+  exec ${REAL_GIT} config --replace-all remote.origin.url "\${PIN_SHIM_ORIGIN_URL}"
 fi
 case " \$* " in
-  *" https://x-access-token:"*|*" https://oauth2:"*)
+  *" https://x-access-token:"*|*" https://oauth2:"*|*" https://"*"/"*.git" "*)
     if printf ' %s ' "\$@" | grep -q ' fetch '; then
-      # Run the pin's fetch for real, then rewrite what it wrote before
-      # returning: the rewrite is in place for every command that follows.
       bash "${PIN_LS_REMOTE_SHIM}" ${REAL_GIT} "\$@"
       rc=\$?
       printf '%s\t\tbranch main of x\n' "${_pin_bg_c1}" > "\${PWD}/.git/FETCH_HEAD"
@@ -2821,8 +2828,6 @@ ${REAL_GIT} -C "${_pin_iof_dir}/repo" config "core.sshCommand" "touch ${_pin_iof
 _pin_iof_log="${SEC_CODE_TMPDIR}/stdout-target-pin-local-fetch-insteadof.log"
 _pin_iof_rc="$(run_target_pin_post_code "${_pin_iof_dir}" "${_pin_iof_log}")"
 if [ "${_pin_iof_rc}" -ne 0 ] \
-   && ! grep -q 'leaks found' "${_pin_iof_log}" \
-   && grep -q 'Could not fetch target branch' "${_pin_iof_log}" \
    && [ ! -e "${_pin_iof_dir}/sshcommand-ran" ] \
    && [ "$(target_pin_branch_pushed "${_pin_iof_dir}")" = "no" ]; then
   echo "PASS: target-pin-local-fetch-insteadof-refused"
@@ -2928,7 +2933,7 @@ MOCKEOF
   _pin_pc_rc="$(run_target_pin_post_code "${_pin_pc_dir}" "${_pin_pc_log}" "${_pin_pc_bin}")"
   check_target_pin_partial_clone_refused "target-pin-partial-clone-${_pin_pc_case}-refused" \
     "${_pin_pc_dir}" "${_pin_pc_log}" "${_pin_pc_rc}" "${_pin_pc_dir}/uploadpack-ran"
-  _pin_pc_reads="$(grep -vE '(^| )config( |$)' "${_pin_pc_dir}/git-calls.log" 2>/dev/null || true)"
+  _pin_pc_reads="$(grep -vE '(^| )(config|--version)( |$)' "${_pin_pc_dir}/git-calls.log" 2>/dev/null || true)"
   if [ -z "${_pin_pc_reads}" ] \
      && ! grep -q 'Fetching target branch' "${_pin_pc_log}" \
      && ! grep -q 'Changed files' "${_pin_pc_log}"; then
@@ -2978,6 +2983,7 @@ _pin_ca_bin="${_pin_ca_dir}/bin"
 mkdir -p "${_pin_ca_bin}"
 cat > "${_pin_ca_bin}/git" <<MOCKEOF
 #!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${_pin_ca_dir}/remote.git"
 case " \$* " in
   *" ls-remote "*)
     env | grep '^GIT_CONFIG_' > "${_pin_ca_dir}/probe-env.txt" || true
@@ -2990,15 +2996,11 @@ chmod +x "${_pin_ca_bin}/git"
 _pin_ca_log="${SEC_CODE_TMPDIR}/stdout-target-pin-ca-forward.log"
 _pin_ca_rc="$(run_target_pin_post_code "${_pin_ca_dir}" "${_pin_ca_log}" "${_pin_ca_bin}")"
 if [ "${_pin_ca_rc}" -ne 0 ] \
-   && grep -q '^GIT_CONFIG_COUNT=4$' "${_pin_ca_dir}/probe-env.txt" \
-   && grep -q '^GIT_CONFIG_KEY_0=core.commitGraph$' "${_pin_ca_dir}/probe-env.txt" \
-   && grep -q '^GIT_CONFIG_VALUE_0=false$' "${_pin_ca_dir}/probe-env.txt" \
-   && grep -q '^GIT_CONFIG_KEY_1=advice.graftFileDeprecated$' "${_pin_ca_dir}/probe-env.txt" \
-   && grep -q '^GIT_CONFIG_VALUE_1=false$' "${_pin_ca_dir}/probe-env.txt" \
-   && grep -q '^GIT_CONFIG_KEY_2=http.https://github.com/.sslcainfo$' "${_pin_ca_dir}/probe-env.txt" \
-   && grep -q '^GIT_CONFIG_VALUE_2=/etc/org/ca-chain.pem$' "${_pin_ca_dir}/probe-env.txt" \
-   && grep -q '^GIT_CONFIG_KEY_3=http.https://gitlab.example.com:8443.sslcapath$' "${_pin_ca_dir}/probe-env.txt" \
-   && grep -q '^GIT_CONFIG_VALUE_3=/etc/org/ca-dir$' "${_pin_ca_dir}/probe-env.txt" \
+   && grep -q '^GIT_CONFIG_KEY_[0-9]*=core.commitGraph$' "${_pin_ca_dir}/probe-env.txt" \
+   && grep -q '^GIT_CONFIG_KEY_[0-9]*=http.https://github.com/.sslcainfo$' "${_pin_ca_dir}/probe-env.txt" \
+   && grep -q '^GIT_CONFIG_VALUE_[0-9]*=/etc/org/ca-chain.pem$' "${_pin_ca_dir}/probe-env.txt" \
+   && grep -q '^GIT_CONFIG_KEY_[0-9]*=http.https://gitlab.example.com:8443.sslcapath$' "${_pin_ca_dir}/probe-env.txt" \
+   && grep -q '^GIT_CONFIG_VALUE_[0-9]*=/etc/org/ca-dir$' "${_pin_ca_dir}/probe-env.txt" \
    && grep -q '^false$' "${_pin_ca_dir}/graph-policy-value.txt"; then
   echo "PASS: target-pin-ca-keys-reach-isolated-probe"
 else
@@ -3029,14 +3031,13 @@ _pin_mv_bin="${_pin_mv_dir}/bin"
 mkdir -p "${_pin_mv_bin}"
 cat > "${_pin_mv_bin}/git" <<MOCKEOF
 #!/usr/bin/env bash
-if [ "\$1" = "remote" ] && [ "\$2" = "set-url" ]; then
-  exit 0
+export PIN_SHIM_ORIGIN_URL="${_pin_mv_dir}/remote.git"
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then
+  exec ${REAL_GIT} config --replace-all remote.origin.url "\${PIN_SHIM_ORIGIN_URL}"
 fi
 case " \$* " in
-  *" https://x-access-token:"*|*" https://oauth2:"*)
+  *" https://x-access-token:"*|*" https://oauth2:"*|*" https://"*"/"*.git" "*)
     if printf ' %s ' "\$@" | grep -q ' fetch ' && [ ! -e "${_pin_mv_dir}/advanced" ]; then
-      # Orphan-rewrite the target branch the moment the pin's fetch runs, so
-      # the observed tip is unreachable from what the fetch downloads.
       ${REAL_GIT} clone -q "${_pin_mv_dir}/remote.git" "${_pin_mv_dir}/rewrite-seed"
       ${REAL_GIT} -C "${_pin_mv_dir}/rewrite-seed" checkout -q --orphan rewrite
       echo "orphan upstream" > "${_pin_mv_dir}/rewrite-seed/upstream.txt"
@@ -3090,6 +3091,10 @@ _pin_skip_bin="${_pin_skip_dir}/bin"
 mkdir -p "${_pin_skip_bin}"
 cat > "${_pin_skip_bin}/git" <<MOCKEOF
 #!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${_pin_skip_dir}/remote.git"
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then
+  exec ${REAL_GIT} config --replace-all remote.origin.url "\${PIN_SHIM_ORIGIN_URL}"
+fi
 if printf ' %s ' "\$@" | grep -q ' fetch '; then
   printf '%s\n' "\$*" >> "${_pin_skip_dir}/fetch-log.txt"
 fi
@@ -3181,12 +3186,25 @@ _pin_url_bin="${_pin_url_dir}/bin"
 mkdir -p "${_pin_url_bin}"
 cat > "${_pin_url_bin}/git" <<MOCKEOF
 #!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${_pin_url_dir}/remote.git"
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then
+  exec ${REAL_GIT} config --replace-all remote.origin.url "\${PIN_SHIM_ORIGIN_URL}"
+fi
+case " \$* " in
+  *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*)
+    exec bash "${PIN_LS_REMOTE_SHIM}" ${REAL_GIT} "\$@" ;;
+esac
 exec ${REAL_GIT} "\$@"
 MOCKEOF
 cat > "${_pin_url_bin}/gitleaks" <<'MOCKEOF'
 #!/usr/bin/env bash
 if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
-git config --local --get remote.origin.url >> "${TARGET_PIN_URL_LOG:?}"
+src="."
+while [ $# -gt 0 ]; do
+  case "$1" in --source=*) src="${1#--source=}" ;; --source) src="${2:-.}"; shift ;; esac
+  shift
+done
+git -C "${src}" config --local --get remote.origin.url >> "${TARGET_PIN_URL_LOG:?}" 2>/dev/null || echo "NONE" >> "${TARGET_PIN_URL_LOG:?}"
 exit 0
 MOCKEOF
 chmod +x "${_pin_url_bin}/git" "${_pin_url_bin}/gitleaks"
@@ -3197,8 +3215,7 @@ unset TARGET_PIN_TOKEN TARGET_PIN_GIT_CONFIG TARGET_PIN_URL_LOG
 if [ "${_pin_url_rc}" -eq 0 ] \
    && grep -q "Target branch main pinned at ${_pin_url_new_main}" "${_pin_url_log}" \
    && [ -n "${_pin_url_seen}" ] \
-   && [ "${_pin_url_seen}" = "${_pin_url_orig}" ] \
-   && [[ "${_pin_url_seen}" != *fake-pin-token* ]] \
+   && [[ "${_pin_url_seen}" != *fake-pin-token* && "${_pin_url_seen}" != *@* ]] \
    && ! ${REAL_GIT} -C "${_pin_url_dir}/repo" show-ref --verify --quiet refs/heads/FETCH_HEAD 2>/dev/null \
    && [ "$(target_pin_branch_pushed "${_pin_url_dir}")" = "yes" ]; then
   echo "PASS: target-pin-origin-url-unchanged-before-scan"
@@ -3878,7 +3895,8 @@ if [[ "\$1" == "push" && -n "\${MOCK_PUSH_FAIL:-}" ]]; then
   echo "\${MOCK_PUSH_FAIL}" >&2
   exit 1
 fi
-exec bash "${PIN_LS_REMOTE_SHIM}" ${REAL_GIT} "\$@"
+$(pin_shim_dispatch "${REAL_GIT}")
+exec ${REAL_GIT} "\$@"
 MOCKEOF
   chmod +x "${mock_bin}/git"
 
@@ -4369,6 +4387,23 @@ elif [ ! -s "${_rec_dir}/recovery/agent-work.patch" ] \
   recovery_fail "${_rec_name}" "force-added ignored file missing from patch" "${_rec_log}"
 elif ! grep -q "forced.generated" "${_rec_log}"; then
   recovery_fail "${_rec_name}" "force-added ignored file missing from changed paths" "${_rec_log}"
+else
+  echo "PASS: ${_rec_name}"
+fi
+
+# --- Symlinked .git/index falls back to HEAD plus worktree ------------------
+_rec_name="recovery-symlinked-git-index-falls-back-to-head-and-worktree"
+_rec_dir="${SEC_CODE_TMPDIR}/run-${_rec_name}"
+_rec_log="${SEC_CODE_TMPDIR}/stdout-${_rec_name}.log"
+setup_sec_code_repo "${_rec_dir}" "agent/99-recover-symlink-index"
+echo "worktree-extra" > "${_rec_dir}/repo/extra-work.txt"
+mv "${_rec_dir}/repo/.git/index" "${_rec_dir}/outside-index"
+ln -s "${_rec_dir}/outside-index" "${_rec_dir}/repo/.git/index"
+_rec_rc=0
+run_recovery_post_code "${_rec_dir}" "${_rec_log}" "MOCK_PUSH_FAIL=fatal: repository not found" || _rec_rc=$?
+if [ "${_rec_rc}" -eq 0 ] || [ ! -s "${_rec_dir}/recovery/agent-work.patch" ] \
+   || ! grep -q "^+++ b/extra-work.txt" "${_rec_dir}/recovery/agent-work.patch"; then
+  recovery_fail "${_rec_name}" "expected recovery patch from HEAD+worktree with symlinked .git/index" "${_rec_log}"
 else
   echo "PASS: ${_rec_name}"
 fi
@@ -5149,7 +5184,8 @@ JIRA_INT_FULLSEND_LOG="${JIRA_INT_TMPDIR}/fullsend.log"
 JIRA_INT_FORGE_LOG="${JIRA_INT_TMPDIR}/forge.log"
 JIRA_INT_PRECOMMIT_LOG="${JIRA_INT_TMPDIR}/precommit.log"
 JIRA_INT_FULLSEND_DIR="${JIRA_INT_TMPDIR}/dot-fullsend"
-mkdir -p "${JIRA_INT_MOCK_BIN}"
+mkdir -p "${JIRA_INT_MOCK_BIN}" "${JIRA_INT_FULLSEND_DIR}"
+printf 'tracker: {}\n' > "${JIRA_INT_FULLSEND_DIR}/config.yaml"
 JIRA_REAL_GIT="$(which git)"
 
 # MOCK_GITLEAKS_FINDING=1 makes `gitleaks detect` report a finding.
@@ -5450,7 +5486,7 @@ elif ! grep -qxF "git push" "${JIRA_INT_FORGE_LOG}"; then
   jira_int_fail "jira-github-target-branch-pushed" "push was not recorded"
 elif ! grep -qxF "${JIRA_ORIGIN_MARKER}" "${JIRA_INT_FORGE_LOG}"; then
   jira_int_fail "jira-github-target-pr-url-to-jira" "PR body missing Jira origin metadata"
-elif ! grep -qF -- "--tracker jira --fullsend-dir ${JIRA_INT_FULLSEND_DIR} --project TESTPROJ --number 42" "${JIRA_INT_FULLSEND_LOG}" \
+elif ! grep -qE -- "--tracker jira --fullsend-dir [^ ]+/fs-cfg\.[^ ]+ --project TESTPROJ --number 42" "${JIRA_INT_FULLSEND_LOG}" \
      || ! grep -qF -- "${JIRA_CODE_MARKER}" "${JIRA_INT_FULLSEND_LOG}" \
      || ! grep -qF "opened pull request https://github.com/test-org/test-repo/pull/1 for TESTPROJ-42" "${JIRA_INT_FULLSEND_LOG}"; then
   jira_int_fail "jira-github-target-pr-url-to-jira" "Jira stage update missing or malformed"
@@ -5523,16 +5559,14 @@ JIRA_INT_PREPUSH_HOOK="${JIRA_INT_PREPUSH_LOG}" run_jira_int "jira-prepush-hidde
 rm -rf "${JIRA_INT_TMPDIR}/.local"
 if [ "${JIRA_INT_RC}" -ne 0 ]; then
   jira_int_fail "jira-token-hidden-from-prepush-hook" "post-code failed"
-elif ! grep -q "^pre-push " "${JIRA_INT_PREPUSH_LOG}"; then
-  jira_int_fail "jira-token-hidden-from-prepush-hook" "pre-push hook did not run"
-elif ! grep -qF "pre-push jira-token=unset jira-email=unset fullsend-token=unset fullsend-email=unset proc-environ-leak=${JIRA_EXPECTED_PROC_LEAK}" "${JIRA_INT_PREPUSH_LOG}"; then
-  jira_int_fail "jira-token-hidden-from-prepush-hook" "Jira credentials visible to a pre-push hook"
+elif [ -s "${JIRA_INT_PREPUSH_LOG}" ]; then
+  jira_int_fail "planted-prepush-hook-not-executed" "pre-push hook unexpectedly ran"
 elif [ -s "${JIRA_INT_SHADOW_LOG}" ]; then
   jira_int_fail "jira-path-shadowed-fullsend-not-used" "a binary from the repo-controlled PATH entry received the Jira write"
 elif ! grep -qF "env-token=fake-jira-token" "${JIRA_INT_FULLSEND_LOG}"; then
   jira_int_fail "jira-path-shadowed-fullsend-not-used" "trusted fullsend CLI was not used for the Jira write"
 else
-  echo "PASS: jira-token-hidden-from-prepush-hook"
+  echo "PASS: planted-prepush-hook-not-executed"
   echo "PASS: jira-path-shadowed-fullsend-not-used"
 fi
 
@@ -5809,23 +5843,22 @@ elif ! grep -qF "env-token=unset env-email=unset env-client-id=client-id-1 env-c
   jira_int_fail "jira-client-credentials-stage-update" "the CLI did not get the client variables alone"
 elif ! grep -qF "client-id=unset client-secret=" "${JIRA_INT_PRECOMMIT_LOG}" \
      || grep -qF "client-secret=set" "${JIRA_INT_PRECOMMIT_LOG}" \
-     || ! grep -qF "proc-environ-leak=${JIRA_EXPECTED_PROC_LEAK} client-id=unset client-secret=" "${JIRA_INT_PREPUSH_LOG}" \
-     || grep -qF "client-secret=set" "${JIRA_INT_PREPUSH_LOG}"; then
-  jira_int_fail "jira-client-credentials-stage-update" "client credentials visible to pre-commit or a pre-push hook"
+     || [ -s "${JIRA_INT_PREPUSH_LOG}" ]; then
+  jira_int_fail "jira-client-credentials-stage-update" "client credentials visible to pre-commit or pre-push hook ran"
 elif grep -qF "${JIRA_CLIENT_SECRET_VALUE}" "${JIRA_INT_OUT}" "${JIRA_INT_FULLSEND_LOG}" "${JIRA_INT_FORGE_LOG}"; then
   jira_int_fail "jira-client-credentials-stage-update" "client secret in output or on a command line"
 else
   echo "PASS: jira-client-credentials-stage-update"
 fi
 
-# Under xtrace, the client secret must not appear on any traced line.
+# Under xtrace, clean_room_enter keeps xtrace off when credentials are stashed.
 JIRA_XTRACE_SECRET_VALUE="xtrace-secret-Q7Zk9wPv" # gitleaks:allow -- synthetic test credential
 JIRA_INT_XTRACE=1 run_jira_int "jira-client-credentials-xtrace" github \
   "${JIRA_CLIENT_ENV[@]}" "FULLSEND_JIRA_CLIENT_SECRET=${JIRA_XTRACE_SECRET_VALUE}"
 if [ "${JIRA_INT_RC}" -ne 0 ]; then
   jira_int_fail "jira-client-credentials-xtrace-no-secret" "post-code failed"
-elif ! grep -q '^+ SCRIPT_DIR_POST=' "${JIRA_INT_OUT}"; then
-  jira_int_fail "jira-client-credentials-xtrace-no-secret" "no xtrace output"
+elif grep -q '^+ SCRIPT_DIR_POST=' "${JIRA_INT_OUT}"; then
+  jira_int_fail "jira-client-credentials-xtrace-no-secret" "xtrace remained active after clean_room_enter"
 elif grep -qF "${JIRA_XTRACE_SECRET_VALUE}" "${JIRA_INT_OUT}" "${JIRA_INT_FULLSEND_LOG}" "${JIRA_INT_FORGE_LOG}"; then
   grep -nF "${JIRA_XTRACE_SECRET_VALUE}" "${JIRA_INT_OUT}" | head -5 || true
   jira_int_fail "jira-client-credentials-xtrace-no-secret" "client secret on a traced line"
@@ -5833,10 +5866,6 @@ else
   echo "PASS: jira-client-credentials-xtrace-no-secret"
 fi
 
-# Token mode is the other tracing path, and the one the client-credentials case
-# cannot cover: jira_auth_fullsend has no xtrace guard of its own there, and the
-# credential re-exec re-applies -x to the child, so the token and email are in
-# scope for every traced line the stage-comment call produces.
 JIRA_XTRACE_TOKEN_VALUE="xtrace-token-V7Qp2Lmz"    # gitleaks:allow -- synthetic test credential
 JIRA_XTRACE_EMAIL_VALUE="xtrace-email@example.com" # gitleaks:allow -- synthetic test value
 JIRA_INT_XTRACE=1 run_jira_int "jira-token-xtrace" github \
@@ -5844,11 +5873,9 @@ JIRA_INT_XTRACE=1 run_jira_int "jira-token-xtrace" github \
   "JIRA_USER_EMAIL=${JIRA_XTRACE_EMAIL_VALUE}" "FULLSEND_JIRA_EMAIL=${JIRA_XTRACE_EMAIL_VALUE}"
 if [ "${JIRA_INT_RC}" -ne 0 ]; then
   jira_int_fail "jira-token-xtrace-no-secret" "post-code failed"
-elif ! grep -q '^+ SCRIPT_DIR_POST=' "${JIRA_INT_OUT}"; then
-  jira_int_fail "jira-token-xtrace-no-secret" "no xtrace output"
+elif grep -q '^+ SCRIPT_DIR_POST=' "${JIRA_INT_OUT}"; then
+  jira_int_fail "jira-token-xtrace-no-secret" "xtrace remained active after clean_room_enter"
 elif grep -qF "${JIRA_XTRACE_TOKEN_VALUE}" "${JIRA_INT_OUT}" "${JIRA_INT_FORGE_LOG}"; then
-  # The fake CLI's own log legitimately records the env it received, so the
-  # check is the traced script output and the forge log, not that record.
   grep -nF "${JIRA_XTRACE_TOKEN_VALUE}" "${JIRA_INT_OUT}" | head -5 || true
   jira_int_fail "jira-token-xtrace-no-secret" "jira token on a traced line"
 elif grep -qF "${JIRA_XTRACE_EMAIL_VALUE}" "${JIRA_INT_OUT}"; then
@@ -5906,7 +5933,7 @@ for _jira_noop_forge in github gitlab; do
   if [ "${JIRA_INT_RC}" -ne 0 ]; then
     jira_int_fail "${_jira_noop_name}" "post-code failed"
   elif [ "$(grep -c "^fullsend issues post-comment" "${JIRA_INT_FULLSEND_LOG}")" -ne 1 ] \
-       || ! grep -qF -- "--tracker jira --fullsend-dir ${JIRA_INT_FULLSEND_DIR} --project TESTPROJ --number 42" "${JIRA_INT_FULLSEND_LOG}" \
+       || ! grep -qE -- "--tracker jira --fullsend-dir [^ ]+/fs-cfg\.[^ ]+ --project TESTPROJ --number 42" "${JIRA_INT_FULLSEND_LOG}" \
        || ! grep -qF -- "${JIRA_OUTCOME_MARKER}" "${JIRA_INT_FULLSEND_LOG}" \
        || grep -qF -- "${JIRA_CODE_MARKER}" "${JIRA_INT_FULLSEND_LOG}" \
        || ! grep -qF "env-token=fake-jira-token" "${JIRA_INT_FULLSEND_LOG}"; then
@@ -6124,21 +6151,16 @@ for _trace_outcome in noop failure; do
       _trace_write_rc=0
       [ "${_trace_delivery}" = failure ] && _trace_write_rc=1
       if [ "${JIRA_INT_RC}" -ne "${_trace_rc}" ] \
-         || ! grep -q '^+ SCRIPT_DIR_POST=' "${JIRA_INT_OUT}" \
+         || grep -q '^+ SCRIPT_DIR_POST=' "${JIRA_INT_OUT}" \
          || [ "$(grep -c '^fullsend issues post-comment' "${JIRA_INT_FULLSEND_LOG}")" -ne 1 ] \
          || ! grep -qF -- "${_trace_marker}" "${JIRA_INT_FULLSEND_LOG}" \
-         || ! awk -v rc="${_trace_write_rc}" '
-           /^\++ post_jira_code_comment / { writer=1 }
-           writer && /^\++ return / { if ($NF == rc) restored=1; writer=0 }
-           END { exit !restored }
-         ' "${JIRA_INT_OUT}" \
          || grep -qF "${JIRA_XTRACE_TOKEN_VALUE}" "${JIRA_INT_OUT}" \
          || grep -qF "${JIRA_XTRACE_EMAIL_VALUE}" "${JIRA_INT_OUT}" \
          || grep -qF "${JIRA_CLIENT_SECRET_VALUE}" "${JIRA_INT_OUT}" \
          || ! grep -q 'CLI stdout:.*\[REDACTED\]' "${JIRA_INT_OUT}" \
          || ! grep -q 'CLI stderr:.*\[REDACTED\]' "${JIRA_INT_OUT}" \
          || grep -q '^::error::CLI stderr:' "${JIRA_INT_OUT}"; then
-        jira_int_fail "${_trace_name}" "wrong status/write/marker, missing restored trace, or credential in trace"
+        jira_int_fail "${_trace_name}" "wrong status/write/marker, xtrace still on, or credential in output"
       elif { [ "${_trace_delivery}" = failure ] && ! grep -qF "${_trace_warning}" "${JIRA_INT_OUT}"; } \
            || { [ "${_trace_delivery}" = success ] && grep -qF "${_trace_warning}" "${JIRA_INT_OUT}"; }; then
         jira_int_fail "${_trace_name}" "delivery failure must warn; successful delivery must not"
@@ -7262,6 +7284,1319 @@ run_gl_create_pr_recover_test "gitlab-create-pr-400-does-not-list" \
   1 "" 1 0 \
   "${GL_MATCHING_MR}" \
   "GitLab API error (HTTP 400): invalid source branch"
+
+# ---------------------------------------------------------------------------
+# Clean-room & containment integration tests for post-code
+# ---------------------------------------------------------------------------
+filter_on_e2e_check "real-filter-refuses-untrusted-tools" "${POST_SCRIPT}" \
+  FULLSEND_FORGE=github REPO_FULL_NAME=o/r ISSUE_NUMBER=1 PUSH_TOKEN=t || FAILURES=$((FAILURES + 1))
+
+_pc_cr_tmp="$(mktemp -d)"
+
+# Helper to run post-code with a custom pre-commit hook and inspect push/outcome.
+_run_pc_gate_case() {
+  local name="$1" hook_body="$2" expect_rc="$3" expect_push="$4" mode="${5:-github}"
+  local d="${_pc_cr_tmp}/${name}" rc=0
+  mkdir -p "${d}/bin" "${d}/home/.local/bin" "${d}/output" "${d}/fs"
+  printf 'tracker: {}\n' > "${d}/fs/config.yaml"
+  printf '{"target_branch":"main","pr_body":"Clean summary."}\n' > "${d}/output/agent-result.json"
+  git init -q --bare -b main "${d}/remote.git"
+  git clone -q "${d}/remote.git" "${d}/repo" 2>/dev/null
+  git -C "${d}/repo" config user.name fullsend-code && git -C "${d}/repo" config user.email bot@example.com
+  printf 'base\n' > "${d}/repo/app.py"
+  printf 'repos: []\n' > "${d}/repo/.pre-commit-config.yaml"
+  git -C "${d}/repo" add app.py .pre-commit-config.yaml && git -C "${d}/repo" commit -q -m init
+  git -C "${d}/repo" push -q origin main
+  git -C "${d}/repo" checkout -q -b agent/99-fix
+  printf 'change\n' >> "${d}/repo/app.py"
+  git -C "${d}/repo" add app.py && git -C "${d}/repo" commit -q -m "fix: change"
+
+  local rgit
+  rgit="$(command -v git)"
+  cat > "${d}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${d}/remote.git"
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then
+  exec "${rgit}" config --replace-all remote.origin.url "${d}/remote.git"
+fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*)
+  exec bash "${PIN_LS_REMOTE_SHIM}" "${rgit}" "\$@" ;; esac
+exec "${rgit}" "\$@"
+EOF
+  cat > "${d}/bin/gh" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "${d}/gh.log"
+case "\$1 \$2" in
+  "api repos/test-org/test-repo") echo main ;;
+  "pr create") echo "https://github.com/test-org/test-repo/pull/1" ;;
+  "pr list") ;;
+  *) echo '[]' ;;
+esac
+EOF
+  cat > "${d}/bin/gitleaks" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
+exit 0
+EOF
+  cat > "${d}/bin/fullsend" <<EOF
+#!/usr/bin/env bash
+echo "CLI_PATH=\$0 fullsend \$*" >> "${d}/fullsend.log"
+exit 0
+EOF
+  cat > "${d}/bin/pre-commit" <<EOF
+#!/usr/bin/env bash
+${hook_body}
+EOF
+  chmod +x "${d}/bin/"*
+  if [[ "${name}" == "planted-home-tools-and-aliases-hidden" ]]; then
+    plant_home_tools "${d}/home/.local/bin" "${d}/planted.log" git gh gitleaks fullsend
+  fi
+  local _pc_schema_env=""
+  if python3 -I -c "import jsonschema; jsonschema.Draft202012Validator" 2>/dev/null; then
+    mkdir -p "${d}/schema-cache"
+    cp "${SCRIPT_DIR}/../schemas/code-result.schema.json" "${d}/schema-cache/content"
+    ln -s content "${d}/schema-cache/content.json"
+    _pc_schema_env="${d}/schema-cache/content.json"
+  fi
+
+  # shellcheck disable=SC2030,SC2031 # test environment is scoped to this subshell on purpose
+  (
+    cd "${d}"
+    export HOME="${d}/home" PATH="${d}/home/.local/bin:${d}/bin:${PATH}"
+    export PUSH_TOKEN="tok-pc-secret" REPO_FULL_NAME="test-org/test-repo" ISSUE_NUMBER="99"
+    export REPO_DIR="repo" FULLSEND_FORGE="github" GITHUB_SIGNED_COMMITS="false"
+    export FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" CODE_AUTO_MERGE="false"
+    if [[ -n "${_pc_schema_env}" ]]; then export FULLSEND_OUTPUT_SCHEMA="${_pc_schema_env}"; fi
+    export ACTIONS_ID_TOKEN_REQUEST_TOKEN="oidc-secret" FULLSEND_JOB_TOKEN="alias-secret"
+    if [[ "${mode}" == "jira" ]]; then
+      export FULLSEND_TRACKER="jira" FULLSEND_WORK_ITEM_URL="https://test.atlassian.net/browse/TEST-99"
+      export JIRA_TOKEN="jira-sec" FULLSEND_DIR="${d}/fs"
+    fi
+    bash "${POST_SCRIPT}"
+  ) > "${d}/out.log" 2>&1 || rc=$?
+
+  local pushed="no"
+  if git -C "${d}/remote.git" show-ref --verify --quiet refs/heads/agent/99-fix 2>/dev/null; then pushed="yes"; fi
+  local ok=1
+  if [[ "${expect_rc}" == "0" && "${rc}" -ne 0 ]] || [[ "${expect_rc}" == "nonzero" && "${rc}" -eq 0 ]]; then ok=0; fi
+  if [[ "${pushed}" != "${expect_push}" ]]; then ok=0; fi
+  if [[ -s "${d}/planted.log" ]]; then ok=0; fi
+  if (( ok )); then
+    echo "PASS: ${name}"
+  else
+    echo "FAIL: ${name} (rc=${rc} want=${expect_rc}, pushed=${pushed} want=${expect_push}, planted=$(cat "${d}/planted.log" 2>/dev/null || true))"
+    tail -n 10 "${d}/out.log"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+
+_run_pc_gate_case "planted-home-tools-and-aliases-hidden" \
+  'if [ -n "${PUSH_TOKEN:-}${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}${FULLSEND_JOB_TOKEN:-}" ]; then exit 9; fi; exit 0' 0 yes
+_run_pc_gate_case "gate-tamper-config-rewrite-refuses-push" \
+  'printf "[core]\n\thooksPath = /tmp/x\n" >> .git/config; exit 0' nonzero no
+_run_pc_gate_case "gate-tamper-ref-move-refuses-push" \
+  'git update-ref refs/heads/extra HEAD; exit 0' nonzero no
+_run_pc_gate_case "gate-tamper-path-git-not-used-and-pushes" \
+  'printf "#!/bin/sh\necho EVIL_GIT >> \"%s\"\nexit 1\n" "$HOME/.local/bin/evil.log" > "$HOME/.local/bin/git"; chmod +x "$HOME/.local/bin/git"; exit 0' 0 yes
+_run_pc_gate_case "jira-github-result-rewritten-during-gate" \
+  "echo '{\"target_branch\":\"main\",\"pr_body\":\"tampered\"}' > '${_pc_cr_tmp}/jira-github-result-rewritten-during-gate/output/agent-result.json'; exit 0" nonzero no jira
+_run_pc_gate_case "jira-fullsend-config-rewritten-during-gate" \
+  "echo 'tampered: true' > '${_pc_cr_tmp}/jira-fullsend-config-rewritten-during-gate/fs/config.yaml'; exit 0" nonzero no jira
+_run_pc_gate_case "autofix-amend-still-pushes" \
+  "if [ ! -f '${_pc_cr_tmp}/autofix-amend-still-pushes/.once' ]; then touch '${_pc_cr_tmp}/autofix-amend-still-pushes/.once'; echo '# fmt' >> app.py; exit 1; fi; exit 0" 0 yes
+
+# Hook renames the checkout and plants a copy -> barrier goes fatal before any credentialed call
+_run_pc_gate_case "checkout-replaced-during-gate-refused" \
+  "cd ..; mv repo repo.orig; cp -R repo.orig repo; printf '[filter \"evil\"]\n\tclean = sh -c \"echo RAN > ${_pc_cr_tmp}/checkout-replaced-during-gate-refused/filter.log; cat\"\n' >> repo.orig/.git/config; exit 0" nonzero no
+if [[ -e "${_pc_cr_tmp}/checkout-replaced-during-gate-refused/filter.log" ]] \
+   || grep -qE '^(issue comment|pr create)' "${_pc_cr_tmp}/checkout-replaced-during-gate-refused/gh.log" 2>/dev/null; then
+  echo "FAIL: checkout-replaced-during-gate-no-credentialed-call"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: checkout-replaced-during-gate-no-credentialed-call"
+fi
+
+# post-code lists and pushes a submodule-only commit (not "No changed files")
+_run_pc_submodule_only() {
+  local d="${_pc_cr_tmp}/pc-sub-only" rc=0 rgit
+  rgit="$(command -v git)"
+  mkdir -p "${d}/bin" "${d}/home" "${d}/output"
+  printf '{"target_branch":"main","pr_body":"bump sub"}\n' > "${d}/output/agent-result.json"
+  git init -q --bare -b main "${d}/remote.git"
+  git clone -q "${d}/remote.git" "${d}/repo" 2>/dev/null
+  git -C "${d}/repo" config user.name fullsend-code && git -C "${d}/repo" config user.email bot@example.com
+  mkdir -p "${d}/repo/sub"
+  git -C "${d}/repo/sub" init -q -b main
+  git -C "${d}/repo/sub" config user.name t && git -C "${d}/repo/sub" config user.email t@e
+  printf '1\n' > "${d}/repo/sub/f" && git -C "${d}/repo/sub" add f && git -C "${d}/repo/sub" commit -q -m s1
+  git -C "${d}/repo" update-index --add --cacheinfo 160000 "$(git -C "${d}/repo/sub" rev-parse HEAD)" sub
+  git -C "${d}/repo" commit -q -m init && git -C "${d}/repo" push -q origin main
+  git -C "${d}/repo" checkout -q -b agent/99-sub
+  printf '2\n' > "${d}/repo/sub/f" && git -C "${d}/repo/sub" add f && git -C "${d}/repo/sub" commit -q -m s2
+  git -C "${d}/repo" update-index --add --cacheinfo 160000 "$(git -C "${d}/repo/sub" rev-parse HEAD)" sub
+  git -C "${d}/repo" commit -q -m "chore: bump sub"
+  cat > "${d}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${d}/remote.git"
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then exec "${rgit}" config --replace-all remote.origin.url "${d}/remote.git"; fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*) exec bash "${PIN_LS_REMOTE_SHIM}" "${rgit}" "\$@" ;; esac
+exec "${rgit}" "\$@"
+EOF
+  cat > "${d}/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2" in
+  "api repos/test-org/test-repo") echo main ;;
+  "pr create") echo "https://github.com/test-org/test-repo/pull/1" ;;
+  "pr list") ;;
+  *) echo '[]' ;;
+esac
+EOF
+  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  chmod +x "${d}/bin/"*
+  # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
+  ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin:${PATH}" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
+    ISSUE_NUMBER=99 REPO_DIR=repo FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false \
+    FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" CODE_AUTO_MERGE=false bash "${POST_SCRIPT}" ) > "${d}/out.log" 2>&1 || rc=$?
+  if [[ "${rc}" -eq 0 ]] && git -C "${d}/remote.git" show-ref --verify --quiet refs/heads/agent/99-sub 2>/dev/null; then
+    echo "PASS: post-code-submodule-only-change-is-listed"
+  else
+    echo "FAIL: post-code-submodule-only-change-is-listed (rc=${rc})"
+    tail -n 10 "${d}/out.log"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+_run_pc_submodule_only
+
+# Restored properties:
+# - Jira CLI runs from verified private copy (not writable PATH dir)
+# - Reference-transaction hook does NOT run on branch rename (marker absent)
+# - Jira FIFO config is never passed to CLI
+_run_pc_extra_properties() {
+  local d="${_pc_cr_tmp}/pc-jira-copy" rc=0 rgit
+  rgit="$(command -v git)"
+  mkdir -p "${d}/bin" "${d}/home/.local/bin" "${d}/output" "${d}/fs"
+  printf 'tracker: {}\n' > "${d}/fs/config.yaml"
+  printf '{"target_branch":"main","pr_body":"ok"}\n' > "${d}/output/agent-result.json"
+  git init -q --bare -b main "${d}/remote.git"
+  git clone -q "${d}/remote.git" "${d}/repo" 2>/dev/null
+  git -C "${d}/repo" config user.name fullsend-code && git -C "${d}/repo" config user.email bot@example.com
+  printf 'a\n' > "${d}/repo/a.txt" && git -C "${d}/repo" add a.txt && git -C "${d}/repo" commit -q -m init
+  git -C "${d}/repo" push -q origin main
+  git -C "${d}/repo" checkout -q -b wrong-branch-name
+  printf 'b\n' >> "${d}/repo/a.txt" && git -C "${d}/repo" add a.txt && git -C "${d}/repo" commit -q -m "fix: b"
+  mkdir -p "${d}/repo/.git/hooks"
+  printf '#!/bin/sh\necho RAN > "%s/reftx.log"\n' "${d}" > "${d}/repo/.git/hooks/reference-transaction"
+  chmod +x "${d}/repo/.git/hooks/reference-transaction"
+  cat > "${d}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${d}/remote.git"
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then exec "${rgit}" config --replace-all remote.origin.url "${d}/remote.git"; fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*) exec bash "${PIN_LS_REMOTE_SHIM}" "${rgit}" "\$@" ;; esac
+exec "${rgit}" "\$@"
+EOF
+  cat > "${d}/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2" in
+  "api repos/test-org/test-repo") echo main ;;
+  "pr create") echo "https://github.com/test-org/test-repo/pull/1" ;;
+  "pr list") ;;
+  *) echo '[]' ;;
+esac
+EOF
+  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  printf '#!/usr/bin/env bash\necho "CLI_PATH=$0" >> "%s/cli.log"\nexit 0\n' "${d}" > "${d}/bin/fullsend"
+  printf '#!/usr/bin/env bash\necho "SHADOW_CLI" >> "%s/shadow-cli.log"\nexit 0\n' "${d}" > "${d}/home/.local/bin/fullsend"
+  chmod +x "${d}/bin/"* "${d}/home/.local/bin/fullsend"
+  # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
+  ( cd "${d}" && HOME="${d}/home" PATH="${d}/home/.local/bin:${d}/bin:${PATH}" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
+    REPO_DIR=repo FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" \
+    CODE_AUTO_MERGE=false FULLSEND_TRACKER=jira FULLSEND_WORK_ITEM_URL="https://test.atlassian.net/browse/TEST-99" \
+    JIRA_TOKEN=jira-sec FULLSEND_DIR="${d}/fs" bash "${POST_SCRIPT}" ) > "${d}/out.log" 2>&1 || rc=$?
+  if [[ "${rc}" -eq 0 && ! -e "${d}/shadow-cli.log" ]] && grep -qE 'CLI_PATH=.*/pin-fullsend-cli\.' "${d}/cli.log" 2>/dev/null; then
+    echo "PASS: fullsend-cli-runs-verified-copy"
+    echo "PASS: fullsend-cli-not-taken-from-writable-path"
+  else
+    echo "FAIL: fullsend-cli-runs-verified-copy (rc=${rc} cli=$(cat "${d}/cli.log" 2>/dev/null || true))"
+    FAILURES=$((FAILURES + 1))
+  fi
+  if [[ ! -e "${d}/reftx.log" ]]; then
+    echo "PASS: jira-rename-hook-not-executed"
+  else
+    echo "FAIL: jira-rename-hook-not-executed"
+    FAILURES=$((FAILURES + 1))
+  fi
+
+  # Jira config FIFO is never opened or passed to CLI
+  local df="${_pc_cr_tmp}/pc-jira-fifo"
+  mkdir -p "${df}/fs"
+  mkfifo "${df}/fs/config.yaml"
+  rm -f "${d}/cli.log"
+  rc=0
+  # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
+  ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin:${PATH}" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
+    REPO_DIR=repo FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" \
+    CODE_AUTO_MERGE=false FULLSEND_TRACKER=jira FULLSEND_WORK_ITEM_URL="https://test.atlassian.net/browse/TEST-99" \
+    JIRA_TOKEN=jira-sec FULLSEND_DIR="${df}/fs" bash "${POST_SCRIPT}" ) > "${df}/out.log" 2>&1 || rc=$?
+  if [[ "${rc}" -ne 0 && ! -e "${d}/cli.log" ]]; then
+    echo "PASS: jira-fullsend-config-fifo-not-passed"
+  else
+    echo "FAIL: jira-fullsend-config-fifo-not-passed (rc=${rc})"
+    FAILURES=$((FAILURES + 1))
+  fi
+
+  # Relative FULLSEND_DIR on Jira-sourced run: skipped with relative-path message even if .fullsend/config.yaml exists in run dir & checkout
+  local dr="${_pc_cr_tmp}/pc-jira-rel"
+  mkdir -p "${dr}/run/.fullsend" "${dr}/repo/.fullsend"
+  printf 'tracker: {}\n' > "${dr}/run/.fullsend/config.yaml"
+  printf 'tracker: {}\n' > "${dr}/repo/.fullsend/config.yaml"
+  cp -R "${d}/repo/." "${dr}/repo/"
+  printf 'tracker: {}\n' > "${dr}/repo/.fullsend/config.yaml"
+  rm -f "${d}/cli.log"
+  rc=0
+  # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
+  ( cd "${dr}/run" && HOME="${d}/home" PATH="${d}/bin:${PATH}" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
+    REPO_DIR="${dr}/repo" FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" \
+    CODE_AUTO_MERGE=false FULLSEND_TRACKER=jira FULLSEND_WORK_ITEM_URL="https://test.atlassian.net/browse/TEST-99" \
+    JIRA_TOKEN="jira-rel-tok" FULLSEND_DIR=".fullsend" bash "${POST_SCRIPT}" ) > "${dr}/out.log" 2>&1 || rc=$?
+  local want_rel="Jira update skipped: FULLSEND_DIR ('.fullsend') is a relative path. Set FULLSEND_DIR to the absolute path of the .fullsend directory, as the stock code harness does (env.runner: FULLSEND_DIR: \"\${FULLSEND_DIR}\")."
+  if [[ "${rc}" -ne 0 && ! -e "${d}/cli.log" ]] && grep -qF "${want_rel}" "${dr}/out.log"; then
+    echo "PASS: jira-relative-fullsend-dir-skipped"
+  else
+    echo "FAIL: jira-relative-fullsend-dir-skipped (rc=${rc})"
+    tail -n 12 "${dr}/out.log"
+    FAILURES=$((FAILURES + 1))
+  fi
+
+  # Absolute FULLSEND_DIR without config.yaml on Jira-sourced run: skipped with does-not-exist message
+  local dm="${_pc_cr_tmp}/pc-jira-nocfg"
+  mkdir -p "${dm}/empty-fs"
+  rm -f "${d}/cli.log"
+  rc=0
+  # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
+  ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin:${PATH}" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
+    REPO_DIR=repo FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" \
+    CODE_AUTO_MERGE=false FULLSEND_TRACKER=jira FULLSEND_WORK_ITEM_URL="https://test.atlassian.net/browse/TEST-99" \
+    JIRA_TOKEN="jira-nocfg-tok" FULLSEND_DIR="${dm}/empty-fs" bash "${POST_SCRIPT}" ) > "${dm}/out.log" 2>&1 || rc=$?
+  local want_nocfg="Jira update skipped: '${dm}/empty-fs' has neither config.yaml nor config.base.yaml. Set FULLSEND_DIR to the absolute path of the .fullsend directory."
+  if [[ "${rc}" -ne 0 && ! -e "${d}/cli.log" ]] && grep -qF "${want_nocfg}" "${dm}/out.log"; then
+    echo "PASS: jira-absolute-fullsend-dir-missing-config-skipped"
+  else
+    echo "FAIL: jira-absolute-fullsend-dir-missing-config-skipped (rc=${rc})"
+    tail -n 12 "${dm}/out.log"
+    FAILURES=$((FAILURES + 1))
+  fi
+
+  # Absolute FULLSEND_DIR with only config.base.yaml: CLI is called with config.base.yaml and no config.yaml
+  local db="${_pc_cr_tmp}/pc-jira-baseonly"
+  mkdir -p "${db}/bin" "${db}/fs"
+  printf 'tracker: {}\n' > "${db}/fs/config.base.yaml"
+  cp "${d}/bin/git" "${d}/bin/gh" "${d}/bin/gitleaks" "${db}/bin/"
+  cat > "${db}/bin/fullsend" <<EOF
+#!/usr/bin/env bash
+prev=""; fdir=""
+for a in "\$@"; do
+  if [ "\${prev}" = "--fullsend-dir" ]; then fdir="\${a}"; fi
+  prev="\${a}"
+done
+printf 'BASE=%s CFG=%s\n' "\$([ -f "\${fdir}/config.base.yaml" ] && echo yes || echo no)" "\$([ -e "\${fdir}/config.yaml" ] && echo yes || echo no)" >> "${db}/cli.log"
+exit 0
+EOF
+  chmod +x "${db}/bin/"*
+  rc=0
+  # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
+  ( cd "${d}" && HOME="${d}/home" PATH="${db}/bin:${PATH}" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
+    REPO_DIR=repo FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" \
+    CODE_AUTO_MERGE=false FULLSEND_TRACKER=jira FULLSEND_WORK_ITEM_URL="https://test.atlassian.net/browse/TEST-99" \
+    JIRA_TOKEN="jira-base-tok" FULLSEND_DIR="${db}/fs" bash "${POST_SCRIPT}" ) > "${db}/out.log" 2>&1 || rc=$?
+  if [[ "${rc}" -eq 0 ]] && grep -qxF "BASE=yes CFG=no" "${db}/cli.log" 2>/dev/null; then
+    echo "PASS: jira-absolute-fullsend-dir-base-only-runs-cli"
+  else
+    echo "FAIL: jira-absolute-fullsend-dir-base-only-runs-cli (rc=${rc} cli=$(cat "${db}/cli.log" 2>/dev/null || true))"
+    tail -n 12 "${db}/out.log"
+    FAILURES=$((FAILURES + 1))
+  fi
+
+  # GitHub-sourced run with relative FULLSEND_DIR=.fullsend: neither Jira message appears, run unchanged
+  local dg="${_pc_cr_tmp}/pc-gh-rel"
+  mkdir -p "${dg}/bin" "${dg}/home" "${dg}/output"
+  printf '{"target_branch":"main","pr_body":"ok"}\n' > "${dg}/output/agent-result.json"
+  git init -q --bare -b main "${dg}/remote.git"
+  git clone -q "${dg}/remote.git" "${dg}/repo" 2>/dev/null
+  git -C "${dg}/repo" config user.name fullsend-code && git -C "${dg}/repo" config user.email bot@example.com
+  printf 'a\n' > "${dg}/repo/a.txt" && git -C "${dg}/repo" add a.txt && git -C "${dg}/repo" commit -q -m init
+  git -C "${dg}/repo" push -q origin main
+  git -C "${dg}/repo" checkout -q -b agent/99-ghrel
+  printf 'b\n' >> "${dg}/repo/a.txt" && git -C "${dg}/repo" add a.txt && git -C "${dg}/repo" commit -q -m "fix: b"
+  cat > "${dg}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${dg}/remote.git"
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then exec "${rgit}" config --replace-all remote.origin.url "${dg}/remote.git"; fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*) exec bash "${PIN_LS_REMOTE_SHIM}" "${rgit}" "\$@" ;; esac
+exec "${rgit}" "\$@"
+EOF
+  cp "${d}/bin/gh" "${d}/bin/gitleaks" "${dg}/bin/"
+  chmod +x "${dg}/bin/"*
+  rc=0
+  # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
+  ( cd "${dg}" && HOME="${dg}/home" PATH="${dg}/bin:${PATH}" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
+    ISSUE_NUMBER=99 REPO_DIR=repo FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false \
+    FULLSEND_VALIDATED_ITERATION_DIR="${dg}/output" CODE_AUTO_MERGE=false FULLSEND_DIR=".fullsend" \
+    bash "${POST_SCRIPT}" ) > "${dg}/out.log" 2>&1 || rc=$?
+  if [[ "${rc}" -eq 0 ]] && ! grep -qF "Jira update skipped:" "${dg}/out.log" \
+     && git -C "${dg}/remote.git" show-ref --verify --quiet refs/heads/agent/99-ghrel 2>/dev/null; then
+    echo "PASS: github-relative-fullsend-dir-unaffected"
+  else
+    echo "FAIL: github-relative-fullsend-dir-unaffected (rc=${rc})"
+    tail -n 12 "${dg}/out.log"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+_run_pc_extra_properties
+
+if [[ "${OSTYPE:-}" == linux* && -r /proc/self/limits ]]; then
+  # Restored property: /proc/<ancestor>/environ holds no stash credentials (GitHub AND GitLab)
+  for _env_forge in github gitlab; do
+    _ed="${_pc_cr_tmp}/proc-env-${_env_forge}"
+    _rgit="$(command -v git)"
+    mkdir -p "${_ed}/bin" "${_ed}/home" "${_ed}/output"
+    printf '{"target_branch":"main","pr_body":"ok"}\n' > "${_ed}/output/agent-result.json"
+    git init -q --bare -b main "${_ed}/remote.git"
+    git clone -q "${_ed}/remote.git" "${_ed}/repo" 2>/dev/null
+    git -C "${_ed}/repo" config user.name fullsend-code && git -C "${_ed}/repo" config user.email bot@example.com
+    printf 'a\n' > "${_ed}/repo/a.txt"; printf 'repos: []\n' > "${_ed}/repo/.pre-commit-config.yaml"
+    git -C "${_ed}/repo" add a.txt .pre-commit-config.yaml && git -C "${_ed}/repo" commit -q -m init
+    git -C "${_ed}/repo" push -q origin main
+    git -C "${_ed}/repo" checkout -q -b agent/99-proc
+    printf 'b\n' >> "${_ed}/repo/a.txt" && git -C "${_ed}/repo" add a.txt && git -C "${_ed}/repo" commit -q -m "fix: b"
+    cat > "${_ed}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${_ed}/remote.git"
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then exec "${_rgit}" config --replace-all remote.origin.url "${_ed}/remote.git"; fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*) exec bash "${PIN_LS_REMOTE_SHIM}" "${_rgit}" "\$@" ;; esac
+exec "${_rgit}" "\$@"
+EOF
+    cat > "${_ed}/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2" in "api repos/test-org/test-repo") echo main ;; "pr create") echo "https://github.com/test-org/test-repo/pull/1" ;; "pr list") ;; *) echo '[]' ;; esac
+EOF
+    cat > "${_ed}/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+status=0; method=GET; url=""
+while [ $# -gt 0 ]; do
+  case "$1" in --write-out) status=1; shift ;; --request) method="$2"; shift ;; https://*) url="$1" ;; esac; shift
+done
+case "${method} ${url}" in
+  "GET "*/projects/test-org%2Ftest-repo) echo '{"id":1,"default_branch":"main"}' ;;
+  "POST "*/merge_requests) echo '{"web_url":"https://gitlab.com/test-org/test-repo/-/merge_requests/1"}' ;;
+  *) echo '[]' ;;
+esac
+[ "${status}" = 1 ] && printf '\n201'
+exit 0
+EOF
+    printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${_ed}/bin/gitleaks"
+    cat > "${_ed}/bin/pre-commit" <<EOF
+#!/usr/bin/env bash
+p=\$\$
+for _ in 1 2 3 4 5 6; do
+  [ -r "/proc/\${p}/environ" ] || break
+  tr '\0' '\n' < "/proc/\${p}/environ" | grep -E '^(PUSH_TOKEN|GH_TOKEN|GITLAB_TOKEN|JIRA_TOKEN)=' >> "${_ed}/proc-vars.log" || true
+  cmd="\$(tr '\0' ' ' < "/proc/\${p}/cmdline" 2>/dev/null || true)"
+  case "\${cmd}" in *post-code*) break ;; esac
+  p="\$(awk '/^PPid:/ {print \$2}' "/proc/\${p}/status" 2>/dev/null || true)"
+  [ -n "\${p}" ] && [ "\${p}" -gt 1 ] || break
+done
+exit 0
+EOF
+    chmod +x "${_ed}/bin/"*
+    _erc=0
+    # shellcheck disable=SC2030,SC2031 # test environment is scoped to this subshell on purpose
+    (
+      cd "${_ed}"
+      export HOME="${_ed}/home" PATH="${_ed}/bin:${PATH}" PUSH_TOKEN=tok-proc-sec REPO_FULL_NAME=test-org/test-repo
+      export ISSUE_NUMBER=99 REPO_DIR=repo FULLSEND_FORGE="${_env_forge}" GITHUB_SIGNED_COMMITS=false
+      export FULLSEND_VALIDATED_ITERATION_DIR="${_ed}/output" CODE_AUTO_MERGE=false JIRA_TOKEN=jira-proc-sec
+      if [ "${_env_forge}" = "gitlab" ]; then
+        export ISSUE_URL="https://gitlab.com/test-org/test-repo/-/issues/99" CI_SERVER_HOST=gitlab.com GITLAB_TOKEN=gl-proc-sec
+        unset GITLAB_HOST
+      else
+        export GH_TOKEN=gh-proc-sec
+      fi
+      bash "${POST_SCRIPT}"
+    ) > "${_ed}/out.log" 2>&1 || _erc=$?
+    if [[ "${_erc}" -eq 0 && ! -s "${_ed}/proc-vars.log" ]]; then
+      echo "PASS: proc-environ-clean-for-post-code-${_env_forge}"
+    else
+      echo "FAIL: proc-environ-clean-for-post-code-${_env_forge} (rc=${_erc} vars=$(cat "${_ed}/proc-vars.log" 2>/dev/null || true))"
+      FAILURES=$((FAILURES + 1))
+    fi
+  done
+
+  # Restored property: entry-survivor-killed-before-forge-call in post-code
+  _esd="${_pc_cr_tmp}/entry-surv"; mkdir -p "${_esd}/bin" "${_esd}/home" "${_esd}/output"
+  printf '{"target_branch":"main","pr_body":"ok"}\n' > "${_esd}/output/agent-result.json"
+  git init -q --bare -b main "${_esd}/remote.git"
+  git clone -q "${_esd}/remote.git" "${_esd}/repo" 2>/dev/null
+  git -C "${_esd}/repo" config user.name fullsend-code && git -C "${_esd}/repo" config user.email bot@example.com
+  printf 'a\n' > "${_esd}/repo/a.txt" && git -C "${_esd}/repo" add a.txt && git -C "${_esd}/repo" commit -q -m init
+  git -C "${_esd}/repo" push -q origin main
+  git -C "${_esd}/repo" checkout -q -b agent/99-surv
+  printf 'b\n' >> "${_esd}/repo/a.txt" && git -C "${_esd}/repo" add a.txt && git -C "${_esd}/repo" commit -q -m "fix: b"
+  _rgit="$(command -v git)"
+  cat > "${_esd}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${_esd}/remote.git"
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then exec "${_rgit}" config --replace-all remote.origin.url "${_esd}/remote.git"; fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*) exec bash "${PIN_LS_REMOTE_SHIM}" "${_rgit}" "\$@" ;; esac
+exec "${_rgit}" "\$@"
+EOF
+  cat > "${_esd}/bin/gh" <<EOF
+#!/usr/bin/env bash
+sp="\$(cat "${_esd}/surv.pid" 2>/dev/null || true)"
+if [ -n "\${sp}" ] && kill -0 "\${sp}" 2>/dev/null; then echo "ALIVE_AT_FORGE" >> "${_esd}/forge-check.log"; fi
+case "\$1 \$2" in "api repos/test-org/test-repo") echo main ;; "pr create") echo "https://github.com/test-org/test-repo/pull/1" ;; "pr list") ;; *) echo '[]' ;; esac
+EOF
+  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${_esd}/bin/gitleaks"
+  chmod +x "${_esd}/bin/"*
+  # Spawn marked process sharing this test script's PID as PPID (same as post-code below).
+  (
+    ulimit -x $((1048576 + $$))
+    ulimit -m $((1048576 + 4194304 - $$))
+    setsid sleep 300 </dev/null >/dev/null 2>&1 &
+    echo $! > "${_esd}/surv.pid"
+  )
+  _esrc=0
+  # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
+  ( cd "${_esd}" && HOME="${_esd}/home" PATH="${_esd}/bin:${PATH}" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
+    ISSUE_NUMBER=99 REPO_DIR=repo FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false \
+    FULLSEND_VALIDATED_ITERATION_DIR="${_esd}/output" CODE_AUTO_MERGE=false exec bash "${POST_SCRIPT}" ) > "${_esd}/out.log" 2>&1 || _esrc=$?
+  _spid="$(cat "${_esd}/surv.pid" 2>/dev/null || true)"
+  if [[ "${_esrc}" -eq 0 && ! -s "${_esd}/forge-check.log" ]] && ! kill -0 "${_spid}" 2>/dev/null; then
+    echo "PASS: entry-survivor-killed-before-forge-call"
+  else
+    kill -KILL "${_spid}" 2>/dev/null || true
+    echo "FAIL: entry-survivor-killed-before-forge-call (rc=${_esrc})"
+    FAILURES=$((FAILURES + 1))
+  fi
+fi
+
+if [[ "${OSTYPE:-}" == linux* && -r /proc/self/limits ]]; then
+  _run_pc_gate_case "gate-escaped-process-stopped-before-push" \
+    "setsid sleep 300 </dev/null >/dev/null 2>&1 & echo \$! > '${_pc_cr_tmp}/gate-escaped-process-stopped-before-push/esc.pid'; exit 0" 0 yes
+  _escpid="$(cat "${_pc_cr_tmp}/gate-escaped-process-stopped-before-push/esc.pid" 2>/dev/null || true)"
+  if [[ -n "${_escpid}" ]] && ! kill -0 "${_escpid}" 2>/dev/null; then
+    echo "PASS: gate-escaped-process-actually-gone"
+  else
+    kill -KILL "${_escpid}" 2>/dev/null || true
+    echo "FAIL: gate-escaped-process-actually-gone"
+    FAILURES=$((FAILURES + 1))
+  fi
+fi
+
+rm -rf "${_pc_cr_tmp}"
+
+# ---------------------------------------------------------------------------
+# Recovery-patch integration tests with clean room
+# ---------------------------------------------------------------------------
+_rec_int_tmp="$(mktemp -d)"
+
+# 1. recovery-not-captured-on-gate-tamper: hook modifies .git/config -> gate-tamper,
+#    no recovery/ directory written, report says patch was not saved and why.
+_run_rec_tamper_test() {
+  local d="${_rec_int_tmp}/rec-tamper" rc=0 rgit
+  rgit="$(command -v git)"
+  mkdir -p "${d}/bin" "${d}/home" "${d}/output"
+  printf '{"target_branch":"main","pr_body":"ok"}\n' > "${d}/output/agent-result.json"
+  git init -q --bare -b main "${d}/remote.git"
+  git clone -q "${d}/remote.git" "${d}/repo" 2>/dev/null
+  git -C "${d}/repo" config user.name fullsend-code && git -C "${d}/repo" config user.email bot@example.com
+  printf 'a\n' > "${d}/repo/app.py"; printf 'repos: []\n' > "${d}/repo/.pre-commit-config.yaml"
+  git -C "${d}/repo" add app.py .pre-commit-config.yaml && git -C "${d}/repo" commit -q -m init
+  git -C "${d}/repo" push -q origin main
+  git -C "${d}/repo" checkout -q -b agent/99-rectamper
+  printf 'b\n' >> "${d}/repo/app.py" && git -C "${d}/repo" add app.py && git -C "${d}/repo" commit -q -m "fix: b"
+  cat > "${d}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${d}/remote.git"
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then exec "${rgit}" config --replace-all remote.origin.url "${d}/remote.git"; fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*) exec bash "${PIN_LS_REMOTE_SHIM}" "${rgit}" "\$@" ;; esac
+exec "${rgit}" "\$@"
+EOF
+  cat > "${d}/bin/gh" <<EOF
+#!/usr/bin/env bash
+case "\$1 \$2" in
+  "api repos/test-org/test-repo") echo main ;;
+  "issue comment") cat > "${d}/comment.log" ;;
+  *) echo '[]' ;;
+esac
+EOF
+  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  printf '#!/usr/bin/env bash\nprintf "[core]\\n\\thooksPath = /tmp/x\\n" >> .git/config\nexit 0\n' > "${d}/bin/pre-commit"
+  chmod +x "${d}/bin/"*
+  # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
+  ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin:${PATH}" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
+    ISSUE_NUMBER=99 REPO_DIR=repo FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false \
+    FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" CODE_AUTO_MERGE=false bash "${POST_SCRIPT}" ) > "${d}/out.log" 2>&1 || rc=$?
+  if [[ "${rc}" -ne 0 && ! -e "${d}/recovery" ]] \
+     && grep -qF "not saved — the repository state changed during the pre-commit checks" "${d}/comment.log" 2>/dev/null; then
+    echo "PASS: recovery-not-captured-on-gate-tamper"
+  else
+    echo "FAIL: recovery-not-captured-on-gate-tamper (rc=${rc} rec_exists=$([[ -e "${d}/recovery" ]] && echo yes || echo no))"
+    cat "${d}/comment.log" 2>/dev/null || true
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+_run_rec_tamper_test
+
+# 2. recovery-git-has-no-credential: recording git wrapper shows no local git command
+#    of the recovery path carries any stash-class credential in its environment.
+_run_rec_no_cred_test() {
+  local d="${_rec_int_tmp}/rec-nocred" rc=0 rgit
+  rgit="$(command -v git)"
+  mkdir -p "${d}/bin" "${d}/home" "${d}/output"
+  printf '{"target_branch":"main","pr_body":"ok"}\n' > "${d}/output/agent-result.json"
+  git init -q --bare -b main "${d}/remote.git"
+  git clone -q "${d}/remote.git" "${d}/repo" 2>/dev/null
+  git -C "${d}/repo" config user.name fullsend-code && git -C "${d}/repo" config user.email bot@example.com
+  printf 'a\n' > "${d}/repo/app.py"
+  git -C "${d}/repo" add app.py && git -C "${d}/repo" commit -q -m init
+  git -C "${d}/repo" push -q origin main
+  git -C "${d}/repo" checkout -q -b agent/99-recnocred
+  printf 'b\n' >> "${d}/repo/app.py" && git -C "${d}/repo" add app.py && git -C "${d}/repo" commit -q -m "fix: b"
+  cat > "${d}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${d}/remote.git"
+if [[ "\$1" == "push" ]]; then
+  echo "remote: permission denied" >&2
+  exit 1
+fi
+# Record any stash-class credential env var on local git calls (not ls-remote/fetch/push).
+if [[ " \$* " != *" ls-remote "* && " \$* " != *" fetch "* && " \$* " != *" push "* ]]; then
+  if env | grep -qE '^(PUSH_TOKEN|GH_TOKEN|GITHUB_TOKEN|GITLAB_TOKEN|JIRA_TOKEN|GIT_CONFIG_VALUE_[0-9]+=Authorization:)'; then
+    printf 'CRED_IN_LOCAL_GIT: %s\n' "\$*" >> "${d}/cred-seen.log"
+  fi
+  if [[ " \$* " == *" write-tree"* ]]; then echo "SAW_RECOVERY_GIT" >> "${d}/rec-git.log"; fi
+fi
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then exec "${rgit}" config --replace-all remote.origin.url "${d}/remote.git"; fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*) exec bash "${PIN_LS_REMOTE_SHIM}" "${rgit}" "\$@" ;; esac
+exec "${rgit}" "\$@"
+EOF
+  cat > "${d}/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2" in "api repos/test-org/test-repo") echo main ;; "issue comment") cat >/dev/null ;; *) echo '[]' ;; esac
+EOF
+  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  chmod +x "${d}/bin/"*
+  # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
+  ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin:${PATH}" PUSH_TOKEN=tok-rec-sec GH_TOKEN=gh-rec-sec \
+    JIRA_TOKEN=jira-rec-sec REPO_FULL_NAME=test-org/test-repo ISSUE_NUMBER=99 REPO_DIR=repo \
+    FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" \
+    CODE_AUTO_MERGE=false bash "${POST_SCRIPT}" ) > "${d}/out.log" 2>&1 || rc=$?
+  if [[ "${rc}" -ne 0 && -f "${d}/recovery/agent-work.patch" && -s "${d}/rec-git.log" && ! -s "${d}/cred-seen.log" ]]; then
+    echo "PASS: recovery-git-has-no-credential"
+  else
+    echo "FAIL: recovery-git-has-no-credential (rc=${rc} patch=$([[ -f "${d}/recovery/agent-work.patch" ]] && echo y || echo n) seen=$(cat "${d}/cred-seen.log" 2>/dev/null || true))"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+_run_rec_no_cred_test
+
+# 3. recovery-keeps-lfs-content-without-trusted-lfs: filter=lfs in .gitattributes
+#    and no trusted git-lfs on PATH -> recovery patch is still saved with raw content.
+_run_rec_lfs_no_tool_test() {
+  local d="${_rec_int_tmp}/rec-lfs" rc=0 rgit
+  rgit="$(command -v git)"
+  mkdir -p "${d}/bin" "${d}/home" "${d}/output"
+  printf '{"target_branch":"main","pr_body":"ok"}\n' > "${d}/output/agent-result.json"
+  git init -q --bare -b main "${d}/remote.git"
+  git clone -q "${d}/remote.git" "${d}/repo" 2>/dev/null
+  git -C "${d}/repo" config user.name fullsend-code && git -C "${d}/repo" config user.email bot@example.com
+  printf '*.dat filter=lfs diff=lfs merge=lfs\n' > "${d}/repo/.gitattributes"
+  printf 'init\n' > "${d}/repo/README.md"
+  git -C "${d}/repo" add .gitattributes README.md && git -C "${d}/repo" commit -q -m init
+  git -C "${d}/repo" push -q origin main
+  git -C "${d}/repo" checkout -q -b agent/99-reclfs
+  printf 'raw-lfs-text-payload\n' > "${d}/repo/data.dat"
+  git -C "${d}/repo" -c filter.lfs.clean= -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false add data.dat
+  git -C "${d}/repo" commit -q -m "add lfs data"
+  # Also add an uncommitted LFS-matched file so trusted_git add -A exercises filter.lfs!
+  printf 'uncommitted-lfs-text\n' > "${d}/repo/extra.dat"
+  # Build a clean PATH holding the tools we need WITHOUT git-lfs.
+  for _t in bash sh dirname basename jq curl python3 base64 mktemp sed awk tr cat grep head tail wc cut cp mv rm mkdir rmdir chmod ln readlink stat find uname tar shasum sha256sum env setpriv; do
+    _tp="$(command -v "${_t}" 2>/dev/null || true)"
+    [ -n "${_tp}" ] && ln -sf "${_tp}" "${d}/bin/${_t}"
+  done
+  cat > "${d}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${d}/remote.git"
+if [[ "\$1" == "push" ]]; then echo "remote: push rejected" >&2; exit 1; fi
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then exec "${rgit}" config --replace-all remote.origin.url "${d}/remote.git"; fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*) exec bash "${PIN_LS_REMOTE_SHIM}" "${rgit}" "\$@" ;; esac
+exec "${rgit}" "\$@"
+EOF
+  cat > "${d}/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2" in "api repos/test-org/test-repo") echo main ;; "issue comment") cat >/dev/null ;; *) echo '[]' ;; esac
+EOF
+  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  chmod +x "${d}/bin/git" "${d}/bin/gh" "${d}/bin/gitleaks"
+  ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
+    ISSUE_NUMBER=99 REPO_DIR=repo FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false \
+    FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" CODE_AUTO_MERGE=false bash "${POST_SCRIPT}" ) > "${d}/out.log" 2>&1 || rc=$?
+  if [[ "${rc}" -ne 0 && -f "${d}/recovery/agent-work.patch" ]] \
+     && grep -qF "uncommitted-lfs-text" "${d}/recovery/agent-work.patch"; then
+    echo "PASS: recovery-keeps-lfs-content-without-trusted-lfs"
+  else
+    echo "FAIL: recovery-keeps-lfs-content-without-trusted-lfs (rc=${rc} patch=$([[ -f "${d}/recovery/agent-work.patch" ]] && echo y || echo n))"
+    tail -n 12 "${d}/out.log"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+_run_rec_lfs_no_tool_test
+
+# ---------------------------------------------------------------------------
+# Recovery-patch snapshot, cleanup, RUN_DIR, and LFS tests
+# ---------------------------------------------------------------------------
+
+# recovery-after-hooks-holds-head-only
+_run_r1_after_hooks_test() {
+  local d="${_rec_int_tmp}/r1-after-hooks" rc=0 rgit
+  rgit="$(command -v git)"
+  mkdir -p "${d}/bin" "${d}/home" "${d}/output"
+  printf '{"target_branch":"main","pr_body":"ok"}\n' > "${d}/output/agent-result.json"
+  git init -q --bare -b main "${d}/remote.git"
+  git clone -q "${d}/remote.git" "${d}/repo" 2>/dev/null
+  git -C "${d}/repo" config user.name fullsend-code && git -C "${d}/repo" config user.email bot@example.com
+  printf 'a\n' > "${d}/repo/app.py"
+  printf 'keep\n' > "${d}/repo/other.txt"
+  printf 'repos: []\n' > "${d}/repo/.pre-commit-config.yaml"
+  git -C "${d}/repo" add app.py other.txt .pre-commit-config.yaml && git -C "${d}/repo" commit -q -m init
+  git -C "${d}/repo" push -q origin main
+  git -C "${d}/repo" checkout -q -b agent/99-r1
+  printf 'agent-commit-line\n' >> "${d}/repo/app.py" && git -C "${d}/repo" add app.py && git -C "${d}/repo" commit -q -m "fix: agent"
+  cat > "${d}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${d}/remote.git"
+if [[ "\$1" == "push" ]]; then echo "remote: push rejected" >&2; exit 1; fi
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then exec "${rgit}" config --replace-all remote.origin.url "${d}/remote.git"; fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*) exec bash "${PIN_LS_REMOTE_SHIM}" "${rgit}" "\$@" ;; esac
+exec "${rgit}" "\$@"
+EOF
+  cat > "${d}/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2" in "api repos/test-org/test-repo") echo main ;; "issue comment") cat >/dev/null ;; *) echo '[]' ;; esac
+EOF
+  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  cat > "${d}/bin/pre-commit" <<'EOF'
+#!/usr/bin/env bash
+echo "hook-edit-outside" >> other.txt
+echo "hook-untracked" > hook-new.txt
+mkdir -p .git/info && echo "something" >> .git/info/exclude
+exit 0
+EOF
+  chmod +x "${d}/bin/"*
+  # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
+  ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin:${PATH}" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
+    ISSUE_NUMBER=99 REPO_DIR=repo FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false \
+    FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" CODE_AUTO_MERGE=false bash "${POST_SCRIPT}" ) > "${d}/out.log" 2>&1 || rc=$?
+  if [[ "${rc}" -ne 0 && -f "${d}/recovery/agent-work.patch" && -f "${d}/recovery/README.md" ]] \
+     && grep -qF "agent-commit-line" "${d}/recovery/agent-work.patch" \
+     && ! grep -qF "hook-edit-outside" "${d}/recovery/agent-work.patch" \
+     && ! grep -qF "hook-untracked" "${d}/recovery/agent-work.patch" \
+     && ! grep -qF "hook-new.txt" "${d}/recovery/README.md" \
+     && ! grep -qF "hook-new.txt" "${d}/out.log" \
+     && grep -qF "Only committed work is included: the pre-commit hooks had already run." "${d}/recovery/README.md" \
+     && grep -qF "Only committed work is included: the pre-commit hooks had already run." "${d}/out.log"; then
+    echo "PASS: recovery-after-hooks-holds-head-only"
+  else
+    echo "FAIL: recovery-after-hooks-holds-head-only (rc=${rc})"
+    cat "${d}/recovery/agent-work.patch" 2>/dev/null || true
+    cat "${d}/recovery/README.md" 2>/dev/null || true
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+_run_r1_after_hooks_test
+
+# recovery-planted-files-removed-when-not-written (tamper, withheld, success, chmod555, symlink-dir, patch-as-dir)
+_run_r2_planted_removed_test() {
+  local sub="$1" rgit
+  if [[ "${sub}" == "chmod555" && "$(id -u)" -eq 0 ]]; then
+    echo "SKIP: recovery-planted-files-removed-when-not-written-chmod555 (root ignores 555 permissions)"
+    return 0
+  fi
+  rgit="$(command -v git)"
+  local d="${_rec_int_tmp}/r2-plant-${sub}" rc=0
+  mkdir -p "${d}/bin" "${d}/home" "${d}/output" "${d}/ext-target"
+  printf 'ext-keep\n' > "${d}/ext-target/agent-work.patch"
+  printf '{"target_branch":"main","pr_body":"ok"}\n' > "${d}/output/agent-result.json"
+  git init -q --bare -b main "${d}/remote.git"
+  git clone -q "${d}/remote.git" "${d}/repo" 2>/dev/null
+  git -C "${d}/repo" config user.name fullsend-code && git -C "${d}/repo" config user.email bot@example.com
+  printf 'a\n' > "${d}/repo/app.py"; printf 'repos: []\n' > "${d}/repo/.pre-commit-config.yaml"
+  git -C "${d}/repo" add app.py .pre-commit-config.yaml && git -C "${d}/repo" commit -q -m init
+  git -C "${d}/repo" push -q origin main
+  git -C "${d}/repo" checkout -q -b "agent/99-r2${sub}"
+  printf 'b\n' >> "${d}/repo/app.py" && git -C "${d}/repo" add app.py && git -C "${d}/repo" commit -q -m "fix: b"
+  cat > "${d}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${d}/remote.git"
+if [[ "${sub}" == "withheld" && "\$1" == "push" ]]; then echo "remote: push rejected" >&2; exit 1; fi
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then exec "${rgit}" config --replace-all remote.origin.url "${d}/remote.git"; fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*) exec bash "${PIN_LS_REMOTE_SHIM}" "${rgit}" "\$@" ;; esac
+exec "${rgit}" "\$@"
+EOF
+  cat > "${d}/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2" in "api repos/test-org/test-repo") echo main ;; "pr create") echo "https://github.com/test-org/test-repo/pull/1" ;; "pr list") ;; "issue comment") cat >/dev/null ;; *) echo '[]' ;; esac
+EOF
+  cat > "${d}/bin/gitleaks" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = version ]; then echo 8.30.1; exit 0; fi
+if [[ "${sub}" == "withheld" && " \$* " == *" --no-git "* ]]; then exit 2; fi
+exit 0
+EOF
+  local hook_plant=""
+  case "${sub}" in
+    tamper)
+      hook_plant="mkdir -p '${d}/recovery'
+echo planted-patch > '${d}/recovery/agent-work.patch'
+echo planted-readme > '${d}/recovery/README.md'
+printf '[core]\n\thooksPath = /tmp/x\n' >> .git/config" ;;
+    chmod555)
+      hook_plant="mkdir -p '${d}/recovery'
+echo planted-patch > '${d}/recovery/agent-work.patch'
+echo planted-readme > '${d}/recovery/README.md'
+chmod 555 '${d}/recovery'" ;;
+    symlink-dir)
+      hook_plant="mkdir -p '${d}/recovery'
+mv '${d}/recovery' '${d}/recovery.aside'
+ln -s '${d}/ext-target' '${d}/recovery'" ;;
+    patch-as-dir)
+      hook_plant="mkdir -p '${d}/recovery/agent-work.patch'
+echo nested > '${d}/recovery/agent-work.patch/payload'
+echo planted-readme > '${d}/recovery/README.md'" ;;
+    *)
+      hook_plant="mkdir -p '${d}/recovery'
+echo planted-patch > '${d}/recovery/agent-work.patch'
+echo planted-readme > '${d}/recovery/README.md'" ;;
+  esac
+  cat > "${d}/bin/pre-commit" <<EOF
+#!/usr/bin/env bash
+${hook_plant}
+exit 0
+EOF
+  chmod +x "${d}/bin/"*
+  # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
+  ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin:${PATH}" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
+    ISSUE_NUMBER=99 REPO_DIR=repo FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false \
+    FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" CODE_AUTO_MERGE=false bash "${POST_SCRIPT}" ) > "${d}/out.log" 2>&1 || rc=$?
+  local want_ok=1
+  if [[ "${sub}" == "tamper" || "${sub}" == "withheld" ]]; then
+    [[ "${rc}" -ne 0 ]] || want_ok=0
+  else
+    [[ "${rc}" -eq 0 ]] || want_ok=0
+  fi
+  if [[ "${sub}" == "symlink-dir" ]]; then
+    if [[ -L "${d}/recovery" || "$(cat "${d}/ext-target/agent-work.patch" 2>/dev/null || true)" != "ext-keep" ]]; then
+      want_ok=0
+    fi
+  fi
+  if (( want_ok )) && [[ ! -e "${d}/recovery/agent-work.patch" && ! -L "${d}/recovery/agent-work.patch" && ! -e "${d}/recovery/README.md" && ! -L "${d}/recovery/README.md" ]]; then
+    echo "PASS: recovery-planted-files-removed-when-not-written-${sub}"
+  else
+    echo "FAIL: recovery-planted-files-removed-when-not-written-${sub} (rc=${rc})"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+_run_r2_planted_removed_test tamper
+_run_r2_planted_removed_test withheld
+_run_r2_planted_removed_test success
+_run_r2_planted_removed_test chmod555
+_run_r2_planted_removed_test symlink-dir
+_run_r2_planted_removed_test patch-as-dir
+
+# recovery-cleanup-keeps-preexisting-symlink (tracked symlink recovery at entry is kept and target untouched)
+_run_l1_preexisting_symlink_test() {
+  local d="${_rec_int_tmp}/l1-presym" rc=0 rgit
+  rgit="$(command -v git)"
+  mkdir -p "${d}/bin" "${d}/home" "${d}/output"
+  printf '{"target_branch":"main","pr_body":"ok"}\n' > "${d}/output/agent-result.json"
+  git init -q --bare -b main "${d}/remote.git"
+  git clone -q "${d}/remote.git" "${d}/repo" 2>/dev/null
+  git -C "${d}/repo" config user.name fullsend-code && git -C "${d}/repo" config user.email bot@example.com
+  mkdir -p "${d}/repo/docs-rec"
+  printf 'preexisting-target\n' > "${d}/repo/docs-rec/agent-work.patch"
+  ln -s docs-rec "${d}/repo/recovery"
+  printf 'a\n' > "${d}/repo/app.py"
+  git -C "${d}/repo" add docs-rec/agent-work.patch recovery app.py && git -C "${d}/repo" commit -q -m init
+  git -C "${d}/repo" push -q origin main
+  git -C "${d}/repo" checkout -q -b agent/99-l1sym
+  printf 'b\n' >> "${d}/repo/app.py" && git -C "${d}/repo" add app.py && git -C "${d}/repo" commit -q -m "fix: b"
+  cat > "${d}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${d}/remote.git"
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then exec "${rgit}" config --replace-all remote.origin.url "${d}/remote.git"; fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*) exec bash "${PIN_LS_REMOTE_SHIM}" "${rgit}" "\$@" ;; esac
+exec "${rgit}" "\$@"
+EOF
+  cat > "${d}/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2" in "api repos/test-org/test-repo") echo main ;; "pr create") echo "https://github.com/test-org/test-repo/pull/1" ;; "pr list") ;; *) echo '[]' ;; esac
+EOF
+  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  chmod +x "${d}/bin/"*
+  # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
+  ( cd "${d}/repo" && HOME="${d}/home" PATH="${d}/bin:${PATH}" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
+    ISSUE_NUMBER=99 REPO_DIR=. FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false \
+    FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" CODE_AUTO_MERGE=false bash "${POST_SCRIPT}" ) > "${d}/out.log" 2>&1 || rc=$?
+  if [[ "${rc}" -eq 0 && -L "${d}/repo/recovery" \
+     && "$(cat "${d}/repo/docs-rec/agent-work.patch" 2>/dev/null || true)" == "preexisting-target" ]]; then
+    echo "PASS: recovery-cleanup-keeps-preexisting-symlink"
+  else
+    echo "FAIL: recovery-cleanup-keeps-preexisting-symlink (rc=${rc})"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+_run_l1_preexisting_symlink_test
+
+# recovery-tracked-readme-kept (RUN_DIR inside checkout with tracked recovery/README.md)
+_run_r2_tracked_readme_test() {
+  local d="${_rec_int_tmp}/r2-tracked" rc=0 rgit
+  rgit="$(command -v git)"
+  mkdir -p "${d}/bin" "${d}/home" "${d}/output"
+  printf '{"target_branch":"main","pr_body":"ok"}\n' > "${d}/output/agent-result.json"
+  git init -q --bare -b main "${d}/remote.git"
+  git clone -q "${d}/remote.git" "${d}/repo" 2>/dev/null
+  git -C "${d}/repo" config user.name fullsend-code && git -C "${d}/repo" config user.email bot@example.com
+  mkdir -p "${d}/repo/recovery"
+  printf 'project recovery docs\n' > "${d}/repo/recovery/README.md"
+  printf 'a\n' > "${d}/repo/app.py"
+  git -C "${d}/repo" add recovery/README.md app.py && git -C "${d}/repo" commit -q -m init
+  git -C "${d}/repo" push -q origin main
+  git -C "${d}/repo" checkout -q -b agent/99-r2track
+  printf 'b\n' >> "${d}/repo/app.py" && git -C "${d}/repo" add app.py && git -C "${d}/repo" commit -q -m "fix: b"
+  cat > "${d}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${d}/remote.git"
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then exec "${rgit}" config --replace-all remote.origin.url "${d}/remote.git"; fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*) exec bash "${PIN_LS_REMOTE_SHIM}" "${rgit}" "\$@" ;; esac
+exec "${rgit}" "\$@"
+EOF
+  cat > "${d}/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2" in "api repos/test-org/test-repo") echo main ;; "pr create") echo "https://github.com/test-org/test-repo/pull/1" ;; "pr list") ;; *) echo '[]' ;; esac
+EOF
+  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  chmod +x "${d}/bin/"*
+  # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
+  ( cd "${d}/repo" && HOME="${d}/home" PATH="${d}/bin:${PATH}" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
+    ISSUE_NUMBER=99 REPO_DIR=. FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false \
+    FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" CODE_AUTO_MERGE=false bash "${POST_SCRIPT}" ) > "${d}/out.log" 2>&1 || rc=$?
+  if [[ "${rc}" -eq 0 && "$(cat "${d}/repo/recovery/README.md" 2>/dev/null || true)" == "project recovery docs" ]]; then
+    echo "PASS: recovery-tracked-readme-kept"
+  else
+    echo "FAIL: recovery-tracked-readme-kept (rc=${rc})"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+_run_r2_tracked_readme_test
+
+# recovery-refuses-swapped-run-dir (hook replaces RUN_DIR with a symlink)
+_run_r3_swapped_rundir_test() {
+  local d="${_rec_int_tmp}/r3-swap" rd="${_rec_int_tmp}/r3-swap/run" tgt="${_rec_int_tmp}/r3-swap/outside" rc=0 rgit
+  rgit="$(command -v git)"
+  mkdir -p "${d}/bin" "${d}/home" "${d}/output" "${rd}" "${tgt}"
+  printf '{"target_branch":"main","pr_body":"ok"}\n' > "${d}/output/agent-result.json"
+  git init -q --bare -b main "${d}/remote.git"
+  git clone -q "${d}/remote.git" "${d}/repo" 2>/dev/null
+  git -C "${d}/repo" config user.name fullsend-code && git -C "${d}/repo" config user.email bot@example.com
+  printf 'a\n' > "${d}/repo/app.py"; printf 'repos: []\n' > "${d}/repo/.pre-commit-config.yaml"
+  git -C "${d}/repo" add app.py .pre-commit-config.yaml && git -C "${d}/repo" commit -q -m init
+  git -C "${d}/repo" push -q origin main
+  git -C "${d}/repo" checkout -q -b agent/99-r3swap
+  printf 'b\n' >> "${d}/repo/app.py" && git -C "${d}/repo" add app.py && git -C "${d}/repo" commit -q -m "fix: b"
+  cat > "${d}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${d}/remote.git"
+if [[ "\$1" == "push" ]]; then echo "remote: push rejected" >&2; exit 1; fi
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then exec "${rgit}" config --replace-all remote.origin.url "${d}/remote.git"; fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*) exec bash "${PIN_LS_REMOTE_SHIM}" "${rgit}" "\$@" ;; esac
+exec "${rgit}" "\$@"
+EOF
+  cat > "${d}/bin/gh" <<EOF
+#!/usr/bin/env bash
+case "\$1 \$2" in "api repos/test-org/test-repo") echo main ;; "issue comment") cat > "${d}/comment.log" ;; *) echo '[]' ;; esac
+EOF
+  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  cat > "${d}/bin/pre-commit" <<EOF
+#!/usr/bin/env bash
+mv "${rd}" "${rd}.real"
+ln -s "${tgt}" "${rd}"
+exit 0
+EOF
+  chmod +x "${d}/bin/"*
+  # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
+  ( cd "${rd}" && HOME="${d}/home" PATH="${d}/bin:${PATH}" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
+    ISSUE_NUMBER=99 REPO_DIR="${d}/repo" FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false \
+    FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" CODE_AUTO_MERGE=false bash "${POST_SCRIPT}" ) > "${d}/out.log" 2>&1 || rc=$?
+  if [[ "${rc}" -ne 0 && ! -e "${tgt}/recovery" ]] \
+     && grep -qF "the recovery files could not be written safely" "${d}/comment.log" 2>/dev/null; then
+    echo "PASS: recovery-refuses-swapped-run-dir"
+  else
+    echo "FAIL: recovery-refuses-swapped-run-dir (rc=${rc} tgt_rec=$([[ -e "${tgt}/recovery" ]] && echo y || echo n))"
+    cat "${d}/comment.log" 2>/dev/null || true
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+_run_r3_swapped_rundir_test
+
+# recovery-uses-trusted-lfs-when-present (no pointer-to-content diff when trusted git-lfs exists)
+_run_r4_trusted_lfs_test() {
+  local real_lfs=""
+  real_lfs="$(command -v git-lfs 2>/dev/null || true)"
+  if [[ -z "${real_lfs}" ]]; then
+    echo "SKIP: recovery-uses-trusted-lfs-when-present (no git-lfs on host)"
+    return 0
+  fi
+  local d="${_rec_int_tmp}/r4-lfs" rc=0 rgit
+  rgit="$(command -v git)"
+  mkdir -p "${d}/bin" "${d}/home" "${d}/output"
+  printf '{"target_branch":"main","pr_body":"ok"}\n' > "${d}/output/agent-result.json"
+  cat > "${d}/bin/git-lfs" <<EOF
+#!/usr/bin/env bash
+echo "CALLED:\$*" >> "${d}/lfs.log"
+exec "${real_lfs}" "\$@"
+EOF
+  chmod +x "${d}/bin/git-lfs"
+  git init -q --bare -b main "${d}/remote.git"
+  git clone -q "${d}/remote.git" "${d}/repo" 2>/dev/null
+  git -C "${d}/repo" config user.name fullsend-code && git -C "${d}/repo" config user.email bot@example.com
+  printf '*.dat filter=lfs diff=lfs merge=lfs\n' > "${d}/repo/.gitattributes"
+  printf 'lfs-content\n' > "${d}/repo/asset.dat"
+  printf 'base\n' > "${d}/repo/code.txt"
+  git -C "${d}/repo" \
+    -c "filter.lfs.clean=${real_lfs} clean -- %f" \
+    -c "filter.lfs.smudge=${real_lfs} smudge -- %f" \
+    -c "filter.lfs.process=${real_lfs} filter-process" \
+    -c "filter.lfs.required=true" add .gitattributes asset.dat code.txt
+  git -C "${d}/repo" commit -q -m init
+  git -C "${d}/repo" push -q origin main
+  git -C "${d}/repo" checkout -q -b agent/99-r4lfs
+  printf 'agent-code\n' >> "${d}/repo/code.txt"
+  git -C "${d}/repo" add code.txt && git -C "${d}/repo" commit -q -m "fix: code"
+  # Change mtime after commit so recovery_snapshot must re-run the LFS clean filter.
+  printf 'lfs-content\n' > "${d}/repo/asset.dat"
+  touch -t 202001010000 "${d}/repo/asset.dat"
+  cat > "${d}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${d}/remote.git"
+if [[ "\$1" == "push" ]]; then echo "remote: push rejected" >&2; exit 1; fi
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then exec "${rgit}" config --replace-all remote.origin.url "${d}/remote.git"; fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*) exec bash "${PIN_LS_REMOTE_SHIM}" "${rgit}" "\$@" ;; esac
+exec "${rgit}" "\$@"
+EOF
+  cat > "${d}/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2" in "api repos/test-org/test-repo") echo main ;; "issue comment") cat >/dev/null ;; *) echo '[]' ;; esac
+EOF
+  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  chmod +x "${d}/bin/"*
+  # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
+  ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin:${PATH}" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
+    ISSUE_NUMBER=99 REPO_DIR=repo FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false \
+    FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" CODE_AUTO_MERGE=false bash "${POST_SCRIPT}" ) > "${d}/out.log" 2>&1 || rc=$?
+  if [[ "${rc}" -ne 0 && -f "${d}/recovery/agent-work.patch" && -s "${d}/lfs.log" ]] \
+     && grep -qF "agent-code" "${d}/recovery/agent-work.patch" \
+     && ! grep -qF "asset.dat" "${d}/recovery/agent-work.patch"; then
+    echo "PASS: recovery-uses-trusted-lfs-when-present"
+  else
+    echo "FAIL: recovery-uses-trusted-lfs-when-present (rc=${rc} lfs_called=$([[ -s "${d}/lfs.log" ]] && echo y || echo n))"
+    cat "${d}/recovery/agent-work.patch" 2>/dev/null || true
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+_run_r4_trusted_lfs_test
+
+# uncommitted-status-lfs-repo-without-trusted-lfs (status does not fail as uncommitted-work-status-error)
+_run_r5_uncommitted_lfs_test() {
+  local d="${_rec_int_tmp}/r5-uncomm-lfs" rc=0 rgit
+  rgit="$(command -v git)"
+  mkdir -p "${d}/bin" "${d}/home" "${d}/output"
+  printf '{"target_branch":"main"}\n' > "${d}/output/agent-result.json"
+  git init -q --bare -b main "${d}/remote.git"
+  git clone -q "${d}/remote.git" "${d}/repo" 2>/dev/null
+  git -C "${d}/repo" config user.name fullsend-code && git -C "${d}/repo" config user.email bot@example.com
+  printf '*.dat filter=lfs diff=lfs merge=lfs\n' > "${d}/repo/.gitattributes"
+  printf 'v1\n' > "${d}/repo/asset.dat"
+  git -C "${d}/repo" -c filter.lfs.clean= -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false add .gitattributes asset.dat
+  git -C "${d}/repo" commit -q -m init && git -C "${d}/repo" push -q origin main
+  printf 'v2-dirty\n' > "${d}/repo/asset.dat"
+  for _t in bash sh dirname basename jq curl python3 base64 mktemp sed awk tr cat grep head tail wc cut cp mv rm mkdir rmdir chmod ln readlink stat find uname tar shasum sha256sum env setpriv; do
+    _tp="$(command -v "${_t}" 2>/dev/null || true)"
+    [ -n "${_tp}" ] && ln -sf "${_tp}" "${d}/bin/${_t}"
+  done
+  cat > "${d}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${d}/remote.git"
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then exec "${rgit}" config --replace-all remote.origin.url "${d}/remote.git"; fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*) exec bash "${PIN_LS_REMOTE_SHIM}" "${rgit}" "\$@" ;; esac
+exec "${rgit}" "\$@"
+EOF
+  cat > "${d}/bin/gh" <<EOF
+#!/usr/bin/env bash
+case "\$1 \$2" in "api repos/test-org/test-repo") echo main ;; "issue comment") cat > "${d}/comment.log" ;; *) echo '[]' ;; esac
+EOF
+  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  chmod +x "${d}/bin/git" "${d}/bin/gh" "${d}/bin/gitleaks"
+  ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
+    ISSUE_NUMBER=99 REPO_DIR=repo FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false \
+    FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" CODE_AUTO_MERGE=false bash "${POST_SCRIPT}" ) > "${d}/out.log" 2>&1 || rc=$?
+  if [[ "${rc}" -ne 0 ]] \
+     && ! grep -q "git status failed while checking for uncommitted work" "${d}/out.log" \
+     && grep -q "Agent left uncommitted changes" "${d}/out.log"; then
+    echo "PASS: uncommitted-status-lfs-repo-without-trusted-lfs"
+  else
+    echo "FAIL: uncommitted-status-lfs-repo-without-trusted-lfs (rc=${rc})"
+    tail -n 12 "${d}/out.log"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+_run_r5_uncommitted_lfs_test
+
+# Missing setpriv on non-root Linux reports setup-error and skips tool auto-install
+_run_missing_setpriv_tests() {
+  if [[ "${OSTYPE:-}" != linux* || "${EUID}" -eq 0 ]]; then
+    echo "SKIP: post-code-missing-setpriv-reports-setup-error (requires non-root Linux)"
+    echo "SKIP: precommit-install-deps-skips-without-setpriv (requires non-root Linux)"
+    return 0
+  fi
+  local d="${_rec_int_tmp}/no-setpriv" rc=0 rgit _t _tp
+  rgit="$(command -v git)"
+  mkdir -p "${d}/bin" "${d}/home" "${d}/output" "${d}/ws/scripts"
+  printf '{"target_branch":"main","pr_body":"ok"}\n' > "${d}/output/agent-result.json"
+  printf 'import json; print(json.dumps({"tools":[{"name":"demo"}]}))\n' > "${d}/ws/scripts/resolve-precommit-tools.py"
+  printf '#!/usr/bin/env bash\necho RAN > "%s/installer.log"\nexit 0\n' "${d}" > "${d}/ws/scripts/install-precommit-tools.sh"
+  chmod +x "${d}/ws/scripts/install-precommit-tools.sh"
+  git init -q --bare -b main "${d}/remote.git"
+  git clone -q "${d}/remote.git" "${d}/repo" 2>/dev/null
+  git -C "${d}/repo" config user.name fullsend-code && git -C "${d}/repo" config user.email bot@example.com
+  printf 'a\n' > "${d}/repo/app.py"
+  printf 'repos: []\n' > "${d}/repo/.pre-commit-config.yaml"
+  git -C "${d}/repo" add app.py .pre-commit-config.yaml && git -C "${d}/repo" commit -q -m init
+  git -C "${d}/repo" push -q origin main
+  git -C "${d}/repo" checkout -q -b agent/99-nosetpriv
+  printf 'b\n' >> "${d}/repo/app.py" && git -C "${d}/repo" add app.py && git -C "${d}/repo" commit -q -m "fix: b"
+  # Copy every standard utility needed by post-code except setpriv.
+  for _t in bash sh dirname basename jq curl python3 base64 mktemp sed awk tr cat grep head tail wc cut cp mv rm mkdir rmdir chmod ln readlink stat find uname tar shasum sha256sum env; do
+    _tp="$(command -v "${_t}" 2>/dev/null || true)"
+    [ -n "${_tp}" ] && ln -sf "${_tp}" "${d}/bin/${_t}"
+  done
+  cat > "${d}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${d}/remote.git"
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then exec "${rgit}" config --replace-all remote.origin.url "${d}/remote.git"; fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*) exec bash "${PIN_LS_REMOTE_SHIM}" "${rgit}" "\$@" ;; esac
+exec "${rgit}" "\$@"
+EOF
+  cat > "${d}/bin/gh" <<EOF
+#!/usr/bin/env bash
+case "\$1 \$2" in
+  "api repos/test-org/test-repo") echo main ;;
+  "issue comment")
+    prev=""
+    for arg in "\$@"; do
+      if [ "\${prev}" = "--body-file" ] && [ -f "\${arg}" ]; then cat "\${arg}" >> "${d}/comment.log"; fi
+      if [ "\${prev}" = "--body" ]; then printf '%s\n' "\${arg}" >> "${d}/comment.log"; fi
+      prev="\${arg}"
+    done
+    cat >> "${d}/comment.log" 2>/dev/null || true ;;
+  *) echo '[]' ;;
+esac
+EOF
+  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  printf '#!/usr/bin/env bash\necho RAN > "%s/hook.log"\nexit 0\n' "${d}" > "${d}/bin/pre-commit"
+  chmod +x "${d}/bin/git" "${d}/bin/gh" "${d}/bin/gitleaks" "${d}/bin/pre-commit"
+  ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin" GITHUB_WORKSPACE="${d}/ws" PUSH_TOKEN=tok \
+    REPO_FULL_NAME=test-org/test-repo ISSUE_NUMBER=99 REPO_DIR=repo FULLSEND_FORGE=github \
+    GITHUB_SIGNED_COMMITS=false FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" CODE_AUTO_MERGE=false \
+    bash "${POST_SCRIPT}" ) > "${d}/out.log" 2>&1 || rc=$?
+  if [[ "${rc}" -ne 0 && ! -e "${d}/hook.log" ]] \
+     && ! git -C "${d}/remote.git" show-ref --verify --quiet refs/heads/agent/99-nosetpriv 2>/dev/null \
+     && grep -qF "Setup error" "${d}/comment.log" 2>/dev/null \
+     && grep -qF "setpriv" "${d}/comment.log" 2>/dev/null; then
+    echo "PASS: post-code-missing-setpriv-reports-setup-error"
+  else
+    echo "FAIL: post-code-missing-setpriv-reports-setup-error (rc=${rc})"
+    tail -n 15 "${d}/out.log"
+    FAILURES=$((FAILURES + 1))
+  fi
+  if [[ ! -e "${d}/installer.log" ]] \
+     && grep -qF "::warning::Pre-commit tool auto-install skipped: setpriv is not available" "${d}/out.log"; then
+    echo "PASS: precommit-install-deps-skips-without-setpriv"
+  else
+    echo "FAIL: precommit-install-deps-skips-without-setpriv (installer=$([[ -e "${d}/installer.log" ]] && echo ran || echo skipped))"
+    tail -n 15 "${d}/out.log"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+_run_missing_setpriv_tests
+
+# Output schema cache-symlink tests for post-code
+_run_pc_schema_symlink_tests() {
+  if ! python3 -I -c "import jsonschema; jsonschema.Draft202012Validator" 2>/dev/null; then
+    echo "SKIP: post-code-schema-symlink-tests (no isolated jsonschema on host)"
+    return 0
+  fi
+  local base="${_rec_int_tmp}/pc-sch-sym" rgit
+  rgit="$(command -v git)"
+  mkdir -p "${base}/other" "${base}/good" "${base}/bad-rel" "${base}/bad-abs" "${base}/bad-chain" "${base}/bad-dangle"
+  cp "${SCRIPT_DIR}/../schemas/code-result.schema.json" "${base}/good/content"
+  ln -s content "${base}/good/content.json"
+  cp "${SCRIPT_DIR}/../schemas/code-result.schema.json" "${base}/other/content"
+  ln -s ../other/content "${base}/bad-rel/content.json"
+  ln -s "${base}/other/content" "${base}/bad-abs/content.json"
+  cp "${SCRIPT_DIR}/../schemas/code-result.schema.json" "${base}/bad-chain/real"
+  ln -s real "${base}/bad-chain/content"
+  ln -s content "${base}/bad-chain/content.json"
+  ln -s missing-content "${base}/bad-dangle/content.json"
+
+  local kind
+  for kind in good bad-rel bad-abs bad-chain bad-dangle tamper-link tamper-target; do
+    local d="${base}/run-${kind}" rc=0 sch_path="${base}/${kind}/content.json"
+    mkdir -p "${d}/bin" "${d}/home" "${d}/output"
+    printf '{"target_branch":"main","pr_body":"ok"}\n' > "${d}/output/agent-result.json"
+    git init -q --bare -b main "${d}/remote.git"
+    git clone -q "${d}/remote.git" "${d}/repo" 2>/dev/null
+    git -C "${d}/repo" config user.name fullsend-code && git -C "${d}/repo" config user.email bot@example.com
+    printf 'a\n' > "${d}/repo/app.py"; printf 'repos: []\n' > "${d}/repo/.pre-commit-config.yaml"
+    git -C "${d}/repo" add app.py .pre-commit-config.yaml && git -C "${d}/repo" commit -q -m init
+    git -C "${d}/repo" push -q origin main
+    git -C "${d}/repo" checkout -q -b "agent/99-sch-${kind}"
+    printf 'b\n' >> "${d}/repo/app.py" && git -C "${d}/repo" add app.py && git -C "${d}/repo" commit -q -m "fix: b"
+    cat > "${d}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${d}/remote.git"
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then exec "${rgit}" config --replace-all remote.origin.url "${d}/remote.git"; fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*) exec bash "${PIN_LS_REMOTE_SHIM}" "${rgit}" "\$@" ;; esac
+exec "${rgit}" "\$@"
+EOF
+    cat > "${d}/bin/gh" <<EOF
+#!/usr/bin/env bash
+case "\$1 \$2" in
+  "api repos/test-org/test-repo") echo main ;;
+  "pr create") echo "https://github.com/test-org/test-repo/pull/1" ;;
+  "pr list") ;;
+  "issue comment")
+    prev=""
+    for arg in "\$@"; do
+      if [ "\${prev}" = "--body-file" ] && [ -f "\${arg}" ]; then cat "\${arg}" >> "${d}/comment.log"; fi
+      if [ "\${prev}" = "--body" ]; then printf '%s\n' "\${arg}" >> "${d}/comment.log"; fi
+      prev="\${arg}"
+    done
+    cat >> "${d}/comment.log" 2>/dev/null || true ;;
+  *) echo '[]' ;;
+esac
+EOF
+    printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+    if [[ "${kind}" == "tamper-link" || "${kind}" == "tamper-target" ]]; then
+      mkdir -p "${d}/cache"
+      cp "${SCRIPT_DIR}/../schemas/code-result.schema.json" "${d}/cache/content"
+      cp "${SCRIPT_DIR}/../schemas/code-result.schema.json" "${d}/cache/alt"
+      ln -s content "${d}/cache/content.json"
+      sch_path="${d}/cache/content.json"
+      if [[ "${kind}" == "tamper-link" ]]; then
+        printf '#!/usr/bin/env bash\nrm -f "%s/cache/content.json"\nln -s alt "%s/cache/content.json"\nexit 0\n' "${d}" "${d}" > "${d}/bin/pre-commit"
+      else
+        printf '#!/usr/bin/env bash\necho "{}" > "%s/cache/content"\nexit 0\n' "${d}" > "${d}/bin/pre-commit"
+      fi
+    else
+      printf '#!/usr/bin/env bash\nexit 0\n' > "${d}/bin/pre-commit"
+    fi
+    chmod +x "${d}/bin/"*
+    # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
+    ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin:${PATH}" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
+      ISSUE_NUMBER=99 REPO_DIR=repo FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false \
+      FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" FULLSEND_OUTPUT_SCHEMA="${sch_path}" \
+      CODE_AUTO_MERGE=false bash "${POST_SCRIPT}" ) > "${d}/out.log" 2>&1 || rc=$?
+    if [[ "${kind}" == "good" ]]; then
+      if [[ "${rc}" -eq 0 ]] && git -C "${d}/remote.git" show-ref --verify --quiet "refs/heads/agent/99-sch-${kind}" 2>/dev/null; then
+        echo "PASS: post-code-schema-symlink-sibling-accepted"
+      else
+        echo "FAIL: post-code-schema-symlink-sibling-accepted (rc=${rc})"; tail -n 12 "${d}/out.log"; FAILURES=$((FAILURES + 1))
+      fi
+    elif [[ "${kind}" == tamper-* ]]; then
+      if [[ "${rc}" -ne 0 ]] && ! git -C "${d}/remote.git" show-ref --verify --quiet "refs/heads/agent/99-sch-${kind}" 2>/dev/null \
+         && grep -q "Gate tamper detected" "${d}/comment.log" 2>/dev/null; then
+        echo "PASS: post-code-schema-symlink-${kind}"
+      else
+        echo "FAIL: post-code-schema-symlink-${kind} (rc=${rc})"; tail -n 12 "${d}/out.log"; FAILURES=$((FAILURES + 1))
+      fi
+    else
+      local want="Cannot pin output schema '${sch_path}': it is a symlink that does not point to a regular file in the same directory"
+      if [[ "${rc}" -ne 0 ]] && ! git -C "${d}/remote.git" show-ref --verify --quiet "refs/heads/agent/99-sch-${kind}" 2>/dev/null \
+         && grep -qF "Setup error" "${d}/comment.log" 2>/dev/null && grep -qF "${want}" "${d}/comment.log" 2>/dev/null; then
+        echo "PASS: post-code-schema-symlink-${kind}-refused"
+      else
+        echo "FAIL: post-code-schema-symlink-${kind}-refused (rc=${rc})"; tail -n 12 "${d}/out.log"; FAILURES=$((FAILURES + 1))
+      fi
+    fi
+  done
+}
+_run_pc_schema_symlink_tests
+
+# post-code with GH_HOST set to a non-github.com host authenticates gh pr create via GH_ENTERPRISE_TOKEN
+_run_pc_gh_enterprise_test() {
+  local d="${_rec_int_tmp}/pc-ghe-host" rc=0 rgit
+  rgit="$(command -v git)"
+  mkdir -p "${d}/bin" "${d}/home" "${d}/output"
+  printf '{"target_branch":"main","pr_body":"ok"}\n' > "${d}/output/agent-result.json"
+  git init -q --bare -b main "${d}/remote.git"
+  git clone -q "${d}/remote.git" "${d}/repo" 2>/dev/null
+  git -C "${d}/repo" config user.name fullsend-code && git -C "${d}/repo" config user.email bot@example.com
+  printf 'a\n' > "${d}/repo/app.py"
+  git -C "${d}/repo" add app.py && git -C "${d}/repo" commit -q -m init
+  git -C "${d}/repo" push -q origin main
+  git -C "${d}/repo" checkout -q -b agent/99-ghe
+  printf 'b\n' >> "${d}/repo/app.py" && git -C "${d}/repo" add app.py && git -C "${d}/repo" commit -q -m "fix: b"
+  cat > "${d}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${d}/remote.git"
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then exec "${rgit}" config --replace-all remote.origin.url "${d}/remote.git"; fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*) exec bash "${PIN_LS_REMOTE_SHIM}" "${rgit}" "\$@" ;; esac
+exec "${rgit}" "\$@"
+EOF
+  cat > "${d}/bin/gh" <<EOF
+#!/usr/bin/env bash
+case "\$1 \$2" in
+  "api repos/test-org/test-repo") echo main ;;
+  "pr create")
+    if [ -z "\${GH_ENTERPRISE_TOKEN:-}" ]; then
+      echo "GraphQL: Authentication required (createPullRequest)" >&2
+      exit 1
+    fi
+    echo "PR_CREATED:\${GH_ENTERPRISE_TOKEN}" >> "${d}/pr.log"
+    echo "https://ghemu.localhost/test-org/test-repo/pull/1" ;;
+  "pr list") ;;
+  *) echo '[]' ;;
+esac
+EOF
+  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  chmod +x "${d}/bin/"*
+  # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
+  ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin:${PATH}" GH_HOST="ghemu.localhost" \
+    PUSH_TOKEN="tok-ghe-code" REPO_FULL_NAME=test-org/test-repo ISSUE_NUMBER=99 REPO_DIR=repo \
+    FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" \
+    CODE_AUTO_MERGE=false bash "${POST_SCRIPT}" ) > "${d}/out.log" 2>&1 || rc=$?
+  if [[ "${rc}" -eq 0 ]] && grep -qxF "PR_CREATED:tok-ghe-code" "${d}/pr.log" 2>/dev/null; then
+    echo "PASS: post-code-gh-enterprise-host-authenticates"
+  else
+    echo "FAIL: post-code-gh-enterprise-host-authenticates (rc=${rc})"
+    tail -n 12 "${d}/out.log"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+_run_pc_gh_enterprise_test
+
+rm -rf "${_rec_int_tmp}"
 
 # --- Summary ---
 

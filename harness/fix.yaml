@@ -74,7 +74,7 @@ post_script: scripts/post-fix.sh
 
 validation_loop:
   script: scripts/validate-code-output.sh
-  preflight_check: 'python3 -c "import jsonschema"'
+  preflight_check: 'python3 -I -c "import jsonschema; jsonschema.Draft202012Validator"'
   schema: schemas/fix-result.schema.json
   max_iterations: 2
   feedback_mode: append

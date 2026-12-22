@@ -33,6 +33,8 @@ source "${SCRIPT_DIR}/lib/prescript-output.lib.sh"
 source "${SCRIPT_DIR}/lib/code-ops.lib.sh"
 # shellcheck source=lib/github-triage-images.lib.sh
 source "${SCRIPT_DIR}/lib/github-triage-images.lib.sh"
+# shellcheck source=lib/runner-usr-owner.lib.sh
+source "${SCRIPT_DIR}/lib/runner-usr-owner.lib.sh"
 
 # Sanitize a value for safe interpolation into logged output. Strips ANSI
 # escapes, control chars, and newlines, and escapes :: and % so an
@@ -92,6 +94,8 @@ echo "Input validation passed:"
 echo "  ISSUE_NUMBER=${ISSUE_NUMBER}"
 echo "  REPO_FULL_NAME=${REPO_FULL_NAME}"
 echo "  ISSUE_URL=${ISSUE_URL}"
+
+runner_restore_usr_owner
 
 # A GitHub run stages the issue images below, but the skip exits come first,
 # and under a CLI that predates the pre-script output protocol a skipped run
