@@ -1,0 +1,8 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic xtrace credentials in script tests"
+condition = "AND"
+paths = ['''^scripts/(pre-code-jira|post-code)-test\.sh$''']
+regexes = ['''^xtrace-secret-''']
