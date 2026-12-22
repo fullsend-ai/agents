@@ -258,9 +258,11 @@ chmod +x "${TMP_ROOT}/bin/gh"
 
 # fullsend stub: `bot-role` answers from MOCK_BOT_ROLES (a JSON object
 # mapping comment node ids to registered roles) only when --entity matches
-# MOCK_EXPECTED_ENTITY. An unmapped comment, a wrong entity, or
-# MOCK_BOT_ROLE_FAIL exits non-zero with empty stdout — the real command's
-# cannot-answer behaviour, which a caller must treat as fail-closed.
+# MOCK_EXPECTED_ENTITY. An unmapped comment, a wrong entity,
+# MOCK_BOT_ROLE_FAIL (every lookup) or MOCK_BOT_ROLE_FAIL_COMMENTS (a
+# space-separated list of node ids) exits non-zero with empty stdout — the
+# real command's cannot-answer behaviour, which a caller must treat as
+# fail-closed.
 cat > "${TMP_ROOT}/bin/fullsend" <<'EOF'
 #!/usr/bin/env bash
 if [[ "$1" == "bot-role" ]]; then
@@ -276,6 +278,9 @@ if [[ "$1" == "bot-role" ]]; then
     esac
   done
   [[ -n "${MOCK_BOT_ROLE_FAIL:-}" ]] && exit 1
+  case " ${MOCK_BOT_ROLE_FAIL_COMMENTS:-} " in
+    *" ${comment} "*) exit 1 ;;
+  esac
   [[ -n "${comment}" && "${entity}" == "${MOCK_EXPECTED_ENTITY:-}" ]] || exit 1
   role="$(printf '%s' "${MOCK_BOT_ROLES}" | jq -r --arg c "${comment}" '.[$c] // empty')"
   [[ -n "${role}" ]] || exit 1
@@ -492,6 +497,74 @@ else
     fail "the no-marker run does not skip the review — the run did not proceed:"
     cat "${TMP_ROOT}/stdout-nomarker.log"
   fi
+fi
+
+if [[ ${FAILURES} -gt 0 ]]; then
+  echo "${FAILURES} test(s) failed"
+  exit 1
+fi
+
+# (5) Mixed outcome: the newest marker comment's bot-role lookup cannot
+# complete while the older one would resolve to review. The search must stop
+# at the failed lookup: the handoff file stays empty (an older assessment
+# never silently stands in for the unanswerable newest one), the
+# verification notice is emitted, and the review still proceeds.
+jq -n --arg m "${MARKER}" '[
+  {id: 50, node_id: "IC_mixed_older_review",
+   body: ($m + "\n**Risk Assessment: low (1/5)**"),
+   performed_via_github_app: {slug: "acme-reviewer"},
+   user: {login: "acme-reviewer[bot]", type: "Bot"},
+   created_at: "2026-12-01T10:00:00Z", updated_at: "2026-12-01T10:00:00Z",
+   html_url: "https://github.com/test-org/test-repo/issues/50"},
+  {id: 51, node_id: "IC_mixed_newest_unverified",
+   body: ($m + "\n**Risk Assessment: high (4/5)**"),
+   performed_via_github_app: {slug: "acme-reviewer"},
+   user: {login: "acme-reviewer[bot]", type: "Bot"},
+   created_at: "2026-12-01T10:05:00Z", updated_at: "2026-12-01T10:05:00Z",
+   html_url: "https://github.com/test-org/test-repo/issues/51"}
+]' > "${TMP_ROOT}/comments-mixed.json"
+run_prereview mixed "${TMP_ROOT}/comments-mixed.json" \
+  '{"IC_mixed_older_review":"review","IC_mixed_newest_unverified":"review"}' \
+  MOCK_BOT_ROLE_FAIL_COMMENTS="IC_mixed_newest_unverified"
+if [[ ${PREREVIEW_RC} -ne 0 ]]; then
+  fail "a failed lookup on the newest assessment stops the search — pre-review.sh exited ${PREREVIEW_RC}"
+  cat "${TMP_ROOT}/stdout-mixed.log"
+else
+  if [[ ! -s "${TMP_ROOT}/prior-risk-mixed.json" ]]; then
+    pass "a failed lookup on the newest assessment passes no older one on (the search stops)"
+  else
+    fail "a failed lookup on the newest assessment passes no older one on — PRIOR_RISK_FILE still holds:"
+    cat "${TMP_ROOT}/prior-risk-mixed.json"
+  fi
+  if grep -qF "could not be verified" "${TMP_ROOT}/stdout-mixed.log"; then
+    pass "the failed lookup emits the verification notice"
+  else
+    fail "the failed lookup emits the verification notice — the notice is missing:"
+    cat "${TMP_ROOT}/stdout-mixed.log"
+  fi
+  if grep -qF "proceeding with review agent" "${TMP_ROOT}/stdout-mixed.log"; then
+    pass "the failed lookup does not skip the review run"
+  else
+    fail "the failed lookup does not skip the review run — the run did not proceed:"
+    cat "${TMP_ROOT}/stdout-mixed.log"
+  fi
+fi
+
+# (6) Companion: a confirmed no_match on the newest marker comment is a
+# successful lookup, not a failure — the walk continues past it and the
+# older verified assessment is still handed on.
+run_prereview mixed-nomatch "${TMP_ROOT}/comments-mixed.json" \
+  '{"IC_mixed_older_review":"review","IC_mixed_newest_unverified":"no_match"}'
+if [[ ${PREREVIEW_RC} -ne 0 ]]; then
+  fail "a no_match on the newest assessment still allows the older verified one — pre-review.sh exited ${PREREVIEW_RC}"
+  cat "${TMP_ROOT}/stdout-mixed-nomatch.log"
+elif jq -e --argjson want 50 --arg m "${MARKER}" \
+    'type == "object" and .id == $want and (.body | contains($m)) and (.body | contains("**Risk Assessment: low (1/5)**"))' \
+    "${TMP_ROOT}/prior-risk-mixed-nomatch.json" >/dev/null 2>&1; then
+  pass "a no_match on the newest assessment still allows the older verified one"
+else
+  fail "a no_match on the newest assessment still allows the older verified one — PRIOR_RISK_FILE does not hold comment 50:"
+  cat "${TMP_ROOT}/prior-risk-mixed-nomatch.json"
 fi
 
 if [[ ${FAILURES} -gt 0 ]]; then
