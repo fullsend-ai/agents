@@ -455,7 +455,9 @@ fi
 # so the file stays empty. Anything else — a wrong role, no_match, or a
 # lookup that cannot complete — leaves the file empty too: fail closed.
 # The listing walks the marker comments newest-first and stops at the first
-# verified one, so forged markers after it cost nothing.
+# verified one, so forged markers after it cost nothing — and at a lookup
+# that cannot complete, which fails closed the same way instead of silently
+# using an older assessment in place of the unanswerable newest one.
 # ---------------------------------------------------------------------------
 if [[ -n "${PRIOR_RISK_FILE:-}" ]]; then
   if [[ "${REVIEW_RISK_ASSESSMENT_ENABLED:-false}" == "true" && "${FULLSEND_FORGE}" == "github" ]]; then
@@ -471,7 +473,10 @@ if [[ -n "${PRIOR_RISK_FILE:-}" ]]; then
       _prior_risk_node_id="$(printf '%s' "${_prior_risk_comment}" | jq -r '.node_id')"
       _prior_risk_role=""
       if ! _prior_risk_role="$(fullsend bot-role --entity "${FULLSEND_ENTITY_ID:-}" --comment "${_prior_risk_node_id}" 2>/dev/null)"; then
+        # a lookup that cannot complete stops the search: an older
+        # assessment must never silently stand in for the newest one
         _prior_risk_lookup_failed=true
+        break
       fi
       if [[ "${_prior_risk_role}" == "review" ]]; then
         _prior_risk_verified="${_prior_risk_comment}"
