@@ -376,6 +376,28 @@ for case_name in gitfile commondir alternates sym-config sym-head sym-refs unpar
   assert_eq "layout-${case_name}-refused" "1" "${rc}"
 done
 
+# Unparseable .git/config names the file and carries git's sanitized error;
+# other layout problems keep the generic message.
+r="${WORK}/r-unparse"; mk_repo "${r}"
+printf '[broken\n' > "${r}/.git/config"
+up_out="$(run_repo_check "${r}")" || true
+up_line="$(printf '%s\n' "${up_out}" | grep -F 'clean_room_repo:' || true)"
+assert_contains "layout-unparseable-names-file" "::error::clean_room_repo: git cannot parse .git/config: " "${up_line}"
+assert_contains "layout-unparseable-includes-git-error" "bad config line 1" "${up_line}"
+assert_not_contains "layout-unparseable-no-generic-message" "invalid git repository layout or config" "${up_line}"
+# _cr_log_text gives one line with workflow commands neutralized, with and
+# without post-failure-report.lib.sh's _sanitize_workflow_value loaded.
+lt_in=$'a::error::b\x01c\nd%'
+assert_eq "log-text-sanitized-fallback" "aerrorb c d%25" \
+  "$(bash -c 'source "$1"; source "$2"; _cr_log_text "$3"' _ "${GATE_LIB}" "${CR_LIB}" "${lt_in}")"
+assert_eq "log-text-sanitized-workflow-value" "aerrorbc d%25" \
+  "$(bash -c 'source "$1"; source "$2"; source "$3"; _cr_log_text "$4"' _ "${GATE_LIB}" "${CR_LIB}" \
+     "${CR_LIB%/*}/post-failure-report.lib.sh" "${lt_in}")"
+r="${WORK}/r-generic-layout"; mk_repo "${r}"
+printf '../other\n' > "${r}/.git/commondir"
+assert_contains "layout-other-problem-keeps-generic-message" \
+  "::error::clean_room_repo: invalid git repository layout or config" "$(run_repo_check "${r}" || true)"
+
 # Preexisting config.worktree is removed at entry and has no effect; appearing during gate triggers tamper
 r="${WORK}/r-wt"; mk_repo "${r}"
 printf '[core]\n\thooksPath = /tmp/evil\n' > "${r}/.git/config.worktree"

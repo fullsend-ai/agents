@@ -2689,6 +2689,31 @@ else
     "${_pin_deleted_dir}" "${_pin_deleted_log}" "${_pin_deleted_rc}"
 fi
 
+# A .gitleaks.toml symlink on the target branch stops the scan with the
+# configuration sentence, not the finding sentence, and the log names the file.
+_scan_cfg_dir="${SEC_CODE_TMPDIR}/run-scan-config-error"
+setup_sec_code_repo "${_scan_cfg_dir}" "agent/99-test-fix"
+${REAL_GIT} clone -q "${_scan_cfg_dir}/remote.git" "${_scan_cfg_dir}/upstream-seed"
+ln -s README.md "${_scan_cfg_dir}/upstream-seed/.gitleaks.toml"
+sec_fixture_git -C "${_scan_cfg_dir}/upstream-seed" add .gitleaks.toml
+sec_fixture_git -C "${_scan_cfg_dir}/upstream-seed" -c user.email=u@example.com -c user.name=U \
+  commit -q -m "upstream: symlinked scan config"
+sec_fixture_git -C "${_scan_cfg_dir}/upstream-seed" push -q origin main
+_scan_cfg_log="${SEC_CODE_TMPDIR}/stdout-scan-config-error.log"
+_scan_cfg_rc="$(run_target_pin_post_code "${_scan_cfg_dir}" "${_scan_cfg_log}")"
+if [ "${_scan_cfg_rc}" -eq 0 ]; then
+  echo "FAIL: scan-config-error-comment — run exited 0"; cat "${_scan_cfg_log}"; FAILURES=$((FAILURES + 1))
+elif ! grep -qF ".gitleaks.toml must be a regular file on the target branch" "${_scan_cfg_log}"; then
+  echo "FAIL: scan-config-error-comment — log does not name .gitleaks.toml"; cat "${_scan_cfg_log}"; FAILURES=$((FAILURES + 1))
+elif ! grep -qF "The secret scan configuration on the target branch could not be loaded, so nothing was pushed. The workflow log names the file." "${_scan_cfg_log}" \
+     || grep -qF "Secret scan blocked the push. See workflow logs for details." "${_scan_cfg_log}"; then
+  echo "FAIL: scan-config-error-comment — comment does not use the configuration sentence"; cat "${_scan_cfg_log}"; FAILURES=$((FAILURES + 1))
+elif [ "$(target_pin_branch_pushed "${_scan_cfg_dir}")" = "yes" ]; then
+  echo "FAIL: scan-config-error-comment — branch published"; cat "${_scan_cfg_log}"; FAILURES=$((FAILURES + 1))
+else
+  echo "PASS: scan-config-error-comment"
+fi
+
 # A reference-transaction hook in the downloaded repository that moves the
 # target ref back onto C1 whenever it changes must not affect the pin: the
 # fetch runs with repository hooks off and the pinned SHA is the one the

@@ -1041,9 +1041,11 @@ fi
 
 SCAN_RANGE="${MERGE_BASE}..HEAD"
 
-if ! GITLEAKS_OUTPUT="$(gitleaks_range_scan "${SCAN_RANGE}" 2>&1)"; then
+GITLEAKS_RC=0
+GITLEAKS_OUTPUT="$(gitleaks_range_scan "${SCAN_RANGE}" 2>&1)" || GITLEAKS_RC=$?
+if [ "${GITLEAKS_RC}" -ne 0 ]; then
   print_sanitized_gha_log "${GITLEAKS_OUTPUT}" stderr
-  post_fail_to_issue secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
+  post_fail_to_issue secret-scan "$(post_failure_secret_scan_message "${GITLEAKS_RC}")"
 fi
 echo "Secret scan passed — no leaks in agent's commit(s)"
 
@@ -1106,7 +1108,7 @@ if gate_tampered; then
   post_fail_to_issue gate-tamper "${GATE_TAMPER}"
 fi
 if [ "${PRECOMMIT_GATE_SECRET_FAIL}" = "true" ]; then
-  post_fail_to_issue secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
+  post_fail_to_issue secret-scan "${PRECOMMIT_GATE_DETAIL}"
 fi
 if [ "${PRECOMMIT_GATE_SIGNOFF_FAIL}" = "true" ]; then
   post_fail_to_issue "${PRECOMMIT_GATE_CATEGORY}" "${PRECOMMIT_GATE_DETAIL}"

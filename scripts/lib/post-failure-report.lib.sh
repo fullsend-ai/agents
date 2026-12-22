@@ -49,6 +49,7 @@ POST_FAILURE_DETAIL="${POST_FAILURE_DETAIL:-}"
 # a fresh comment when they actively retry.
 POST_FAILURE_REPORTED=false
 POST_FAILURE_SECRET_SCAN_MESSAGE="Secret scan blocked the push. See workflow logs for details."
+POST_FAILURE_SECRET_SCAN_CONFIG_MESSAGE="The secret scan configuration on the target branch could not be loaded, so nothing was pushed. The workflow log names the file."
 # Set by an optional post_failure_capture_recovery hook (post-code and
 # post-fix each define one) before the failure comment is built. NOTE is
 # appended to the comment;
@@ -68,6 +69,17 @@ _sanitize_workflow_value() {
   value="${value//%/%25}"
   value="${value//::/}"
   printf '%s' "${value}"
+}
+
+# Print the fixed secret-scan sentence for a gitleaks_code_scan or
+# gitleaks_range_scan exit code: the configuration one for
+# GITLEAKS_CONFIG_ERROR_RC (gitleaks-install.lib.sh), otherwise the finding one.
+post_failure_secret_scan_message() {
+  if [ -n "${GITLEAKS_CONFIG_ERROR_RC:-}" ] && [ "$1" = "${GITLEAKS_CONFIG_ERROR_RC}" ]; then
+    printf '%s' "${POST_FAILURE_SECRET_SCAN_CONFIG_MESSAGE}"
+  else
+    printf '%s' "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
+  fi
 }
 
 # Neutralize line-start GHA workflow commands in comment bodies without
@@ -274,7 +286,10 @@ build_post_failure_comment() {
   env_note="$(post_failure_security_note "${category}")"
   run_url="$(post_failure_workflow_run_url "${repo_full_name}")"
 
-  if [ "${category}" = "secret-scan" ]; then
+  # secret-scan posts only one of two fixed sentences, never the detail text.
+  if [ "${category}" = "secret-scan" ] && [ "${detail}" = "${POST_FAILURE_SECRET_SCAN_CONFIG_MESSAGE}" ]; then
+    sanitized_detail="${POST_FAILURE_SECRET_SCAN_CONFIG_MESSAGE}"
+  elif [ "${category}" = "secret-scan" ]; then
     sanitized_detail="${POST_FAILURE_SECRET_SCAN_MESSAGE}"
   else
     sanitized_detail="$(sanitize_failure_detail "${detail}")"

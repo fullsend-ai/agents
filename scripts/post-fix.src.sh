@@ -434,9 +434,11 @@ if [ "${NO_PUSH}" = "false" ]; then
   # Always walk all parent paths — the only way to see commits on merged side
   # branches, including a secret added then deleted before the merge. Exclude
   # trusted target ancestry: target-branch secrets are not this PR's content.
-  if ! GITLEAKS_OUTPUT="$(gitleaks_range_scan "${SCAN_RANGE} ^${TRUSTED_TARGET_SHA}" 2>&1)"; then
+  GITLEAKS_RC=0
+  GITLEAKS_OUTPUT="$(gitleaks_range_scan "${SCAN_RANGE} ^${TRUSTED_TARGET_SHA}" 2>&1)" || GITLEAKS_RC=$?
+  if [ "${GITLEAKS_RC}" -ne 0 ]; then
     print_sanitized_gha_log "${GITLEAKS_OUTPUT}" stderr
-    post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
+    post_fail_to_pr secret-scan "$(post_failure_secret_scan_message "${GITLEAKS_RC}")"
   fi
 
   # The all-parent scan normally omits merge patches. Explicitly inspect every
@@ -513,10 +515,12 @@ if [ "${NO_PUSH}" = "false" ]; then
         rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
         post_fail_to_pr setup-error "Could not extract added lines of merge commit ${_merge_sha} for the authoritative secret scan"
       fi
-      if ! MERGE_GITLEAKS_OUTPUT="$(gitleaks_code_scan detect --pipe --redact < "${MERGE_ADDED_TMP}" 2>&1)"; then
+      MERGE_GITLEAKS_RC=0
+      MERGE_GITLEAKS_OUTPUT="$(gitleaks_code_scan detect --pipe --redact < "${MERGE_ADDED_TMP}" 2>&1)" || MERGE_GITLEAKS_RC=$?
+      if [ "${MERGE_GITLEAKS_RC}" -ne 0 ]; then
         rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
         print_sanitized_gha_log "${MERGE_GITLEAKS_OUTPUT}" stderr
-        post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
+        post_fail_to_pr secret-scan "$(post_failure_secret_scan_message "${MERGE_GITLEAKS_RC}")"
       fi
     done <<< "${MERGE_COMMITS_IN_RANGE}"
     if [ "${_any_merge_used_cc}" = true ]; then
@@ -531,10 +535,12 @@ if [ "${NO_PUSH}" = "false" ]; then
         rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
         post_fail_to_pr setup-error "Could not extract added lines of HEAD against the trusted target for the authoritative secret scan"
       fi
-      if ! MERGE_GITLEAKS_OUTPUT="$(gitleaks_code_scan detect --pipe --redact < "${MERGE_ADDED_TMP}" 2>&1)"; then
+      MERGE_GITLEAKS_RC=0
+      MERGE_GITLEAKS_OUTPUT="$(gitleaks_code_scan detect --pipe --redact < "${MERGE_ADDED_TMP}" 2>&1)" || MERGE_GITLEAKS_RC=$?
+      if [ "${MERGE_GITLEAKS_RC}" -ne 0 ]; then
         rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
         print_sanitized_gha_log "${MERGE_GITLEAKS_OUTPUT}" stderr
-        post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
+        post_fail_to_pr secret-scan "$(post_failure_secret_scan_message "${MERGE_GITLEAKS_RC}")"
       fi
     fi
     rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
@@ -630,7 +636,7 @@ if [ "${NO_PUSH}" = "false" ]; then
     post_fail_to_pr gate-tamper "${GATE_TAMPER}"
   fi
   if [ "${PRECOMMIT_GATE_SECRET_FAIL}" = "true" ]; then
-    post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
+    post_fail_to_pr secret-scan "${PRECOMMIT_GATE_DETAIL}"
   fi
   if [ "${PRECOMMIT_GATE_SIGNOFF_FAIL}" = "true" ]; then
     post_fail_to_pr "${PRECOMMIT_GATE_CATEGORY}" "${PRECOMMIT_GATE_DETAIL}"

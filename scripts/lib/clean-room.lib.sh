@@ -14,6 +14,7 @@ _CR_ID_AUTHOR_NAME="" _CR_ID_AUTHOR_EMAIL="" _CR_ID_COMMITTER_NAME="" _CR_ID_COM
 _CR_ID_USER_NAME="" _CR_ID_USER_EMAIL=""
 _CR_BASE_SET=0 _CR_BASE_REFS="" _CR_BASE_SYMREF="" _CR_BASE_HEAD="" _CR_BASE_CFG_SHA="" _CR_BASE_OP_STATE=""
 _CR_LAST_PRE_CONFIG_SHA="" _CR_LAST_HAD_WORKTREE_CFG=0
+_CR_CONFIG_PARSE_FILE="" _CR_CONFIG_PARSE_ERROR=""
 
 _CR_STASH_FIXED=" PUSH_TOKEN GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_WORKFLOW_TOKEN REVIEW_TOKEN GITLAB_TOKEN CI_JOB_TOKEN FULLSEND_JOB_TOKEN FULLSEND_FORGE_TOKEN FULLSEND_GITLAB_POLLER_TOKEN FULLSEND_GITLAB_ANALYST_TOKEN FULLSEND_GITLAB_CODER_TOKEN FULLSEND_BOT_ROLE_TOKEN FULLSEND_DISPATCH_SECRET FULLSEND_ID_TOKEN CI_REPOSITORY_URL CI_REGISTRY_PASSWORD CI_DEPENDENCY_PROXY_PASSWORD ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_RUNTIME_TOKEN GOOGLE_APPLICATION_CREDENTIALS GCP_OIDC_TOKEN_FILE FULLSEND_GCP_OIDC_URL FULLSEND_GCP_OIDC_AUTH_FILE CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE OTEL_EXPORTER_OTLP_HEADERS JIRA_TOKEN JIRA_USER_EMAIL FULLSEND_JIRA_TOKEN FULLSEND_JIRA_EMAIL FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET "
 
@@ -364,7 +365,7 @@ _cr_gitconfig_allowed() {
 }
 
 _git_sanitize_dir() {
-  local gd="$1" nested_wt="${2:-}" is_top="${3:-0}" p="" tmp_cfg="" rec="" key="" val="" rc=0 i=0
+  local gd="$1" nested_wt="${2:-}" is_top="${3:-0}" p="" tmp_cfg="" rec="" key="" val="" rc=0 i=0 cfg_err=""
   [[ -d "${gd}" && ! -L "${gd}" && -f "${gd}/config" && ! -L "${gd}/config" && -f "${gd}/HEAD" && ! -L "${gd}/HEAD" ]] || return 1
   for p in "${gd}/refs" "${gd}/info" "${gd}/reftable"; do if [[ -e "${p}" || -L "${p}" ]]; then [[ -d "${p}" && ! -L "${p}" ]] || return 1; fi; done
   for p in "${gd}/commondir" "${gd}/objects/info/alternates"; do [[ ! -e "${p}" && ! -L "${p}" ]] || return 1; done
@@ -379,8 +380,12 @@ _git_sanitize_dir() {
     if [[ "${rec}" == *$'\n'* ]]; then key="${rec%%$'\n'*}"; val="${rec#*$'\n'}"; else key="${rec}"; val="true"; fi
     if _cr_gitconfig_allowed "${key}" "${val}"; then kept_k+=("${key}"); kept_v+=("${val}"); fi
   done < <(git config --file "${gd}/config" --no-includes --null --list 2>/dev/null)
-  git config --file "${gd}/config" --no-includes --null --list >/dev/null 2>&1 || rc=$?
-  if (( rc != 0 )); then rm -f "${tmp_cfg}"; return 1; fi
+  cfg_err="$(git config --file "${gd}/config" --no-includes --null --list 2>&1 >/dev/null)" || rc=$?
+  if (( rc != 0 )); then
+    rm -f "${tmp_cfg}"
+    _CR_CONFIG_PARSE_FILE="${gd#"${_CR_REPO_DIR}"/}/config" _CR_CONFIG_PARSE_ERROR="${cfg_err:-git config exited ${rc}}"
+    return 1
+  fi
   : > "${tmp_cfg}"
   for (( i = 0; i < ${#kept_k[@]}; i++ )); do
     git config --file "${tmp_cfg}" --add -- "${kept_k[i]}" "${kept_v[i]}" || { rm -f "${tmp_cfg}"; return 1; }
@@ -420,6 +425,7 @@ _git_sanitize_nested_entry() {
 git_sanitize() {
   [[ -n "${_CR_REPO_DIR:-}" ]] || return 0
   _CR_SAFE_DIRS=("${_CR_REPO_DIR}")
+  _CR_CONFIG_PARSE_FILE="" _CR_CONFIG_PARSE_ERROR=""
   _git_sanitize_dir "${_CR_REPO_DIR}/.git" "" 1 || return 1
   local find_tmp="" entry=""
   find_tmp="$(mktemp "${TMPDIR:-/tmp}/cr-find.XXXXXX")" || return 1
@@ -602,8 +608,26 @@ clean_room_repo() {
      || ( -z "${_CR_ID_AUTHOR_EMAIL}" && -z "${_CR_ID_COMMITTER_EMAIL}" ) ]]; then
     _cr_read_identity_file "${_CR_REPO_DIR}/.git/config"
   fi
-  git_sanitize || clean_room_fatal "clean_room_repo: invalid git repository layout or config"
+  if ! git_sanitize; then
+    if [[ -n "${_CR_CONFIG_PARSE_ERROR}" ]]; then
+      clean_room_fatal "$(_cr_log_text "clean_room_repo: git cannot parse ${_CR_CONFIG_PARSE_FILE}: ${_CR_CONFIG_PARSE_ERROR}")"
+    fi
+    clean_room_fatal "clean_room_repo: invalid git repository layout or config"
+  fi
   _cr_write_global_gitconfig || clean_room_fatal "clean_room_repo: failed to write global git config"
+}
+
+# One log line with workflow commands neutralized, via _sanitize_workflow_value
+# (post-failure-report.lib.sh) when the caller has loaded it.
+_cr_log_text() {
+  local v="$1"
+  if declare -F _sanitize_workflow_value >/dev/null 2>&1; then
+    v="$(_sanitize_workflow_value "${v}")"
+  else
+    v="${v//%/%25}"; v="${v//::/}"
+  fi
+  local LC_ALL=C
+  printf '%s' "${v//[[:cntrl:]]/ }"
 }
 
 clean_room_validate_result_schema() {

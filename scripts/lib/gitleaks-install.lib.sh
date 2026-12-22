@@ -6,6 +6,10 @@
 GITLEAKS_INSTALL_SH_LOADED=1
 
 GITLEAKS_VERSION="8.30.1"
+# gitleaks_code_scan and gitleaks_range_scan return this when a scan
+# configuration file on the target branch cannot be loaded; 1 stays a finding
+# or scanner failure.
+GITLEAKS_CONFIG_ERROR_RC=3
 _GITLEAKS_TRUSTED_BIN=""
 _GITLEAKS_WORKDIR=""
 
@@ -174,12 +178,20 @@ _gitleaks_target_blob() {
   printf '%s\n' "${oid}"
 }
 
+# Print the path values of the [extend] table. A rule's path is a regex, not a
+# file, so path keys under other tables are not printed.
 _gitleaks_extract_extend_paths() {
-  local cfg="$1" line="" val=""
+  local cfg="$1" line="" val="" in_extend=0
   local dq_re='^[[:space:]]*path[[:space:]]*=[[:space:]]*"([^"]*)"'
   local sq_re="^[[:space:]]*path[[:space:]]*=[[:space:]]*'([^']*)'"
+  local hdr_re='^[[:space:]]*\[' ext_re='^[[:space:]]*\[[[:space:]]*extend[[:space:]]*\]'
   while IFS= read -r line || [[ -n "${line}" ]]; do
     line="${line%$'\r'}"
+    if [[ "${line}" =~ ${hdr_re} ]]; then
+      if [[ "${line}" =~ ${ext_re} ]]; then in_extend=1; else in_extend=0; fi
+      continue
+    fi
+    (( in_extend )) || continue
     if [[ "${line}" =~ ${dq_re} ]]; then
       val="${BASH_REMATCH[1]}"
       [[ -n "${val}" ]] && printf '%s\n' "${val}"
@@ -198,15 +210,29 @@ _gitleaks_valid_extend_path() {
   return 0
 }
 
+# Copy the [extend] file REL, named in FROM, from the target branch commit into
+# EXT_DIR. On failure, name the file on stderr and return 1.
 _gitleaks_stage_extend_blob() {
-  local repo="$1" sha="$2" rel="$3" ext_dir="$4" oid=""
+  local repo="$1" sha="$2" rel="$3" ext_dir="$4" from="$5" oid="" rc=0 shown=""
   while [[ "${rel}" == ./* ]]; do rel="${rel#./}"; done
-  _gitleaks_valid_extend_path "${rel}" || return 1
-  oid="$(_gitleaks_target_blob "${repo}" "${sha}" "${rel}")" || return 1
-  if [[ "${rel}" == */* ]]; then
-    mkdir -p -- "${ext_dir}/${rel%/*}" || return 1
+  shown="${rel}"
+  if _gitleaks_has_ctrl "${shown}"; then shown="(path has control characters)"; fi
+  if ! _gitleaks_valid_extend_path "${rel}"; then
+    printf '[extend] path %s in %s must be a relative path inside the repository\n' "${shown}" "${from}" >&2
+    return 1
   fi
-  git -C "${repo}" cat-file blob "${oid}" > "${ext_dir}/${rel}" || return 1
+  oid="$(_gitleaks_target_blob "${repo}" "${sha}" "${rel}")" || rc=$?
+  case "${rc}" in
+    0) ;;
+    2) printf '%s, named by [extend] in %s, is not on the target branch\n' "${shown}" "${from}" >&2; return 1 ;;
+    3) printf 'could not read %s, named by [extend] in %s, from the target branch commit\n' "${shown}" "${from}" >&2; return 1 ;;
+    *) printf '%s, named by [extend] in %s, must be a regular file on the target branch; replace a symlink with the file itself\n' "${shown}" "${from}" >&2; return 1 ;;
+  esac
+  if { [[ "${rel}" == */* ]] && ! mkdir -p -- "${ext_dir}/${rel%/*}"; } \
+     || ! git -C "${repo}" cat-file blob "${oid}" > "${ext_dir}/${rel}"; then
+    printf 'could not read %s, named by [extend] in %s, from the target branch commit\n' "${shown}" "${from}" >&2
+    return 1
+  fi
 }
 
 gitleaks() {
@@ -252,46 +278,52 @@ gitleaks_code_scan() {
     cfg_oid="$(_gitleaks_target_blob "${repo}" "${TRUSTED_TARGET_SHA}" ".gitleaks.toml")" || cfg_rc=$?
     if (( cfg_rc == 0 )); then
       if ! git -C "${repo}" cat-file blob "${cfg_oid}" > "${cd_tmp}/repo.toml"; then
-        rm -rf "${cd_tmp}"; return 1
+        printf 'could not read .gitleaks.toml from the target branch commit\n' >&2
+        rm -rf "${cd_tmp}"; return "${GITLEAKS_CONFIG_ERROR_RC}"
       fi
       extra+=(--config "${cd_tmp}/repo.toml")
       while IFS= read -r rel; do
         while [[ "${rel}" == ./* ]]; do rel="${rel#./}"; done
-        if _gitleaks_stage_extend_blob "${repo}" "${TRUSTED_TARGET_SHA}" "${rel}" "${ext_dir}"; then
-          l1_files+=("${rel}")
+        if ! _gitleaks_stage_extend_blob "${repo}" "${TRUSTED_TARGET_SHA}" "${rel}" "${ext_dir}" ".gitleaks.toml"; then
+          rm -rf "${cd_tmp}"; return "${GITLEAKS_CONFIG_ERROR_RC}"
         fi
+        l1_files+=("${rel}")
       done < <(_gitleaks_extract_extend_paths "${cd_tmp}/repo.toml")
       for l1 in ${l1_files[@]+"${l1_files[@]}"}; do
         while IFS= read -r rel; do
           while [[ "${rel}" == ./* ]]; do rel="${rel#./}"; done
-          if [[ ! -e "${ext_dir}/${rel}" ]]; then
-            _gitleaks_stage_extend_blob "${repo}" "${TRUSTED_TARGET_SHA}" "${rel}" "${ext_dir}" || true
+          if [[ ! -e "${ext_dir}/${rel}" ]] \
+             && ! _gitleaks_stage_extend_blob "${repo}" "${TRUSTED_TARGET_SHA}" "${rel}" "${ext_dir}" "${l1}"; then
+            rm -rf "${cd_tmp}"; return "${GITLEAKS_CONFIG_ERROR_RC}"
           fi
         done < <(_gitleaks_extract_extend_paths "${ext_dir}/${l1}")
       done
     elif (( cfg_rc == 3 )); then
       printf 'could not read .gitleaks.toml from the target branch commit\n' >&2
-      rm -rf "${cd_tmp}"; return 1
+      rm -rf "${cd_tmp}"; return "${GITLEAKS_CONFIG_ERROR_RC}"
     elif (( cfg_rc != 2 )); then
       printf '.gitleaks.toml must be a regular file on the target branch; replace a symlink with the file itself\n' >&2
-      rm -rf "${cd_tmp}"; return 1
+      rm -rf "${cd_tmp}"; return "${GITLEAKS_CONFIG_ERROR_RC}"
     fi
     ign_oid="$(_gitleaks_target_blob "${repo}" "${TRUSTED_TARGET_SHA}" ".gitleaksignore")" || ign_rc=$?
     if (( ign_rc == 0 )); then
       if ! git -C "${repo}" cat-file blob "${ign_oid}" > "${cd_tmp}/repo.ignore"; then
-        rm -rf "${cd_tmp}"; return 1
+        printf 'could not read .gitleaksignore from the target branch commit\n' >&2
+        rm -rf "${cd_tmp}"; return "${GITLEAKS_CONFIG_ERROR_RC}"
       fi
       extra+=(--gitleaks-ignore-path "${cd_tmp}/repo.ignore")
     elif (( ign_rc == 3 )); then
       printf 'could not read .gitleaksignore from the target branch commit\n' >&2
-      rm -rf "${cd_tmp}"; return 1
+      rm -rf "${cd_tmp}"; return "${GITLEAKS_CONFIG_ERROR_RC}"
     elif (( ign_rc != 2 )); then
       printf '.gitleaksignore must be a regular file on the target branch; replace a symlink with the file itself\n' >&2
-      rm -rf "${cd_tmp}"; return 1
+      rm -rf "${cd_tmp}"; return "${GITLEAKS_CONFIG_ERROR_RC}"
     fi
   fi
   _GITLEAKS_WORKDIR="${ext_dir}" gitleaks "$@" ${extra[@]+"${extra[@]}"} || rc=$?
   if [[ -n "${cd_tmp}" ]]; then rm -rf "${cd_tmp}"; fi
+  # The configuration-error code is reserved for the checks above.
+  if (( rc == GITLEAKS_CONFIG_ERROR_RC )); then rc=1; fi
   return "${rc}"
 }
 
@@ -316,6 +348,7 @@ gitleaks_range_scan() {
   )" || rc=$?
   rm -rf "${scan_src}"
   if [[ -n "${out}" ]]; then printf '%s\n' "${out}"; fi
+  if (( rc == GITLEAKS_CONFIG_ERROR_RC )); then return "${rc}"; fi
   if (( rc != 0 )) || [[ "${out}" == *"stderr is not empty"* ]]; then return 1; fi
   return 0
 }

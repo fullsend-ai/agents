@@ -117,6 +117,38 @@ run_failure_comment_test "failure-comment-secret-scan-no-findings" \
   "secret-scan" "leaks found: 1 commit in src/config.go" "my-org/my-repo" "12345" \
   "src/config.go" "no"
 
+run_failure_comment_test "failure-comment-secret-scan-finding-keeps-text" \
+  "secret-scan" "$(post_failure_secret_scan_message 1)" "my-org/my-repo" "12345" \
+  "Secret scan blocked the push. See workflow logs for details." "yes"
+
+run_failure_comment_test "failure-comment-secret-scan-config-error-text" \
+  "secret-scan" "${POST_FAILURE_SECRET_SCAN_CONFIG_MESSAGE}" "my-org/my-repo" "12345" \
+  "The secret scan configuration on the target branch could not be loaded, so nothing was pushed. The workflow log names the file." "yes"
+
+run_failure_comment_test "failure-comment-secret-scan-config-error-not-finding-text" \
+  "secret-scan" "${POST_FAILURE_SECRET_SCAN_CONFIG_MESSAGE}" "my-org/my-repo" "12345" \
+  "${POST_FAILURE_SECRET_SCAN_MESSAGE}" "no"
+
+run_failure_comment_test "failure-comment-secret-scan-config-error-keeps-category" \
+  "secret-scan" "${POST_FAILURE_SECRET_SCAN_CONFIG_MESSAGE}" "my-org/my-repo" "12345" \
+  "Secret scan blocked" "yes"
+
+# post_failure_secret_scan_message picks the sentence from the scan exit code.
+# shellcheck disable=SC2034  # read by post_failure_secret_scan_message
+GITLEAKS_CONFIG_ERROR_RC=3
+for _ssm_case in "3:${POST_FAILURE_SECRET_SCAN_CONFIG_MESSAGE}" "1:${POST_FAILURE_SECRET_SCAN_MESSAGE}" \
+                 "2:${POST_FAILURE_SECRET_SCAN_MESSAGE}"; do
+  _ssm_actual="$(post_failure_secret_scan_message "${_ssm_case%%:*}")"
+  if [ "${_ssm_actual}" = "${_ssm_case#*:}" ]; then echo "PASS: secret-scan-message-rc-${_ssm_case%%:*}"
+  else echo "FAIL: secret-scan-message-rc-${_ssm_case%%:*} (got '${_ssm_actual}')"; FAILURES=$((FAILURES + 1)); fi
+done
+unset GITLEAKS_CONFIG_ERROR_RC
+if [ "$(post_failure_secret_scan_message 3)" = "${POST_FAILURE_SECRET_SCAN_MESSAGE}" ]; then
+  echo "PASS: secret-scan-message-without-gitleaks-lib"
+else
+  echo "FAIL: secret-scan-message-without-gitleaks-lib"; FAILURES=$((FAILURES + 1))
+fi
+
 run_failure_comment_test "failure-comment-has-workflow-link" \
   "push-rejected" "push failed" "my-org/my-repo" "12345" \
   "https://github.com/my-org/my-repo/actions/runs/12345" "yes"
