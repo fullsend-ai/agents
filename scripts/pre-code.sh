@@ -235,23 +235,89 @@ forge_retry_transient() {
 # END bundled: lib/forge-transient-retry.lib.sh
 # shellcheck source=forge-push-url.lib.sh
 # BEGIN bundled: lib/forge-push-url.lib.sh
-# forge-push-url.lib.sh — Shared builder for the credentialed push URL.
-#
-# GitHub uses x-access-token with the server URL; GitLab uses oauth2 with the
-# trusted origin. The shape is identical otherwise, so both forge families
-# build through _forge_push_url_build instead of duplicating the format.
-
 # shellcheck shell=bash
+# forge-push-url.lib.sh — Push URL builder, per-command git auth, cred_set.
 
 [[ -n "${FORGE_PUSH_URL_SH_LOADED:-}" ]] && return 0
 FORGE_PUSH_URL_SH_LOADED=1
+_GIT_NET_AUTH_KEY="" _GIT_NET_AUTH_VAL=""
 
-# _forge_push_url_build <user> <host> <token> — print
-#   https://<user>:<token>@<host>/<REPO_FULL_NAME>.git
-# <host> must carry no scheme. REPO_FULL_NAME comes from the environment.
 _forge_push_url_build() {
-  local user="$1" host="$2" token="$3"
-  printf '%s\n' "https://${user}:${token}@${host}/${REPO_FULL_NAME}.git"
+  printf '%s\n' "https://${1}:${3}@${2}/${REPO_FULL_NAME}.git"
+}
+
+cred_set() {
+  local _x=0
+  if [[ $- == *x* ]]; then _x=1; set +x; fi
+  printf -v "$1" '%s' "$2"
+  if [[ -z "${_CLEAN_ROOM_ACTIVE:-}" ]]; then export "${1?}"; fi
+  if (( _x && ! ${_CLEAN_ROOM_NO_XTRACE:-0} )); then set -x; fi
+}
+
+git_net_auth() {
+  local _x=0 b64=""
+  if [[ $- == *x* ]]; then _x=1; set +x; fi
+  if [[ -z "$1" || -z "$2" || -z "${3%/}" ]]; then
+    _GIT_NET_AUTH_KEY="" _GIT_NET_AUTH_VAL=""
+  else
+    b64="$(printf '%s:%s' "$1" "$2" | base64 | tr -d '\r\n')"
+    _GIT_NET_AUTH_KEY="http.${3%/}/.extraHeader"
+    _GIT_NET_AUTH_VAL="Authorization: Basic ${b64}"
+  fi
+  if (( _x && ! ${_CLEAN_ROOM_NO_XTRACE:-0} )); then set -x; fi
+}
+
+git_net() {
+  local _x=0 _rc=0
+  if [[ $- == *x* ]]; then _x=1; set +x; fi
+  if [[ -n "${_GIT_NET_AUTH_KEY:-}" && -n "${_GIT_NET_AUTH_VAL:-}" ]]; then
+    (
+      set +x
+      local c="${GIT_CONFIG_COUNT:-0}"
+      [[ "${c}" =~ ^[0-9]+$ ]] || c=0
+      export "GIT_CONFIG_KEY_${c}=${_GIT_NET_AUTH_KEY}" "GIT_CONFIG_VALUE_${c}=${_GIT_NET_AUTH_VAL}" "GIT_CONFIG_COUNT=$((c + 1))"
+      exec git "$@"
+    ) || _rc=$?
+  else git "$@" || _rc=$?; fi
+  if (( _x && ! ${_CLEAN_ROOM_NO_XTRACE:-0} )); then set -x; fi
+  return "${_rc}"
+}
+
+_forge_set_push_auth() {
+  local user="$1" origin="${2%/}" token="$3" url=""
+  url="${origin}/${REPO_FULL_NAME}.git"
+  git_net_auth "${user}" "${token}" "${origin}"
+  git config --replace-all remote.origin.url "${url}" || return 1
+  git config --get remote.origin.fetch >/dev/null 2>&1 \
+    || git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*' || return 1
+}
+
+_forge_require_head_branch() {
+  local branch="$1" cur=""
+  cur="$(git symbolic-ref -q HEAD 2>/dev/null || true)"
+  if [[ "${cur}" != "refs/heads/${branch}" ]]; then
+    echo "error: HEAD is '${cur:-detached}', expected refs/heads/${branch}" >&2
+    return 1
+  fi
+}
+
+_forge_plain_push_branch() {
+  local branch="$1" sha="" lease=""
+  shift
+  _forge_require_head_branch "${branch}" || return 1
+  sha="$(git rev-parse HEAD)" || return 1
+  if [[ "${1:-}" == "--force-with-lease" ]]; then
+    lease="$(git rev-parse -q --verify "refs/remotes/origin/${branch}")" || {
+      echo "error: no remote-tracking ref origin/${branch} to lease on; refusing the non-fast-forward update" >&2
+      return 1
+    }
+    git_net push --force-with-lease="refs/heads/${branch}:${lease}" origin "${sha}:refs/heads/${branch}" || return
+  else
+    git_net push "$@" origin "${sha}:refs/heads/${branch}" || return
+  fi
+  git update-ref --no-deref "refs/remotes/origin/${branch}" "${sha}" 2>/dev/null || true
+  git config "branch.${branch}.remote" origin || return 1
+  git config "branch.${branch}.merge" "refs/heads/${branch}" || return 1
 }
 # END bundled: lib/forge-push-url.lib.sh
 
@@ -319,6 +385,9 @@ GITHUB_CODE_OPS_SH_LOADED=1
 
 [[ -n "${GITHUB_SIGNED_PUSH_SH_LOADED:-}" ]] && return 0
 GITHUB_SIGNED_PUSH_SH_LOADED=1
+
+# shellcheck source=forge-push-url.lib.sh
+# (already bundled: lib/forge-push-url.lib.sh)
 
 _SIGNED_PUSH_ZERO="0000000000000000000000000000000000000000"
 
@@ -520,7 +589,7 @@ _signed_push_update_ref() {
   if _signed_push_api POST graphql "${payload}" > /dev/null; then
     return 0
   fi
-  current="$(git ls-remote --heads origin "refs/heads/${branch}")" || return 1
+  current="$(git_net ls-remote --heads origin "refs/heads/${branch}")" || return 1
   current="${current%%[[:space:]]*}"
   current="${current:-${_SIGNED_PUSH_ZERO}}"
   if [ "${current}" = "${after}" ]; then
@@ -543,21 +612,8 @@ _signed_push_update_ref() {
 forge_push_branch() {
   local rc=0 _SIGNED_PUSH_DIR _SIGNED_PUSH_MAP _SIGNED_PUSH_BLOBS
   if [ "${GITHUB_SIGNED_COMMITS:-false}" != "true" ]; then
-    local branch="$1" lease
-    shift
-    if [ "${1:-}" = "--force-with-lease" ]; then
-      # Lease on the tracking ref explicitly: a single-branch clone has no
-      # fetch refspec for BRANCH, so a bare --force-with-lease reports stale info.
-      lease="$(git rev-parse -q --verify "refs/remotes/origin/${branch}")" || {
-        echo "error: no remote-tracking ref origin/${branch} to lease on; refusing the non-fast-forward update" >&2
-        return 1
-      }
-      git push --force-with-lease="refs/heads/${branch}:${lease}" -u origin -- "${branch}" || return
-      _forge_record_pushed "$(git rev-parse "refs/heads/${branch}")"
-      return
-    fi
-    git push "$@" -u origin -- "${branch}" || return
-    _forge_record_pushed "$(git rev-parse "refs/heads/${branch}")"
+    _forge_plain_push_branch "$@" || return
+    _forge_record_pushed "$(git rev-parse HEAD)"
     return
   fi
   _SIGNED_PUSH_DIR="$(mktemp -d)"
@@ -572,7 +628,8 @@ forge_push_branch() {
 _forge_push_branch() {
   local branch="$1" mode="${2:-}"
   local remote_sha lease tip commit commits fetched
-  remote_sha="$(git ls-remote --heads origin "refs/heads/${branch}")" || {
+  _forge_require_head_branch "${branch}" || return 1
+  remote_sha="$(git_net ls-remote --heads origin "refs/heads/${branch}")" || {
     echo "error: could not read origin/${branch}" >&2
     return 1
   }
@@ -610,7 +667,7 @@ _forge_push_branch() {
 
   # The push is complete once the ref moved; failing to move the local
   # branch is a warning, not a failed push.
-  git fetch -q origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" || {
+  git_net fetch -q origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" || {
     echo "warning: origin/${branch} is at ${tip} but could not be fetched; the local branch was not moved" >&2
     return 0
   }
@@ -880,29 +937,35 @@ forge_get_default_branch() {
   GH_TOKEN="${token}" gh api "repos/${REPO_FULL_NAME}" --jq '.default_branch' 2>/dev/null || echo 'main'
 }
 
-# forge_push_remote_url TOKEN — print the credentialed push URL.
+# forge_push_remote_url — print the push URL without userinfo.
 forge_push_remote_url() {
-  local token="$1" server
+  local server
   server=$(_github_server_url) || return 1
-  _forge_push_url_build x-access-token "${server#https://}" "${token}"
+  printf '%s\n' "${server}/${REPO_FULL_NAME}.git"
+}
+
+forge_set_push_auth() {
+  local server
+  server=$(_github_server_url) || return 1
+  _forge_set_push_auth x-access-token "${server}" "$1"
 }
 
 forge_set_push_remote() {
-  local url
-  url="$(forge_push_remote_url "$1")" || return 1
+  local server url
+  server=$(_github_server_url) || return 1
+  url="$(_forge_push_url_build x-access-token "${server#https://}" "$1")" || return 1
   git remote set-url origin "${url}"
 }
 
 forge_check_remote_branch() {
   local branch="$1"
-  git ls-remote origin "refs/heads/${branch}" 2>/dev/null | head -1 || true
+  git_net ls-remote origin "refs/heads/${branch}" 2>/dev/null | head -1 || true
 }
 
 forge_delete_remote_branch() {
   local branch="$1"
   local _del_output
-  _del_output="$(git push origin --delete "${branch}" 2>&1)" || {
-    # Sanitize before logging — git may echo the x-access-token:<token>@ remote URL.
+  _del_output="$(git_net push origin --delete "${branch}" 2>&1)" || {
     if declare -F print_sanitized_gha_log >/dev/null 2>&1; then
       print_sanitized_gha_log "${_del_output}"
     fi
@@ -1139,12 +1202,15 @@ _gitlab_code_api() {
     return 1
   fi
   _validate_gitlab_host "${GITLAB_HOST}" || return 1
-  curl --fail --silent --show-error \
-    --connect-timeout 10 --max-time 30 \
-    --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
-    --request "${method}" \
-    "https://${GITLAB_HOST}/api/v4${endpoint}" \
-    "$@"
+  (
+    set +x
+    exec curl --fail --silent --show-error \
+      --connect-timeout 10 --max-time 30 \
+      --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
+      --request "${method}" \
+      "https://${GITLAB_HOST}/api/v4${endpoint}" \
+      "$@"
+  )
 }
 
 _gitlab_code_api_with_status() {
@@ -1160,7 +1226,7 @@ _gitlab_code_api_with_status() {
   local err_file
   err_file=$(mktemp)
   local raw
-  raw=$(curl --silent --show-error \
+  raw=$(set +x; curl --silent --show-error \
     --connect-timeout 10 --max-time 30 \
     --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
     --request "${method}" \
@@ -1444,46 +1510,39 @@ forge_get_default_branch() {
   echo "${project_json}" | jq -r '.default_branch // "main"' 2>/dev/null || echo 'main'
 }
 
-# forge_push_remote_url TOKEN — print the credentialed push URL.
+# forge_push_remote_url — print the push URL without userinfo.
 forge_push_remote_url() {
-  local token="$1" origin
+  local origin
   origin="$(_gitlab_trusted_origin)" || return 1
-  _forge_push_url_build oauth2 "${origin#https://}" "${token}"
+  printf '%s\n' "${origin}/${REPO_FULL_NAME}.git"
+}
+
+forge_set_push_auth() {
+  local origin
+  origin="$(_gitlab_trusted_origin)" || return 1
+  _forge_set_push_auth oauth2 "${origin}" "$1"
 }
 
 forge_set_push_remote() {
-  local url
-  url="$(forge_push_remote_url "$1")" || return 1
+  local origin url
+  origin="$(_gitlab_trusted_origin)" || return 1
+  url="$(_forge_push_url_build oauth2 "${origin#https://}" "$1")" || return 1
   git remote set-url origin "${url}"
 }
 
-# forge_push_branch BRANCH [--force-with-lease] — plain git push.
 forge_push_branch() {
-  local branch="$1" lease
-  shift
-  if [ "${1:-}" = "--force-with-lease" ]; then
-    # Lease on the tracking ref explicitly: a single-branch clone has no
-    # fetch refspec for BRANCH, so a bare --force-with-lease reports stale info.
-    lease="$(git rev-parse -q --verify "refs/remotes/origin/${branch}")" || {
-      echo "error: no remote-tracking ref origin/${branch} to lease on; refusing the non-fast-forward update" >&2
-      return 1
-    }
-    git push --force-with-lease="refs/heads/${branch}:${lease}" -u origin -- "${branch}"
-    return
-  fi
-  git push "$@" -u origin -- "${branch}"
+  _forge_plain_push_branch "$@"
 }
 
 forge_check_remote_branch() {
   local branch="$1"
-  git ls-remote origin "refs/heads/${branch}" 2>/dev/null | head -1 || true
+  git_net ls-remote origin "refs/heads/${branch}" 2>/dev/null | head -1 || true
 }
 
 forge_delete_remote_branch() {
   local branch="$1"
   local _del_output
-  _del_output="$(git push origin --delete "${branch}" 2>&1)" || {
-    # Sanitize before logging — git may echo the oauth2:<token>@ remote URL.
+  _del_output="$(git_net push origin --delete "${branch}" 2>&1)" || {
     if declare -F print_sanitized_gha_log >/dev/null 2>&1; then
       print_sanitized_gha_log "${_del_output}"
     fi
@@ -1620,7 +1679,7 @@ forge_has_sub_issues() {
     return 0
   }
   local body
-  body="$(curl --fail --silent --show-error \
+  body="$(set +x; curl --fail --silent --show-error \
     --connect-timeout 10 --max-time 30 \
     --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
     --header "Content-Type: application/json" \
@@ -2042,6 +2101,61 @@ code_stage_issue_images() {
   echo "Issue images: ${staged} staged, ${not_authorized} left out (poster not authorized), ${failed} failed, ${over_limit} over the limit"
 }
 # END bundled: lib/github-triage-images.lib.sh
+# shellcheck source=lib/runner-usr-owner.lib.sh
+# BEGIN bundled: lib/runner-usr-owner.lib.sh
+# shellcheck shell=bash
+# runner-usr-owner.lib.sh — Pre-script workaround restoring root ownership of /usr.
+
+[[ -n "${RUNNER_USR_OWNER_SH_LOADED:-}" ]] && return 0
+RUNNER_USR_OWNER_SH_LOADED=1
+
+# Covers fullsend versions whose podman install step changed the owner of /usr.
+# Remove once the minimum supported fullsend version includes the fix for
+# fullsend-ai/fullsend#10669.
+_runner_restore_owner_of() {
+  local target="$1"
+  local sudo_bin="$2"
+  local stat_bin="$3"
+  local os_type="$4"
+  local cur_euid="$5"
+
+  [[ "${os_type}" == linux* ]] || return 0
+  [[ "${GITHUB_ACTIONS:-}" == "true" ]] || return 0
+  (( cur_euid != 0 )) || return 0
+  [[ -d "${target}" && ! -L "${target}" ]] || return 0
+  [[ -n "${stat_bin}" && -x "${stat_bin}" ]] || return 0
+
+  local owner=""
+  owner="$("${stat_bin}" -c %u -- "${target}" 2>/dev/null || true)"
+  [[ "${owner}" =~ ^[0-9]+$ && "${owner}" != "0" ]] || return 0
+
+  if [[ -z "${sudo_bin}" || ! -x "${sudo_bin}" ]] || ! "${sudo_bin}" -n true >/dev/null 2>&1; then
+    printf '::warning::%s is owned by uid %s (expected root) and passwordless sudo is unavailable; run: sudo chown root:root /usr\n' "${target}" "${owner}"
+    return 0
+  fi
+
+  if ! "${sudo_bin}" -n chown root:root "${target}" >/dev/null 2>&1; then
+    printf '::warning::Failed to restore root ownership of %s (uid %s); run: sudo chown root:root /usr\n' "${target}" "${owner}"
+    return 0
+  fi
+
+  local new_owner=""
+  new_owner="$("${stat_bin}" -c %u -- "${target}" 2>/dev/null || true)"
+  if [[ "${new_owner}" != "0" ]]; then
+    printf '::warning::%s is still owned by uid %s after chown; run: sudo chown root:root /usr\n' "${target}" "${new_owner:-unknown}"
+    return 0
+  fi
+
+  printf '::notice::%s was owned by uid %s; restored to root\n' "${target}" "${owner}"
+}
+
+runner_restore_usr_owner() {
+  local sudo_bin="" stat_bin=""
+  stat_bin="$(command -p -v stat 2>/dev/null || true)"
+  sudo_bin="$(command -p -v sudo 2>/dev/null || true)"
+  _runner_restore_owner_of /usr "${sudo_bin}" "${stat_bin}" "${OSTYPE:-}" "${EUID}"
+}
+# END bundled: lib/runner-usr-owner.lib.sh
 
 # Sanitize a value for safe interpolation into logged output. Strips ANSI
 # escapes, control chars, and newlines, and escapes :: and % so an
@@ -2101,6 +2215,8 @@ echo "Input validation passed:"
 echo "  ISSUE_NUMBER=${ISSUE_NUMBER}"
 echo "  REPO_FULL_NAME=${REPO_FULL_NAME}"
 echo "  ISSUE_URL=${ISSUE_URL}"
+
+runner_restore_usr_owner
 
 # A GitHub run stages the issue images below, but the skip exits come first,
 # and under a CLI that predates the pre-script output protocol a skipped run

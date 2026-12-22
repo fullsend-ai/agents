@@ -79,6 +79,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/lib/prescript-output.lib.sh"
 # shellcheck source=lib/jira-code-attachments.lib.sh
 source "${SCRIPT_DIR}/lib/jira-code-attachments.lib.sh"
+# shellcheck source=lib/runner-usr-owner.lib.sh
+source "${SCRIPT_DIR}/lib/runner-usr-owner.lib.sh"
 
 JIRA_ATTACHMENT_CLEANUP_OK=1
 code_clear_jira_attachments || JIRA_ATTACHMENT_CLEANUP_OK=0
@@ -119,6 +121,8 @@ if [[ -n "${JIRA_BASE_URL:-}" ]] && [[ "${JIRA_BASE_URL}" != "${PARSED_BASE_URL}
   exit 1
 fi
 JIRA_BASE_URL="${PARSED_BASE_URL}"
+
+runner_restore_usr_owner
 
 # Parse issue key and project from the URL.
 ISSUE_KEY="$(echo "${ISSUE_URL}" | sed -E 's|.*/browse/||')"

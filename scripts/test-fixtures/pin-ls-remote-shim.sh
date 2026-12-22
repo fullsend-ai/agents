@@ -13,8 +13,14 @@ shift
 args=()
 for arg in "$@"; do
   case "${arg}" in
-    https://x-access-token:*|https://oauth2:*)
-      arg="$("${real_git}" -C "${PWD}" config --local --get remote.origin.url)" || exit 1
+    https://x-access-token:*|https://oauth2:*|https://*/*.git)
+      if [[ -n "${PIN_SHIM_ORIGIN_URL:-}" ]]; then
+        arg="${PIN_SHIM_ORIGIN_URL}"
+      elif [[ -f "${PWD}/.git/.test-fixture-origin" ]]; then
+        arg="$(cat "${PWD}/.git/.test-fixture-origin")"
+      else
+        arg="$("${real_git}" -C "${PWD}" config --local --get remote.origin.url)" || exit 1
+      fi
       ;;
   esac
   args+=("${arg}")

@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
@@ -1228,6 +1229,17 @@ class TestPrMetadataGitHub(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(forge.edits(), [])
         self.assertIn("not schema-validated", log)
+
+    def test_jsonschema_without_draft_2020_12_refused(self):
+        forge = FakeForge()
+        old = types.SimpleNamespace(
+            validate=mod.jsonschema.validate,
+            ValidationError=mod.jsonschema.ValidationError,
+        )
+        with patch.object(mod, "jsonschema", old):
+            rc, log = self._run(_metadata_result(**_both_fields()), forge)
+        self.assertEqual(rc, 1)
+        self.assertEqual(forge.calls, [])
 
     def test_schema_failure_blocks_update(self):
         forge = FakeForge()
