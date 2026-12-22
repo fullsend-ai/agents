@@ -165,7 +165,8 @@ skill commands:
   deletions) — paginate if the forge API requires it
 - Compute `FILE_COUNT` and `LINE_COUNT` from the response
 
-From there use FILE_COUNT and LINE_COUNT to decide how to proceed
+`FILE_COUNT`/`LINE_COUNT` come from this unfiltered response and drive
+routing as-is, never recomputed after step 2c:
 
 1. FILE_COUNT<50, LINE_COUNT<3000: small PR — fetch the full unified diff
    into `/sandbox/workspace/pr-diff.txt` (the forge skill's command
@@ -173,11 +174,13 @@ From there use FILE_COUNT and LINE_COUNT to decide how to proceed
 2. FILE_COUNT~=50-200, LINE_COUNT~=3000-10000: large PR — switch to per-file
    mode
 
-   - Write the forge's per-file patches, generated files dropped, into
+   - Write the forge's per-file patches into
      `/sandbox/workspace/pr-diff.txt` (forge skill "Per-file diffs");
      the checkout is the base branch, so `git diff` there is wrong
 
-3. FILE_COUNT>200 after filtering, LINE_COUNT>10K: emit failure with reason
+   Both write it unfiltered; step 2c alone filters.
+
+3. FILE_COUNT>200, LINE_COUNT>10K: emit failure with reason
    `token-limit` and list the file count. Genuine "too big to review" case
 
 ### 2b. Materialise PR head and context
@@ -213,6 +216,50 @@ Before interpreting prior-review inputs or selecting sub-agents, **read and foll
 It defines provenance, comparison fallback, category mapping, and remediation
 candidates. Missing or invalid context uses full first-review dispatch; GitLab
 `bot-verified` permits severity anchoring only, never narrowed dispatch.
+
+### 2c. Filter unreviewable content
+
+Run after 2b and 2a, before any context package: it filters every diff
+a model reads (`pr-diff.txt`, SCOPED's `pr-full-diff.txt`, 2a's
+`pr-incremental-diff.txt`). Run it as written:
+
+```bash
+# Scanner dialect (fullsend-ai/agents#1190): `test` not `[ ]`, no rm.
+W=/sandbox/workspace; S="$W/pr-excluded.txt"; filter=
+for root in "${CLAUDE_CONFIG_DIR:-}" "${PI_CODING_AGENT_DIR:-}" "${CODEX_HOME:-}"; do
+  test -f "${root}/skills/pr-review/scripts/filter-review-diff.sh" \
+    && filter="${root}/skills/pr-review/scripts/filter-review-diff.sh" && break
+done
+# The widest diff present writes the summary; the others are subsets.
+: > "$S"; sum="$S"; ok="${filter}"
+for f in "$W/pr-full-diff.txt" "$W/pr-diff.txt" "$W/pr-incremental-diff.txt"; do
+  test -f "$f" || continue
+  test -f "$f.unfiltered" || cp "$f" "$f.unfiltered"
+  test -n "$ok" && bash "$filter" "$sum" "$W/pr-head" < "$f.unfiltered" > "$f.filtered" || ok=
+  sum=/dev/null
+done
+for f in "$W/pr-full-diff.txt" "$W/pr-diff.txt" "$W/pr-incremental-diff.txt"; do
+  test -n "$ok" && test -f "$f.filtered" && mv "$f.filtered" "$f"
+  test -n "$ok" || test ! -f "$f.unfiltered" || cp "$f.unfiltered" "$f"
+done
+test -n "$ok" || { : > "$S"; echo "Filter failed — diffs left as fetched; review them unfiltered"; }
+if ! test -s "$W/pr-diff.txt"; then
+  if ! test -s "$S"; then echo "EMPTY DIFF after filtering — produce a failure result (reason tool-failure)"
+  elif test -s "$W/pr-full-diff.txt"; then echo "Own commits all excluded — dispatch only the security reviewers, on pr-full-diff.txt"
+  else echo "All excluded — skip steps 3–6d but 3c-2 (dispatch it alone); run 6e onward, then step 7"; fi
+fi
+```
+
+It fails open: any failure leaves every diff as fetched. "All excluded"
+skips the dimension reviewers only: the risk score needs no diff, and 6e
+runs with the disclosures as the adjudicated set. "Own commits all
+excluded" is not that: the full diff still has dependency code, so the
+security reviewers keep it. What it strips and its residual risk are in
+`filter-review-diff.sh`'s header.
+
+`$S` (never on stdout) is the orchestrator's context only; step 7
+discloses its paths. Only the diffs omit those files: the composer's
+PR-head manifest and changed-file list still name them.
 
 ### 3. Triage
 
@@ -361,36 +408,30 @@ dispatched agents come back clean skips it like any other clean run.
 
 #### 3c-1. Security-critical file triage (large PRs)
 
-When step 2 selected **per-file mode** (the PR met both the
-`FILE_COUNT` and `LINE_COUNT` large-PR thresholds), run a lightweight
-triage pass to identify security-critical files before preparing
-context packages. For PRs handled in small-PR mode, skip this step —
-all files receive uniform attention.
+When step 2 selected **per-file mode** (both `FILE_COUNT` and
+`LINE_COUNT` large-PR thresholds met), run a triage pass to identify
+security-critical files before preparing context packages. In small-PR
+mode, skip this — all files get uniform attention.
 
-**Why:** In per-file mode, the orchestrator has already produced
-per-file diffs and diff summaries for each changed file. Security-
-critical files compete with boilerplate for the review agent's context
-window and reasoning budget. A triage pass ensures files touching
-auth, permissions, token handling, trust boundaries, and similar
-concerns receive dedicated review context rather than being diluted
-across dozens of routine changes. The triage prompt requires per-file
-diff summaries (the `files_to_classify` manifest excerpt per file), so
-this step runs only when step 2 has produced them — gating on
-`FILE_COUNT` alone would trigger triage
-for PRs that have many files but few changed lines (not meeting step
-2's combined threshold for per-file mode), where per-file diffs are
-unavailable. See fullsend-ai/fullsend#2096 for the motivating
-incident.
+**Why:** Per-file mode already has per-file diffs and summaries.
+Files touching auth, permissions, token handling, or trust boundaries
+otherwise compete with boilerplate for context and reasoning budget;
+triage gives them dedicated context instead of diluting them across
+dozens of routine changes. It gates on per-file mode, not `FILE_COUNT`
+alone: the triage prompt needs the per-file diff summaries (the
+`files_to_classify` manifest excerpt per file) that only per-file
+mode produces — a file-count gate would fire triage
+for many-file, few-line PRs where those summaries do not exist. See
+fullsend-ai/fullsend#2096 for the motivating incident.
 
 **Procedure:**
 
 1. Read [`sub-agents/security-triage.md`](sub-agents/security-triage.md) for the sub-agent definition.
-2. Resolve the active governance paths list, matching
-   `post-review.sh`'s resolution: if `REVIEW_PROTECTED_PATHS` is
-   non-empty, split on commas and trim whitespace; if it's explicitly
-   empty, the operator has opted out and the list is empty.
-   `harness/review.yaml` always sets this var (a default, overridable
-   per-repo via harness composition), so it is never unset in practice.
+2. Resolve the active governance paths list as `post-review.sh` does:
+   if `REVIEW_PROTECTED_PATHS` is non-empty, split on commas and trim;
+   if explicitly empty, the operator opted out (empty list).
+   `harness/review.yaml` always sets it, so it is never unset in
+   practice.
 3. Compose the spawn prompt with the composer script (`scripts/compose-subagent-prompt.sh`,
    invoked exactly as step 4 items 1–2 document — same output files,
    invocation, and substitution preamble) with `--agent security-triage`.
@@ -428,62 +469,49 @@ incident.
    uniform-attention behavior as a safe default.
 
    **Structural validation:** Before accepting the classification,
-   verify the following invariants against the changed-file set
-   produced by the orchestrator's step 2 (large-PR mode file
-   selection — not this procedure's own governance-paths step 2
-   above). If any check fails, treat as a triage failure and apply
-   the fallback above.
+   verify these invariants against the orchestrator's step 2
+   changed-file set (large-PR file selection, not this procedure's
+   governance-paths step 2). If any check fails, treat it as a triage
+   failure and apply the fallback.
 
-   a. **Completeness:** The union of paths in
-      `security_critical_files` (by `file` field) and
-      `standard_files` must exactly equal the changed-file set.
-      Missing files indicate a classification gap — some files
-      would receive no triage decision. Extra files (paths not in
-      the changed-file set) indicate hallucination.
+   a. **Completeness:** the union of `security_critical_files` (by
+      `file`) and `standard_files` must exactly equal the changed-file
+      set — missing files leave a decision gap, extra files indicate
+      hallucination.
 
-   b. **No duplicates:** No file path may appear more than once
-      across both arrays combined. A path in both
-      `security_critical_files` and `standard_files`, or listed
-      twice within either array, is an invalid classification.
+   b. **No duplicates:** no path may appear more than once across both
+      arrays combined (in both, or twice in one, is invalid).
 
-   **Path-pattern override:** After structural validation passes,
-   enforce deterministic classification for files matching known
-   path patterns. For each file in `standard_files`, check whether
-   it matches any path pattern from the sub-agent's classification
-   criteria ("Path patterns" and "Governance and infrastructure
-   paths" sections). If it does, move it from `standard_files` to
+   **Path-pattern override:** After structural validation, for each
+   file in `standard_files` matching a path pattern from the
+   sub-agent's classification criteria ("Path patterns" and
+   "Governance and infrastructure paths"), move it to
    `security_critical_files` with reason "path-pattern override:
-   matches `<pattern>`". The classifier may have deprioritized the
-   match based on diff content — the path-pattern match is
-   authoritative and takes precedence.
+   matches `<pattern>`". The path-pattern match is authoritative even
+   if the classifier deprioritized it on diff content.
 
    **Empty-classification guard:** If `security_critical_files` is
-   empty after the path-pattern override but any changed files
-   match the path patterns from the classification criteria (e.g.,
-   `**/auth/**`, `**/mint/**`, `**/token/**`, `.claude/**`, `.pi/**`,
-   `.github/**`, `agents/**`, `scripts/**`), treat this as a
-   triage failure and apply the fallback. An empty classification
-   when path-pattern matches exist indicates the classifier missed
-   obvious signals.
+   empty after the override but changed files match the classification
+   path patterns (e.g. `**/auth/**`, `**/mint/**`, `**/token/**`,
+   `.claude/**`, `.pi/**`, `.github/**`, `agents/**`, `scripts/**`),
+   treat it as a triage failure and apply the fallback — the classifier
+   missed obvious signals.
 
 **Edge cases:**
 
-- **All files classified as security-critical:** The deep-review pass
-  covers all files with full context. This is equivalent to the
-  standard review behavior for smaller PRs — no degradation.
-- **No files classified as security-critical:** All files receive
-  standard review. The triage cost (one haiku call) is minimal.
-- **Triage sub-agent failure:** Fall back to uniform attention (all
-  files treated as security-critical). Log an info-level note in the
-  review output.
+- **All security-critical:** deep-review covers every file —
+  equivalent to small-PR behavior, no degradation.
+- **None security-critical:** all files get standard review; the triage
+  cost (one haiku call) is minimal.
+- **Triage failure:** fall back to uniform attention (all files
+  security-critical) and log an info-level note in the review output.
 
 #### 3c-2. Compose the risk assessment
 
-When `REVIEW_RISK_ASSESSMENT_ENABLED` is set to `true` (the
-default), compose a risk-assessment sub-agent prompt here and dispatch
-it with the step 4 batch. If the env var is `false`
-or empty, skip this step entirely — the `risk_assessment` field will
-be absent from the result JSON.
+When `REVIEW_RISK_ASSESSMENT_ENABLED` is `true` (the default), compose
+a risk-assessment sub-agent prompt here and dispatch it with the step 4
+batch. If it is `false` or empty, skip this step — the
+`risk_assessment` field is then absent from the result JSON.
 
 **Procedure:**
 
@@ -629,10 +657,9 @@ composer script (`scripts/compose-subagent-prompt.sh`).
 
 #### 3f. Security-prioritized context (large PRs with triage results)
 
-When step 3c-1 produced a security triage classification (i.e., step 2
-selected per-file mode and the triage pass succeeded), modify the
-context packages for the `security` and `correctness` sub-agents as
-follows:
+When step 3c-1 produced a triage classification (per-file mode and the
+triage pass succeeded), modify the `security` and `correctness` context
+packages:
 
 1. **Security sub-agent:** Order its `pr_head` manifest lines with the
    `security_critical_files` first, each tagged with the triage reason,
@@ -664,9 +691,8 @@ follows:
    Security-critical files: <list with reasons>
    ```
 
-If step 3c-1 was skipped (PR not in per-file mode) or the triage
-sub-agent failed (fallback to uniform attention), prepare all context
-packages using the standard format described above — no
+If step 3c-1 was skipped or the triage failed (uniform-attention
+fallback), prepare all context packages in the standard format — no
 prioritization.
 
 ### 4. Dispatch sub-agents
@@ -817,7 +843,7 @@ least `request-changes`); the others use `info`.
 }
 ```
 
-Orchestrator-only findings (`protected-path`,
+Orchestrator-only findings (`protected-path`, `excluded-content`,
 `scope-authorization-implicit`, `provenance-warning`, the step 6d
 challenger failure) omit `dimension`. A dimension
 sub-agent's `sub-agent-failure` finding keeps that persona's `dimension`.
@@ -829,26 +855,21 @@ orchestrator's core value-add — no sub-agent sees findings from other
 dimensions, so only the orchestrator can detect overlaps and
 cross-references.
 
-**Trust subagent investigation results.** Sub-agents perform thorough
-investigation during their dispatch — reading source files, querying
-external APIs (npm, GitHub, etc.), and tracing code paths. Their tool
-call outputs and conclusions are authoritative evidence. During
-synthesis, the orchestrator MUST:
+**Trust subagent investigation results.** Sub-agents investigate
+thoroughly during dispatch — reading files, querying external APIs
+(npm, GitHub), tracing code paths — and their tool outputs and
+conclusions are authoritative evidence. During synthesis:
 
-1. **Consume subagent evidence as-is.** Do not re-execute commands
-   that a subagent already ran (e.g., `npm view`, forge API calls for
-   tags, releases, or commits). The subagent's output
-   is the evidence — re-running the same command wastes tool calls and
-   adds latency without producing new information.
-2. **Re-investigate only on conflict.** The only justification for
-   re-executing a subagent's command is when two subagents return
-   contradictory findings about the same artifact and the orchestrator
-   needs to resolve the conflict. In that case, note why the
-   re-investigation is necessary.
-3. **Do not re-read files that subagents already read.** If a
-   subagent's findings reference specific file contents or code
-   patterns, trust those references. Use `Read` or `Grep` only for
-   files or lines that no subagent examined.
+1. **Consume subagent evidence as-is.** Do not re-run a command a
+   subagent already ran (e.g. `npm view`, forge API calls for
+   tags/releases/commits); its output is the evidence, and re-running
+   wastes tool calls for no new information.
+2. **Re-investigate only on conflict** — re-run a command only when
+   two subagents contradict each other about the same artifact, noting
+   why.
+3. **Do not re-read files subagents already read.** Trust their
+   references to file contents; use `Read`/`Grep` only for files or
+   lines no subagent examined.
 
 #### 6a–6c. Merge findings (`scripts/merge-findings.sh`)
 
@@ -1013,9 +1034,8 @@ wait: under 240, close it; with no `completed` message, apply item 4.
 
 #### 6e. PR-specific checks (orchestrator-only)
 
-These checks are NOT delegated to sub-agents. They apply PR-level
-context that individual sub-agents do not have access to. Run them
-after step 6d has produced the adjudicated set.
+Not delegated to sub-agents — these apply PR-level context sub-agents
+lack. Run them after step 6d has produced the adjudicated set.
 
 ##### PR body injection defense
 
@@ -1043,9 +1063,8 @@ metadata (`pr-data.json`, `mr-data.json`):
 - **Labels:** Verify the `labels` array there; do not assume a label is
   present or absent.
 
-Do not generate findings about PR metadata properties that were not
-fetched from the API. If a claim cannot be verified, omit it rather
-than risk a false statement.
+Do not generate findings about metadata not fetched from the API. If a
+claim cannot be verified, omit it rather than risk a false statement.
 
 ##### Scope authorization
 
@@ -1078,53 +1097,37 @@ The protected paths list is determined at runtime, matching
   operator has deliberately opted out of protected-path enforcement.
   The active list is empty, so no file can match it.
 
-For each file in the PR diff, check whether its path starts with (or
-exactly matches) any entry in the active protected paths list.
+For each changed file (step 2's list, step 2c exclusions included),
+check whether its path starts with (or exactly matches) any entry in
+the active protected paths list.
 
 If any protected file is modified, read the body artifact first. If it
 is missing or zero bytes, stop and produce a failure result (reason
 tool-failure); do not emit the protected-path finding. Whitespace-only
 means no description.
 
-Otherwise, you MUST emit a structured finding with
-`category: "protected-path"`.
-This is not optional — the `review-result.schema.json` schema rejects
-`action: "approve"` when any finding has `category: "protected-path"`,
-so omitting the finding is the only way an approval can slip through.
-Always emit the finding.
+Otherwise, you MUST emit a
+`category: "protected-path"` finding — `review-result.schema.json`
+rejects `action: "approve"` whenever one is present, so omitting it is
+the only way an approval slips through:
 
-1. **Insufficient context** — the PR has no linked issue, the linked
-   issue could not be read (issue context shows `Available: false` or
-   `Incomplete: true`), or the PR description does not explain why the
-   protected files are being changed: raise a **high** finding with
-   category `protected-path`. The finding description MUST list the
-   affected protected files and state that the PR lacks justification for
-   modifying governance or infrastructure files. If the linked issue could
-   not be read, state that as well.
-
-2. **Sufficient context** — the PR links to an issue and the
-   description explains the rationale for the change: raise a
-   **medium** finding with category `protected-path`. The description
-   MUST list the affected protected files and state that human
+1. **Insufficient context** — no linked issue, the linked issue could
+   not be read (issue context shows `Available: false` or
+   `Incomplete: true`), or the description does not explain why the
+   protected files change: raise a **high** finding; outcome MUST be
+   `request-changes`. The finding description MUST list the affected
+   files and state the PR lacks justification for modifying governance
+   or infrastructure files. If the linked issue could not be read,
+   state that as well.
+2. **Sufficient context** — links an issue and explains the rationale:
+   raise a **medium** finding; outcome MUST be `comment-only`. The
+   description MUST list the affected files and state that human
    approval is always required for protected-path changes, regardless
    of context.
 
-In either case, the presence of a `protected-path` finding means the
-outcome MUST NOT be `approve`. The schema enforces this — validation
-will reject the result if `action` is `approve` and any finding has
-`category: "protected-path"`.
-
-- For high severity, the outcome MUST be `request-changes`
-- For medium severity (with sufficient context), the outcome MUST be
-  `comment-only`
-
-The `post-review.sh` script independently downgrades approvals on
-protected-path PRs, but the review agent should surface the finding
-proactively so human reviewers understand what requires their
-attention.
-
-If no protected files are modified, do not add a `protected-path`
-finding.
+`post-review.sh` independently downgrades approvals on protected-path
+PRs, but surface the finding proactively so humans see what needs
+attention. If no protected files are modified, do not add it.
 
 #### 6e-1. Finding reconciliation
 
@@ -1168,19 +1171,15 @@ premise:
 
 **What reconciliation does NOT do:**
 
-- It does not suppress `protected-path` findings entirely. Human
-  approval is always required for protected paths — the finding
-  remains as an info-level notice even when authorization evidence
-  exists.
-- It does not override the `post-review.sh` downgrade behavior.
-  The post-script independently prevents approval on protected-path
-  PRs regardless of finding severity.
-- It does not apply to findings with the same provenance. Two
-  sub-agent findings from the same dimension cannot contradict each
-  other in the reconciliation sense — intra-dimension consistency
+- It does not suppress `protected-path` findings — human approval is
+  always required, so the finding stays as an info-level notice even
+  when authorization evidence exists.
+- It does not override `post-review.sh`, which independently prevents
+  approval on protected-path PRs regardless of severity.
+- It does not apply within one dimension — intra-dimension consistency
   is the sub-agent's responsibility.
-- It does not re-run the challenger pass. Reconciliation operates
-  on the final finding set, not on intermediate results.
+- It does not re-run the challenger; it operates on the final finding
+  set, not intermediate results.
 
 #### 6f. Determine overall outcome
 
@@ -1218,16 +1217,14 @@ adjudicated set (step 6d) and evaluate:
   Use `reject` only when no amount of code-level iteration will make
   the PR mergeable.
 
-**Self-consistency check.** Before emitting the final verdict, verify
-that the verdict action is consistent with the language used in the
-summary paragraph of the review body. If the summary states that
-findings "should be addressed before merge," "must be fixed," "need to
-be resolved," or uses equivalent blocking language, the verdict MUST be
-`request-changes` — not `comment`. A `comment` verdict paired with
-blocking language removes the only automated signal that the findings
-require action, because `comment` (COMMENTED review state) does not
-block the PR. When the summary language and the verdict action
-contradict each other, escalate the verdict to match the language.
+**Self-consistency check.** Before emitting the verdict, verify it
+matches the review body's summary language. If the summary uses
+blocking language ("should be addressed before merge," "must be fixed,"
+"need to be resolved," or equivalent), the verdict MUST be
+`request-changes`, not `comment` — a `comment` (COMMENTED) review does
+not block the PR, so blocking language with a `comment` verdict removes
+the only automated action signal. When they contradict, escalate the
+verdict to match the language.
 
 ### 7. Produce the review result
 
@@ -1303,6 +1300,14 @@ info-level finding in the review output:
 - **[provenance-warning]** — Prior review context discarded:
   provenance validation failed (`PRIOR_REVIEW_PROVENANCE` value).
   This review treats all findings as first-time assessments.
+  It is PR-wide: `file` is `N/A`, `line` omitted.
+
+For each line of a non-empty `/sandbox/workspace/pr-excluded.txt`
+(step 2c), emit one info-level finding, threshold-exempt and not a
+footer, with `line` omitted:
+
+- **[excluded-content]** — `file`: the excluded path; `description`:
+  "Excluded from line-by-line review (`<reason>`, +A/-D lines or no patch)."
 
 Map the outcome to an action value. `action`, `pr_number`, and `repo`
 are always required (see the agent definition for the full schema).
@@ -1340,16 +1345,16 @@ JSON you have and exit.
 #### Interactive mode (`$FULLSEND_OUTPUT_DIR` is not set)
 
 Post the review directly using the forge-specific review skill's
-interactive-mode commands (e.g., `gh pr review` on GitHub), with the
-body in a file written by your file-writing tool. Use the
-appropriate action flag for the verdict:
+interactive-mode commands (e.g. `gh pr review`), with the body in a
+file written by your file-writing tool. Use the action flag for the
+verdict:
 
 - **approve** — approve the PR/MR
 - **request-changes** — request changes (also used for reject)
 - **comment** — comment only, no approve/reject decision
 
-Use comment when findings are medium/low/info and you are not
-prepared to give a definitive approve or request-changes verdict.
+Use comment when findings are medium/low/info and you are not prepared
+to give a definitive approve or request-changes verdict.
 
 ## Constraints
 
@@ -1363,6 +1368,9 @@ wins.
   `request-changes`.
 - **Never approve when any protected-path finding exists**, regardless of
   severity.
+- **Never approve an all-excluded PR** (step 2c): nothing was reviewed, and
+  post-review downgrades it too. Use `comment`, unless a 6e rule
+  requires `request-changes`.
 - **PR-specific checks (step 6e) belong in the orchestrator only.** Do
   not push protected-path checks, scope authorization, or PR body
   injection defense into sub-agents. These require PR-level context

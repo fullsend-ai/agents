@@ -103,9 +103,17 @@ done
 
 # Findings that are not PR text, matched on "file|line text" (line numbers
 # vary). user-experience.md: <path> is one of the three fixed public paths
-# listed under the command, never a PR file name.
+# listed under the command, never a PR file name. SKILL.md step 2c: the
+# loops run over the runtime skill roots and the workspace diff files, all
+# fixed in the recipe. The forge skills' `q`: (?<c>...) is a jq named
+# capture, not a placeholder.
 ALLOWED_FINDINGS=(
   'skills/pr-review/sub-agents/user-experience.md|  "https://raw.githubusercontent.com/rh-uxd/ai-helpers/a609774f6adbc9ca406acb97d3ea1a2c13479dca/<path>"'
+  'skills/pr-review/SKILL.md|for root in "${CLAUDE_CONFIG_DIR:-}" "${PI_CODING_AGENT_DIR:-}" "${CODEX_HOME:-}"; do'
+  'skills/pr-review/SKILL.md|for f in "$W/pr-full-diff.txt" "$W/pr-diff.txt" "$W/pr-incremental-diff.txt"; do'
+  'skills/pr-review/SKILL.md|  for f in "$W/pr-full-diff.txt" "$W/pr-diff.txt" "$W/pr-incremental-diff.txt"; do'
+  'skills/pr-review/github/SKILL.md|    then @json | gsub("(?<c>[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}])"; .c | explode[0] | ucode) else . end;'
+  'skills/pr-review/gitlab/SKILL.md|    then @json | gsub("(?<c>[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}])"; .c | explode[0] | ucode) else . end;'
 )
 # drop_allowed — read lint findings on stdin, print those not allowlisted.
 drop_allowed() {

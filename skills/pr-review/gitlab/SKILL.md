@@ -85,9 +85,21 @@ jq -r '.changes[].new_path' /sandbox/workspace/mr-changes.json
 
 ```bash
 # Per-file diffs from the changes payload, written to disk for the sub-agents
-# to Read; generated files dropped. An empty file is a tool failure.
-jq -r '.changes[] | select(.new_path | test("(^|/)(vendor|node_modules)/|(package-lock\\.json|go\\.sum|yarn\\.lock|\\.pb\\.go)$") | not)
-  | "### File: \(.new_path)\n\(.diff)"' /sandbox/workspace/mr-changes.json > /sandbox/workspace/pr-diff.txt
+# to Read. Nothing is dropped here: pr-review step 2c filters unreviewable
+# content (with the migrations exemption and the per-file disclosure).
+# An empty file is a tool failure.
+# `q` keeps a `### File:` heading on one line: a path holding a control or
+# format character, U+2028, U+2029, `"` or `\` is written as a JSON string
+# with each of them escaped, as the sub-agent prompts escape them (past
+# 16 bits as a surrogate pair). Any other path is written as it is.
+# The step 2c filter dequotes the JSON string.
+jq -r 'def hex4: [(. / 4096 | floor) % 16, (. / 256 | floor) % 16, (. / 16 | floor) % 16, . % 16]
+    | map(if . < 10 then . + 48 else . + 87 end) | implode;
+  def ucode: if . > 65535 then (. - 65536) as $v | "\\u" + ((55296 + ($v / 1024 | floor)) | hex4)
+    + "\\u" + ((56320 + ($v % 1024)) | hex4) else "\\u" + hex4 end;
+  def q: if test("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}\"\\\\]")
+    then @json | gsub("(?<c>[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}])"; .c | explode[0] | ucode) else . end;
+  .changes[] | "### File: \(.new_path | q)\n\(.diff)"' /sandbox/workspace/mr-changes.json > /sandbox/workspace/pr-diff.txt
 test -s /sandbox/workspace/pr-diff.txt || echo "EMPTY DIFF — produce a failure result (reason tool-failure)"
 ```
 
