@@ -1,10 +1,9 @@
+# gitleaks configuration: the default rules, plus the made-up credential
+# that the script tests use. Each regex matches the whole value.
 [extend]
 useDefault = true
 
-# targetRules is needed for folder scans: without it, `gitleaks dir` skips the listed files completely instead of allowing only the listed values.
 [[allowlists]]
-description = "Synthetic xtrace credentials in script tests"
-condition = "AND"
+description = "Made-up credential in script tests"
 targetRules = ["generic-api-key"]
-paths = ['''^scripts/(pre-code-jira|post-code)-test\.sh$''']
-regexes = ['''^xtrace-secret-''']
+regexes = ['''^xtrace-secret-Q7Zk9wPv$''']
