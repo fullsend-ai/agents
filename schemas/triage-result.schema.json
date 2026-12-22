@@ -9,7 +9,7 @@
   "properties": {
     "action": {
       "type": "string",
-      "enum": ["insufficient", "duplicate", "sufficient", "prerequisites", "in-progress", "question", "not-planned", "split"]
+      "enum": ["insufficient", "duplicate", "sufficient", "prerequisites", "in-progress", "question", "not-planned", "completed", "split", "move"]
     },
     "reasoning": {
       "type": "string",
@@ -24,11 +24,17 @@
       "$ref": "#/$defs/clarity_scores"
     },
     "duplicate_of": {
-      "type": "integer",
-      "minimum": 1
+      "description": "Issue number (GitHub/GitLab integer) or Jira issue key (e.g. PROJ-123). Consumers should handle both types.",
+      "anyOf": [
+        { "type": "integer", "minimum": 1 },
+        { "type": "string", "pattern": "^[A-Z][A-Z0-9_]*-[0-9]+$" }
+      ]
     },
     "triage_summary": {
       "$ref": "#/$defs/triage_summary"
+    },
+    "move_to": {
+      "$ref": "#/$defs/move_to"
     },
     "pull_requests": {
       "type": "array",
@@ -62,7 +68,8 @@
                 "type": "string",
                 "anyOf": [
                   { "pattern": "^https://github\\.com/[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+/(issues|pull)/[0-9]+$" },
-                  { "pattern": "^https://(gitlab\\.com|gitlab\\.cee\\.redhat\\.com)(/[a-zA-Z0-9._-]+)+/-/(issues|merge_requests)/[0-9]+$" }
+                  { "pattern": "^https://(gitlab\\.com|gitlab\\.cee\\.redhat\\.com)(/[a-zA-Z0-9._-]+)+/-/(issues|merge_requests)/[0-9]+$" },
+                  { "pattern": "^https://[a-zA-Z0-9-]+\\.atlassian\\.net/browse/[A-Z][A-Z0-9_]*-[0-9]+$" }
                 ]
               }
             },
@@ -76,8 +83,7 @@
             "required": ["repo", "title", "body"],
             "properties": {
               "repo": {
-                "type": "string",
-                "pattern": "^[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)+$"
+                "$ref": "#/$defs/issue_target"
               },
               "title": {
                 "type": "string",
@@ -102,8 +108,7 @@
         "required": ["title", "body"],
         "properties": {
           "repo": {
-            "type": "string",
-            "pattern": "^[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)+$"
+            "$ref": "#/$defs/issue_target"
           },
           "title": {
             "type": "string",
@@ -119,6 +124,9 @@
     },
     "label_actions": {
       "$ref": "#/$defs/label_actions"
+    },
+    "component_actions": {
+      "$ref": "#/$defs/component_actions"
     }
   },
   "allOf": [
@@ -155,9 +163,25 @@
     {
       "if": { "properties": { "action": { "const": "split" } }, "required": ["action"] },
       "then": { "required": ["sub_issues"] }
+    },
+    {
+      "if": { "properties": { "action": { "const": "move" } }, "required": ["action"] },
+      "then": {
+        "required": ["move_to"],
+        "not": { "required": ["triage_summary"] }
+      }
     }
   ],
   "$defs": {
+    "issue_target": {
+      "type": "string",
+      "description": "GitHub/GitLab destination repository path (org/repo) or Jira destination project key (e.g. PROJ). The consumer must still verify that the target is allowed and movable.",
+      "anyOf": [
+        { "pattern": "^[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)+$" },
+        { "pattern": "^[A-Z][A-Z0-9_]*$" }
+      ],
+      "not": { "pattern": "[\\r\\n]|(^|/)\\.{1,2}(/|$)" }
+    },
     "clarity_scores": {
       "type": "object",
       "required": ["symptom", "cause", "reproduction", "impact", "overall"],
@@ -185,7 +209,26 @@
         "impact": { "type": "string", "minLength": 1 },
         "recommended_fix": { "type": "string", "minLength": 1 },
         "proposed_test_case": { "type": "string", "minLength": 1 },
-        "requires_workflow_changes": { "type": "boolean" }
+        "requires_workflow_changes": { "type": "boolean" },
+        "promote_to_ready_to_code": {
+          "type": "boolean",
+          "description": "When TRIAGE_AUTO_CODE is discretionary, whether the post-script should apply fs:code:ready for this sufficient result. Ignored in on/always and off/never modes. Omitted or false withholds promotion."
+        }
+      },
+      "additionalProperties": false
+    },
+    "move_to": {
+      "type": "object",
+      "description": "Destination for the move action. target is org/repo for GitHub/GitLab or a Jira project key (e.g. OTHERPROJ). Platform-specific validation (same-owner, issue type compatibility) is handled by the consumer, not the schema.",
+      "required": ["target"],
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/issue_target"
+        },
+        "evidence": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
       },
       "additionalProperties": false
     },
@@ -208,6 +251,32 @@
             "properties": {
               "action": { "type": "string", "enum": ["add", "remove"] },
               "label": { "type": "string", "minLength": 1, "pattern": "^[a-zA-Z0-9._/: +-]+$" }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "component_actions": {
+      "type": "object",
+      "required": ["reason", "actions"],
+      "properties": {
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Single sentence explaining why these components are being assigned or removed"
+        },
+        "actions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "required": ["action", "component"],
+            "properties": {
+              "action": { "type": "string", "enum": ["add", "remove"] },
+              "component": { "type": "string", "minLength": 1, "pattern": "^[a-zA-Z0-9 _./:+()&,'-]+$" }
             },
             "additionalProperties": false
           }

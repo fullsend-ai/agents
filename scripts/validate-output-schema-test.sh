@@ -2,7 +2,7 @@
 # validate-output-schema-test.sh — Test validate-output-schema.sh with fixtures.
 #
 # Run from the repo root:
-#   bash internal/scaffold/fullsend-repo/scripts/validate-output-schema-test.sh
+#   bash scripts/validate-output-schema-test.sh
 
 set -euo pipefail
 
@@ -62,6 +62,18 @@ run_test "valid-sufficient" \
   '{"action":"sufficient","reasoning":"clear","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix ptr","proposed_test_case":"test_fix"},"comment":"Triage complete."}' \
   "true"
 
+run_test "valid-sufficient-promote-true" \
+  '{"action":"sufficient","reasoning":"clear","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix ptr","proposed_test_case":"test_fix","promote_to_ready_to_code":true},"comment":"Triage complete."}' \
+  "true"
+
+run_test "valid-sufficient-promote-false" \
+  '{"action":"sufficient","reasoning":"clear","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix ptr","proposed_test_case":"test_fix","promote_to_ready_to_code":false},"comment":"Triage complete."}' \
+  "true"
+
+run_test "invalid-promote-not-boolean" \
+  '{"action":"sufficient","reasoning":"clear","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix ptr","proposed_test_case":"test_fix","promote_to_ready_to_code":"yes"},"comment":"Triage complete."}' \
+  "false"
+
 run_test "valid-duplicate" \
   '{"action":"duplicate","reasoning":"same as #10","duplicate_of":10,"comment":"Duplicate of #10."}' \
   "true"
@@ -72,6 +84,10 @@ run_test "valid-question" \
 
 run_test "valid-not-planned" \
   '{"action":"not-planned","reasoning":"out of scope","comment":"This is out of scope."}' \
+  "true"
+
+run_test "valid-completed" \
+  '{"action":"completed","reasoning":"all child issues are closed","comment":"All tracked work is done. Closing as completed."}' \
   "true"
 
 run_test "valid-prerequisites-existing" \
@@ -90,6 +106,50 @@ run_test "valid-split" \
   '{"action":"split","reasoning":"issue bundles independent concerns","sub_issues":[{"title":"Fix crash on save","body":"The save handler crashes when input is empty."},{"title":"Update error messages","body":"Error messages are outdated."}],"comment":"Splitting into independent sub-issues."}' \
   "true"
 
+run_test "valid-move-without-evidence" \
+  '{"action":"move","reasoning":"the affected code is maintained elsewhere","move_to":{"target":"org/other-repo"},"comment":"Moving this issue to the repository that owns the affected code."}' \
+  "true"
+
+run_test "valid-move-with-evidence" \
+  '{"action":"move","reasoning":"the affected code is maintained elsewhere","move_to":{"target":"org/other-repo","evidence":["The affected package lives in org/other-repo."]},"comment":"Moving this issue to the repository that owns the affected code."}' \
+  "true"
+
+run_test "valid-move-jira-project-key" \
+  '{"action":"move","reasoning":"the issue belongs to another Jira project","move_to":{"target":"OTHERPROJ"},"comment":"Moving this issue to the owning Jira project."}' \
+  "true"
+
+run_test "valid-move-jira-underscore" \
+  '{"action":"move","reasoning":"the issue belongs to another Jira project","move_to":{"target":"FOO_BAR"},"comment":"Moving this issue to the owning Jira project."}' \
+  "true"
+
+run_test "invalid-move-jira-leading-underscore" \
+  '{"action":"move","reasoning":"the issue belongs to another Jira project","move_to":{"target":"_FOO"},"comment":"Moving this issue to the owning Jira project."}' \
+  "false"
+
+# --- Jira tracker shapes ---
+# duplicate_of is an integer on GitHub/GitLab but a full issue key on Jira.
+run_test "valid-jira-duplicate-key" \
+  '{"action":"duplicate","reasoning":"same as PROJ-45","duplicate_of":"PROJ-45","comment":"Duplicate of PROJ-45."}' \
+  "true"
+
+run_test "valid-jira-duplicate-underscore" \
+  '{"action":"duplicate","reasoning":"same report","duplicate_of":"SRC_TEAM-10","comment":"Duplicate of SRC_TEAM-10."}' \
+  "true"
+
+run_test "valid-jira-prerequisite-underscore" \
+  '{"action":"prerequisites","reasoning":"blocked","prerequisites":{"existing":[{"url":"https://x.atlassian.net/browse/SRC_TEAM-10"}],"create":[]},"comment":"Waiting on the other team."}' \
+  "true"
+
+# Jira prerequisite targets are bare project keys, not owner/name paths.
+run_test "valid-jira-prerequisites-create-project-key" \
+  '{"action":"prerequisites","reasoning":"needs upstream issue","prerequisites":{"existing":[{"url":"https://test.atlassian.net/browse/OTHERPROJ-7"}],"create":[{"repo":"OTHERPROJ","title":"Add X","body":"Need X."}]},"comment":"Blocked on upstream."}' \
+  "true"
+
+# Cross-project Jira sub-issues also use a bare project key in repo.
+run_test "valid-jira-split-project-key" \
+  '{"action":"split","reasoning":"issue bundles independent concerns","sub_issues":[{"title":"Fix crash on save","body":"The save handler crashes when input is empty."},{"repo":"OTHERPROJ","title":"Update error messages","body":"Error messages are outdated."}],"comment":"Splitting into independent sub-issues."}' \
+  "true"
+
 # --- Conditional requirement failures ---
 
 run_test "insufficient-missing-clarity-scores" \
@@ -102,6 +162,50 @@ run_test "duplicate-missing-duplicate-of" \
 
 run_test "sufficient-missing-triage-summary" \
   '{"action":"sufficient","reasoning":"ok","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"comment":"Done."}' \
+  "false"
+
+run_test "move-missing-move-to" \
+  '{"action":"move","reasoning":"owned elsewhere","comment":"Moving this issue."}' \
+  "false"
+
+run_test "move-missing-target" \
+  '{"action":"move","reasoning":"owned elsewhere","move_to":{},"comment":"Moving this issue."}' \
+  "false"
+
+run_test "move-empty-target" \
+  '{"action":"move","reasoning":"owned elsewhere","move_to":{"target":""},"comment":"Moving this issue."}' \
+  "false"
+
+run_test "move-url-target" \
+  '{"action":"move","reasoning":"owned elsewhere","move_to":{"target":"https://github.com/org/other-repo"},"comment":"Moving this issue."}' \
+  "false"
+
+run_test "move-whitespace-target" \
+  '{"action":"move","reasoning":"owned elsewhere","move_to":{"target":"   "},"comment":"Moving this issue."}' \
+  "false"
+
+run_test "move-newline-target" \
+  '{"action":"move","reasoning":"owned elsewhere","move_to":{"target":"org/other-repo\n::set-output name=target::malicious"},"comment":"Moving this issue."}' \
+  "false"
+
+run_test "move-trailing-newline-target" \
+  '{"action":"move","reasoning":"owned elsewhere","move_to":{"target":"org/other-repo\n"},"comment":"Moving this issue."}' \
+  "false"
+
+run_test "move-dot-segment-target" \
+  '{"action":"move","reasoning":"owned elsewhere","move_to":{"target":"org/.."},"comment":"Moving this issue."}' \
+  "false"
+
+run_test "move-parent-path-target" \
+  '{"action":"move","reasoning":"owned elsewhere","move_to":{"target":"../.."},"comment":"Moving this issue."}' \
+  "false"
+
+run_test "move-malformed-evidence" \
+  '{"action":"move","reasoning":"owned elsewhere","move_to":{"target":"org/other-repo","evidence":["valid evidence",42]},"comment":"Moving this issue."}' \
+  "false"
+
+run_test "move-with-triage-summary-rejected" \
+  '{"action":"move","reasoning":"owned elsewhere","move_to":{"target":"org/other-repo"},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix ptr","proposed_test_case":"test_fix","promote_to_ready_to_code":true},"comment":"Moving this issue."}' \
   "false"
 
 run_test "prerequisites-missing-prerequisites-field" \
@@ -238,15 +342,62 @@ run_test_custom_filename "custom-output-file-invalid" \
   "false"
 
 run_test_custom_filename "review-approve-actionable-finding-valid" \
-  '{"action":"approve","pr_number":42,"repo":"owner/repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Approved with follow-ups.","findings":[{"severity":"low","category":"docs","file":"README.md","line":3,"description":"Document the flag.","remediation":"Add a short usage note.","actionable":true}]}' \
+  '{"action":"approve","pr_number":42,"repo":"owner/repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Approved with follow-ups.","findings":[{"severity":"low","category":"missing-doc","file":"README.md","line":3,"description":"Document the flag.","remediation":"Add a short usage note.","actionable":true}]}' \
   "agent-result.json" \
   "${REVIEW_SCHEMA}" \
   "true"
 
 run_test_custom_filename "review-finding-additional-property-rejected" \
-  '{"action":"approve","pr_number":42,"repo":"owner/repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Approved.","findings":[{"severity":"low","category":"docs","file":"README.md","description":"Document the flag.","unexpected":true}]}' \
+  '{"action":"approve","pr_number":42,"repo":"owner/repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Approved.","findings":[{"severity":"low","category":"missing-doc","file":"README.md","description":"Document the flag.","unexpected":true}]}' \
   "agent-result.json" \
   "${REVIEW_SCHEMA}" \
+  "false"
+
+# --- scribe-result.schema.json: omitted/unsafe topic summaries (issue #1838) ---
+
+SCRIBE_SCHEMA="${SCRIPT_DIR}/../schemas/scribe-result.schema.json"
+SCRIBE_STATS='"stats":{"notes_processed":1,"topics_extracted":1,"existing_matched":0,"new_proposed":0,"omitted":1}'
+
+run_test_custom_filename "scribe-omitted-null-summary-valid" \
+  '{"topics":[{"topic":"Synthetic omitted topic","summary":null,"existing_issue":null,"new_issue_title":null,"confidence":0.3,"public_safe":true,"public_safe_category":null,"omit_reason":"Below confidence threshold"}],"new_issues":[],'"${SCRIBE_STATS}"'}' \
+  "agent-result.json" \
+  "${SCRIBE_SCHEMA}" \
+  "true"
+
+run_test_custom_filename "scribe-omitted-placeholder-summary-valid" \
+  '{"topics":[{"topic":"Synthetic omitted topic","summary":"Omitted.","existing_issue":null,"new_issue_title":null,"confidence":0.3,"public_safe":true,"public_safe_category":null,"omit_reason":"Below confidence threshold"}],"new_issues":[],'"${SCRIBE_STATS}"'}' \
+  "agent-result.json" \
+  "${SCRIBE_SCHEMA}" \
+  "true"
+
+run_test_custom_filename "scribe-unsafe-null-summary-valid" \
+  '{"topics":[{"topic":"Synthetic unsafe topic","summary":null,"existing_issue":42,"new_issue_title":null,"confidence":0.9,"public_safe":false,"public_safe_category":"hr","omit_reason":null}],"new_issues":[],'"${SCRIBE_STATS}"'}' \
+  "agent-result.json" \
+  "${SCRIBE_SCHEMA}" \
+  "true"
+
+run_test_custom_filename "scribe-actionable-null-summary-rejected" \
+  '{"topics":[{"topic":"Synthetic actionable topic","summary":null,"existing_issue":42,"new_issue_title":null,"confidence":0.9,"public_safe":true,"public_safe_category":null,"omit_reason":null}],"new_issues":[],'"${SCRIBE_STATS}"'}' \
+  "agent-result.json" \
+  "${SCRIBE_SCHEMA}" \
+  "false"
+
+run_test_custom_filename "scribe-empty-omit-reason-null-summary-rejected" \
+  '{"topics":[{"topic":"Synthetic actionable topic","summary":null,"existing_issue":42,"new_issue_title":null,"confidence":0.9,"public_safe":true,"public_safe_category":null,"omit_reason":""}],"new_issues":[],'"${SCRIBE_STATS}"'}' \
+  "agent-result.json" \
+  "${SCRIBE_SCHEMA}" \
+  "false"
+
+run_test_custom_filename "scribe-omitted-empty-summary-rejected" \
+  '{"topics":[{"topic":"Synthetic omitted topic","summary":"","existing_issue":null,"new_issue_title":null,"confidence":0.3,"public_safe":true,"public_safe_category":null,"omit_reason":"Below confidence threshold"}],"new_issues":[],'"${SCRIBE_STATS}"'}' \
+  "agent-result.json" \
+  "${SCRIBE_SCHEMA}" \
+  "false"
+
+run_test_custom_filename "scribe-omitted-missing-summary-rejected" \
+  '{"topics":[{"topic":"Synthetic omitted topic","existing_issue":null,"new_issue_title":null,"confidence":0.3,"public_safe":true,"public_safe_category":null,"omit_reason":"Below confidence threshold"}],"new_issues":[],'"${SCRIBE_STATS}"'}' \
+  "agent-result.json" \
+  "${SCRIBE_SCHEMA}" \
   "false"
 
 # Helper for custom-filename tests that also assert output content.
@@ -291,11 +442,11 @@ run_test_custom_filename_output() {
 }
 
 run_test_custom_filename_output "nested-additional-property-shows-allowed" \
-  '{"action":"approve","pr_number":42,"repo":"owner/repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Approved.","findings":[{"severity":"low","category":"docs","file":"README.md","description":"Document the flag.","unexpected":true}]}' \
+  '{"action":"approve","pr_number":42,"repo":"owner/repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Approved.","findings":[{"severity":"low","category":"missing-doc","file":"README.md","description":"Document the flag.","unexpected":true}]}' \
   "agent-result.json" \
   "${REVIEW_SCHEMA}" \
   "false" \
-  "allowed properties: actionable, category, description, file, line, remediation, severity"
+  "allowed properties: actionable, category, description, dimension, file, id, line, remediation, severity"
 
 # --- Structural failures ---
 
@@ -368,7 +519,7 @@ run_test_output "additional-properties-shows-allowed" \
 run_test_output "additional-properties-lists-known-keys" \
   '{"action":"sufficient","reasoning":"ok","clarity_scores":{"symptom":0.9,"cause":0.8,"reproduction":0.9,"impact":0.7,"overall":0.85},"triage_summary":{"title":"Bug","severity":"high","category":"bug","problem":"crash","root_cause_hypothesis":"null ptr","reproduction_steps":["step 1"],"impact":"all users","recommended_fix":"fix","proposed_test_case":"test"},"comment":"Done.","injected_field":"malicious"}' \
   "false" \
-  "action, clarity_scores, comment, duplicate_of, label_actions, prerequisites, pull_requests, reasoning, sub_issues, triage_summary"
+  "action, clarity_scores, comment, component_actions, duplicate_of, label_actions, move_to, prerequisites, pull_requests, reasoning, sub_issues, triage_summary"
 
 run_test_output "valid-output-no-allowed-line" \
   '{"action":"insufficient","reasoning":"missing repro","clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39},"comment":"Can you share repro steps?"}' \
@@ -411,6 +562,54 @@ run_test_custom_filename "empty-actions-rejected" \
   "${FIX_SCHEMA}" \
   "false"
 
+run_test_custom_filename "fix-history-rewritten-valid" \
+  '{"pr_number":42,"summary":"s","trigger_source":"human","iteration":1,"tests_passed":true,"actions":[{"type":"fix","finding":"squash","description":"Squashed 3 commits"}],"files_changed":["f.go"],"history_rewritten":true}' \
+  "fix-result.json" \
+  "${FIX_SCHEMA}" \
+  "true"
+
+run_test_custom_filename "fix-merged-target-valid" \
+  '{"pr_number":42,"summary":"s","trigger_source":"bot","iteration":1,"tests_passed":true,"actions":[{"type":"fix","finding":"forge conflict","description":"Merged origin/main"}],"files_changed":["f.go"],"merged_target":true,"conflict_update":{"forge_state":"CONFLICTING","target_branch":"main","strategy":"merge","outcome":"merged"}}' \
+  "fix-result.json" \
+  "${FIX_SCHEMA}" \
+  "true"
+
+run_test_custom_filename "fix-conflict-update-invalid-strategy" \
+  '{"pr_number":42,"summary":"s","trigger_source":"bot","iteration":1,"tests_passed":true,"actions":[{"type":"fix","finding":"forge conflict","description":"Merged origin/main"}],"files_changed":["f.go"],"conflict_update":{"strategy":"squash","outcome":"merged"}}' \
+  "fix-result.json" \
+  "${FIX_SCHEMA}" \
+  "false"
+
+run_test_custom_filename "fix-ci-inspections-valid" \
+  '{"pr_number":42,"summary":"s","trigger_source":"bot","iteration":1,"tests_passed":true,"actions":[{"type":"fix","finding":"nil check","description":"Added nil check"}],"files_changed":["f.go"],"ci_inspections":[{"job":"lint","status":"success","classification":"passing","diagnosis":"Lint passed."},{"job":"unit-tests","status":"failure","classification":"pr-related","diagnosis":"Failing test matches the diff.","remediation":"Fixed the test."}]}' \
+  "fix-result.json" \
+  "${FIX_SCHEMA}" \
+  "true"
+
+run_test_custom_filename "fix-ci-inspections-invalid-classification" \
+  '{"pr_number":42,"summary":"s","trigger_source":"bot","iteration":1,"tests_passed":true,"actions":[{"type":"fix","finding":"nil check","description":"Added nil check"}],"files_changed":["f.go"],"ci_inspections":[{"job":"lint","classification":"excluded"}]}' \
+  "fix-result.json" \
+  "${FIX_SCHEMA}" \
+  "false"
+
+run_test_custom_filename "fix-ci-inspections-missing-job" \
+  '{"pr_number":42,"summary":"s","trigger_source":"bot","iteration":1,"tests_passed":true,"actions":[{"type":"fix","finding":"nil check","description":"Added nil check"}],"files_changed":["f.go"],"ci_inspections":[{"classification":"passing"}]}' \
+  "fix-result.json" \
+  "${FIX_SCHEMA}" \
+  "false"
+
+run_test_custom_filename "fix-ci-inspections-additional-property-rejected" \
+  '{"pr_number":42,"summary":"s","trigger_source":"bot","iteration":1,"tests_passed":true,"actions":[{"type":"fix","finding":"nil check","description":"Added nil check"}],"files_changed":["f.go"],"ci_inspections":[{"job":"lint","classification":"passing","unexpected":true}]}' \
+  "fix-result.json" \
+  "${FIX_SCHEMA}" \
+  "false"
+
+run_test_custom_filename "fix-ci-inspections-empty-array-valid" \
+  '{"pr_number":42,"summary":"s","trigger_source":"bot","iteration":1,"tests_passed":true,"actions":[{"type":"fix","finding":"nil check","description":"Added nil check"}],"files_changed":["f.go"],"ci_inspections":[]}' \
+  "fix-result.json" \
+  "${FIX_SCHEMA}" \
+  "true"
+
 # --- FULLSEND_OUTPUT_FILE path traversal guard ---
 run_test_custom_filename "path-traversal-stripped" \
   '{"pr_number":42,"summary":"Fixed 1 issue.","trigger_source":"bot","iteration":1,"tests_passed":true,"actions":[{"type":"fix","finding":"nil check","description":"Added nil check","path":"pkg/handler.go"}],"files_changed":["pkg/handler.go"]}' \
@@ -423,7 +622,7 @@ run_test_custom_filename "path-traversal-stripped" \
 REVIEW_SCHEMA="${SCRIPT_DIR}/../schemas/review-result.schema.json"
 
 run_test_custom_filename "review-reject-valid" \
-  '{"action":"reject","pr_number":1,"repo":"org/repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Wrong approach.","findings":[{"severity":"high","category":"intent-alignment","file":"main.go","description":"Wrong design."}]}' \
+  '{"action":"reject","pr_number":1,"repo":"org/repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Wrong approach.","findings":[{"severity":"high","category":"design-direction","file":"main.go","description":"Wrong design."}]}' \
   "agent-result.json" \
   "${REVIEW_SCHEMA}" \
   "true"
@@ -432,13 +631,100 @@ run_test_custom_filename "review-reject-missing-findings" \
   '{"action":"reject","pr_number":1,"repo":"org/repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Wrong approach."}' \
   "agent-result.json" \
   "${REVIEW_SCHEMA}" \
-  "false"
+  "false" \
+  "'findings' is a required property"
 
 run_test_custom_filename "review-reject-missing-body" \
-  '{"action":"reject","pr_number":1,"repo":"org/repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","findings":[{"severity":"high","category":"intent-alignment","file":"main.go","description":"Wrong design."}]}' \
+  '{"action":"reject","pr_number":1,"repo":"org/repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","findings":[{"severity":"high","category":"design-direction","file":"main.go","description":"Wrong design."}]}' \
   "agent-result.json" \
   "${REVIEW_SCHEMA}" \
-  "false"
+  "false" \
+  "'body' is a required property"
+
+run_test_custom_filename "review-failure-time-budget-valid" \
+  '{"action":"failure","pr_number":1,"repo":"org/repo","reason":"time-budget"}' \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "true"
+
+run_test_custom_filename "review-failure-unknown-reason-rejected" \
+  '{"action":"failure","pr_number":1,"repo":"org/repo","reason":"ran-out-of-time"}' \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "false" \
+  "is not one of"
+
+# --- review-result.schema.json per-action required fields ---
+
+run_test_custom_filename "review-request-changes-missing-findings" \
+  '{"action":"request-changes","pr_number":1,"repo":"org/repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Please change."}' \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "false" \
+  "'findings' is a required property"
+
+run_test_custom_filename "review-request-changes-missing-body" \
+  '{"action":"request-changes","pr_number":1,"repo":"org/repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","findings":[{"severity":"high","category":"bug","file":"main.go","description":"Bug."}]}' \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "false" \
+  "'body' is a required property"
+
+run_test_custom_filename "review-request-changes-missing-head-sha" \
+  '{"action":"request-changes","pr_number":1,"repo":"org/repo","body":"Please change.","findings":[{"severity":"high","category":"bug","file":"main.go","description":"Bug."}]}' \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "false" \
+  "'head_sha' is a required property"
+
+run_test_custom_filename "review-request-changes-empty-findings" \
+  '{"action":"request-changes","pr_number":1,"repo":"org/repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Please change.","findings":[]}' \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "false" \
+  "should be non-empty"
+
+run_test_custom_filename "review-comment-missing-body" \
+  '{"action":"comment","pr_number":1,"repo":"org/repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01"}' \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "false" \
+  "'body' is a required property"
+
+run_test_custom_filename "review-comment-missing-head-sha" \
+  '{"action":"comment","pr_number":1,"repo":"org/repo","body":"FYI only."}' \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "false" \
+  "'head_sha' is a required property"
+
+run_test_custom_filename "review-failure-missing-reason" \
+  '{"action":"failure","pr_number":1,"repo":"org/repo"}' \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "false" \
+  "'reason' is a required property"
+
+run_test_custom_filename "review-approve-missing-body" \
+  '{"action":"approve","pr_number":1,"repo":"org/repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01"}' \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "false" \
+  "'body' is a required property"
+
+run_test_custom_filename "review-approve-missing-head-sha" \
+  '{"action":"approve","pr_number":1,"repo":"org/repo","body":"LGTM."}' \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "false" \
+  "'head_sha' is a required property"
+
+run_test_custom_filename "review-reject-missing-head-sha" \
+  '{"action":"reject","pr_number":1,"repo":"org/repo","body":"Wrong approach.","findings":[{"severity":"high","category":"design-direction","file":"main.go","description":"Wrong design."}]}' \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "false" \
+  "'head_sha' is a required property"
 
 run_test_custom_filename "review-approve-valid" \
   '{"action":"approve","pr_number":1,"repo":"org/repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Looks good, only minor nits."}' \
@@ -446,13 +732,33 @@ run_test_custom_filename "review-approve-valid" \
   "${REVIEW_SCHEMA}" \
   "true"
 
+# --- review-result.schema.json: repo path segments ---
+# GitLab project paths may nest groups arbitrarily (group/subgroup/project).
+
+for repo_case in "owner/repo" "group/subgroup/project" "a/b/c/d"; do
+  run_test_custom_filename "review-repo-valid-${repo_case//\//_}" \
+    "{\"action\":\"failure\",\"pr_number\":1,\"repo\":\"${repo_case}\",\"reason\":\"time-budget\"}" \
+    "agent-result.json" \
+    "${REVIEW_SCHEMA}" \
+    "true"
+done
+
+for repo_case in "repo" "" "/a/b" "a/b/" "a//b"; do
+  run_test_custom_filename "review-repo-invalid-${repo_case//\//_}" \
+    "{\"action\":\"failure\",\"pr_number\":1,\"repo\":\"${repo_case}\",\"reason\":\"time-budget\"}" \
+    "agent-result.json" \
+    "${REVIEW_SCHEMA}" \
+    "false"
+done
+
 # --- review-result.schema.json: short / non-hex SHA rejected ---
 
 run_test_custom_filename "review-reject-short-sha-rejected" \
-  '{"action":"reject","pr_number":1,"repo":"org/repo","head_sha":"abc1234","body":"Wrong.","findings":[{"severity":"high","category":"bug","file":"main.go","description":"Bug."}]}' \
+  '{"action":"reject","pr_number":1,"repo":"org/repo","head_sha":"abc1234","body":"Wrong.","findings":[{"severity":"high","category":"logic-error","file":"main.go","description":"Bug."}]}' \
   "agent-result.json" \
   "${REVIEW_SCHEMA}" \
-  "false"
+  "false" \
+  "'abc1234' does not match"
 
 run_test_custom_filename "review-approve-nonhex-sha-rejected" \
   '{"action":"approve","pr_number":1,"repo":"org/repo","head_sha":"ghijkl0123456789ghijkl0123456789ghijkl01","body":"LGTM."}' \
@@ -481,10 +787,244 @@ run_test_custom_filename "review-request-changes-with-protected-path-valid" \
   "true"
 
 run_test_custom_filename "review-approve-no-protected-path-valid" \
-  '{"action":"approve","pr_number":1,"repo":"org/repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM.","findings":[{"severity":"low","category":"style","file":"main.go","description":"Minor style nit."}]}' \
+  '{"action":"approve","pr_number":1,"repo":"org/repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"LGTM.","findings":[{"severity":"low","category":"naming-convention","file":"main.go","description":"Minor style nit."}]}' \
   "agent-result.json" \
   "${REVIEW_SCHEMA}" \
   "true"
+
+# --- review-result.schema.json risk_assessment score↔level allOf ---
+
+RISK_BASE='{"action":"comment","pr_number":1,"repo":"org/repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Risk assessed."'
+
+run_test_custom_filename "risk-score-1-level-low-valid" \
+  "${RISK_BASE},\"risk_assessment\":{\"score\":1,\"level\":\"low\",\"rationale\":\"Small change.\"}}" \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "true"
+
+run_test_custom_filename "risk-score-2-level-moderate-valid" \
+  "${RISK_BASE},\"risk_assessment\":{\"score\":2,\"level\":\"moderate\",\"rationale\":\"Some complexity.\"}}" \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "true"
+
+run_test_custom_filename "risk-score-3-level-elevated-valid" \
+  "${RISK_BASE},\"risk_assessment\":{\"score\":3,\"level\":\"elevated\",\"rationale\":\"Sensitive area.\"}}" \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "true"
+
+run_test_custom_filename "risk-score-4-level-high-valid" \
+  "${RISK_BASE},\"risk_assessment\":{\"score\":4,\"level\":\"high\",\"rationale\":\"Security-sensitive.\"}}" \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "true"
+
+run_test_custom_filename "risk-score-5-level-critical-valid" \
+  "${RISK_BASE},\"risk_assessment\":{\"score\":5,\"level\":\"critical\",\"rationale\":\"Auth change.\"}}" \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "true"
+
+run_test_custom_filename "risk-score-level-mismatch-rejected" \
+  "${RISK_BASE},\"risk_assessment\":{\"score\":1,\"level\":\"critical\",\"rationale\":\"Mismatched.\"}}" \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "false"
+
+run_test_custom_filename "risk-score-2-level-high-mismatch-rejected" \
+  "${RISK_BASE},\"risk_assessment\":{\"score\":2,\"level\":\"high\",\"rationale\":\"Wrong level.\"}}" \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "false"
+
+run_test_custom_filename "risk-missing-rationale-rejected" \
+  "${RISK_BASE},\"risk_assessment\":{\"score\":3,\"level\":\"elevated\"}}" \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "false"
+
+run_test_custom_filename "risk-score-out-of-range-rejected" \
+  "${RISK_BASE},\"risk_assessment\":{\"score\":6,\"level\":\"critical\",\"rationale\":\"Too high.\"}}" \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "false"
+
+run_test_custom_filename "risk-additional-property-rejected" \
+  "${RISK_BASE},\"risk_assessment\":{\"score\":1,\"level\":\"low\",\"rationale\":\"Small.\",\"extra\":true}}" \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "false"
+
+# --- review-result.schema.json finding category taxonomy ---
+# A category outside the projection allowlist makes post-review drop the
+# prior-findings projection, so the next review loses its ledger. The schema
+# must reject such a category before the review is posted.
+
+run_test_custom_filename "review-non-canonical-category-rejected" \
+  '{"action":"comment","pr_number":1,"repo":"org/repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Review.","findings":[{"severity":"medium","category":"race-condition","file":"main.go","description":"Unsynchronized access."}]}' \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "false" \
+  "'race-condition' is not one of"
+
+ALL_CATEGORIES_RESULT="$(jq -c '
+  ."$defs".finding.properties.category.enum
+  | {action: "comment", pr_number: 1, repo: "org/repo",
+     head_sha: "abcdef0123456789abcdef0123456789abcdef01", body: "Review.",
+     findings: map({severity: "low", category: ., file: "main.go", description: "Finding."})}
+' "${REVIEW_SCHEMA}")"
+run_test_custom_filename "review-every-listed-category-valid" \
+  "${ALL_CATEGORIES_RESULT}" \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "true"
+
+# Every copy of the category taxonomy (schema enum, the pre-review and
+# post-review allowlists, the re-review table, persona frontmatter) must match
+# skills/pr-review/references/category-dimensions.tsv, otherwise a
+# schema-valid finding can still break the projection. That drift check lives
+# in scripts/merge-findings-test.sh.
+
+# --- review-result.schema.json finding dimension ---
+# dimension is optional: results and playback fixtures without it stay valid.
+
+run_test_custom_filename "review-finding-with-dimension-valid" \
+  '{"action":"comment","pr_number":1,"repo":"org/repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Review.","findings":[{"severity":"medium","category":"logic-error","file":"main.go","description":"Bug.","dimension":"correctness"}]}' \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "true"
+
+run_test_custom_filename "review-finding-without-dimension-valid" \
+  '{"action":"comment","pr_number":1,"repo":"org/repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Review.","findings":[{"severity":"medium","category":"logic-error","file":"main.go","description":"Bug."}]}' \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "true"
+
+run_test_custom_filename "review-finding-non-string-dimension-rejected" \
+  '{"action":"comment","pr_number":1,"repo":"org/repo","head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"Review.","findings":[{"severity":"medium","category":"logic-error","file":"main.go","description":"Bug.","dimension":7}]}' \
+  "agent-result.json" \
+  "${REVIEW_SCHEMA}" \
+  "false" \
+  "is not of type 'string'"
+
+# --- Retro result schema (schemas/retro-result.schema.json) ---
+# related_issues is OPTIONAL in the schema: a missing or quantity-deficient
+# receipt must skip only its own proposal in post-retro, not fail whole-result
+# validation and drop valid siblings and the summary (the retro validation loop
+# is all-or-nothing with no feedback). Receipt quantity/uniqueness is enforced
+# by the post-retro gate (see post-retro-test.sh), not here. The schema still
+# rejects a structurally wrong receipt (non-array searched, non-string items).
+SCHEMA="${SCRIPT_DIR}/../schemas/retro-result.schema.json"
+
+run_test "retro-valid-proposal-with-receipt" \
+  '{"summary":"s","proposals":[{"target_repo":"org/repo","title":"T","what_happened":"w","what_could_go_better":"b","proposed_change":"p","validation_criteria":"v","related_issues":{"searched":["fix keywords","root cause keywords"],"found":[123],"note":"n"}}]}' \
+  "true"
+
+run_test "retro-valid-receipt-empty-found" \
+  '{"summary":"s","proposals":[{"target_repo":"org/repo","title":"T","what_happened":"w","what_could_go_better":"b","proposed_change":"p","validation_criteria":"v","related_issues":{"searched":["fix keywords","root cause keywords"],"found":[]}}]}' \
+  "true"
+
+# found may mix a bare integer (target_repo) with a qualified owner/repo#N
+# string (cross-repo canonical).
+run_test "retro-valid-found-qualified-cross-repo-ref" \
+  '{"summary":"s","proposals":[{"target_repo":"org/repo","title":"T","what_happened":"w","what_could_go_better":"b","proposed_change":"p","validation_criteria":"v","related_issues":{"searched":["fix keywords","root cause keywords"],"found":[1234,"fullsend-ai/fullsend#1887"]}}]}' \
+  "true"
+
+# A malformed found entry (bare #N string, not owner/repo#N) is rejected.
+run_test "retro-found-bare-hash-string-rejected" \
+  '{"summary":"s","proposals":[{"target_repo":"org/repo","title":"T","what_happened":"w","what_could_go_better":"b","proposed_change":"p","validation_criteria":"v","related_issues":{"searched":["a","b"],"found":["#1887"]}}]}' \
+  "false"
+
+# found accepts a nested GitLab group/subgroup/project#N reference.
+run_test "retro-found-nested-gitlab-group-ref" \
+  '{"summary":"s","proposals":[{"target_repo":"org/repo","title":"T","what_happened":"w","what_could_go_better":"b","proposed_change":"p","validation_criteria":"v","related_issues":{"searched":["a","b"],"found":["group/subgroup/project#12"]}}]}' \
+  "true"
+
+# A large receipt must NOT fail whole-result validation (no maxItems): the
+# non-poisoning design requires a big found/searched to pass the schema and be
+# handled by the post-retro gate, not reject the whole result.
+run_test "retro-large-receipt-passes-schema" \
+  "$(python3 -c '
+import json
+found=list(range(1,31))
+searched=["phrase %d" % i for i in range(1,21)]
+print(json.dumps({"summary":"s","proposals":[{"target_repo":"org/repo","title":"T","what_happened":"w","what_could_go_better":"b","proposed_change":"p","validation_criteria":"v","related_issues":{"searched":searched,"found":found}}]}))')" \
+  "true"
+
+# Missing receipt passes the schema (optional) — the post-retro gate skips it.
+run_test "retro-missing-related-issues-passes-schema" \
+  '{"summary":"s","proposals":[{"target_repo":"org/repo","title":"T","what_happened":"w","what_could_go_better":"b","proposed_change":"p","validation_criteria":"v"}]}' \
+  "true"
+
+# Quantity-deficient receipts pass the schema (gate enforces quantity) so that a
+# weak receipt skips only its own proposal rather than failing the whole result.
+run_test "retro-single-search-phrase-passes-schema" \
+  '{"summary":"s","proposals":[{"target_repo":"org/repo","title":"T","what_happened":"w","what_could_go_better":"b","proposed_change":"p","validation_criteria":"v","related_issues":{"searched":["only one phrase"]}}]}' \
+  "true"
+
+run_test "retro-duplicate-search-phrases-pass-schema" \
+  '{"summary":"s","proposals":[{"target_repo":"org/repo","title":"T","what_happened":"w","what_could_go_better":"b","proposed_change":"p","validation_criteria":"v","related_issues":{"searched":["same phrase","same phrase"]}}]}' \
+  "true"
+
+# A structurally wrong receipt still fails the schema: searched must be an array.
+run_test "retro-searched-not-array-rejected" \
+  '{"summary":"s","proposals":[{"target_repo":"org/repo","title":"T","what_happened":"w","what_could_go_better":"b","proposed_change":"p","validation_criteria":"v","related_issues":{"searched":"a single string"}}]}' \
+  "false"
+
+# searched items must be strings.
+run_test "retro-searched-non-string-items-rejected" \
+  '{"summary":"s","proposals":[{"target_repo":"org/repo","title":"T","what_happened":"w","what_could_go_better":"b","proposed_change":"p","validation_criteria":"v","related_issues":{"searched":[1,2]}}]}' \
+  "false"
+
+# An unknown key in related_issues is rejected (additionalProperties:false).
+run_test "retro-related-issues-unknown-key-rejected" \
+  '{"summary":"s","proposals":[{"target_repo":"org/repo","title":"T","what_happened":"w","what_could_go_better":"b","proposed_change":"p","validation_criteria":"v","related_issues":{"searched":["a","b"],"bogus":1}}]}' \
+  "false"
+
+# In-flight fields are host-validated individually. Even a malformed container
+# must reach post-retro so it can report the problem alongside the summary and
+# valid siblings. This must not loosen the existing proposal contract.
+run_test "retro-legacy-summary-only" \
+  '{"summary":"No actionable findings.","proposals":[]}' \
+  "true"
+
+RETRO_INFLIGHT_RESULT='{"summary":"Some work is already covered.","proposals":[{"target_repo":"org/repo","title":"Independent finding","what_happened":"w","what_could_go_better":"b","proposed_change":"p","validation_criteria":"v","orthogonal_rationale":"The active change handles dispatch, not this parser failure.","related_issues":{"searched":["parser failure","dispatch parsing"],"found":[],"related_in_flight":["https://github.com/org/repo/pull/42"]}}],"suppressed_findings":[{"title":"Dispatch failure","target_repo":"org/repo","disposition":"covered","governing_links":[{"url":"https://github.com/org/repo/pull/42","kind":"open_pr"}],"overlap_reason":"The change replaces the failing dispatch path.","evidence_summary":"The patch and regression test cover the observed failure."}],"in_flight_check":{"repos_checked":["org/repo"],"candidates_scanned":4,"candidates_inspected":1,"requests":3,"read_gaps":[],"budget_exhausted":false}}'
+
+run_test "retro-valid-inflight-result" "${RETRO_INFLIGHT_RESULT}" "true"
+
+run_test "retro-malformed-suppression-keeps-valid-sibling" \
+  "$(jq -c '.suppressed_findings += [null, {disposition: "invalid", governing_links: 42}]' <<<"${RETRO_INFLIGHT_RESULT}")" \
+  "true"
+
+for malformed_value in 'null' '42' '"wrong container"' '{"unexpected":true}'; do
+  run_test "retro-malformed-inflight-containers-${malformed_value//[^a-zA-Z0-9]/_}" \
+    "$(jq -c --argjson bad "${malformed_value}" '.suppressed_findings = $bad | .in_flight_check = $bad' <<<"${RETRO_INFLIGHT_RESULT}")" \
+    "true"
+done
+
+run_test "retro-malformed-inflight-proposal-fields-reach-host" \
+  "$(jq -c '.proposals[0].orthogonal_rationale = {} | .proposals[0].related_issues.related_in_flight = 42' <<<"${RETRO_INFLIGHT_RESULT}")" \
+  "true"
+
+run_test "retro-inflight-does-not-relax-required-proposal-fields" \
+  "$(jq -c 'del(.proposals[0].validation_criteria)' <<<"${RETRO_INFLIGHT_RESULT}")" \
+  "false" \
+  "'validation_criteria' is a required property"
+
+run_test "retro-inflight-does-not-allow-unknown-proposal-fields" \
+  "$(jq -c '.proposals[0].unexpected = true' <<<"${RETRO_INFLIGHT_RESULT}")" \
+  "false"
+
+# Code no-op reasons are optional, bounded strings; older outputs stay valid.
+SCHEMA="${SCRIPT_DIR}/../schemas/code-result.schema.json"
+run_test "code-no-pr-reason" '{"target_branch":"main","no_pr_reason":"Already fixed."}' true
+run_test "code-legacy-pr-body" '{"target_branch":"main","pr_body":"Already fixed."}' true
+run_test "code-no-reason" '{"target_branch":"main"}' true
+run_test "code-empty-reason" '{"target_branch":"main","no_pr_reason":""}' false
+run_test "code-nonstring-reason" '{"target_branch":"main","no_pr_reason":42}' false
+run_test "code-reason-limit" "$(python3 -c 'import json; print(json.dumps({"target_branch":"main","no_pr_reason":"x"*4000}))')" true
+run_test "code-reason-too-long" "$(python3 -c 'import json; print(json.dumps({"target_branch":"main","no_pr_reason":"x"*4001}))')" false
 
 # --- Summary ---
 

@@ -1,0 +1,12 @@
+# Smoke test: we only care that the sandbox created successfully.
+# The agent will fail its actual task (no real workflow run to analyze)
+# but that's expected — the sandbox_started judge checks that
+# run-telemetry.jsonl's root "run" span has fullsend.num_turns >= 1.
+state: open
+
+# Selected as the retro agent's release-tier smoke case (eval/run-functional.sh
+# EVAL_TIER=release) — the only case for this agent.
+release: true
+
+max_turns: 40
+max_cost_usd: 0.50

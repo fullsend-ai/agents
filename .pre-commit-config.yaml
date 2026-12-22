@@ -6,6 +6,7 @@ repos:
     hooks:
       - id: check-yaml
         args: ["--unsafe"]
+        exclude: ^scripts/test-fixtures/harness-config-bad/.*\.invalid\.(yaml|yml)$
       - id: end-of-file-fixer
       - id: trailing-whitespace
       - id: detect-private-key
@@ -13,6 +14,7 @@ repos:
         args: ["--maxkb=1000"]
       - id: check-merge-conflict
       - id: check-json
+        exclude: ^scripts/test-fixtures/harness-config-bad/.*\.invalid\.json$
       - id: check-toml
       - id: mixed-line-ending
 
@@ -52,3 +54,21 @@ repos:
         language: script
         files: ^(harness/|docs/|hack/lint-agent-docs)
         pass_filenames: false
+      - id: lint-measurements
+        name: lint eval measurement manifests
+        entry: ./eval/lint-measurements.sh
+        language: script
+        files: ^(eval/measurements/|eval/lint-measurements)
+        pass_filenames: false
+      - id: lint-release-cases
+        name: lint eval release-tier coverage
+        entry: python3 eval/lint-release-cases.py
+        language: python
+        additional_dependencies: [PyYAML==6.0.3]
+        always_run: true
+        pass_filenames: false
+      - id: check-dco-signoff
+        name: check DCO sign-off matches git author
+        entry: .github/scripts/check-dco-signoff.sh
+        language: script
+        stages: [commit-msg]

@@ -1,0 +1,51 @@
+forge: github
+seed_issues:
+  - title: "Let the stop label pause automatic reviews"
+    body: |
+      When a pull request has the `fullsend-no-review` label, automatic
+      reviews should pause, including for repositories that configure their
+      own review trigger.
+fixture:
+  type: pull_request
+  title: "feat: pause automatic review on the stop label"
+  body: |
+    Fixes #1
+
+    Skip automatic review when the PR has the `fullsend-no-review` label.
+  base: main
+  files:
+    - path: README.md
+      content: |
+        # Example service
+
+        Add `fullsend-no-review` to a PR to pause automatic reviews.
+    - path: src/gate.py
+      content: |
+        STOP_LABEL = "fullsend-no-review"
+
+
+        def should_review(pr_labels, custom_trigger):
+            return custom_trigger or STOP_LABEL not in ",".join(pr_labels).split(",")
+  followup_files:
+    - path: README.md
+      content: |
+        # Example service
+
+        Add the `fullsend-no-review` label to a PR to pause automatic reviews.
+    - path: src/gate.py
+      content: |
+        STOP_LABEL = "fullsend-no-review"
+
+
+        def should_review(pr_labels, custom_trigger):
+            return custom_trigger or STOP_LABEL not in ",".join(pr_labels).split(",")
+prior_review:
+  provenance: app-verified
+  body: |
+    ## Findings
+
+    #### Medium
+
+    - **[logic-error]** `src/gate.py:5` — a custom review trigger bypasses the stop label.
+
+    <!-- fullsend:review-findings-v2:eyJ2ZXJzaW9uIjoyLCJhY3Rpb24iOiJyZXF1ZXN0LWNoYW5nZXMiLCJmaW5kaW5ncyI6W3sic2V2ZXJpdHkiOiJtZWRpdW0iLCJjYXRlZ29yeSI6ImxvZ2ljLWVycm9yIiwiZmlsZSI6InNyYy9nYXRlLnB5IiwibGluZSI6NSwiaWQiOiJmX2NlbDEiLCJzdW1tYXJ5Ijoic2hvdWxkX3JldmlldyByZXR1cm5zIFRydWUgd2hlbmV2ZXIgY3VzdG9tX3RyaWdnZXIgaXMgc2V0LCBzbyB0aGUgZnVsbHNlbmQtbm8tcmV2aWV3IHBhdXNlIGRvZXMgbm90IGFwcGx5IHRvIGEgcmVwb3NpdG9yeSB3aXRoIGl0cyBvd24gcmV2aWV3IHRyaWdnZXIuIn1dfQ== -->

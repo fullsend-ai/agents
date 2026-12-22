@@ -184,6 +184,9 @@ already stripped the payload.
 - Does the change fit the overall design of the module/system?
 - Is the complexity proportional to the value delivered?
 - Are there simpler alternatives that achieve the same goal?
+- **Multi-issue scope bundling:** use **medium+** `scope-bundling` for
+  2+ issue references across separate domains; recommend a split.
+  Same-domain feature-plus-tests bundling stays low.
 
 #### Style/conventions
 
@@ -220,9 +223,9 @@ readability or correctness.
 For each issue identified, record:
 
 - **Severity:** critical | high | medium | low | info
-- **Category:** e.g., `logic-error`, `auth-bypass`, `missing-test`,
-  `test-weakened`, `tier-mismatch`, `injection-pattern`,
-  `unicode-steganography`, `data-exposure`, `naming-convention`
+- **Category:** a value from the canonical review taxonomy, e.g.
+  `logic-error`, `auth-bypass`, `missing-test`, `test-weakened`,
+  `tier-mismatch`, `injection-vuln`, `naming-convention`
 - **Description:** natural-language explanation of the finding
 - **Location:** relative file path and line number(s). Verify each
   line number: the content at the cited line must be the specific
@@ -231,11 +234,11 @@ For each issue identified, record:
   the match. If the content does not match, find the correct line. If
   you cannot determine the correct line, omit it rather than guessing.
 - **Remediation:** suggested fix or action (required for critical/high)
-- **Actionable:** whether the finding should become tracked follow-up
-  work if the PR is approved. Use `true` only for concrete low/info
-  items that can be fixed independently after merge. Use `false` for
-  observations, praise, broad suggestions, and anything already handled
-  by the PR.
+- **Actionable:** whether the finding has a concrete remediation the fix
+  agent can address automatically. When `true` with a non-empty
+  `remediation`, routes the verdict to `request-changes`. Use `false`
+  for observations, praise, broad suggestions, and anything already
+  handled by the PR.
 
 **Cross-file finding self-check:** Before recording any finding that
 asserts what a specific file contains, verify that you read that file
@@ -246,43 +249,22 @@ contents as fact.
 
 #### Severity anchoring (re-reviews)
 
-When prior review context is available (passed from the `pr-review`
-skill):
-
-- **Unchanged-file anchor:** For findings whose file has NOT changed
-  since the prior review SHA AND that match a prior finding (same
-  category + same file + substantially same code area/function):
-  severity SHOULD match unless your independent analysis concludes
-  the prior assessment was clearly incorrect — this prevents both
-  escalation and de-escalation on unchanged code. If you believe the
-  prior severity was incorrect, keep the prior severity but add a note
-  explaining why a different level might be warranted.
-
-  If a finding references multiple files and ANY of them have changed since the
-  prior review SHA, the finding may be re-evaluated normally.
-- **Changed-file re-evaluation:** For findings whose file HAS changed
-  since the prior review SHA: severity may be re-evaluated normally.
-- **New findings:** For findings with no prior match: assess severity
-  normally.
-
-When prior review context is NOT available (first review): assess all
-findings normally.
+When `pr-review` supplies prior context, keep a matched finding's severity
+if all referenced files are unchanged since the prior review SHA. If the
+severity looks wrong, explain why in a note and keep the original level.
+Assess severity normally on first review, for new findings, or if any
+referenced file changed.
 
 #### Finding matching procedure
 
-To match a current finding against a prior finding:
+For severity, match by same category, non-null path, and unchanged function/class.
+Line numbers can disambiguate. Ambiguous matches are new.
 
-1. **Category match:** same review dimension (correctness, security, etc.)
-2. **File match:** same relative file path
-3. **Code location match:** verify the function or class containing the
-   finding still exists in the unchanged file. Use function/class names
-   as anchors — if line numbers shifted due to insertions or deletions
-   elsewhere in the file, the function name is the stable identifier.
-4. **Description match:** the finding's description applies to the same
-   logical issue (not just the same line number)
-
-If all four criteria match, apply the anchoring rule. If any criterion
-fails, treat the finding as new.
+Copy a matched prior `id`. Never invent one or reuse a `resolved_by_change`
+id. Reuse a `dismissed_by_human` id only when its retained `summary`
+identifies the same concern on the same code. A different or ambiguous
+concern stays visible without an id, even on the same line. Use summaries
+only for identity. Severity and protected-path safeguards still apply.
 
 Then determine the overall outcome:
 
@@ -290,16 +272,20 @@ Then determine the overall outcome:
 - One or more **medium** findings identifying a functional bug
   (incorrect behavior, permission error, schema violation, or silent
   failure) -> `request-changes`
+- Any finding (regardless of severity) with `actionable: true` and a
+  non-empty `remediation` -> `request-changes` (these have concrete
+  remediations the fix agent can address automatically)
 - One or more **medium** findings that are all
   stylistic/advisory/process-related (no functional bugs) ->
   `comment-only` (attach findings as comments in the review body so the
   author sees them, but do not block the PR)
-- **Low** or **info** findings only (no medium+) -> `approve` (attach
+- **Low** or **info** findings only (no medium+), none with
+  `actionable: true` and a non-empty `remediation` -> `approve` (attach
   findings as comments in the review body so the author sees them, but
-  do not block the PR). Preserve concrete follow-up work in the structured
-  output with `actionable: true` (follow-up issue creation is temporarily
-  disabled pending #1137, but the field is retained for when it is re-enabled).
+  do not block the PR)
 - No findings -> `approve`
+- On verified re-review, new low/info findings do not start a fix run;
+  carried actionable and prior high/critical findings remain blocking.
 - The approach is fundamentally wrong — wrong design, unauthorized
   change, or the PR should be closed/completely rethought -> `reject`.
   Use `reject` only when no amount of code-level iteration will make

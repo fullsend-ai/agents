@@ -2,16 +2,38 @@
 agent: agents/prioritize.md
 doc: docs/prioritize.md
 model: opus
-image: ghcr.io/fullsend-ai/fullsend-sandbox@sha256:eaf365ad038d762954d8fd5f41618cd6766a8a6a6f76d944aaf160819666734d
+# Reasoning effort (low|medium|high|xhigh|max), pinned to what the fleet
+# already ran at implicitly: Claude Code's default effort is high on every
+# effort-capable model except Opus 4.7 (xhigh) — code.claude.com/docs/en/
+# model-config — and the fullsend pi runtime passes --thinking high when
+# effort is unset (internal/runtime/pi_run.go piDefaultThinking). Revisit
+# when the model: above moves to a generation with a different default.
+effort: high
+image: ghcr.io/fullsend-ai/fullsend-sandbox@sha256:2edc8db271bc018227ce89df382d8a43e8d2af83f445670f896760e8fa1bd3d8
 policy: policies/base.yaml
-openshell:
-  profiles:
-    - profiles/fullsend-vertex-ai.yaml
 providers:
-  - providers/vertex-ai.yaml
+  - vertex-ai
+  - openai
 
 role: prioritize
 slug: fullsend-ai-prioritize
+
+# CEL dispatch trigger (docs/guides/user/cel-triggers-reference.md in
+# fullsend). Matches the event selection of the prioritize routing in
+# fullsend's reusable-dispatch.yml: a /fs-prioritize comment from a human on
+# an issue, a PR or an MR (a GitHub PR comment arrives as a work_item, a
+# GitLab MR note as a change_proposal). The scheduled scoring path dispatches
+# reusable-prioritize.yml directly and never reaches this trigger.
+# Authorization stays with the platform gate and its per-harness threshold
+# (fullsend-ai/fullsend#8727), so this expression has no role checks.
+# harness/triggertest/trigger_test.go evaluates this against the
+# NormalizedEvent fixtures.
+trigger: >
+  event.entity.kind in ["work_item", "change_proposal"]
+    && event.transition.kind == "comment_added"
+    && has(event.transition.comment.command)
+    && event.transition.comment.command == "/fs-prioritize"
+    && event.actor.kind == "human"
 
 host_files:
   - src: env/gcp-vertex.env
@@ -19,6 +41,7 @@ host_files:
     expand: true
   - src: ${GOOGLE_APPLICATION_CREDENTIALS}
     dest: /tmp/.gcp-credentials.json
+    optional: true
   - src: ${GCP_OIDC_TOKEN_FILE}
     dest: /sandbox/workspace/.gcp-oidc-token
     optional: true
@@ -28,26 +51,93 @@ post_script: scripts/post-prioritize.sh
 
 validation_loop:
   script: scripts/validate-output-schema.sh
+  preflight_check: 'python3 -c "import jsonschema"'
   schema: schemas/prioritize-result.schema.json
   max_iterations: 2
 
 timeout_minutes: 10
 
-forge:
-  github:
+# CEL-guarded overlays (fullsend ADR 0088). Each overlay is selected by
+# runtime.forge alone, exactly like the forge.<platform> map it replaces: the
+# source system of the triggering event never changes the selection, and runs
+# without a normalized event (scheduled scoring, manual runs) still select by
+# runtime.forge. The conditions are mutually exclusive, so at most one
+# overlay matches. harness/triggertest/trigger_test.go checks the selection.
+overlays:
+  - when: 'runtime.forge == "github"'
     providers:
-      - providers/github-ro.yaml
-    openshell:
-      profiles:
-        - profiles/fullsend-github-ro.yaml
-    pre_script: scripts/pre-prioritize.sh
-    post_script: scripts/post-prioritize.sh
+      - github-ro
+    skills:
+      - skills/github-forge
+    host_files:
+      - src: env/github/prioritize.env
+        dest: /sandbox/workspace/.env.d/prioritize.env
+        expand: true
     env:
       runner:
-        GITHUB_ISSUE_URL: ${GITHUB_ISSUE_URL}
+        ISSUE_URL: ${GITHUB_ISSUE_URL}
         GH_TOKEN: ${GH_TOKEN}
         ORG: ${ORG}
         PROJECT_NUMBER: ${PROJECT_NUMBER}
+        FULLSEND_FORGE: github
       sandbox:
-        GITHUB_ISSUE_URL: "${GITHUB_ISSUE_URL}"
-        GH_TOKEN: "${GH_TOKEN}"
+        ISSUE_URL: "${GITHUB_ISSUE_URL}"
+        FULLSEND_FORGE: github
+  - when: 'runtime.forge == "gitlab"'
+    providers:
+      - providers/gitlab-ro.yaml
+    openshell:
+      profiles:
+        - profiles/fullsend-gitlab-ro.yaml
+    skills:
+      - skills/gitlab-forge
+    host_files:
+      - src: env/gitlab/prioritize.env
+        dest: /sandbox/workspace/.env.d/prioritize.env
+        expand: true
+    env:
+      runner:
+        ISSUE_URL: ${GITLAB_ISSUE_URL}
+        GITLAB_TOKEN: ${GITLAB_TOKEN}
+        FULLSEND_FORGE: gitlab
+      sandbox:
+        ISSUE_URL: "${GITLAB_ISSUE_URL}"
+        FULLSEND_FORGE: gitlab
+  # Dark / opt-in. GitHub and GitLab /fs-prioritize comments, the GitHub
+  # project-board poller, and existing prioritize behavior are unchanged.
+  # This overlay is used only when runtime.forge is jira (FULLSEND_FORGE=jira).
+  # Nothing in this repo dispatches prioritize onto Jira yet.
+  - when: 'runtime.forge == "jira"'
+    # The builtin `jira` provider (profile `fullsend-jira`, shipped with
+    # fullsend) gives the sandbox a placeholder, never the real credential,
+    # like the triage and code Jira overlays.
+    providers:
+      - jira
+    skills:
+      - skills/jira-forge
+    # JIRA_API_URL and JIRA_USER_EMAIL reach the sandbox through this host
+    # file, not env.sandbox: a ${VAR} there fails the run when unset.
+    host_files:
+      - src: env/jira/prioritize.env
+        dest: /sandbox/workspace/.env.d/prioritize.env
+        expand: true
+    env:
+      runner:
+        ISSUE_URL: ${FULLSEND_WORK_ITEM_URL}
+        # Host-side Jira credentials from the FULLSEND_JIRA_TOKEN and
+        # optional FULLSEND_JIRA_EMAIL repository secrets (fullsend#9079).
+        JIRA_TOKEN: ${FULLSEND_JIRA_TOKEN}
+        JIRA_USER_EMAIL: ${FULLSEND_JIRA_EMAIL}
+        # OAuth 2.0 client credentials, the alternative to the token
+        # (#1926). Optional keys: an unset value is dropped. Runner only —
+        # never env.sandbox, a host file or a provider.
+        # scripts/lib/jira-auth.lib.sh refuses them next to a token.
+        FULLSEND_JIRA_CLIENT_ID: ${FULLSEND_JIRA_CLIENT_ID}
+        FULLSEND_JIRA_CLIENT_SECRET: ${FULLSEND_JIRA_CLIENT_SECRET}
+        FULLSEND_DIR: ${FULLSEND_DIR}
+        JIRA_BASE_URL: ${JIRA_BASE_URL}
+        FULLSEND_FORGE: jira
+      sandbox:
+        ISSUE_URL: "${FULLSEND_WORK_ITEM_URL}"
+        JIRA_BASE_URL: "${JIRA_BASE_URL}"
+        FULLSEND_FORGE: jira

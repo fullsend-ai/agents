@@ -2,54 +2,84 @@
 # Pre-script: validate workflow_dispatch inputs before the agent runs.
 #
 # Prevents malformed or malicious event_payload from reaching the sandbox.
-# Runs on the GitHub Actions runner BEFORE sandbox creation.
+# Runs on the CI runner BEFORE sandbox creation.
 #
 # Skip signalling uses the pre-script output protocol
 # (fullsend docs/normative/prescript-output/v1, fullsend-ai/fullsend#4718):
-# when an open human PR already addresses the issue, this script writes
-# skipped=true to the file named by FULLSEND_PRESCRIPT_OUTPUT and
-# fullsend run stops before creating the sandbox. Under a CLI that
-# predates the protocol the variable is unset and the write is skipped —
-# the run proceeds, which matches the pre-protocol behavior.
+# when an open human PR already addresses the issue, or the issue has
+# sub-issues (a tracking/parent issue), this script writes skipped=true
+# to the file named by FULLSEND_PRESCRIPT_OUTPUT and fullsend run stops
+# before creating the sandbox. Under a CLI that predates the protocol
+# the variable is unset and the write is skipped — the run proceeds,
+# which matches the pre-protocol behavior.
 #
 # Required environment variables (set by the workflow):
 #   ISSUE_NUMBER       — must be a positive integer
 #   REPO_FULL_NAME     — must be owner/repo format
-#   GITHUB_ISSUE_URL   — must be a valid GitHub issue URL
+#   ISSUE_URL          — must be a valid issue URL for the forge
+#   FULLSEND_FORGE     — "github" or "gitlab"
+#
+# Optional environment variables:
+#   FULLSEND_APP_SET   — GitHub App identity prefix (default "fullsend-ai").
+#                         Used to derive the bot/coder bot logins excluded
+#                         from the existing-PR check.
+#   RUNNER_TEMP        — GitHub: directory the issue images are staged in
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/prescript-output.lib.sh
 source "${SCRIPT_DIR}/lib/prescript-output.lib.sh"
+# shellcheck source=lib/code-ops.lib.sh
+source "${SCRIPT_DIR}/lib/code-ops.lib.sh"
+# shellcheck source=lib/github-triage-images.lib.sh
+source "${SCRIPT_DIR}/lib/github-triage-images.lib.sh"
 
-echo "::notice::🔗 Code target: ${GITHUB_ISSUE_URL:-}"
+# Sanitize a value for safe interpolation into logged output. Strips ANSI
+# escapes, control chars, and newlines, and escapes :: and % so an
+# attacker-controlled value can't inject a workflow command via a line break.
+#
+# Named distinctly from _gha_sanitize since code-ops.lib.sh transitively
+# loads an older, weaker _gha_sanitize that a `declare -F` guard would keep.
+_pre_code_sanitize_log() {
+  printf '%s' "$1" | tr -d '\n\r' \
+    | sed -E 's/\x1b\][^\x1b\x07]*(\x07|\x1b\\)?//g; s/\x1b\[[0-9;]*[a-zA-Z]//g; s/\x1b.?//g' \
+    | tr -d '\000-\037\177' \
+    | sed 's/%/%25/g; s/::/%3A%3A/g'
+}
+
+echo "::notice::🔗 Code target: $(_pre_code_sanitize_log "${ISSUE_URL:-}")"
 
 errors=0
 
+# These are unvalidated workflow inputs, so every echo of a raw value below
+# goes through _pre_code_sanitize_log to prevent workflow-command injection
+# via an embedded newline.
 if [[ ! "${ISSUE_NUMBER:-}" =~ ^[1-9][0-9]*$ ]]; then
-  echo "::error::ISSUE_NUMBER must be a positive integer, got: '${ISSUE_NUMBER:-}'"
+  echo "::error::ISSUE_NUMBER must be a positive integer, got: '$(_pre_code_sanitize_log "${ISSUE_NUMBER:-}")'"
   errors=$((errors + 1))
 fi
 
-if [[ ! "${REPO_FULL_NAME:-}" =~ ^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$ ]]; then
-  echo "::error::REPO_FULL_NAME must be owner/repo format, got: '${REPO_FULL_NAME:-}'"
+if [[ ! "${REPO_FULL_NAME:-}" =~ ^[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)+$ ]]; then
+  echo "::error::REPO_FULL_NAME must be owner/repo (or group/subgroup/project) format, got: '$(_pre_code_sanitize_log "${REPO_FULL_NAME:-}")'"
   errors=$((errors + 1))
 fi
 
-if [[ ! "${GITHUB_ISSUE_URL:-}" =~ ^https://github\.com/[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+/issues/[0-9]+$ ]]; then
-  echo "::error::GITHUB_ISSUE_URL format invalid, got: '${GITHUB_ISSUE_URL:-}'"
+# Suppress the function's own stderr diagnostic — it echoes the raw,
+# unsanitized ISSUE_URL; the sanitized "::error::" below covers it.
+if ! forge_validate_issue_url "${ISSUE_URL:-}" 2>/dev/null; then
+  echo "::error::ISSUE_URL format invalid, got: '$(_pre_code_sanitize_log "${ISSUE_URL:-}")'"
   errors=$((errors + 1))
 fi
 
-URL_REPO="$(echo "${GITHUB_ISSUE_URL:-}" | sed -E 's|https://github.com/([^/]+/[^/]+)/issues/.*|\1|')"
-URL_ISSUE="$(echo "${GITHUB_ISSUE_URL:-}" | sed -E 's|.*/issues/([0-9]+)$|\1|')"
+URL_REPO="$(forge_extract_repo_from_url "${ISSUE_URL:-}" 2>/dev/null || true)"
+URL_ISSUE="$(forge_extract_issue_from_url "${ISSUE_URL:-}" 2>/dev/null || true)"
 
 if [[ -n "${URL_REPO}" && "${URL_REPO}" != "${REPO_FULL_NAME:-}" ]]; then
-  echo "::error::REPO_FULL_NAME does not match issue URL repo ('${REPO_FULL_NAME:-}' vs '${URL_REPO}')"
+  echo "::error::REPO_FULL_NAME does not match issue URL repo ('$(_pre_code_sanitize_log "${REPO_FULL_NAME:-}")' vs '$(_pre_code_sanitize_log "${URL_REPO}")')"
   errors=$((errors + 1))
 fi
 if [[ -n "${URL_ISSUE}" && "${URL_ISSUE}" != "${ISSUE_NUMBER:-}" ]]; then
-  echo "::error::ISSUE_NUMBER does not match issue URL number ('${ISSUE_NUMBER:-}' vs '${URL_ISSUE}')"
+  echo "::error::ISSUE_NUMBER does not match issue URL number ('$(_pre_code_sanitize_log "${ISSUE_NUMBER:-}")' vs '$(_pre_code_sanitize_log "${URL_ISSUE}")')"
   errors=$((errors + 1))
 fi
 
@@ -61,89 +91,179 @@ fi
 echo "Input validation passed:"
 echo "  ISSUE_NUMBER=${ISSUE_NUMBER}"
 echo "  REPO_FULL_NAME=${REPO_FULL_NAME}"
-echo "  GITHUB_ISSUE_URL=${GITHUB_ISSUE_URL}"
+echo "  ISSUE_URL=${ISSUE_URL}"
+
+# A GitHub run stages the issue images below, but the skip exits come first,
+# and under a CLI that predates the pre-script output protocol a skipped run
+# still goes on. A runner that reuses its host could hold an earlier run's
+# manifest and images, which the harness would copy into the sandbox, so
+# clear them before anything can exit.
+if [[ "${FULLSEND_FORGE:-}" == "github" && -n "${RUNNER_TEMP:-}" ]]; then
+  rm -rf "${RUNNER_TEMP}/fullsend-code-images"
+fi
+
+# GitLab needs REPO_ENCODED and GITLAB_HOST for API calls — set them before
+# any forge function that hits the API (forge_list_prs_for_issue, labels, etc.).
+# Always derive GITLAB_HOST from the validated ISSUE_URL. If GITLAB_HOST is
+# pre-set in the environment, verify it matches the URL host to prevent
+# token exfiltration to an unintended host.
+if [ "${FULLSEND_FORGE}" = "gitlab" ]; then
+  # shellcheck disable=SC2034
+  REPO_ENCODED="$(printf '%s' "${REPO_FULL_NAME}" | jq -sRr @uri)"
+  if [[ -n "${ISSUE_URL:-}" ]]; then
+    _url_host="$(echo "${ISSUE_URL}" | sed -E 's|^https://([^/:]+)/.*|\1|')"
+    if [[ -n "${GITLAB_HOST:-}" && "${GITLAB_HOST}" != "${_url_host}" ]]; then
+      echo "::error::GITLAB_HOST '${GITLAB_HOST}' does not match issue URL host '${_url_host}'"
+      exit 1
+    fi
+    GITLAB_HOST="${_url_host}"
+  fi
+  GITLAB_HOST="${GITLAB_HOST:-gitlab.com}"
+fi
 
 # ---------------------------------------------------------------------------
-# Check for existing human PRs linked to this issue
+# Check for existing human PRs and tracking issues, unless bypassed
 # ---------------------------------------------------------------------------
-# Skip if GH_TOKEN is not available (best-effort check).
-if [[ -z "${GH_TOKEN:-}" ]]; then
-  echo "GH_TOKEN not set — skipping existing-PR check"
-  exit 0
+# Best-effort checks, bypassable via --force or a missing forge token. A
+# bypass must not exit the script — runner setup below still needs to run.
+SKIP_EXISTING_CHECKS=0
+
+# Skip if the forge-specific token is not available (best-effort check).
+if { [ "${FULLSEND_FORGE}" = "github" ] && [ -z "${GH_TOKEN:-}" ]; } || \
+   { [ "${FULLSEND_FORGE}" = "gitlab" ] && [ -z "${GITLAB_TOKEN:-}" ]; }; then
+  echo "No ${FULLSEND_FORGE} token set — skipping existing-PR check"
+  SKIP_EXISTING_CHECKS=1
 fi
 
 # Allow override when the trigger comment is `/fs-code --force` or CODE_FORCE
 # is set. --force counts only as the command's flag token on the first line —
 # the same first-line tokenization the dispatch router uses — so a comment
 # merely mentioning --force (or a pasted log containing it) cannot bypass
-# the existing-PR check.
+# the existing-PR or tracking-issue checks.
 FORCE_WORD=""
 if [[ -n "${COMMENT_BODY:-}" ]]; then
-  FORCE_WORD="$(printf '%s\n' "${COMMENT_BODY}" | head -1 | tr -d '\r' | awk '{print $2}')"
+  # Use parameter expansion instead of piping into `head -1`: a large
+  # COMMENT_BODY can trigger SIGPIPE on the upstream `printf`, which
+  # `set -euo pipefail` would turn into a script-ending error.
+  _COMMENT_FIRST_LINE="${COMMENT_BODY%%$'\n'*}"
+  FORCE_WORD="$(printf '%s' "${_COMMENT_FIRST_LINE}" | tr -d '\r' | awk '{print $2}')"
 fi
-echo "Evaluating force override: CODE_FORCE='${CODE_FORCE:-}' COMMENT_BODY='${COMMENT_BODY:-}'"
-if [[ "${CODE_FORCE:-}" == "true" ]] || [[ "${FORCE_WORD}" == "--force" ]]; then
-  echo "Force override — skipping existing-PR check"
-  exit 0
+echo "Evaluating force override: CODE_FORCE='$(_pre_code_sanitize_log "${CODE_FORCE:-}")' COMMENT_BODY='$(_pre_code_sanitize_log "${COMMENT_BODY:-}")'"
+if [[ "${SKIP_EXISTING_CHECKS}" -eq 0 ]] \
+   && { [[ "${CODE_FORCE:-}" == "true" ]] || [[ "${FORCE_WORD}" == "--force" ]]; }; then
+  echo "Force override — skipping existing-PR and tracking-issue checks"
+  SKIP_EXISTING_CHECKS=1
 fi
 
-BOT_LOGIN="fullsend-ai[bot]"
-CODER_BOT_LOGIN="fullsend-ai-coder[bot]"
+if [[ "${SKIP_EXISTING_CHECKS}" -eq 0 ]]; then
+  # Derive bot identities from FULLSEND_APP_SET so custom app sets (e.g.
+  # "custom-app" -> "custom-app[bot]" / "custom-app-coder[bot]") are
+  # recognized as bot-authored PRs instead of being misclassified as human.
+  # Defaults to "fullsend-ai" to preserve the prior hardcoded identities.
+  APP_SET="${FULLSEND_APP_SET:-fullsend-ai}"
+  BOT_LOGIN="${APP_SET}[bot]"
+  CODER_BOT_LOGIN="${APP_SET}-coder[bot]"
 
-echo "Checking for existing open PRs linked to issue #${ISSUE_NUMBER}..."
+  echo "Checking for existing open PRs linked to issue #${ISSUE_NUMBER}..."
 
-# Search for open PRs in the repo that mention the issue number.
-# This catches PRs with "Closes #N", "Fixes #N", or "#N" in the body/title.
-# Use gh's built-in --jq to filter out bot-authored PRs in one call.
-HUMAN_PR_LINES="$(gh pr list --repo "${REPO_FULL_NAME}" --state open \
-  --search "${ISSUE_NUMBER} in:body,title" \
-  --json number,url,author \
-  --jq "[.[] | select(.author.login != \"${BOT_LOGIN}\" and .author.login != \"${CODER_BOT_LOGIN}\")] | .[] | \"\(.number)\t\(.author.login)\t\(.url)\"" \
-  2>/dev/null || true)"
+  HUMAN_PR_LINES="$(forge_list_prs_for_issue "${ISSUE_NUMBER}" "${BOT_LOGIN}" "${CODER_BOT_LOGIN}")"
 
-if [[ -n "${HUMAN_PR_LINES}" ]]; then
-  # Parse the first PR for the notice.
-  FIRST_PR_NUM="$(echo "${HUMAN_PR_LINES}" | head -1 | cut -f1)"
-  FIRST_PR_AUTHOR="$(echo "${HUMAN_PR_LINES}" | head -1 | cut -f2)"
+  if [[ -n "${HUMAN_PR_LINES}" ]]; then
+    # Parse the first PR for the notice.
+    FIRST_PR_NUM="$(echo "${HUMAN_PR_LINES}" | head -1 | cut -f1)"
+    FIRST_PR_AUTHOR="$(echo "${HUMAN_PR_LINES}" | head -1 | cut -f2)"
 
-  echo "::notice::Found existing human PR #${FIRST_PR_NUM} by @${FIRST_PR_AUTHOR}"
+    # GitLab uses ! for MR references; GitHub uses #.
+    _pr_prefix="#"
+    if [ "${FULLSEND_FORGE}" = "gitlab" ]; then
+      _pr_prefix="!"
+    fi
 
-  # Apply pr-open label to signal work is already underway.
-  gh label create "pr-open" --repo "${REPO_FULL_NAME}" \
-    --description "An open PR already addresses this issue" --color "D4C5F9" \
-    --force 2>/dev/null || true
-  gh api "repos/${REPO_FULL_NAME}/issues/${ISSUE_NUMBER}/labels" \
-    -f "labels[]=pr-open" --silent 2>/dev/null || true
+    echo "::notice::Found existing human PR ${_pr_prefix}${FIRST_PR_NUM} by @${FIRST_PR_AUTHOR}"
 
-  # Build a markdown list of existing PRs.
-  PR_LIST_MD=""
-  while IFS=$'\t' read -r pr_num pr_author _pr_url; do
-    PR_LIST_MD="${PR_LIST_MD}
-- #${pr_num} by @${pr_author}"
-  done <<< "${HUMAN_PR_LINES}"
+    # Apply pr-open label to signal work is already underway.
+    forge_create_label "fs:code:pr-open" "An open PR already addresses this issue" "D4C5F9"
+    forge_add_label "fs:code:pr-open"
 
-  SKIP_COMMENT="An open PR already addresses this issue — skipping automated implementation.
+    # Build a markdown list of existing PRs.
+    PR_LIST_MD=""
+    while IFS=$'\t' read -r pr_num pr_author _pr_url; do
+      PR_LIST_MD="${PR_LIST_MD}
+- ${_pr_prefix}${pr_num} by @${pr_author}"
+    done <<< "${HUMAN_PR_LINES}"
+
+    SKIP_COMMENT="An open PR already addresses this issue — skipping automated implementation.
 ${PR_LIST_MD}
 
 To override, comment \`/fs-code --force\` on this issue.
 
 <sub>Posted by <a href=\"https://github.com/fullsend-ai/fullsend\">fullsend</a> pre-code check</sub>"
 
-  printf '%s' "${SKIP_COMMENT}" | gh issue comment "${ISSUE_NUMBER}" \
-    --repo "${REPO_FULL_NAME}" --body-file - 2>/dev/null || true
+    forge_retry_transient forge_post_issue_comment "${SKIP_COMMENT}" || true
 
-  echo "Skipping code agent — existing PR(s) found for issue #${ISSUE_NUMBER}"
-  prescript_output "skipped" "true"
-  prescript_output "reason" "open PR #${FIRST_PR_NUM} by @${FIRST_PR_AUTHOR} already addresses issue #${ISSUE_NUMBER}"
-  exit 0
+    echo "Skipping code agent — existing PR(s) found for issue #${ISSUE_NUMBER}"
+    prescript_output "skipped" "true"
+    prescript_output "reason" "open PR ${_pr_prefix}${FIRST_PR_NUM} by @${FIRST_PR_AUTHOR} already addresses issue #${ISSUE_NUMBER}"
+    exit 0
+  fi
+
+  echo "No existing human PRs found — proceeding with code agent"
+
+  # ---------------------------------------------------------------------------
+  # Skip tracking/parent issues that have sub-issues (child work items)
+  # ---------------------------------------------------------------------------
+  # GitHub native sub-issues (and GitLab work-item children) mean this is a
+  # tracking issue: implementation belongs on the children, not the parent.
+  echo "Checking for sub-issues on issue #${ISSUE_NUMBER}..."
+  HAS_SUB_ISSUES="$(forge_has_sub_issues "${ISSUE_NUMBER}")"
+
+  if [[ "${HAS_SUB_ISSUES}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "::notice::Issue #${ISSUE_NUMBER} has sub-issue(s) — skipping code agent"
+
+    SKIP_COMMENT="This issue has sub-issues — skipping automated implementation.
+
+The code agent implements leaf work items. Use the child issues for implementation, or comment \`/fs-code --force\` to implement this parent issue anyway.
+
+<sub>Posted by <a href=\"https://github.com/fullsend-ai/fullsend\">fullsend</a> pre-code check</sub>"
+
+    forge_retry_transient forge_post_issue_comment "${SKIP_COMMENT}" || true
+
+    echo "Skipping code agent — issue #${ISSUE_NUMBER} is a tracking issue with sub-issue(s)"
+    prescript_output "skipped" "true"
+    prescript_output "reason" "issue #${ISSUE_NUMBER} has sub-issue(s); implement the child issues instead"
+    exit 0
+  fi
+
+  echo "No sub-issues found — proceeding with code agent"
 fi
 
-echo "No existing human PRs found — proceeding with code agent"
+# ---------------------------------------------------------------------------
+# Issue images (GitHub, #1922)
+# ---------------------------------------------------------------------------
+# Stage the images attached to the issue body and comments for the sandbox
+# (scripts/lib/github-triage-images.lib.sh): only images posted by the issue
+# author or by a user with the admin, maintain or write role, only PNG, JPEG,
+# GIF and WebP by their leading bytes, up to 10, with a manifest.json.
+# harness/code.yaml copies them to /tmp/issue-attachments; the sandbox has no
+# route to the image hosts. Staging never fails the run: without a manifest
+# the agent works without images.
+if [ "${FULLSEND_FORGE}" = "github" ]; then
+  if [[ -n "${GH_TOKEN:-}" ]]; then
+    REPO="${REPO_FULL_NAME}" code_stage_issue_images
+  else
+    # A runner that reuses its host could keep an earlier run's images, and
+    # the harness copies whatever is there into the sandbox.
+    if [[ -n "${RUNNER_TEMP:-}" ]]; then
+      rm -rf "${RUNNER_TEMP}/fullsend-code-images"
+    fi
+    echo "No github token set — no issue images staged for the code agent"
+  fi
+fi
 
 # ---------------------------------------------------------------------------
 # Auto-detect and install pre-commit tool dependencies
 # ---------------------------------------------------------------------------
-TARGET_REPO="${REPO_DIR:-${GITHUB_WORKSPACE:-}/target-repo}"
+TARGET_REPO="$(forge_get_repo_dir)"
 RESOLVE_SCRIPT="${SCRIPT_DIR}/resolve-precommit-tools.py"
 INSTALL_SCRIPT="${SCRIPT_DIR}/install-precommit-tools.sh"
 
@@ -153,9 +273,10 @@ INSTALL_SCRIPT="${SCRIPT_DIR}/install-precommit-tools.sh"
 # materializes the full scripts/ directory (from fullsend's own scaffold)
 # at ${GITHUB_WORKSPACE}/scripts/ (per-org) or ${GITHUB_WORKSPACE}/.fullsend/scripts/
 # (per-repo). Try those paths when the BASH_SOURCE-relative lookup misses.
+WORKSPACE_DIR="$(forge_get_workspace_dir)"
 if [ ! -f "${RESOLVE_SCRIPT}" ] || [ ! -f "${INSTALL_SCRIPT}" ]; then
-  if [ -n "${GITHUB_WORKSPACE:-}" ]; then
-    for _ws_candidate in "${GITHUB_WORKSPACE}/scripts" "${GITHUB_WORKSPACE}/.fullsend/scripts"; do
+  if [ -n "${WORKSPACE_DIR}" ]; then
+    for _ws_candidate in "${WORKSPACE_DIR}/scripts" "${WORKSPACE_DIR}/.fullsend/scripts"; do
       if [ -f "${_ws_candidate}/resolve-precommit-tools.py" ] \
          && [ -f "${_ws_candidate}/install-precommit-tools.sh" ]; then
         RESOLVE_SCRIPT="${_ws_candidate}/resolve-precommit-tools.py"
@@ -200,4 +321,4 @@ if [ -f "${TARGET_REPO}/.pre-commit-config.yaml" ] \
   rm -f "${MANIFEST}" "${LOCAL_REG}"
 fi
 export PATH="${HOME}/.local/bin:${PATH}"
-echo "${HOME}/.local/bin" >> "${GITHUB_PATH:-/dev/null}"
+forge_append_path "${HOME}/.local/bin"

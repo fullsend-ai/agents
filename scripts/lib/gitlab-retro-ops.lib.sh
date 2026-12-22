@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# shellcheck shell=bash
+# gitlab-retro-ops.lib.sh — GitLab forge operations for retro scripts.
+#
+# Bundled into pre-retro.sh and post-retro.sh via retro-ops.lib.sh.
+# All functions use curl against the GitLab REST API.
+#
+# Expected globals (set by forge_parse_originating_url):
+#   GITLAB_HOST             — API host (e.g., "gitlab.com")
+#   ORIGINATING_REPO        — plain project path (e.g., "group/project")
+#   ORIGINATING_NUMBER      — issue IID or MR IID
+#   ORIGINATING_RESOURCE    — "issues" or "merge_requests"
+#
+# Expected env vars:
+#   ORIGINATING_URL — HTML URL of the originating MR or issue
+#   GITLAB_TOKEN    — GitLab personal/project access token
+
+[[ -n "${GITLAB_RETRO_OPS_SH_LOADED:-}" ]] && return 0
+GITLAB_RETRO_OPS_SH_LOADED=1
+
+# shellcheck source=gitlab-host-validation.lib.sh
+source "${BASH_SOURCE[0]%/*}/gitlab-host-validation.lib.sh"
+
+_gitlab_api() {
+  local method="$1"
+  shift
+  local endpoint="$1"
+  shift
+  if [[ -z "${GITLAB_HOST:-}" ]]; then
+    echo "ERROR: GITLAB_HOST is not set — call forge_parse_originating_url first" >&2
+    return 1
+  fi
+  _validate_gitlab_host "${GITLAB_HOST}" || return 1
+  curl --fail --silent --show-error \
+    --connect-timeout 10 --max-time 30 \
+    --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
+    --request "${method}" \
+    "https://${GITLAB_HOST}/api/v4${endpoint}" \
+    "$@"
+}
+
+# --- URL handling ---
+
+_forge_validate_originating_url() {
+  if [[ ! "${ORIGINATING_URL}" =~ ^https://[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+){2,}/-/(issues|merge_requests)/[0-9]+$ ]]; then
+    echo "ERROR: ORIGINATING_URL does not match expected GitLab pattern: $(_gha_sanitize "${ORIGINATING_URL}")" >&2
+    return 1
+  fi
+  local host
+  host=$(echo "${ORIGINATING_URL}" | sed -E 's#^https://([^/:]+)/.*#\1#')
+  _validate_gitlab_host "${host}" || return 1
+}
+forge_validate_originating_url() {
+  _forge_validate_originating_url
+}
+
+_forge_parse_originating_url() {
+  # Extract host, project path, resource type, and number from URL.
+  # e.g., https://gitlab.com/group/subgroup/project/-/issues/42
+  # e.g., https://gitlab.com/group/project/-/merge_requests/10
+  # shellcheck disable=SC2034 # GITLAB_HOST consumed by _gitlab_api and callers
+  GITLAB_HOST=$(echo "${ORIGINATING_URL}" | sed -E 's#^https://([^/:]+)/.*#\1#')
+  # shellcheck disable=SC2034 # ORIGINATING_REPO consumed by callers after function returns
+  ORIGINATING_REPO=$(echo "${ORIGINATING_URL}" | sed -E 's#^https://[^/]+/(.+)/-/(issues|merge_requests)/[0-9]+$#\1#')
+  # shellcheck disable=SC2034 # ORIGINATING_NUMBER consumed by callers after function returns
+  ORIGINATING_NUMBER=$(basename "${ORIGINATING_URL}")
+  # Detect resource type: issues or merge_requests
+  if [[ "${ORIGINATING_URL}" == *"/-/merge_requests/"* ]]; then
+    # shellcheck disable=SC2034 # ORIGINATING_RESOURCE consumed by forge_post_comment
+    ORIGINATING_RESOURCE="merge_requests"
+  else
+    # shellcheck disable=SC2034 # ORIGINATING_RESOURCE consumed by forge_post_comment
+    ORIGINATING_RESOURCE="issues"
+  fi
+}
+forge_parse_originating_url() {
+  _forge_parse_originating_url
+}
+
+# --- Token handling ---
+
+_forge_mask_token() {
+  # ::add-mask:: is GHA-only; on non-GHA runners the echo would leak the token.
+  if [[ -n "${GITHUB_ACTIONS:-}" && -n "${GITLAB_TOKEN:-}" ]]; then
+    _gha_mask "${GITLAB_TOKEN}"
+  fi
+}
+forge_mask_token() {
+  _forge_mask_token
+}
+
+_forge_require_token() {
+  : "${GITLAB_TOKEN:?GITLAB_TOKEN is required}"
+}
+forge_require_token() {
+  _forge_require_token
+}
+
+# --- Comment limits ---
+
+_forge_get_comment_max_len() {
+  echo "1000000"
+}
+forge_get_comment_max_len() {
+  _forge_get_comment_max_len
+}
+
+# --- Comments ---
+
+# Requires ORIGINATING_RESOURCE (set by forge_parse_originating_url) to
+# resolve the correct GitLab notes endpoint (merge_requests vs issues).
+_forge_post_comment() {
+  : "${ORIGINATING_RESOURCE:?forge_parse_originating_url must be called before forge_post_comment}"
+  local repo="$1" number="$2" body="$3"
+  local repo_encoded body_file rc=0
+  repo_encoded=$(printf '%s' "${repo}" | jq -sRr @uri)
+  body_file=$(mktemp)
+  printf '%s' "${body}" > "${body_file}"
+  _gitlab_api POST "/projects/${repo_encoded}/${ORIGINATING_RESOURCE}/${number}/notes" \
+    --data-urlencode "body@${body_file}" 2>&1 || rc=$?
+  rm -f "${body_file}"
+  return "${rc}"
+}
+forge_post_comment() {
+  _forge_post_comment "$@"
+}

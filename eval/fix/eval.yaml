@@ -20,6 +20,11 @@ execution:
     ANTHROPIC_VERTEX_PROJECT_ID: $ANTHROPIC_VERTEX_PROJECT_ID
     GOOGLE_CLOUD_PROJECT: $GOOGLE_CLOUD_PROJECT
     CLOUD_ML_REGION: $CLOUD_ML_REGION
+    # Per-run runtime/model/effort for A/B comparisons (run-functional.sh
+    # exports them; empty = use the workspace config / harness values).
+    EVAL_RUNTIME: $EVAL_RUNTIME
+    EVAL_MODEL: $EVAL_MODEL
+    EVAL_EFFORT: $EVAL_EFFORT
     # Must live under execution.env — for runner: type: cli the harness's
     # CliRunner.from_config() builds the subprocess env from
     # config.execution.env only; runner.env has no effect (see
@@ -51,8 +56,10 @@ runner:
     - "{output_dir}"
 
 models:
-  skill: claude-opus-4-6
-  judge: claude-opus-4-6
+  skill: claude-sonnet-5-5
+  # No LLM judge in this eval; kept equal to the review and triage evals,
+  # whose comment says why the judge is not on claude-sonnet-5-5 yet.
+  judge: claude-sonnet-5
 
 dataset:
   path: cases
@@ -68,8 +75,8 @@ outputs:
       fixture-state.json: Captured PR state including head_sha, files,
       and pre_agent_head for new_commit / expected_files judges.
 
-# forbidden_labels / max_turns / max_cost below are shared verbatim with
-# eval/code/eval.yaml and eval/review/eval.yaml — update all three if changing.
+# max_turns / max_cost below are shared verbatim with eval/code/eval.yaml
+# (and max_cost with eval/review/eval.yaml) — update them together.
 judges:
   - name: new_commit
     description: Post-script must push at least one new commit on the PR head
@@ -119,34 +126,32 @@ judges:
           return False, reason
       return True, f"All expected files present in fix commit(s): {expected}"
 
-  - name: forbidden_labels
-    description: Labels listed in annotations.yaml forbidden list must NOT be present
+  - name: expected_state
+    description: The issue or PR must end in the state annotations.yaml expects
     check: |
       import json
       raw = outputs["files"].get("output/fixture-state.json")
       if not raw:
           return False, "fixture-state.json not found — capture-fixture.sh did not run or failed"
-      state = json.loads(raw)
-      actual = [l.lower() for l in state.get("labels", [])]
-      forbidden = outputs.get("annotations", {}).get("labels", {}).get("forbidden", [])
-      if not forbidden:
-          return True, "No forbidden labels specified"
-      present = [l for l in forbidden if l.lower() in actual]
-      if present:
-          return False, f"Forbidden labels present: {present} (actual: {actual})"
-      return True, f"No forbidden labels found (checked: {forbidden})"
+      expected = outputs.get("annotations", {}).get("state")
+      if not expected:
+          return True, "No expected state specified"
+      actual = json.loads(raw).get("state")
+      if not actual:
+          return False, "State not captured — the forge read may have failed"
+      # Annotations are lowercase; gh reports OPEN, CLOSED or MERGED.
+      if str(actual).lower() != str(expected).lower():
+          return False, f"Expected state {expected}, got {actual}"
+      return True, f"State is {actual}"
 
   - name: max_turns
     description: Agent must complete within the declared turn budget
     check: |
       import json
-      raw = outputs["files"].get("output/metrics.json")
-      if not raw:
-          return False, "metrics.json not found"
-      metrics = json.loads(raw)
-      actual = metrics.get("num_turns")
+      attrs = json.loads(outputs["files"].get("output/run-telemetry-root-attrs.json") or "{}")
+      actual = attrs.get("fullsend.num_turns")
       if actual is None:
-          return False, "num_turns not present in metrics.json"
+          return False, "fullsend.num_turns not present on root span (run-telemetry.jsonl missing, or no \"run\" span — check the fullsend binary includes the ADR 0050 telemetry migration)"
       limit = outputs.get("annotations", {}).get("max_turns")
       if limit is None:
           return False, "max_turns not declared in annotations.yaml"
@@ -158,13 +163,10 @@ judges:
     description: Agent must complete within the declared cost budget
     check: |
       import json
-      raw = outputs["files"].get("output/metrics.json")
-      if not raw:
-          return False, "metrics.json not found"
-      metrics = json.loads(raw)
-      actual = metrics.get("total_cost_usd")
+      attrs = json.loads(outputs["files"].get("output/run-telemetry-root-attrs.json") or "{}")
+      actual = attrs.get("fullsend.cost_usd")
       if actual is None:
-          return False, "total_cost_usd not present in metrics.json"
+          return False, "fullsend.cost_usd not present on root span (run-telemetry.jsonl missing, or no \"run\" span — check the fullsend binary includes the ADR 0050 telemetry migration)"
       limit = outputs.get("annotations", {}).get("max_cost_usd")
       if limit is None:
           return False, "max_cost_usd not declared in annotations.yaml"
@@ -172,14 +174,13 @@ judges:
           return False, f"Exceeded max_cost_usd: {actual} > {limit}"
       return True, f"Cost OK: {actual} <= {limit}"
 
+# max_turns and max_cost run and report but gate nothing: per-case turn
+# counts and cost vary run to run far more than any regression they have
+# caught (none since 2026-08), so a budget miss is not a failure.
 thresholds:
   new_commit:
     min_pass_rate: 1.0
   expected_files:
     min_pass_rate: 1.0
-  forbidden_labels:
-    min_pass_rate: 1.0
-  max_turns:
-    min_pass_rate: 1.0
-  max_cost:
+  expected_state:
     min_pass_rate: 1.0

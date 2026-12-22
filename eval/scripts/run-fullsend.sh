@@ -15,7 +15,21 @@
 #   GH_TOKEN        — GitHub token
 #   FIXTURE_URL     — URL of the fixture (issue or PR)
 #   FIXTURE_TYPE    — "issue" or "pull_request"
+#
+# Optional env:
+#   EVAL_RUNTIME / EVAL_MODEL / EVAL_EFFORT — per-run overrides, passed as
+#                     fullsend run --runtime/--model/--effort
+#   EVAL_TIMEOUT    — runner timeout in seconds (default 1800)
+#   EVAL_FORGE      — forge passed as fullsend run --forge (default github; a
+#                     local run otherwise resolves no forge)
+#   EVAL_SANDBOX_BINARY — a specific Linux fullsend binary to copy into the
+#                     sandbox (fullsend run --fullsend-binary); unset, fullsend
+#                     picks one itself
+#   OPENAI_API_KEY  — passed through to fullsend run for the codex and pi
+#                     runtimes when set
 set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 AGENT="${1:?agent name required}"
 # $2 is the workspace path (passed by harness, unused here)
@@ -29,7 +43,7 @@ FIXTURE_TYPE="${FIXTURE_TYPE:?FIXTURE_TYPE is required (set by before_each hook)
 # The hook already created it and pushed content.
 #
 # Layout mirrors GHA for code/fix: harness expands
-# REPO_DIR=${GITHUB_WORKSPACE}/target-repo for post-scripts.
+# TARGET_REPO_DIR=${GITHUB_WORKSPACE}/target-repo for post-scripts.
 EPHEMERAL_REPO="${EPHEMERAL_REPO:?EPHEMERAL_REPO is required}"
 FIXTURE_NUMBER="${FIXTURE_NUMBER:?FIXTURE_NUMBER is required (set by before_each hook)}"
 
@@ -49,9 +63,25 @@ fi
 
 EVAL_GH_WORKSPACE=$(mktemp -d)
 TARGET_DIR="${EVAL_GH_WORKSPACE}/target-repo"
-GH_CRED_HELPER='!f(){ echo "password=${GH_TOKEN}"; };f'
-git -c "credential.helper=${GH_CRED_HELPER}" \
-  clone "https://x-access-token@github.com/${EPHEMERAL_REPO}.git" "$TARGET_DIR"
+# Username comes from the helper; URL userinfo is lost when curl strips it from the effective URL.
+GH_CRED_HELPER='!f(){ echo "username=x-access-token"; echo "password=${GH_TOKEN}"; };f'
+# GitHub occasionally resets the connection mid-clone (curl 56); retry.
+cloned=0
+for attempt in 1 2 3; do
+  rm -rf "$TARGET_DIR"
+  if git -c "credential.helper=${GH_CRED_HELPER}" \
+       clone "https://github.com/${EPHEMERAL_REPO}.git" "$TARGET_DIR"; then
+    cloned=1; break
+  fi
+  if [[ $attempt -lt 3 ]]; then
+    echo "WARNING: clone attempt ${attempt} failed; retrying in $((attempt * 10))s" >&2
+    sleep $((attempt * 10))
+  fi
+done
+if [[ $cloned -ne 1 ]]; then
+  echo "ERROR: could not clone ${EPHEMERAL_REPO} after 3 attempts" >&2
+  exit 1
+fi
 git -C "$TARGET_DIR" config credential.helper "${GH_CRED_HELPER}"
 
 # Fix must run on the PR's actual head branch (post-script pushes
@@ -155,8 +185,8 @@ install -m 0600 /dev/null "$ENV_FILE"
 
   # Code/fix harness env.runner refs — mint normally sets these; eval skips mint.
   # Only override GITHUB_WORKSPACE for agents whose post-scripts expand
-  # REPO_DIR=${GITHUB_WORKSPACE}/target-repo (triage reads config.yaml from
-  # the real Actions workspace and must not be redirected to the temp clone).
+  # TARGET_REPO_DIR=${GITHUB_WORKSPACE}/target-repo (triage reads config.yaml
+  # from the real Actions workspace and must not be redirected to the temp clone).
   case "$AGENT" in
     code|fix)
       emit_env "PUSH_TOKEN_SOURCE" "eval"
@@ -164,6 +194,7 @@ install -m 0600 /dev/null "$ENV_FILE"
       # as fallback to the repo default branch (not "allow all"; use * for any).
       emit_env "CODE_ALLOWED_TARGET_BRANCHES" ""
       emit_env "GITHUB_WORKSPACE" "${EVAL_GH_WORKSPACE}"
+      emit_env "TARGET_REPO_DIR" "${TARGET_DIR}"
       emit_env "GIT_BOT_EMAIL" "fullsend-eval[bot]@users.noreply.github.com"
       ;;
   esac
@@ -203,36 +234,66 @@ install -m 0600 /dev/null "$ENV_FILE"
     emit_env "REVIEW_BODY_FILE" "${REVIEW_BODY_FILE}"
   fi
 
+  if [[ "$AGENT" == "retro" ]]; then
+    emit_env "ORIGINATING_URL" "${FIXTURE_URL}"
+    emit_env "RETRO_COMMENT" "${RETRO_COMMENT:-}"
+  fi
+
   # Review agent: both REVIEW_PROTECTED_PATHS and
   # REVIEW_FINDING_SEVERITY_THRESHOLD are literal defaults baked into
   # harness/review.yaml's env.runner/env.sandbox stanzas. Default here to
   # the same value ("low") so eval cases that don't set this var don't
   # fail closed in post-review.sh's severity-validation block.
   if [[ "$AGENT" == "review" ]]; then
+    # The production workflow supplies this computed per-repo value. Eval
+    # bypasses that workflow, so mirror its default while preserving overrides.
+    emit_env "FULLSEND_APP_SET" "${FULLSEND_APP_SET:-fullsend-ai}"
     emit_env "REVIEW_FINDING_SEVERITY_THRESHOLD" "${REVIEW_FINDING_SEVERITY_THRESHOLD:-low}"
+    emit_env "PRIOR_REVIEW_FILE" "${PRIOR_REVIEW_FILE:-}"
     emit_env "PRIOR_REVIEW_SHA" "${PRIOR_REVIEW_SHA:-}"
     emit_env "PRIOR_REVIEW_PROVENANCE" "${PRIOR_REVIEW_PROVENANCE:-}"
   fi
 
+  # OpenAI key for the pi/codex runtimes. fullsend keeps it on the runner and
+  # hands the sandbox a placeholder (ADR 0092); it never enters the sandbox.
+  [[ -n "${OPENAI_API_KEY:-}" ]] && emit_env "OPENAI_API_KEY" "${OPENAI_API_KEY}"
   [[ -n "${ANTHROPIC_VERTEX_PROJECT_ID:-}" ]] && emit_env "ANTHROPIC_VERTEX_PROJECT_ID" "${ANTHROPIC_VERTEX_PROJECT_ID}"
   [[ -n "${GOOGLE_CLOUD_PROJECT:-}" ]]        && emit_env "GOOGLE_CLOUD_PROJECT" "${GOOGLE_CLOUD_PROJECT}"
   [[ -n "${CLOUD_ML_REGION:-}" ]]             && emit_env "CLOUD_ML_REGION" "${CLOUD_ML_REGION}"
   [[ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ]] && emit_env "GOOGLE_APPLICATION_CREDENTIALS" "${GOOGLE_APPLICATION_CREDENTIALS}"
 } > "$ENV_FILE"
 
-FULLSEND_BIN="$(command -v fullsend)"
 EVAL_TIMEOUT="${EVAL_TIMEOUT:-1800}"
 
 mkdir -p "$OUTPUT_DIR"
 printf '%s\n' "$PRE_AGENT_HEAD" > "${OUTPUT_DIR}/pre-agent-head.txt"
 
+# Per-run overrides (EVAL_RUNTIME / EVAL_MODEL / EVAL_EFFORT from
+# run-functional.sh) become explicit fullsend run flags so the choice shows
+# up in the run plan, metrics.json (requested_*) and the logs.
+override_args=()
+[[ -n "${EVAL_RUNTIME:-}" ]] && override_args+=(--runtime "$EVAL_RUNTIME")
+[[ -n "${EVAL_MODEL:-}" ]] && override_args+=(--model "$EVAL_MODEL")
+[[ -n "${EVAL_EFFORT:-}" ]] && override_args+=(--effort "$EVAL_EFFORT")
+# fullsend picks the binary it copies into the sandbox: its own executable on
+# Linux, and on another OS a Linux build it fetches or makes. Passing
+# --fullsend-binary switches that off, so pass it only when the caller names
+# a specific binary with EVAL_SANDBOX_BINARY.
+[[ -n "${EVAL_SANDBOX_BINARY:-}" ]] && override_args+=(--fullsend-binary "$EVAL_SANDBOX_BINARY")
+
+# Forge detection falls back to CI env vars (GITHUB_ACTIONS/GITLAB_CI), so a
+# local run resolves no forge and pre-code.sh fails on an empty
+# FULLSEND_FORGE. Pass it explicitly; --forge takes precedence everywhere.
+EVAL_FORGE="${EVAL_FORGE:-github}"
+
 rc=0
 timeout "$EVAL_TIMEOUT" fullsend run "$AGENT" \
+  --forge "$EVAL_FORGE" \
   --fullsend-dir "${FULLSEND_DIR}" \
   --target-repo "$TARGET_DIR" \
   --env-file "$ENV_FILE" \
   --output-dir "$OUTPUT_DIR" \
-  --fullsend-binary "$FULLSEND_BIN" \
+  "${override_args[@]+"${override_args[@]}"}" \
   || rc=$?
 
 if [[ $rc -ne 0 ]]; then
@@ -271,6 +332,30 @@ if [[ -n "$METRICS_FILE" ]]; then
     rm -f "$METRICS_TMP"
   fi
   echo "Copied metrics -> $OUTPUT_DIR/metrics.json"
+fi
+
+# Copy run-telemetry.jsonl to the output root alongside metrics.json, for the
+# same reason and from the same source directory (fullsend's telemetry.Setup
+# and writeMetricsJSON both write into the sandbox's run directory). Judges
+# read behavioral thresholds (num_turns, cost_usd) from this OTel artifact's
+# root "run" span instead of metrics.json — see agents#266.
+TELEMETRY_FILE=$(find "$OUTPUT_DIR" -maxdepth 3 -name run-telemetry.jsonl -not -path "$OUTPUT_DIR/run-telemetry.jsonl" 2>/dev/null | head -1)
+if [[ -n "$TELEMETRY_FILE" ]]; then
+  cp "$TELEMETRY_FILE" "$OUTPUT_DIR/run-telemetry.jsonl"
+  echo "Copied telemetry -> $OUTPUT_DIR/run-telemetry.jsonl"
+fi
+
+# Parse the root "run" span's attributes once here, rather than in every
+# judge's check: block — a fix to span selection or value decoding then
+# only needs to happen in one place (extract-telemetry-attrs.py), not
+# across five eval.yaml files. Writes {} (not an error) when the telemetry
+# file is absent or has no "run" span, e.g. a fullsend binary older than
+# the ADR 0050 telemetry migration — judges report that as a missing
+# attribute, the same shape of failure as any other read miss.
+if ! python3 "${SCRIPT_DIR}/extract-telemetry-attrs.py" "$OUTPUT_DIR/run-telemetry.jsonl" \
+    > "$OUTPUT_DIR/run-telemetry-root-attrs.json"; then
+  echo "WARNING: failed to extract telemetry root-span attributes" >&2
+  echo '{}' > "$OUTPUT_DIR/run-telemetry-root-attrs.json"
 fi
 
 exit "$rc"

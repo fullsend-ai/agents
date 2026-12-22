@@ -1,26 +1,1640 @@
 #!/usr/bin/env bash
+# GENERATED from pre-retro.src.sh — DO NOT EDIT. Run: make script-build
 # pre-retro.sh — Validate inputs for the retro agent.
 #
 # Runs on the host via the harness pre_script mechanism. Validates the
 # originating URL (PR or issue) and logs the trigger context.
 #
 # Required env vars:
-#   ORIGINATING_URL — HTML URL of the PR or issue that triggered retro
+#   ORIGINATING_URL — HTML URL of the PR or issue that triggered retro. With
+#                     FULLSEND_TRACKER=jira, a URL that is not a GitHub or
+#                     GitLab one is the Jira issue's browse URL; the fullsend
+#                     CLI resolves it and refuses a URL that is not on the
+#                     Jira instance configured under FULLSEND_DIR.
+#   FULLSEND_FORGE  — "github" or "gitlab"
 #
 # Optional env vars:
 #   RETRO_COMMENT   — The /retro comment text (empty for automatic triggers)
+#   FULLSEND_TRACKER — "jira", or the same value as FULLSEND_FORGE
+#                      (defaults to FULLSEND_FORGE)
+#   FULLSEND_DIR    — .fullsend directory (required when FULLSEND_TRACKER=jira)
+#
+# When FULLSEND_TRACKER=jira, scripts/lib/jira-retro-ops.lib.sh (sourced
+# through retro-ops.lib.sh) also enforces RETRO_JIRA_PROJECT and a Jira
+# credential; the Jira site comes from FULLSEND_DIR's config, not from the
+# environment. RETRO_MODE=summary_only relaxes those requirements: no issue is
+# filed. A Jira-originated run additionally requires RETRO_JIRA_CONTEXT_FILE:
+# the path this script writes the issue context to (read with
+# `fullsend issues get --from-url "$ORIGINATING_URL"`) is the host_files src
+# the harness mounts into the sandbox.
 
 set -euo pipefail
 
 : "${ORIGINATING_URL:?ORIGINATING_URL is required}"
+: "${FULLSEND_FORGE:?FULLSEND_FORGE must be set}"
 
-# Accept both issue and PR URLs.
-if [[ ! "${ORIGINATING_URL}" =~ ^https://github\.com/[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+/(issues|pull)/[0-9]+$ ]]; then
-  echo "ERROR: ORIGINATING_URL does not match expected pattern"
+# shellcheck disable=SC2034 # SCRIPT_DIR used by source in .src.sh; unused in bundled .sh
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/retro-ops.lib.sh
+# BEGIN bundled: lib/retro-ops.lib.sh
+# shellcheck shell=bash
+# retro-ops.lib.sh — Forge-dispatch wrapper for retro operations.
+#
+# Sources the correct forge-specific ops based on FULLSEND_FORGE.
+# Bundled inline by bundle-sh.sh at build time.
+
+[[ -n "${RETRO_OPS_SH_LOADED:-}" ]] && return 0
+RETRO_OPS_SH_LOADED=1
+
+_gha_sanitize() { printf '%s' "$1" | tr -d '\n\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g; s/%/%25/g; s/::/%3A%3A/g'; }
+
+_gha_mask() {
+  local value="$1"
+  value="${value//%/%25}"
+  value="${value//$'\r'/%0D}"
+  value="${value//$'\n'/%0A}"
+  printf '::add-mask::%s\n' "${value}"
+}
+
+# RETRO_MODE is validated here, before the tracker library is sourced, because
+# jira-retro-ops.lib.sh branches on it at source time: a typo such as
+# `summary-only` would otherwise take the full path and fail later with a
+# misleading missing-credential error, and pre-retro, which also sources this
+# file, would never reject it at all.
+RETRO_MODE="${RETRO_MODE:-all}"
+case "${RETRO_MODE}" in
+  all|summary_only|issues_only) ;;
+  *)
+    echo "ERROR: RETRO_MODE must be 'all', 'summary_only', or 'issues_only' (got: $(_gha_sanitize "${RETRO_MODE}"))" >&2
+    exit 1
+    ;;
+esac
+
+case "${FULLSEND_FORGE:-}" in
+  github)
+# BEGIN bundled: lib/github-retro-ops.lib.sh
+# shellcheck shell=bash
+# github-retro-ops.lib.sh — GitHub forge operations for retro scripts.
+#
+# Bundled into pre-retro.sh and post-retro.sh via retro-ops.lib.sh.
+# All functions use the gh CLI and the GitHub REST API.
+#
+# Expected globals (set by forge_parse_originating_url):
+#   ORIGINATING_REPO   — owner/repo (e.g., "org/repo")
+#   ORIGINATING_NUMBER — issue or PR number
+#
+# Expected env vars:
+#   ORIGINATING_URL — HTML URL of the originating PR or issue
+#   GH_TOKEN        — GitHub token with issues:write and pull_requests:write scope
+
+[[ -n "${GITHUB_RETRO_OPS_SH_LOADED:-}" ]] && return 0
+GITHUB_RETRO_OPS_SH_LOADED=1
+
+# shellcheck source=github-host.lib.sh
+# BEGIN bundled: lib/github-host.lib.sh
+# shellcheck shell=bash
+# github-host.lib.sh — Shared GitHub host handling for GitHub ops.
+#
+# Derives the GitHub origin the run executes against from GITHUB_SERVER_URL,
+# a GitHub Actions default variable (https://github.com on github.com, the
+# instance URL on GitHub Enterprise Server). Defaults to https://github.com
+# when unset. Issue/PR URL validation, URL parsing and generated links use
+# this origin instead of a hard-coded github.com.
+#
+# Sourced by the github-*-ops.lib.sh files and inlined by the bundler.
+
+[[ -n "${GITHUB_HOST_SH_LOADED:-}" ]] && return 0
+GITHUB_HOST_SH_LOADED=1
+
+# Prints the GitHub origin (https://host[:port]) without a trailing slash.
+# Fails closed when GITHUB_SERVER_URL is not an HTTPS origin.
+_github_server_url() {
+  local origin="${GITHUB_SERVER_URL:-https://github.com}"
+  origin="${origin%/}"
+  if [[ ! "${origin}" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?$ ]]; then
+    echo "ERROR: GITHUB_SERVER_URL is not an HTTPS origin (https://host[:port]): $(printf '%s' "${origin}" | tr -d '\n\r')" >&2
+    return 1
+  fi
+  printf '%s\n' "${origin}"
+}
+
+# Prints the remainder of a URL after "<origin>/" when the URL is on the
+# GitHub origin; fails (printing nothing) when it is on another host.
+_github_url_path() {
+  local url="$1" base
+  base="$(_github_server_url)/" || return 1
+  [[ "${url}" == "${base}"* ]] || return 1
+  printf '%s\n' "${url#"${base}"}"
+}
+# END bundled: lib/github-host.lib.sh
+
+# --- URL handling ---
+
+_forge_validate_originating_url() {
+  local path
+  if ! path=$(_github_url_path "${ORIGINATING_URL}") \
+    || [[ ! "${path}" =~ ^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+/(issues|pull)/[0-9]+$ ]]; then
+    echo "ERROR: ORIGINATING_URL does not match expected pattern: $(_gha_sanitize "${ORIGINATING_URL}")" >&2
+    return 1
+  fi
+}
+forge_validate_originating_url() {
+  _forge_validate_originating_url
+}
+
+_forge_parse_originating_url() {
+  # shellcheck disable=SC2034 # ORIGINATING_REPO consumed by callers after function returns
+  ORIGINATING_REPO=$(_github_url_path "${ORIGINATING_URL}" | sed -E 's#/(issues|pull)/.*##')
+  # shellcheck disable=SC2034 # ORIGINATING_NUMBER consumed by callers after function returns
+  ORIGINATING_NUMBER=$(basename "${ORIGINATING_URL}")
+}
+forge_parse_originating_url() {
+  _forge_parse_originating_url
+}
+
+# --- Token handling ---
+
+_forge_mask_token() {
+  if [[ -n "${GITHUB_ACTIONS:-}" && -n "${GH_TOKEN:-}" ]]; then
+    _gha_mask "${GH_TOKEN}"
+  fi
+}
+forge_mask_token() {
+  _forge_mask_token
+}
+
+_forge_require_token() {
+  : "${GH_TOKEN:?GH_TOKEN is required}"
+}
+forge_require_token() {
+  _forge_require_token
+}
+
+# --- Comment limits ---
+
+_forge_get_comment_max_len() {
+  echo "65000"
+}
+forge_get_comment_max_len() {
+  _forge_get_comment_max_len
+}
+
+# --- Comments ---
+
+_forge_post_comment() {
+  local repo="$1" number="$2" body="$3"
+  jq -nc --arg body "${body}" '{body: $body}' | gh api \
+    "repos/${repo}/issues/${number}/comments" \
+    --input - 2>&1
+}
+forge_post_comment() {
+  _forge_post_comment "$@"
+}
+# END bundled: lib/github-retro-ops.lib.sh
+    ;;
+  gitlab)
+# BEGIN bundled: lib/gitlab-retro-ops.lib.sh
+# shellcheck shell=bash
+# gitlab-retro-ops.lib.sh — GitLab forge operations for retro scripts.
+#
+# Bundled into pre-retro.sh and post-retro.sh via retro-ops.lib.sh.
+# All functions use curl against the GitLab REST API.
+#
+# Expected globals (set by forge_parse_originating_url):
+#   GITLAB_HOST             — API host (e.g., "gitlab.com")
+#   ORIGINATING_REPO        — plain project path (e.g., "group/project")
+#   ORIGINATING_NUMBER      — issue IID or MR IID
+#   ORIGINATING_RESOURCE    — "issues" or "merge_requests"
+#
+# Expected env vars:
+#   ORIGINATING_URL — HTML URL of the originating MR or issue
+#   GITLAB_TOKEN    — GitLab personal/project access token
+
+[[ -n "${GITLAB_RETRO_OPS_SH_LOADED:-}" ]] && return 0
+GITLAB_RETRO_OPS_SH_LOADED=1
+
+# shellcheck source=gitlab-host-validation.lib.sh
+# BEGIN bundled: lib/gitlab-host-validation.lib.sh
+# shellcheck shell=bash
+# gitlab-host-validation.lib.sh — Shared host validation for GitLab ops.
+#
+# Validates a hostname against CI_SERVER_HOST, a GitLab CI predefined
+# variable set automatically by the runner.
+#
+# Fails closed: rejects when CI_SERVER_HOST is not set.
+#
+# Also derives the trusted origin (scheme, host, and optional port) from
+# CI_SERVER_URL so self-managed instances on non-default HTTPS ports work.
+#
+# Sourced by all gitlab-*-ops.lib.sh files and inlined by the bundler.
+
+[[ -n "${GITLAB_HOST_VALIDATION_SH_LOADED:-}" ]] && return 0
+GITLAB_HOST_VALIDATION_SH_LOADED=1
+
+if ! declare -F _gha_sanitize >/dev/null 2>&1; then
+  _gha_sanitize() {
+    printf '%s' "$1" | tr -d '\n\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g; s/%/%25/g; s/::/%3A%3A/g'
+  }
+fi
+
+_validate_gitlab_host() {
+  local host="$1"
+  if [[ -z "${CI_SERVER_HOST:-}" ]]; then
+    echo "ERROR: CI_SERVER_HOST is not set (set by GitLab CI runner)" >&2
+    return 1
+  fi
+  if [[ ! "${CI_SERVER_HOST}" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+    echo "ERROR: CI_SERVER_HOST contains invalid characters" >&2
+    return 1
+  fi
+  if [[ "${host,,}" != "${CI_SERVER_HOST,,}" ]]; then
+    echo "ERROR: GitLab host '$(_gha_sanitize "${host}")' does not match CI_SERVER_HOST" >&2
+    return 1
+  fi
+}
+
+# Prints the trusted GitLab origin (https://host[:port]) for API requests
+# and generated links. Derived from CI_SERVER_URL, a GitLab CI predefined
+# variable that carries any non-default port; falls back to
+# https://${CI_SERVER_HOST} when CI_SERVER_URL is unset. Fails closed when
+# the origin is not HTTPS or its host does not match CI_SERVER_HOST.
+_gitlab_trusted_origin() {
+  _validate_gitlab_host "${CI_SERVER_HOST:-}" || return 1
+  local origin="${CI_SERVER_URL:-https://${CI_SERVER_HOST}}"
+  if [[ ! "${origin}" =~ ^https://([a-zA-Z0-9._-]+)(:[0-9]+)?$ ]]; then
+    echo "ERROR: CI_SERVER_URL is not an HTTPS origin (https://host[:port]): $(_gha_sanitize "${origin}")" >&2
+    return 1
+  fi
+  local host="${BASH_REMATCH[1]}"
+  _validate_gitlab_host "${host}" || return 1
+  printf '%s\n' "${origin}"
+}
+
+# Validates an origin (https://host[:port]) parsed from an untrusted URL
+# against the trusted CI server origin. Scheme, host, and port must all
+# match: a URL without a port only matches a trusted origin without one.
+_validate_gitlab_origin() {
+  local origin="$1" trusted
+  trusted=$(_gitlab_trusted_origin) || return 1
+  if [[ "${origin,,}" != "${trusted,,}" ]]; then
+    echo "ERROR: GitLab origin '$(_gha_sanitize "${origin}")' does not match CI server origin '$(_gha_sanitize "${trusted}")'" >&2
+    return 1
+  fi
+}
+# END bundled: lib/gitlab-host-validation.lib.sh
+
+_gitlab_api() {
+  local method="$1"
+  shift
+  local endpoint="$1"
+  shift
+  if [[ -z "${GITLAB_HOST:-}" ]]; then
+    echo "ERROR: GITLAB_HOST is not set — call forge_parse_originating_url first" >&2
+    return 1
+  fi
+  _validate_gitlab_host "${GITLAB_HOST}" || return 1
+  curl --fail --silent --show-error \
+    --connect-timeout 10 --max-time 30 \
+    --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
+    --request "${method}" \
+    "https://${GITLAB_HOST}/api/v4${endpoint}" \
+    "$@"
+}
+
+# --- URL handling ---
+
+_forge_validate_originating_url() {
+  if [[ ! "${ORIGINATING_URL}" =~ ^https://[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+){2,}/-/(issues|merge_requests)/[0-9]+$ ]]; then
+    echo "ERROR: ORIGINATING_URL does not match expected GitLab pattern: $(_gha_sanitize "${ORIGINATING_URL}")" >&2
+    return 1
+  fi
+  local host
+  host=$(echo "${ORIGINATING_URL}" | sed -E 's#^https://([^/:]+)/.*#\1#')
+  _validate_gitlab_host "${host}" || return 1
+}
+forge_validate_originating_url() {
+  _forge_validate_originating_url
+}
+
+_forge_parse_originating_url() {
+  # Extract host, project path, resource type, and number from URL.
+  # e.g., https://gitlab.com/group/subgroup/project/-/issues/42
+  # e.g., https://gitlab.com/group/project/-/merge_requests/10
+  # shellcheck disable=SC2034 # GITLAB_HOST consumed by _gitlab_api and callers
+  GITLAB_HOST=$(echo "${ORIGINATING_URL}" | sed -E 's#^https://([^/:]+)/.*#\1#')
+  # shellcheck disable=SC2034 # ORIGINATING_REPO consumed by callers after function returns
+  ORIGINATING_REPO=$(echo "${ORIGINATING_URL}" | sed -E 's#^https://[^/]+/(.+)/-/(issues|merge_requests)/[0-9]+$#\1#')
+  # shellcheck disable=SC2034 # ORIGINATING_NUMBER consumed by callers after function returns
+  ORIGINATING_NUMBER=$(basename "${ORIGINATING_URL}")
+  # Detect resource type: issues or merge_requests
+  if [[ "${ORIGINATING_URL}" == *"/-/merge_requests/"* ]]; then
+    # shellcheck disable=SC2034 # ORIGINATING_RESOURCE consumed by forge_post_comment
+    ORIGINATING_RESOURCE="merge_requests"
+  else
+    # shellcheck disable=SC2034 # ORIGINATING_RESOURCE consumed by forge_post_comment
+    ORIGINATING_RESOURCE="issues"
+  fi
+}
+forge_parse_originating_url() {
+  _forge_parse_originating_url
+}
+
+# --- Token handling ---
+
+_forge_mask_token() {
+  # ::add-mask:: is GHA-only; on non-GHA runners the echo would leak the token.
+  if [[ -n "${GITHUB_ACTIONS:-}" && -n "${GITLAB_TOKEN:-}" ]]; then
+    _gha_mask "${GITLAB_TOKEN}"
+  fi
+}
+forge_mask_token() {
+  _forge_mask_token
+}
+
+_forge_require_token() {
+  : "${GITLAB_TOKEN:?GITLAB_TOKEN is required}"
+}
+forge_require_token() {
+  _forge_require_token
+}
+
+# --- Comment limits ---
+
+_forge_get_comment_max_len() {
+  echo "1000000"
+}
+forge_get_comment_max_len() {
+  _forge_get_comment_max_len
+}
+
+# --- Comments ---
+
+# Requires ORIGINATING_RESOURCE (set by forge_parse_originating_url) to
+# resolve the correct GitLab notes endpoint (merge_requests vs issues).
+_forge_post_comment() {
+  : "${ORIGINATING_RESOURCE:?forge_parse_originating_url must be called before forge_post_comment}"
+  local repo="$1" number="$2" body="$3"
+  local repo_encoded body_file rc=0
+  repo_encoded=$(printf '%s' "${repo}" | jq -sRr @uri)
+  body_file=$(mktemp)
+  printf '%s' "${body}" > "${body_file}"
+  _gitlab_api POST "/projects/${repo_encoded}/${ORIGINATING_RESOURCE}/${number}/notes" \
+    --data-urlencode "body@${body_file}" 2>&1 || rc=$?
+  rm -f "${body_file}"
+  return "${rc}"
+}
+forge_post_comment() {
+  _forge_post_comment "$@"
+}
+# END bundled: lib/gitlab-retro-ops.lib.sh
+    ;;
+  *)
+    echo "ERROR: invalid FULLSEND_FORGE: '${FULLSEND_FORGE:-}' — set FULLSEND_FORGE to github or gitlab" >&2
+    exit 1
+    ;;
+esac
+
+FULLSEND_TRACKER="${FULLSEND_TRACKER:-${FULLSEND_FORGE}}"
+
+# shellcheck source=issues-cli.lib.sh
+# BEGIN bundled: lib/issues-cli.lib.sh
+# shellcheck shell=bash
+# issues-cli.lib.sh — Issue reads, duplicate search, creation, label and
+# component changes through the fullsend CLI.
+#
+# Bundled into the triage and retro scripts. The `fullsend issues create`,
+# `add-label` and `remove-label` commands check the destination against the
+# effective allowed_targets policy at the point of the write: a
+# connections.<name> entry or the legacy tracker.<provider> block, layered
+# over config.base.yaml. The scripts do not read that policy themselves.
+#
+# A destination the policy or the tracker refuses exits with
+# ISSUES_CLI_DENIED_RC (12). `add-label --only-if-exists` exits with
+# ISSUES_CLI_SKIPPED_RC (13) when the tracker does not know the label and
+# leaves the issue unchanged. Otherwise `add-label` creates a missing label,
+# with --color and --description when given; an existing label's metadata
+# is never changed. The component commands (`list-components`,
+# `add-component`, `remove-component`) exit with ISSUES_CLI_UNSUPPORTED_RC
+# (14) on a tracker without components (GitHub, GitLab) and send no
+# request. `find-duplicates` exits with ISSUES_CLI_INCOMPLETE_RC (15) when it
+# found no match but could not finish the search, so the absence of a match
+# proves nothing. Every other failure (validation, credentials, API,
+# transport) exits with status 1.
+#
+# Expected globals:
+#   FULLSEND_TRACKER       — github, gitlab, or jira
+#   ISSUES_CLI_SOURCE_REPO — GitHub/GitLab repository the run is for. The CLI
+#                            always allows its source repository, which it
+#                            reads from GITHUB_REPOSITORY or CI_PROJECT_PATH.
+#                            Agent jobs run in the .fullsend config
+#                            repository, so those name that repository; each
+#                            call sets them to this value instead.
+#
+# Optional env vars:
+#   FULLSEND_DIR           — .fullsend directory holding config.yaml
+#   JIRA_TOKEN, JIRA_USER_EMAIL — Jira credentials (see jira-auth.lib.sh)
+
+[[ -n "${ISSUES_CLI_SH_LOADED:-}" ]] && return 0
+ISSUES_CLI_SH_LOADED=1
+
+# shellcheck disable=SC2034 # read by the scripts that source this file
+ISSUES_CLI_DENIED_RC=12
+# shellcheck disable=SC2034 # read by the scripts that source this file
+ISSUES_CLI_SKIPPED_RC=13
+# shellcheck disable=SC2034 # read by the scripts that source this file
+ISSUES_CLI_UNSUPPORTED_RC=14
+# shellcheck disable=SC2034 # read by the scripts that source this file
+ISSUES_CLI_INCOMPLETE_RC=15
+
+# Print the directory to pass as --fullsend-dir: FULLSEND_DIR when set,
+# otherwise the config checkout in the CI workspace (the workspace itself for
+# an org config repository, its .fullsend/ directory for a per-repo config).
+# Prints nothing when no config is found; the CLI then allows only the source
+# repository.
+issues_cli_fullsend_dir() {
+  if [[ -n "${FULLSEND_DIR:-}" ]]; then
+    printf '%s\n' "${FULLSEND_DIR}"
+    return 0
+  fi
+  local workspace="${GITHUB_WORKSPACE:-${CI_PROJECT_DIR:-/tmp}}" dir
+  for dir in "${workspace}" "${workspace}/.fullsend"; do
+    if [[ -f "${dir}/config.yaml" || -f "${dir}/config.base.yaml" ]]; then
+      printf '%s\n' "${dir}"
+      return 0
+    fi
+  done
+}
+
+# issues_cli SUBCOMMAND [ARGS...] — run `fullsend issues SUBCOMMAND` against
+# FULLSEND_TRACKER and return its exit status. Tokens come from the
+# environment (GH_TOKEN, GITLAB_TOKEN, or the Jira credentials), never argv.
+issues_cli() {
+  local subcommand="$1"
+  shift
+  local args=(issues "${subcommand}" --tracker "${FULLSEND_TRACKER}" "$@")
+  local dir
+  dir=$(issues_cli_fullsend_dir)
+  if [[ -n "${dir}" ]]; then
+    args+=(--fullsend-dir "${dir}")
+  fi
+  case "${FULLSEND_TRACKER}" in
+    jira)
+      jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" "${args[@]}"
+      ;;
+    github)
+      GITHUB_REPOSITORY="${ISSUES_CLI_SOURCE_REPO:-${GITHUB_REPOSITORY:-}}" fullsend "${args[@]}"
+      ;;
+    gitlab)
+      CI_PROJECT_PATH="${ISSUES_CLI_SOURCE_REPO:-${CI_PROJECT_PATH:-}}" fullsend "${args[@]}"
+      ;;
+    *)
+      echo "ERROR: issues_cli: unsupported tracker '${FULLSEND_TRACKER}'" >&2
+      return 1
+      ;;
+  esac
+}
+# END bundled: lib/issues-cli.lib.sh
+
+# --- Issues (GitHub/GitLab; jira-retro-ops.lib.sh replaces both) ---
+
+# forge_create_issue REPO TITLE BODY — create an issue in REPO through the
+# fullsend CLI and print its URL. Labels are applied afterwards with
+# tracker_apply_labels. Returns ISSUES_CLI_DENIED_RC when allowed_targets or
+# the forge refuses the destination, non-zero otherwise on failure; the
+# CLI's error goes to stderr.
+forge_create_issue() {
+  local repo="$1" title="$2" body="$3" response url rc=0
+  response=$(printf '%s' "${body}" | issues_cli create --project "${repo}" \
+    --title "${title}" --body -) || rc=$?
+  if [[ ${rc} -ne 0 ]]; then
+    return "${rc}"
+  fi
+  url=$(jq -r '.url // empty' <<<"${response}" 2>/dev/null || true)
+  if [[ -z "${url}" ]]; then
+    echo "ERROR: fullsend issues create returned no issue URL for ${repo}" >&2
+    return 1
+  fi
+  printf '%s\n' "${url}"
+}
+
+# tracker_apply_labels ISSUE_URL LABEL REPO — add LABEL to the issue this run
+# just created in REPO. A label missing from REPO is created with its
+# dispatch description and color. Applied after the create so the label
+# event starts triage. The issue number is the last path segment of the URL
+# the CLI returned; REPO is the create's destination, not a value parsed
+# from the URL.
+tracker_apply_labels() {
+  local url="$1" label="$2" repo="$3" number
+  number="${url##*/}"
+  if [[ ! "${number}" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: tracker_apply_labels: cannot read an issue number from '$(_gha_sanitize "${url}")'" >&2
+    return 1
+  fi
+  issues_cli add-label --project "${repo}" --number "${number}" --label "${label}" \
+    --description "Triggers triage agent dispatch" --color "0E8A16" > /dev/null
+}
+
+case "${FULLSEND_TRACKER}" in
+  "${FULLSEND_FORGE}") ;;
+  jira)
+# BEGIN bundled: lib/jira-retro-ops.lib.sh
+# shellcheck shell=bash
+# jira-retro-ops.lib.sh — Jira Cloud tracker operations for retro scripts.
+#
+# Bundled into pre-retro.sh and post-retro.sh via retro-ops.lib.sh, which
+# sources this file AFTER the GitHub/GitLab forge library when
+# FULLSEND_TRACKER=jira.
+#
+# Allows retro to run against Jira-originated work items and/or GitHub PRs
+# or GitLab MRs associated with Jira work, filing proposal issues into
+# an operator-configured Jira project (RETRO_JIRA_PROJECT) with idempotency
+# protection and summary comments.
+#
+# All writes happen host-side in post-retro.sh with operator-provided
+# credentials; the sandbox never receives the Jira token.
+#
+# Jira Cloud only. The Jira site is not an environment setting: fullsend's
+# resolved configuration (the connection under FULLSEND_DIR) selects it, and
+# every issue URL this file prints is the one the CLI returned.
+#
+# Expected env vars:
+#   JIRA_TOKEN             — Jira API token. Or, instead of it:
+#   FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET — OAuth client
+#                            credentials, mutually exclusive with JIRA_TOKEN
+#   FULLSEND_DIR           — .fullsend directory whose config.yaml holds the
+#                            Jira connection, for fullsend issues shell-outs
+#   RETRO_JIRA_PROJECT     — Jira project key for proposal issues (e.g. "PROJ")
+#
+# A Jira-originated run is one whose ORIGINATING_URL is not a GitHub or GitLab
+# URL (FULLSEND_TRACKER=jira): the URL is the Jira issue's browse URL. This file
+# does not parse it or check its host. It is passed whole to
+# `fullsend issues get --from-url` and `post-comment --from-url`, and the CLI
+# resolves the issue and refuses a URL that is not on the instance configured
+# under FULLSEND_DIR.
+#
+# Optional env vars:
+#   JIRA_USER_EMAIL      — bot-user email. When set, requests use Basic
+#                            auth with email and token; when unset or empty,
+#                            Bearer auth with a service-account token.
+#   RETRO_JIRA_ISSUE_TYPE  — issue type name for created issues (default: "Task")
+#   RETRO_JIRA_LABELS      — comma-separated allowlist of labels that retro may
+#                            apply to Jira issues (default: "fs:triage:ready").
+#                            Labels are added by an issue update, which Jira
+#                            checks against the issue edit screen, so an issue
+#                            type whose edit screen has no Labels field gets no
+#                            labels and a warning.
+#   RETRO_JIRA_MAX_PAGES   — bound on the duplicate search, in pages of 100
+#                            candidates (default: 50; the CLI reads at most
+#                            10,000)
+#   RETRO_MODE             — "all" (default), "summary_only", or "issues_only"
+#   RETRO_JIRA_CONTEXT_FILE — absolute host path the pre-script writes the
+#                            originating Jira issue context to. Required for a
+#                            Jira-originated run: harness/retro.yaml mounts
+#                            exactly this path into the sandbox (host_files
+#                            src), and a ${VAR}-expanded src is the only form
+#                            fullsend accepts when the harness is loaded from a
+#                            URL or used as a `base:`.
+#   RETRO_JIRA_CONTEXT_MAX_BYTES — byte cap for the context file; the oldest
+#                            comments are dropped first (default: 262144)
+#   RETRO_JIRA_CONTEXT_MAX_PAGES — comments kept in the context file, in pages
+#                            of 100; the oldest beyond it are dropped
+#                            (default: 10; the CLI reads at most 10,000)
+#   RETRO_JIRA_CONTEXT_COMMENT_CHARS — per-comment character cap in the
+#                            context file (default: 4000)
+#   RETRO_JIRA_CONTEXT_DESCRIPTION_CHARS — description character cap in the
+#                            context file (default: 20000)
+#
+# Every Jira read and write is a `fullsend issues` command (get,
+# find-duplicates, create, add-label, post-comment). This file makes no Jira
+# REST call and reads no Jira configuration: the CLI takes the site, the API
+# gateway and the allowed_targets policy from connections.jira (or the legacy
+# tracker.jira) under FULLSEND_DIR, discovers the cloud ID, and mints a
+# client-credentials token itself. It needs a fullsend build that includes
+# `issues find-duplicates`, the bounded `issues get` (fullsend#10187, merged
+# in fullsend#10248) and `--from-url` on `issues get` and `issues post-comment`
+# (fullsend#10442); _retro_jira_cli_supports refuses an older CLI before the
+# first call, and retro never falls back to a key-based call that would skip
+# the CLI's instance check.
+
+[[ -n "${JIRA_RETRO_OPS_SH_LOADED:-}" ]] && return 0
+JIRA_RETRO_OPS_SH_LOADED=1
+
+RETRO_JIRA_PROJECT="${RETRO_JIRA_PROJECT:-}"
+RETRO_MODE="${RETRO_MODE:-all}"
+if [[ "${RETRO_MODE}" != "summary_only" ]]; then
+  : "${RETRO_JIRA_PROJECT:?RETRO_JIRA_PROJECT must be set}"
+fi
+
+# shellcheck source=jira-auth.lib.sh
+# BEGIN bundled: lib/jira-auth.lib.sh
+# shellcheck shell=bash
+# jira-auth.lib.sh — Jira credential-mode selection for host-side scripts.
+#
+# Shared by the Jira triage and scribe ops libraries and post-code.sh, and
+# bundled into each script that sources it. Three credential modes
+# (fullsend#9007, agents#1926):
+#
+#   token + email      — bot user: Basic auth with email:token
+#   token only         — service account: Bearer auth with the token
+#   client credentials — service account OAuth 2.0 client credentials
+#                        (FULLSEND_JIRA_CLIENT_ID and
+#                        FULLSEND_JIRA_CLIENT_SECRET): REST calls use a
+#                        Bearer access token minted on the runner, and the
+#                        fullsend CLI gets the client credentials and mints
+#                        for itself
+#
+# An email that is empty or only whitespace counts as absent. A harness
+# that maps an unset FULLSEND_JIRA_EMAIL to JIRA_USER_EMAIL yields an empty
+# string, and that must select Bearer, never an empty-user Basic header.
+#
+# Every helper takes the token and email as arguments, so callers that
+# withhold the credentials from their environment can pass saved copies.
+# jira_auth_select chooses the mode once; until it is called, the helpers
+# use the token and email they are given (the token modes).
+#
+# The client secret is kept in shell variables only. It never reaches a
+# command line, a file, the output, or an xtrace line: jira_auth_select
+# takes the names of the client ID and secret variables and reads them
+# with xtrace off, jq builds the token request body from its environment
+# and sends it to curl on stdin, and a failed request reports its HTTP
+# status, never the response body.
+
+[[ -n "${JIRA_AUTH_SH_LOADED:-}" ]] && return 0
+JIRA_AUTH_SH_LOADED=1
+
+# Emit a GitHub Actions masking command for a secret. Defined here rather
+# than in a caller's library so every bundle that sources Jira auth can mask
+# a minted token, whatever the agent. Percent signs, CR and LF are escaped
+# because an unescaped line break would end the workflow command.
+_jira_auth_gha_mask() {
+  local value="$1"
+  value="${value//%/%25}"
+  value="${value//$'\r'/%0D}"
+  value="${value//$'\n'/%0A}"
+  printf '::add-mask::%s\n' "${value}"
+}
+
+# Selected mode: "token", "client", or "none". Empty until jira_auth_select.
+JIRA_AUTH_MODE=""
+_JIRA_AUTH_CLIENT_ID=""
+_JIRA_AUTH_CLIENT_SECRET=""
+_JIRA_AUTH_ACCESS_TOKEN=""
+_JIRA_AUTH_EXPIRES_AT=0
+
+# Print the argument with surrounding whitespace removed.
+_jira_auth_trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "${s}"
+}
+
+# Print the email with surrounding whitespace removed. Empty output means
+# no email, which selects Bearer auth.
+#
+# Usage: jira_auth_email <email>
+jira_auth_email() {
+  local email="$1"
+  email="${email#"${email%%[![:space:]]*}"}"
+  email="${email%"${email##*[![:space:]]}"}"
+  printf '%s' "${email}"
+}
+
+# Select the credential mode and set JIRA_AUTH_MODE:
+#   token  — a token is set (the email decides Basic or Bearer per call)
+#   client — the client ID and secret are both set and no token is
+#   none   — nothing is set
+# The client ID and secret are passed as variable names, never values, so
+# a traced call line shows only the names; they are read with xtrace off.
+# Fails, naming the variables but never their values, when a token and
+# client credentials are both set, only one client variable is, or a name
+# is not a shell identifier. Values are trimmed, so one that is only
+# whitespace counts as unset.
+#
+# Usage: jira_auth_select <token> <client-id-var> <client-secret-var>
+jira_auth_select() {
+  local _jas_xtrace=0 _jas_rc=0
+  if [[ $- == *x* ]]; then
+    _jas_xtrace=1
+    set +x
+  fi
+  _jira_auth_select_now "$@" || _jas_rc=$?
+  if [[ "${_jas_xtrace}" -eq 1 ]]; then
+    set -x
+  fi
+  return "${_jas_rc}"
+}
+
+# Locals use a _jas_ prefix, and such names are refused, so the indirect
+# reads see the caller's variables, not these.
+_jira_auth_select_now() {
+  local _jas_name
+  for _jas_name in "$2" "$3"; do
+    if [[ ! "${_jas_name}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ || "${_jas_name}" == _jas_* ]]; then
+      echo "ERROR: jira_auth_select needs the names of the client ID and secret variables" >&2
+      return 1
+    fi
+  done
+  local _jas_token _jas_id _jas_secret
+  _jas_token="$(_jira_auth_trim "$1")"
+  _jas_id="$(_jira_auth_trim "${!2:-}")"
+  _jas_secret="$(_jira_auth_trim "${!3:-}")"
+  if [[ -n "${_jas_token}" && ( -n "${_jas_id}" || -n "${_jas_secret}" ) ]]; then
+    echo "ERROR: set either FULLSEND_JIRA_TOKEN (JIRA_TOKEN) or FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET, not both" >&2
+    return 1
+  fi
+  if [[ -n "${_jas_id}" && -z "${_jas_secret}" ]] || [[ -z "${_jas_id}" && -n "${_jas_secret}" ]]; then
+    echo "ERROR: FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET must be set together" >&2
+    return 1
+  fi
+  _JIRA_AUTH_ACCESS_TOKEN=""
+  _JIRA_AUTH_EXPIRES_AT=0
+  if [[ -n "${_jas_token}" ]]; then
+    JIRA_AUTH_MODE="token"
+  elif [[ -n "${_jas_id}" ]]; then
+    JIRA_AUTH_MODE="client"
+    _JIRA_AUTH_CLIENT_ID="${_jas_id}"
+    _JIRA_AUTH_CLIENT_SECRET="${_jas_secret}"
+  else
+    JIRA_AUTH_MODE="none"
+  fi
+}
+
+# In client-credentials mode, fail unless JIRA_API_URL is set. A minted
+# access token works only through the Atlassian API gateway
+# (https://api.atlassian.com/ex/jira/<cloudId>); the site URL in
+# JIRA_BASE_URL rejects it, so there is no fallback.
+#
+# Usage: jira_auth_require_api_url
+jira_auth_require_api_url() {
+  if [[ "${JIRA_AUTH_MODE}" == "client" && -z "${JIRA_API_URL:-}" ]]; then
+    echo "ERROR: JIRA_API_URL (the Atlassian API gateway URL) must be set when FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET are used; JIRA_BASE_URL does not accept their access tokens" >&2
+    return 1
+  fi
+}
+
+# In client-credentials mode, make sure a usable access token is held:
+# mint one when there is none or it expires within 5 minutes. A no-op in
+# the other modes. The token is kept in a shell variable only and masked
+# before anything else is printed. Mint once in the script's own shell,
+# with stdout not redirected, so the mask line reaches the log and later
+# calls, including those in command substitutions, reuse the token.
+#
+# Usage: jira_auth_mint
+jira_auth_mint() {
+  [[ "${JIRA_AUTH_MODE}" == "client" ]] || return 0
+  local now
+  now="$(date +%s)"
+  if [[ -n "${_JIRA_AUTH_ACCESS_TOKEN}" ]] && (( now < _JIRA_AUTH_EXPIRES_AT - 300 )); then
+    return 0
+  fi
+  local xtrace=0 rc=0
+  if [[ $- == *x* ]]; then
+    xtrace=1
+    set +x
+  fi
+  _jira_auth_mint_now "${now}" || rc=$?
+  if [[ "${xtrace}" -eq 1 ]]; then
+    set -x
+  fi
+  return "${rc}"
+}
+
+# Request an access token the way fullsend does
+# (internal/forge/jira/oauth.go). Called by jira_auth_mint with xtrace off.
+# jq builds the body from the trimmed ID and secret in its environment and
+# curl reads it on stdin; curl -q ignores curl config files.
+_jira_auth_mint_now() {
+  local now="$1"
+  local raw rc=0
+  raw="$(_JIRA_AUTH_ID="${_JIRA_AUTH_CLIENT_ID}" \
+    _JIRA_AUTH_SECRET="${_JIRA_AUTH_CLIENT_SECRET}" \
+    jq -cn '{grant_type: "client_credentials", client_id: env._JIRA_AUTH_ID, client_secret: env._JIRA_AUTH_SECRET}' \
+    | curl -q --proto =https --silent --connect-timeout 10 --max-time 30 \
+      --header "Content-Type: application/json" \
+      --data @- \
+      --write-out '\n%{http_code}' \
+      "https://auth.atlassian.com/oauth/token" 2>/dev/null)" || rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    echo "ERROR: Jira OAuth token request failed (curl exit ${rc})" >&2
+    return 1
+  fi
+  local http_code="${raw##*$'\n'}"
+  local body="${raw%$'\n'*}"
+  [[ "${http_code}" =~ ^[0-9]{3}$ ]] || http_code="unknown"
+  if [[ "${http_code}" != 2?? ]]; then
+    echo "ERROR: Jira OAuth token request failed (HTTP ${http_code})" >&2
+    return 1
+  fi
+  local token expires_in
+  token="$(printf '%s' "${body}" | jq -r '.access_token // empty' 2>/dev/null)" || token=""
+  expires_in="$(printf '%s' "${body}" | jq -r '.expires_in // empty' 2>/dev/null)" || expires_in=""
+  # Atlassian access tokens are JWTs. Anything outside this charset could
+  # break or inject into the workflow command, so it is refused unprinted.
+  if [[ ! "${token}" =~ ^[A-Za-z0-9._~+/=-]+$ ]]; then
+    echo "ERROR: Jira OAuth token response has no usable access_token" >&2
+    return 1
+  fi
+  # ::add-mask:: is a GitHub Actions workflow command. On any other runner
+  # the line is ordinary log output and would print the token, so the mask
+  # is emitted only when GITHUB_ACTIONS is "true".
+  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    # In the script's own shell the mask goes to stdout. In a subshell, such
+    # as a command substitution, stdout may be captured, so it goes to the
+    # main shell's current stdout through /proc when that is a pipe or a
+    # terminal (the runner log), else to stderr. A file or /dev/null there
+    # means the caller redirected stdout around the call.
+    local main_out="/proc/$$/fd/1"
+    if (( BASH_SUBSHELL == 0 )); then
+      _jira_auth_gha_mask "${token}"
+    elif [[ -w "${main_out}" ]] && [[ -p "${main_out}" || -c "${main_out}" ]] \
+      && ! [[ "${main_out}" -ef /dev/null ]]; then
+      _jira_auth_gha_mask "${token}" >> "${main_out}"
+    else
+      _jira_auth_gha_mask "${token}" >&2
+    fi
+  fi
+  [[ "${expires_in}" =~ ^[0-9]+$ ]] || expires_in=3600
+  _JIRA_AUTH_ACCESS_TOKEN="${token}"
+  _JIRA_AUTH_EXPIRES_AT=$((now + expires_in))
+}
+
+# Run curl with the Authorization for the selected mode, followed by the
+# caller's arguments. In client-credentials mode the token and email
+# arguments are ignored and the minted access token is sent as Bearer.
+# Otherwise fails without calling curl when the token is empty.
+#
+# Usage: jira_auth_curl <token> <email> [curl args...]
+jira_auth_curl() {
+  local token="$1"
+  local email
+  email="$(jira_auth_email "$2")"
+  shift 2
+  if [[ "${JIRA_AUTH_MODE}" == "client" ]]; then
+    jira_auth_mint || return 1
+    curl --oauth2-bearer "${_JIRA_AUTH_ACCESS_TOKEN}" "$@"
+    return
+  fi
+  if [[ -z "${token}" ]]; then
+    echo "ERROR: Jira token is empty" >&2
+    return 1
+  fi
+  if [[ -n "${email}" ]]; then
+    curl --user "${email}:${token}" "$@"
+  else
+    curl --oauth2-bearer "${token}" "$@"
+  fi
+}
+
+# Run the fullsend CLI with the Jira credentials it reads from its
+# environment: FULLSEND_JIRA_TOKEN always, FULLSEND_JIRA_EMAIL only for a
+# bot user. In Bearer mode an inherited FULLSEND_JIRA_EMAIL is removed, so
+# the CLI cannot pick Basic auth. In client-credentials mode the CLI gets
+# FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET, with
+# FULLSEND_JIRA_TOKEN and FULLSEND_JIRA_EMAIL removed, and mints for
+# itself, with xtrace off. The values go through the environment, never
+# the command line.
+#
+# Usage: jira_auth_fullsend <fullsend-bin> <token> <email> [cli args...]
+jira_auth_fullsend() {
+  local bin="$1"
+  local token="$2"
+  local email
+  email="$(jira_auth_email "$3")"
+  shift 3
+  if [[ "${JIRA_AUTH_MODE}" == "client" ]]; then
+    local xtrace=0 rc=0
+    if [[ $- == *x* ]]; then
+      xtrace=1
+      set +x
+    fi
+    (
+      unset FULLSEND_JIRA_TOKEN FULLSEND_JIRA_EMAIL
+      FULLSEND_JIRA_CLIENT_ID="${_JIRA_AUTH_CLIENT_ID}" \
+        FULLSEND_JIRA_CLIENT_SECRET="${_JIRA_AUTH_CLIENT_SECRET}" "${bin}" "$@"
+    ) || rc=$?
+    if [[ "${xtrace}" -eq 1 ]]; then
+      set -x
+    fi
+    return "${rc}"
+  fi
+  if [[ -z "${token}" ]]; then
+    echo "ERROR: Jira token is empty" >&2
+    return 1
+  fi
+  if [[ -n "${email}" ]]; then
+    FULLSEND_JIRA_TOKEN="${token}" FULLSEND_JIRA_EMAIL="${email}" "${bin}" "$@"
+  else
+    (
+      unset FULLSEND_JIRA_EMAIL
+      FULLSEND_JIRA_TOKEN="${token}" "${bin}" "$@"
+    )
+  fi
+}
+# END bundled: lib/jira-auth.lib.sh
+
+# Credentials are expanded into the CLI's environment below. Turn xtrace
+# off around those expansions so `bash -x` / `set -x` never writes the token
+# to the trace, then restore the caller's setting.
+_RETRO_JIRA_XTRACE=0
+_retro_jira_xtrace_off() {
+  _RETRO_JIRA_XTRACE=0
+  if [[ $- == *x* ]]; then
+    _RETRO_JIRA_XTRACE=1
+    set +x
+  fi
+}
+_retro_jira_xtrace_restore() {
+  if [[ "${_RETRO_JIRA_XTRACE}" -eq 1 ]]; then
+    set -x
+  fi
+}
+
+_retro_jira_select_rc=0
+_retro_jira_xtrace_off
+jira_auth_select "${JIRA_TOKEN:-}" FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET || _retro_jira_select_rc=$?
+_retro_jira_xtrace_restore
+if [[ "${_retro_jira_select_rc}" -ne 0 ]]; then
   exit 1
 fi
 
-echo "::notice::Retro target: ${ORIGINATING_URL}"
+if [[ "${RETRO_MODE}" != "summary_only" && "${JIRA_AUTH_MODE}" == "none" ]]; then
+  echo "ERROR: JIRA_TOKEN must be set, or FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET" >&2
+  exit 1
+fi
+# Client credentials go to the CLI, which mints its own access token and
+# sends it through the configured Atlassian API gateway.
+
+if [[ "${RETRO_MODE}" != "summary_only" ]]; then
+  [[ -n "${FULLSEND_DIR:-}" ]] || {
+    echo "ERROR: FULLSEND_DIR must be set when FULLSEND_TRACKER=jira" >&2
+    exit 1
+  }
+fi
+
+if [[ -n "${RETRO_JIRA_PROJECT}" && ! "${RETRO_JIRA_PROJECT}" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
+  echo "ERROR: RETRO_JIRA_PROJECT must be a Jira project key (e.g. PROJ)" >&2
+  exit 1
+fi
+
+RETRO_JIRA_ISSUE_TYPE="${RETRO_JIRA_ISSUE_TYPE:-Task}"
+RETRO_JIRA_LABELS="${RETRO_JIRA_LABELS-fs:triage:ready}"
+RETRO_JIRA_LABELS_CONFIGURED="${RETRO_JIRA_LABELS}"
+if [[ -z "${RETRO_JIRA_LABELS}" ]]; then
+  echo "INFO: RETRO_JIRA_LABELS is empty — Jira issues will be created without labels" >&2
+fi
+RETRO_JIRA_MAX_PAGES="${RETRO_JIRA_MAX_PAGES:-50}"
+# Used as an arithmetic bound, so anything outside a plain positive integer is
+# refused: 0 would make every duplicate search incomplete, and bash arithmetic
+# would evaluate the contents of the value.
+if [[ ! "${RETRO_JIRA_MAX_PAGES}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: RETRO_JIRA_MAX_PAGES must be a positive integer (got: $(_gha_sanitize "${RETRO_JIRA_MAX_PAGES}"))" >&2
+  exit 1
+fi
+
+# --- fullsend CLI ---
+
+# The CLI reads at most 10,000 comments (Jira's listing cap) and accepts at
+# most 10,000 duplicate-search candidates, so the page-based settings are
+# translated into item counts no larger than that.
+RETRO_JIRA_CLI_MAX_ITEMS=10000
+
+# Print $1 pages of 100 items, capped at RETRO_JIRA_CLI_MAX_ITEMS. $1 is a
+# validated positive integer; a long value is capped before the arithmetic so
+# it cannot overflow.
+_retro_jira_pages_to_items() {
+  local pages="$1"
+  if [[ ${#pages} -gt 3 ]] || (( pages * 100 > RETRO_JIRA_CLI_MAX_ITEMS )); then
+    printf '%s' "${RETRO_JIRA_CLI_MAX_ITEMS}"
+  else
+    printf '%s' "$((pages * 100))"
+  fi
+}
+
+# _retro_jira_cli_supports SUBCOMMAND FLAG... — succeed when the installed
+# CLI documents `fullsend issues SUBCOMMAND` and every FLAG. Cobra prints
+# "Usage:" and the command path on separate lines, and prints the parent's
+# help for an unknown subcommand, so the command path itself must appear.
+# Run before the first use so an older CLI fails with an upgrade message
+# instead of an unknown-command or unknown-flag error on every call.
+_retro_jira_cli_supports() {
+  local subcommand="$1" help_text flag
+  shift
+  help_text=$(fullsend issues "${subcommand}" --help 2>&1) || return 1
+  [[ "${help_text}" == *"fullsend issues ${subcommand}"* ]] || return 1
+  for flag in "$@"; do
+    [[ "${help_text}" == *"${flag}"* ]] || return 1
+  done
+}
+
+# --- Originating-issue context for the sandbox ---
+#
+# A Jira-originated retro runs in a sandbox with no route to Atlassian and no
+# Jira credential, so pre-retro fetches the originating issue and its comments
+# here, on the host, and the harness mounts the result into the sandbox
+# (harness/retro.yaml host_files -> /sandbox/workspace/jira-origin.json, read
+# by the agent as RETRO_JIRA_CONTEXT). Nothing in the sandbox talks to Jira.
+#
+# The path is the runner's, not a default: harness/retro.yaml declares it as
+# the host_files src, so the path written here and the path mounted there must
+# be the same value. pre-retro refuses a Jira-originated run without it.
+RETRO_JIRA_CONTEXT_FILE="${RETRO_JIRA_CONTEXT_FILE:-}"
+RETRO_JIRA_CONTEXT_MAX_BYTES="${RETRO_JIRA_CONTEXT_MAX_BYTES:-262144}"
+RETRO_JIRA_CONTEXT_MAX_PAGES="${RETRO_JIRA_CONTEXT_MAX_PAGES:-10}"
+RETRO_JIRA_CONTEXT_COMMENT_CHARS="${RETRO_JIRA_CONTEXT_COMMENT_CHARS:-4000}"
+RETRO_JIRA_CONTEXT_DESCRIPTION_CHARS="${RETRO_JIRA_CONTEXT_DESCRIPTION_CHARS:-20000}"
+# Used as arithmetic or jq bounds, so refuse anything but a positive integer,
+# as RETRO_JIRA_MAX_PAGES does.
+if [[ ! "${RETRO_JIRA_CONTEXT_MAX_BYTES}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: RETRO_JIRA_CONTEXT_MAX_BYTES must be a positive integer (got: $(_gha_sanitize "${RETRO_JIRA_CONTEXT_MAX_BYTES}"))" >&2
+  exit 1
+fi
+if [[ ! "${RETRO_JIRA_CONTEXT_MAX_PAGES}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: RETRO_JIRA_CONTEXT_MAX_PAGES must be a positive integer (got: $(_gha_sanitize "${RETRO_JIRA_CONTEXT_MAX_PAGES}"))" >&2
+  exit 1
+fi
+if [[ ! "${RETRO_JIRA_CONTEXT_COMMENT_CHARS}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: RETRO_JIRA_CONTEXT_COMMENT_CHARS must be a positive integer (got: $(_gha_sanitize "${RETRO_JIRA_CONTEXT_COMMENT_CHARS}"))" >&2
+  exit 1
+fi
+if [[ ! "${RETRO_JIRA_CONTEXT_DESCRIPTION_CHARS}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: RETRO_JIRA_CONTEXT_DESCRIPTION_CHARS must be a positive integer (got: $(_gha_sanitize "${RETRO_JIRA_CONTEXT_DESCRIPTION_CHARS}"))" >&2
+  exit 1
+fi
+
+# Build the sandbox context file for the originating Jira issue from one
+# `fullsend issues get` call. Prints the path written. Fails closed: the agent
+# must not run a retrospective it cannot read.
+#
+# The CLI lists comments oldest first, keeps the newest --max-comments of
+# them, clips each body and the description by characters, and converts ADF
+# to Markdown. Its comments_truncated is true when any comment is missing,
+# whether --max-comments dropped it or the tracker's listing cap stopped the
+# read (comments_complete false), so an incomplete list is never passed to
+# the agent as complete.
+_retro_jira_write_context() {
+  local file="${RETRO_JIRA_CONTEXT_FILE}"
+  local raw_file key url tmp rc=0
+  if [[ -z "${ORIGINATING_URL:-}" ]]; then
+    echo "ERROR: ORIGINATING_URL is not set; it names the Jira issue to read" >&2
+    return 1
+  fi
+  if [[ -z "${file}" ]]; then
+    echo "ERROR: RETRO_JIRA_CONTEXT_FILE is not set — harness/retro.yaml mounts that path into the sandbox as RETRO_JIRA_CONTEXT" >&2
+    return 1
+  fi
+  # The harness mounts this path as a host path, so a relative value would
+  # write a file under this script's working directory and pass the -s check
+  # below while the sandbox mount expands to something else, running the agent
+  # without its context. Docs and the overlay example require an absolute path.
+  if [[ "${file}" != /* ]]; then
+    echo "ERROR: RETRO_JIRA_CONTEXT_FILE must be an absolute path (got: $(_gha_sanitize "${file}")) — harness/retro.yaml mounts it as a host path" >&2
+    return 1
+  fi
+  if ! _retro_jira_cli_supports get --from-url --max-comments --max-body-chars --max-comment-chars; then
+    echo "ERROR: installed fullsend does not support 'issues get --from-url' with the bounded-read options (--max-comments, --max-body-chars, --max-comment-chars); upgrade to a fullsend build that includes fullsend#10442. Retro does not fall back to a key-based read, which would skip the CLI's check that the URL is on the configured Jira instance" >&2
+    return 1
+  fi
+  # The response goes to a file, not a shell variable or argv: Linux caps a
+  # single argument at 128 KiB (MAX_ARG_STRLEN), so passing a long issue to jq
+  # as an argument fails with E2BIG. macOS has no such limit, so a local run
+  # would not show it.
+  raw_file=$(mktemp)
+  _retro_jira_xtrace_off
+  # --from-url hands the whole URL to the CLI, which resolves the issue and
+  # refuses a URL that is not on the Jira instance configured under
+  # FULLSEND_DIR (exit 12, no request sent).
+  issues_cli get --from-url "${ORIGINATING_URL}" \
+    --max-comments "$(_retro_jira_pages_to_items "${RETRO_JIRA_CONTEXT_MAX_PAGES}")" \
+    --max-body-chars "${RETRO_JIRA_CONTEXT_DESCRIPTION_CHARS}" \
+    --max-comment-chars "${RETRO_JIRA_CONTEXT_COMMENT_CHARS}" > "${raw_file}" || rc=$?
+  _retro_jira_xtrace_restore
+  if [[ "${rc}" -eq "${ISSUES_CLI_DENIED_RC}" ]]; then
+    rm -f "${raw_file}"
+    echo "ERROR: the fullsend CLI refused to read ORIGINATING_URL (exit ${rc}): either the URL is not on the Jira instance configured under FULLSEND_DIR, or Jira refused the read with HTTP 403 (the Jira credential needs the Browse Projects permission in the issue's project)" >&2
+    return 1
+  elif [[ "${rc}" -ne 0 ]]; then
+    rm -f "${raw_file}"
+    echo "ERROR: fullsend issues get --from-url failed for ORIGINATING_URL (exit ${rc}); with FULLSEND_TRACKER=jira, a URL that is not a GitHub or GitLab issue, PR or MR URL is read as a Jira issue URL" >&2
+    return 1
+  fi
+  if ! jq -e 'type == "object" and (.comments | type) == "array"
+      and (.key | type) == "string" and .key != ""
+      and (.url | type) == "string" and .url != ""' \
+    "${raw_file}" >/dev/null 2>&1; then
+    rm -f "${raw_file}"
+    echo "ERROR: fullsend issues get returned a malformed response for ORIGINATING_URL (no issue key or URL)" >&2
+    return 1
+  fi
+  # The issue's key, project and URL are the ones the CLI resolved.
+  key=$(jq -r '.key' "${raw_file}")
+  url=$(jq -r '.url' "${raw_file}")
+  tmp=$(mktemp)
+  if ! jq \
+    --arg key "${key}" \
+    --arg url "${url}" \
+    --arg generated_by "retro pre-script (host-side fetch; the sandbox has no Jira access)" '
+    def clip_marker(t): if t then "\n…(truncated)" else "" end;
+    def text: if type == "string" then . else "" end;
+    {
+      source: "jira",
+      generated_by: $generated_by,
+      issue: {
+        key: $key,
+        url: $url,
+        summary: (.title | text),
+        project: (.project | text),
+        issue_type: (.issue_type | text),
+        status: (.status | text),
+        labels: ((.labels // []) | map(select(type == "string"))),
+        created: (.created_at | text),
+        updated: (.updated_at | text),
+        reporter: (.reporter.name? | text),
+        assignee: ((.assignees // [])[0].name? | text),
+        parent: (.parent.key? | text),
+        links: ((.links // [])
+          | map({type: (.type | text), key: (.key | text)})
+          | map(select(.key != ""))),
+        description: ((.body | text) + clip_marker(.body_truncated == true)),
+        description_truncated: (.body_truncated == true)
+      },
+      comments: (.comments
+        | map({
+            id: (.id | text),
+            author: (.author | text),
+            created: (.created_at | text),
+            body: ((.body | text) + clip_marker(.truncated == true))
+          })),
+      comments_truncated: (.comments_truncated != false)
+    }' "${raw_file}" > "${tmp}"; then
+    rm -f "${raw_file}" "${tmp}"
+    echo "ERROR: failed to assemble the Jira context file" >&2
+    return 1
+  fi
+  rm -f "${raw_file}"
+  # Keep the file under the size cap by dropping the oldest comments first:
+  # the newest discussion is what a retrospective needs most.
+  while [[ "$(wc -c < "${tmp}" | tr -d '[:space:]')" -gt "${RETRO_JIRA_CONTEXT_MAX_BYTES}" ]] \
+    && [[ "$(jq '.comments | length' "${tmp}")" -gt 0 ]]; do
+    if ! jq '(.comments | length) as $n
+      | .comments = .comments[(if $n > 4 then ($n / 4 | floor) else 1 end):]
+      | .comments_truncated = true' "${tmp}" > "${tmp}.cut"; then
+      rm -f "${tmp}" "${tmp}.cut"
+      echo "ERROR: failed to trim the Jira context file" >&2
+      return 1
+    fi
+    # The while condition re-reads "${tmp}": an unchecked failure to replace it
+    # would leave the file over the cap and loop forever.
+    if ! mv "${tmp}.cut" "${tmp}"; then
+      rm -f "${tmp}" "${tmp}.cut"
+      echo "ERROR: failed to rewrite the trimmed Jira context file" >&2
+      return 1
+    fi
+  done
+  chmod 600 "${tmp}"
+  # The caller reads this function's return status through `if !`, which turns
+  # errexit off for the whole body, so each step needs an explicit check: a
+  # silent mkdir/mv failure would report success and leave the run without the
+  # context file it needs.
+  mkdir -p "$(dirname "${file}")" || {
+    rm -f "${tmp}"
+    echo "ERROR: cannot create the directory for RETRO_JIRA_CONTEXT_FILE: $(dirname "${file}")" >&2
+    return 1
+  }
+  mv "${tmp}" "${file}" || {
+    rm -f "${tmp}"
+    echo "ERROR: cannot move the Jira context file into place: ${file}" >&2
+    return 1
+  }
+  printf '%s' "${file}"
+}
+
+# Jira Cloud rejects a summary longer than 255 characters or one that contains a
+# line break, and fullsend's `issues create --tracker jira` sends the title as
+# in.Summary unchanged. The retro schema allows a 256-character title and does
+# not forbid newlines (schemas/retro-result.schema.json), so a schema-valid
+# title can fail to file. Normalize it once in post-retro, before the in-run
+# title set, the duplicate search and the create, so dedupe compares the same
+# value Jira stores. jq slices by code point, so a multi-byte character is never
+# split.
+RETRO_JIRA_SUMMARY_MAX_CHARS=255
+_retro_jira_normalize_summary() {
+  printf '%s' "$1" | jq -Rrs --argjson max "${RETRO_JIRA_SUMMARY_MAX_CHARS}" \
+    'gsub("\\s+"; " ") | sub("^ +"; "") | sub(" +$"; "") | .[0:$max]'
+}
+
+_retro_jira_filter_labels() {
+  local raw="$1"
+  jq -cn \
+    --arg raw "${raw}" \
+    --arg allowlist "${RETRO_JIRA_LABELS_CONFIGURED}" '
+    def valid_label:
+      test("^[A-Za-z0-9._:/-]{1,64}$") and (contains("::") | not);
+    def parse_list:
+      if (type == "array") then .
+      elif (type == "string") then split(",") | map(gsub("^\\s+|\\s+$"; ""))
+      else [] end;
+    def parse_raw:
+      ($raw | try fromjson catch $raw) | parse_list;
+    def parse_allowlist:
+      $allowlist | split(",") | map(gsub("^\\s+|\\s+$"; "") | select(valid_label)) |
+      map(if . == "ready-for-triage" or . == "fs:triage:ready"
+          then ["ready-for-triage", "fs:triage:ready"] else [.] end) | add // [];
+    (parse_allowlist) as $allowed |
+    [parse_raw[]?
+      | select(type == "string")
+      | select(valid_label)
+      | select(. as $item | $allowed | index($item))
+    ] | reduce .[] as $item ([]; if index($item) then . else . + [$item] end)
+    # Emit one queue spelling per issue: the legacy one wins, and it takes
+    # the position of the first queue entry so the cap below cannot drop the
+    # only label that dispatches triage. Canonical-only input is left alone.
+    | if (index("ready-for-triage") and index("fs:triage:ready"))
+      then map(if . == "fs:triage:ready" then "ready-for-triage" else . end)
+        | reduce .[] as $item ([]; if index($item) then . else . + [$item] end)
+      else . end
+    | .[0:10]
+  '
+}
+
+# Each label is added by an issue update, which Jira checks against the
+# issue's edit screen. The update is attempted and its outcome decides: no
+# edit metadata is read first. A refused update leaves the issue filed and is
+# reported with the likely fix.
+_retro_jira_add_labels() {
+  local key="$1" labels="$2"
+  local labels_json label rc=0
+  if [[ "${RETRO_JIRA_LABELS_CONFIGURED}" == "" ]]; then
+    return 0
+  fi
+  labels_json=$(_retro_jira_filter_labels "${labels}")
+  if [[ "$(printf '%s' "${labels_json}" | jq 'length')" -eq 0 ]]; then
+    if [[ -n "${labels}" && -n "${RETRO_JIRA_LABELS}" ]]; then
+      echo "WARNING: no requested Jira labels are allowed by RETRO_JIRA_LABELS; issue will be created without labels" >&2
+    fi
+    return 0
+  fi
+  # Each label goes through `fullsend issues add-label`, which checks the
+  # issue's project against allowed_targets like the create did.
+  while IFS= read -r label; do
+    _retro_jira_xtrace_off
+    issues_cli add-label --project "${RETRO_JIRA_PROJECT}" --number "${key##*-}" \
+      --label "${label}" > /dev/null || rc=$?
+    _retro_jira_xtrace_restore
+    if [[ ${rc} -eq ${ISSUES_CLI_DENIED_RC} ]]; then
+      return "${rc}"
+    elif [[ ${rc} -ne 0 ]]; then
+      echo "WARNING: Jira did not add label '$(_gha_sanitize "${label}")' to ${key} (see the CLI error above). If issue type '$(_gha_sanitize "${RETRO_JIRA_ISSUE_TYPE}")' in project ${RETRO_JIRA_PROJECT} has no Labels field on its edit screen, add the field or set RETRO_JIRA_LABELS empty; the issue is still filed." >&2
+      return "${rc}"
+    fi
+  done < <(printf '%s' "${labels_json}" | jq -r '.[]')
+}
+
+# Check, once before the first create, that the installed CLI has every
+# command and option filing uses. Jira's create metadata is not read: the
+# create is attempted, and Jira's reason for refusing it (an issue type the
+# project does not offer, a required field retro does not set) is reported
+# by forge_create_issue from the CLI's error.
+tracker_validate_create() {
+  if ! _retro_jira_cli_supports create --fullsend-dir --tracker; then
+    echo "ERROR: installed fullsend does not support 'issues create --tracker jira --fullsend-dir'; upgrade to a version with config-backed Jira issue creation (fullsend#7083 / fullsend#9078)" >&2
+    return 1
+  fi
+  if ! _retro_jira_cli_supports find-duplicates --title --max-candidates; then
+    echo "ERROR: installed fullsend does not support 'issues find-duplicates'; upgrade to a fullsend release that includes fullsend#10187" >&2
+    return 1
+  fi
+}
+
+# Print the URL of an issue in RETRO_JIRA_PROJECT whose summary is exactly
+# TITLE, or nothing when the search was complete and found none. Fails when
+# the search fails or stops early without a match, so an incomplete search is
+# never read as "no duplicate". The CLI picks the search terms, quotes them,
+# pages through the results and compares summaries after collapsing white
+# space; RETRO_JIRA_MAX_PAGES bounds the candidates it reads.
+#
+# Usage: tracker_find_existing_issue <title>
+#
+# Tracing stays off for the whole search, response validation and field
+# extraction: the response carries issue keys, URLs and titles that must not
+# reach the runner logs. The caller's tracing state is restored on every
+# return path by this wrapper.
+tracker_find_existing_issue() {
+  local rc=0
+  _retro_jira_xtrace_off
+  _retro_jira_find_existing_issue "$1" || rc=$?
+  _retro_jira_xtrace_restore
+  return "${rc}"
+}
+
+# Body of tracker_find_existing_issue; runs with tracing already off.
+_retro_jira_find_existing_issue() {
+  local title="$1" response key url rc=0
+  response=$(issues_cli find-duplicates --project "${RETRO_JIRA_PROJECT}" \
+    --title "${title}" \
+    --max-candidates "$(_retro_jira_pages_to_items "${RETRO_JIRA_MAX_PAGES}")") || rc=$?
+  if [[ ${rc} -eq ${ISSUES_CLI_INCOMPLETE_RC} ]]; then
+    echo "ERROR: Jira duplicate check was incomplete (stopped by the candidate bound or the tracker); cannot rule out an existing issue" >&2
+    return 1
+  elif [[ ${rc} -ne 0 ]]; then
+    echo "ERROR: Jira duplicate check failed (fullsend issues find-duplicates exit ${rc})" >&2
+    return 1
+  fi
+  if ! printf '%s' "${response}" | jq -e 'type == "object" and (.found | type) == "boolean"
+      and (.complete | type) == "boolean" and (.matches | type) == "array"' >/dev/null 2>&1; then
+    echo "ERROR: Jira duplicate check returned a malformed response" >&2
+    return 1
+  fi
+  key=$(printf '%s' "${response}" | jq -r '.matches[0].key // empty')
+  url=$(printf '%s' "${response}" | jq -r '.matches[0].url // empty')
+  if [[ -n "${key}" ]]; then
+    if [[ ! "${key}" =~ ^${RETRO_JIRA_PROJECT}-[0-9]+$ ]]; then
+      echo "ERROR: Jira duplicate check returned an issue key outside ${RETRO_JIRA_PROJECT}: $(_gha_sanitize "${key}")" >&2
+      return 1
+    fi
+    if [[ -z "${url}" ]]; then
+      echo "ERROR: Jira duplicate check returned no URL for ${key}" >&2
+      return 1
+    fi
+    echo "${url}"
+  elif [[ "$(printf '%s' "${response}" | jq -r '.complete')" != "true" ]]; then
+    echo "ERROR: Jira duplicate check was incomplete; cannot rule out an existing issue" >&2
+    return 1
+  fi
+}
+
+# Titles filed, or matched as already filed, earlier in this run, with their
+# issue URLs. The duplicate search above is the only rerun protection and the
+# tracker's search index lags behind writes: a second proposal with the
+# same summary, or a retry moments after a create, would not see the issue the
+# earlier iteration just filed. Checking this set first closes that gap. It
+# lives in the calling shell (post-retro's proposal loop), which is also where
+# the create runs.
+_RETRO_JIRA_RUN_TITLES='[]'
+_retro_jira_title_seen() {
+  jq -e --arg t "$1" 'map(select(.title == $t)) | length > 0' <<<"${_RETRO_JIRA_RUN_TITLES}" >/dev/null 2>&1
+}
+_retro_jira_title_url() {
+  jq -r --arg t "$1" '[.[] | select(.title == $t)][0].url // empty' <<<"${_RETRO_JIRA_RUN_TITLES}" 2>/dev/null
+}
+_retro_jira_record_title() {
+  _RETRO_JIRA_RUN_TITLES=$(jq -c --arg t "$1" --arg u "${2:-}" '. + [{title: $t, url: $u}]' <<<"${_RETRO_JIRA_RUN_TITLES}")
+}
+
+forge_create_issue() {
+  # Labels are not an argument: post-retro applies them with
+  # tracker_apply_labels after the create (labels are an edit-screen field).
+  # shellcheck disable=SC2034
+  local _repo="$1" title="$2" body="$3"
+  if [[ -z "${body}" || "${body}" == "-" ]]; then
+    body=$(cat)
+  fi
+  if [[ -z "${FULLSEND_DIR:-}" ]]; then
+    echo "ERROR: forge_create_issue: FULLSEND_DIR is not set; the fullsend CLI needs it for the tracker.jira settings" >&2
+    return 1
+  fi
+  local response key url rc=0
+  _retro_jira_xtrace_off
+  response=$(printf '%s' "${body}" | jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
+    issues create \
+    --tracker jira \
+    --fullsend-dir "${FULLSEND_DIR}" \
+    --project "${RETRO_JIRA_PROJECT}" \
+    --type "${RETRO_JIRA_ISSUE_TYPE}" \
+    --title "${title}" \
+    --body -) || rc=$?
+  _retro_jira_xtrace_restore
+  if [[ "${rc}" -eq "${ISSUES_CLI_DENIED_RC}" ]]; then
+    echo "ERROR: forge_create_issue: Jira project ${RETRO_JIRA_PROJECT} is not an allowed destination" >&2
+    return "${rc}"
+  elif [[ "${rc}" -ne 0 ]]; then
+    # The CLI's error above carries Jira's reason. Retro sets only the
+    # summary and description, so an issue type the project does not offer
+    # or a required field without a default refuses every proposal.
+    echo "ERROR: forge_create_issue: fullsend issues create failed in Jira project ${RETRO_JIRA_PROJECT} with issue type '$(_gha_sanitize "${RETRO_JIRA_ISSUE_TYPE}")' (see the CLI error above). If Jira names the issue type or a required field, set RETRO_JIRA_ISSUE_TYPE to a type the project offers, or give that field a default." >&2
+    return 1
+  fi
+  key=$(printf '%s' "${response}" | jq -r '.key // empty' 2>/dev/null)
+  url=$(printf '%s' "${response}" | jq -r '.url // empty' 2>/dev/null)
+  if [[ -z "${key}" ]] || [[ ! "${key}" =~ ^${RETRO_JIRA_PROJECT}-[0-9]+$ ]]; then
+    echo "ERROR: forge_create_issue: fullsend issues create returned no valid issue key" >&2
+    return 1
+  fi
+  if [[ -z "${url}" ]]; then
+    echo "ERROR: forge_create_issue: fullsend issues create returned no issue URL for ${key}" >&2
+    return 1
+  fi
+  echo "${url}"
+}
+
+# Apply RETRO_JIRA_LABELS to a created issue. post-retro calls this after a
+# successful create; a failed label update leaves the issue filed.
+#
+# Usage: tracker_apply_labels <issue-url> <labels> [<target-repo>]
+# The target repository is accepted for parity with the forge version and
+# ignored: Jira issues are filed in RETRO_JIRA_PROJECT.
+tracker_apply_labels() {
+  local url="$1" labels="$2" key
+  key="${url##*/}"
+  if [[ ! "${key}" =~ ^${RETRO_JIRA_PROJECT}-[0-9]+$ ]]; then
+    echo "ERROR: tracker_apply_labels: cannot read a ${RETRO_JIRA_PROJECT} issue key from '$(_gha_sanitize "${url}")'" >&2
+    return 1
+  fi
+  _retro_jira_add_labels "${key}" "${labels}"
+}
+
+# --- Originating URL handling and comments ---
+
+# True when ORIGINATING_URL is a GitHub or GitLab PR, MR or issue URL, judged
+# by the forge library alone (in a subshell, so it prints and changes nothing).
+_retro_jira_origin_is_forge_url() {
+  declare -f _forge_validate_originating_url >/dev/null 2>&1 \
+    && (_forge_validate_originating_url) >/dev/null 2>&1
+}
+
+# With FULLSEND_TRACKER=jira, a forge URL is a forge-originated run (its
+# follow-up proposals go to Jira) and any other ORIGINATING_URL names the
+# Jira-originated issue. This file does not check the Jira URL's shape or host:
+# the fullsend CLI parses it, selects the connection and refuses a URL that is
+# not on the configured instance (see the --from-url calls below).
+forge_validate_originating_url() {
+  if [[ -z "${ORIGINATING_URL:-}" ]]; then
+    echo "ERROR: ORIGINATING_URL is required" >&2
+    return 1
+  fi
+  return 0
+}
+
+# Sets JIRA_ORIGINATING. A forge URL is parsed by the forge library. A Jira
+# issue's key, project and URL are the ones the CLI returns (see
+# _retro_jira_write_context), so ORIGINATING_REPO and ORIGINATING_NUMBER stay
+# empty here.
+forge_parse_originating_url() {
+  if _retro_jira_origin_is_forge_url; then
+    # shellcheck disable=SC2034 # consumed by post-retro
+    JIRA_ORIGINATING="false"
+    _forge_parse_originating_url
+  else
+    # shellcheck disable=SC2034 # consumed by post-retro
+    JIRA_ORIGINATING="true"
+    # shellcheck disable=SC2034 # consumed by post-retro
+    ORIGINATING_REPO=""
+    # shellcheck disable=SC2034 # consumed by post-retro
+    ORIGINATING_NUMBER=""
+  fi
+}
+
+# Post the summary comment on the originating Jira issue. The whole
+# ORIGINATING_URL goes to the CLI, which resolves the issue and refuses a URL
+# that is not on the configured Jira instance. The repo and number arguments
+# are accepted for parity with the forge version and ignored.
+_retro_jira_post_comment() {
+  local body="$3"
+  if [[ -z "${FULLSEND_DIR:-}" ]]; then
+    echo "ERROR: FULLSEND_DIR is not set; the fullsend CLI needs it for the tracker.jira settings" >&2
+    return 1
+  fi
+  if [[ "${JIRA_AUTH_MODE}" == "none" ]]; then
+    echo "ERROR: Jira credentials must be set to post comments to Jira" >&2
+    return 1
+  fi
+  if ! _retro_jira_cli_supports post-comment --from-url --fullsend-dir; then
+    echo "ERROR: installed fullsend does not support 'issues post-comment --from-url'; upgrade to a fullsend build that includes fullsend#10442. Retro does not fall back to a key-based post, which would skip the CLI's check that the URL is on the configured Jira instance" >&2
+    return 1
+  fi
+  local rc=0
+  _retro_jira_xtrace_off
+  printf '%s' "${body}" | jira_auth_fullsend fullsend "${JIRA_TOKEN:-}" "${JIRA_USER_EMAIL:-}" \
+    issues post-comment --tracker jira \
+    --from-url "${ORIGINATING_URL}" --fullsend-dir "${FULLSEND_DIR}" \
+    --marker "<!-- fullsend:retro-agent -->" \
+    --result - 2>&1 || rc=$?
+  _retro_jira_xtrace_restore
+  return "${rc}"
+}
+
+forge_post_comment() {
+  local repo="$1" number="$2" body="$3"
+  if [[ "${JIRA_ORIGINATING:-false}" == "true" ]]; then
+    _retro_jira_post_comment "${repo}" "${number}" "${body}"
+  elif declare -f _forge_post_comment >/dev/null 2>&1; then
+    _forge_post_comment "${repo}" "${number}" "${body}"
+  else
+    echo "ERROR: no forge_post_comment defined" >&2
+    return 1
+  fi
+}
+
+forge_require_token() {
+  local jira_origin="${JIRA_ORIGINATING:-false}"
+  if [[ "${RETRO_MODE}" != "summary_only" || "${jira_origin}" == "true" ]]; then
+    if [[ "${JIRA_AUTH_MODE}" == "none" ]]; then
+      echo "ERROR: JIRA_TOKEN must be set, or FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET" >&2
+      return 1
+    fi
+  fi
+  if [[ "${jira_origin}" == "true" ]]; then
+    return 0
+  fi
+  # issues_only posts no forge comment, so a forge token is not required for
+  # a Jira-backed run that only files issues.
+  if [[ "${RETRO_MODE}" == "issues_only" ]]; then
+    return 0
+  fi
+  if declare -f _forge_require_token >/dev/null 2>&1; then
+    _forge_require_token
+  fi
+}
+
+forge_mask_token() {
+  local jira_origin="${JIRA_ORIGINATING:-false}"
+  if [[ "${jira_origin}" != "true" ]] && declare -f _forge_mask_token >/dev/null 2>&1; then
+    _forge_mask_token
+  fi
+  # The test below and the mask itself both expand the token, so keep them
+  # out of any xtrace.
+  _retro_jira_xtrace_off
+  if [[ -n "${GITHUB_ACTIONS:-}" && -n "${JIRA_TOKEN:-}" ]]; then
+    _gha_mask "${JIRA_TOKEN}"
+  fi
+  _retro_jira_xtrace_restore
+}
+
+forge_get_comment_max_len() {
+  # The Jira comment limit is not exposed here: post-retro applies it with
+  # _retro_jira_fit_comment (RETRO_JIRA_COMMENT_MAX_BYTES) for a Jira-originated
+  # run and only reaches this function for a forge comment.
+  if declare -f _forge_get_comment_max_len >/dev/null 2>&1; then
+    _forge_get_comment_max_len
+  else
+    echo "65000"
+  fi
+}
+# END bundled: lib/jira-retro-ops.lib.sh
+    ;;
+  *)
+    echo "ERROR: invalid FULLSEND_TRACKER: '$(_gha_sanitize "${FULLSEND_TRACKER}")' — must be 'jira' or match FULLSEND_FORGE" >&2
+    exit 1
+    ;;
+esac
+# END bundled: lib/retro-ops.lib.sh
+
+forge_validate_originating_url
+forge_parse_originating_url
+forge_mask_token
+
+# A runner that reuses its host keeps RETRO_JIRA_CONTEXT_FILE between runs, and
+# harness/retro.yaml uploads it on every retro run, so a stale file would put an
+# earlier Jira issue's text into an unrelated run's sandbox. Drop it here, for
+# forge-originated runs too; a Jira-originated run writes a fresh one below.
+if [[ -n "${RETRO_JIRA_CONTEXT_FILE:-}" ]]; then
+  rm -f "${RETRO_JIRA_CONTEXT_FILE}" || true
+fi
+
+if [[ "${FULLSEND_TRACKER}" == "jira" ]]; then
+  if [[ "${RETRO_MODE:-all}" != "summary_only" || "${JIRA_ORIGINATING:-false}" == "true" ]]; then
+    if [[ -z "${FULLSEND_DIR:-}" ]]; then
+      echo "ERROR: FULLSEND_DIR must be set when FULLSEND_TRACKER=jira (the fullsend CLI reads tracker.jira from its config.yaml)" >&2
+      exit 1
+    fi
+  fi
+fi
+
+echo "::notice::Retro target: $(_gha_sanitize "${ORIGINATING_URL}")"
+
+# A Jira-originated run analyzes a work item the sandbox cannot reach: it has
+# no Atlassian route and no Jira credential. Fetch the issue and its comments
+# here, on the host, into the context file the harness mounts into the
+# sandbox (harness/retro.yaml host_files, exposed as RETRO_JIRA_CONTEXT).
+# Fail closed: a retrospective that cannot read its subject would file
+# proposals it cannot substantiate.
+if [[ "${JIRA_ORIGINATING:-false}" == "true" ]]; then
+  # The harness declares this path as its host_files src, and fullsend expands
+  # ${VAR} in that src from the runner environment, so an unset value would
+  # mount nothing and the agent would run blind. Fail here instead.
+  if [[ -z "${RETRO_JIRA_CONTEXT_FILE:-}" ]]; then
+    echo "ERROR: RETRO_JIRA_CONTEXT_FILE must be set for a Jira-originated retro — harness/retro.yaml mounts that path into the sandbox as RETRO_JIRA_CONTEXT" >&2
+    exit 1
+  fi
+  if [[ "${JIRA_AUTH_MODE:-none}" == "none" ]]; then
+    echo "ERROR: a Jira-originated retro needs JIRA_TOKEN, or FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET" >&2
+    exit 1
+  fi
+  if ! JIRA_CONTEXT_PATH=$(_retro_jira_write_context); then
+    echo "ERROR: failed to fetch the Jira issue at ORIGINATING_URL for the retrospective" >&2
+    exit 1
+  fi
+  # The harness marks the mount optional, so an empty file would mount nothing
+  # and leave the agent to run on its own assumptions. Fail closed instead.
+  if [[ ! -s "${JIRA_CONTEXT_PATH}" ]]; then
+    echo "ERROR: Jira issue context file ${JIRA_CONTEXT_PATH} is missing or empty after the fetch" >&2
+    exit 1
+  fi
+  # The key is the one the CLI returned for the issue, as written to the
+  # context file.
+  JIRA_ISSUE_KEY=$(jq -r '.issue.key // empty' "${JIRA_CONTEXT_PATH}")
+  echo "::notice::Jira issue context for $(_gha_sanitize "${JIRA_ISSUE_KEY}") written to ${JIRA_CONTEXT_PATH}"
+fi
 
 if [[ -n "${RETRO_COMMENT:-}" ]]; then
   echo "Retro triggered on-demand with comment."

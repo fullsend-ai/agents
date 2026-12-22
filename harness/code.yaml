@@ -4,39 +4,70 @@
 # Flow: pre_script → sandbox (agent) → post_script
 #   pre_script  : validates inputs on the runner BEFORE sandbox creation
 #   agent       : reads the issue, implements, tests, scans, commits locally
-#   post_script : secret scan, pre-commit, push branch, create PR, assign human
+#   post_script : secret scan, pre-commit, push branch, create PR/MR, assign human
 #
-# The agent NEVER pushes or creates PRs. Enforcement: the sandbox
-# GH_TOKEN is read-only scoped, PUSH_TOKEN never enters the sandbox,
-# and network policy restricts git/gh binary access.
-# Only the post-script, running on the runner with PUSH_TOKEN, can write.
+# The agent NEVER pushes or creates PRs/MRs as the sandbox policy does not allow
+# it.
 agent: agents/code.md
 doc: docs/code.md
 model: opus
-image: ghcr.io/fullsend-ai/fullsend-code@sha256:de3ecbd7719a1927c983142ada96475f3314d2505d0f258bcf19c31411856eb6
+# Reasoning effort (low|medium|high|xhigh|max), pinned to what the fleet
+# already ran at implicitly: Claude Code's default effort is high on every
+# effort-capable model except Opus 4.7 (xhigh) — code.claude.com/docs/en/
+# model-config — and the fullsend pi runtime passes --thinking high when
+# effort is unset (internal/runtime/pi_run.go piDefaultThinking). Revisit
+# when the model: above moves to a generation with a different default.
+effort: high
+image: ghcr.io/fullsend-ai/fullsend-code@sha256:2b95188df129cae9c8adcbbb5b63d5c284b8b3a6265cb5792e1c1065526e4a75
 policy: policies/base.yaml
-openshell:
-  profiles:
-    - profiles/fullsend-vertex-ai.yaml
-    - profiles/fullsend-package-registries.yaml
-    - profiles/fullsend-gitleaks.yaml
 providers:
-  - providers/vertex-ai.yaml
-  - providers/package-registries.yaml
-  - providers/gitleaks.yaml
+  - vertex-ai
+  - package-registries
+  - gitleaks
+  - openai
 
 role: coder
 slug: fullsend-ai-coder
+
+# CEL dispatch trigger (docs/guides/user/cel-triggers-reference.md in
+# fullsend). Matches the event selection of the code routing in fullsend's
+# reusable-dispatch.yml: a /fs-code comment from a human on a work item, or
+# the ready-to-code label added to a work item, by a human or a bot (triage
+# applies it on promotion). Work items come from GitHub issues, GitLab
+# issues or Jira, so a Jira poller that dispatches code matches the same
+# label events. The poller drops the events of bot accounts before
+# matching, except label additions by its own account or by an account
+# that the repo's jira entry lists by account ID, so whether triage's
+# promotion starts code on Jira depends on how the repo authorizes Jira
+# labels (fullsend ADR 0172; "Labels that bots add" in
+# docs/guides/user/jira-integration.md in fullsend).
+# The poller also drops Jira comments (fullsend ADR 0096).
+# A GitHub PR comment arrives as a work_item with
+# entity.linked_change_proposal set, and a GitLab MR note as a
+# change_proposal; neither matches, as /fs-code is for issues only.
+# Authorization stays with the platform gate and its per-harness threshold,
+# so this expression has no role checks.
+# harness/triggertest/trigger_test.go evaluates this against the
+# NormalizedEvent fixtures.
+trigger: >
+  event.entity.kind == "work_item"
+    && !has(event.entity.linked_change_proposal)
+    && event.source.system in ["github", "gitlab", "jira"]
+    && ((event.transition.kind == "comment_added"
+        && has(event.transition.comment.command)
+        && event.transition.comment.command == "/fs-code"
+        && event.actor.kind == "human")
+      || (event.transition.kind == "label_changed"
+        && event.transition.label.name in ["ready-to-code", "fs:code:ready"]
+        && event.transition.label.action == "added"))
 
 host_files:
   - src: env/gcp-vertex.env
     dest: /sandbox/workspace/.env.d/gcp-vertex.env
     expand: true
-  - src: env/ssl-cainfo.env
-    dest: /sandbox/workspace/.env.d/ssl-cainfo.env
-    expand: true
   - src: ${GOOGLE_APPLICATION_CREDENTIALS}
     dest: /tmp/.gcp-credentials.json
+    optional: true
   - src: ${GCP_OIDC_TOKEN_FILE}
     dest: /sandbox/workspace/.gcp-oidc-token
     optional: true
@@ -51,43 +82,236 @@ plugins:
   - plugins/gopls-lsp
 
 validation_loop:
-  script: scripts/validate-output-schema.sh
+  script: scripts/validate-code-output.sh
+  preflight_check: 'python3 -c "import jsonschema"'
   schema: schemas/code-result.schema.json
   max_iterations: 2
+  feedback_mode: append
 
-# Environment variables available to pre/post scripts on the runner.
-# These are expanded from the runner environment and NEVER enter the sandbox.
+# Environment variables for runner pre/post scripts and sandbox sessions.
 env:
   runner:
-    CODE_ALLOWED_TARGET_BRANCHES: "${CODE_ALLOWED_TARGET_BRANCHES}"
+    CODE_JIRA_STARTED_TRANSITION: "off"
+    CODE_JIRA_PR_READY_TRANSITION: "off"
+    # Branches the agent may target (comma-separated, or "*" for any).
+    # Empty means only the repo's default branch. A literal, not a
+    # ${VAR} passthrough: a passthrough fails the run when the host leaves
+    # it unset. Declared so a harness: block can override it (ADR 0162).
+    CODE_ALLOWED_TARGET_BRANCHES: ""
+    TARGET_REPO_DIR: "${TARGET_REPO_DIR}"
+    PUSH_TOKEN: "${PUSH_TOKEN}"
+    PUSH_TOKEN_SOURCE: "${PUSH_TOKEN_SOURCE}"
+    REPO_FULL_NAME: "${REPO_FULL_NAME}"
+    ISSUE_NUMBER: "${ISSUE_NUMBER}"
   sandbox:
     MAX_RETRIES: "1"
-    TIMEOUT_SECONDS: "2100"
+    # Mirror of timeout_minutes. The code-implementation skill budgets
+    # its tail from it. Keep the two in sync.
+    TIMEOUT_SECONDS: "3600"
     GOPATH: "/sandbox/go"
     GOMODCACHE: "/sandbox/go/pkg/mod"
+    GIT_AUTHOR_NAME: "fullsend-code"
+    GIT_AUTHOR_EMAIL: "${GIT_BOT_EMAIL}"
+    GIT_COMMITTER_NAME: "fullsend-code"
+    GIT_COMMITTER_EMAIL: "${GIT_BOT_EMAIL}"
+    # Jira parent levels the agent reads for context on Jira-sourced runs
+    # (level 1 is the immediate parent). Read by the agent only; it falls
+    # back to 1 when the value is missing or not a positive integer.
+    # Set at the top level like TRIAGE_PARENT_CONTEXT_MAX_HOPS, so a base:
+    # harness overrides it in its own env.sandbox. Non-Jira runs ignore it.
+    CODE_JIRA_PARENT_CONTEXT_MAX_HOPS: "1"
 
-timeout_minutes: 35
+# Per iteration. Mirrored as TIMEOUT_SECONDS in env.sandbox.
+timeout_minutes: 60
 
-forge:
-  github:
+overlays:
+  - when: 'runtime.forge == "github"'
     providers:
       - providers/github-code.yaml
     openshell:
       profiles:
         - profiles/fullsend-github-code.yaml
-    pre_script: scripts/pre-code.sh
-    post_script: scripts/post-code.sh
+    skills:
+      - skills/github-forge
+    host_files:
+      - src: env/github/code.env
+        dest: /sandbox/workspace/.env.d/forge-code.env
+        expand: true
+      # Issue images (skills/code-implementation/references/attachments.md,
+      # #1922). pre-code keeps only images posted by the issue author or by a
+      # user with the admin, maintain or write role, checks the file type on
+      # the downloaded bytes (PNG, JPEG, GIF, WebP), downloads on the runner
+      # and writes them with a manifest under
+      # ${RUNNER_TEMP}/fullsend-code-images
+      # (scripts/lib/github-triage-images.lib.sh). Each entry copies one
+      # fixed file, so there is one optional slot per image, up to 10; a slot
+      # with no file is skipped. The sandbox has no route to the image hosts.
+      # The src is ${VAR}-expanded because fullsend refuses a literal absolute
+      # path in a harness loaded from a URL or used as a `base:`.
+      - src: ${RUNNER_TEMP}/fullsend-code-images/manifest.json
+        dest: /tmp/issue-attachments/manifest.json
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-1
+        dest: /tmp/issue-attachments/image-1
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-2
+        dest: /tmp/issue-attachments/image-2
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-3
+        dest: /tmp/issue-attachments/image-3
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-4
+        dest: /tmp/issue-attachments/image-4
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-5
+        dest: /tmp/issue-attachments/image-5
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-6
+        dest: /tmp/issue-attachments/image-6
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-7
+        dest: /tmp/issue-attachments/image-7
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-8
+        dest: /tmp/issue-attachments/image-8
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-9
+        dest: /tmp/issue-attachments/image-9
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-images/image-10
+        dest: /tmp/issue-attachments/image-10
+        optional: true
     env:
       runner:
-        PUSH_TOKEN: "${PUSH_TOKEN}"
-        PUSH_TOKEN_SOURCE: "${PUSH_TOKEN_SOURCE}"
-        REPO_FULL_NAME: "${REPO_FULL_NAME}"
-        ISSUE_NUMBER: "${ISSUE_NUMBER}"
+        ISSUE_URL: "${GITHUB_ISSUE_URL}"
+        GH_TOKEN: "${GH_TOKEN}"
+        FULLSEND_FORGE: github
+        # "true" publishes the branch through the Git Data API so GitHub
+        # signs the commits (docs/code.md "Signed commits"); anything else
+        # is a plain git push. Override per repo via base: composition.
+        GITHUB_SIGNED_COMMITS: "false"
       sandbox:
         ISSUE_NUMBER: "${ISSUE_NUMBER}"
-        GITHUB_ISSUE_URL: "${GITHUB_ISSUE_URL}"
-        GH_TOKEN: "${GH_TOKEN}"
-        GIT_AUTHOR_NAME: "fullsend-code"
-        GIT_AUTHOR_EMAIL: "${GIT_BOT_EMAIL}"
-        GIT_COMMITTER_NAME: "fullsend-code"
-        GIT_COMMITTER_EMAIL: "${GIT_BOT_EMAIL}"
+        ISSUE_URL: "${GITHUB_ISSUE_URL}"
+        FULLSEND_FORGE: github
+  - when: 'runtime.forge == "gitlab"'
+    providers:
+      - providers/gitlab-code.yaml
+    openshell:
+      profiles:
+        - profiles/fullsend-gitlab-code.yaml
+    skills:
+      - skills/gitlab-forge
+    host_files:
+      - src: env/gitlab/code.env
+        dest: /sandbox/workspace/.env.d/forge-code.env
+        expand: true
+    env:
+      runner:
+        ISSUE_URL: "${GITLAB_ISSUE_URL}"
+        GITLAB_TOKEN: "${GITLAB_TOKEN}"
+        FULLSEND_FORGE: gitlab
+      sandbox:
+        ISSUE_NUMBER: "${ISSUE_NUMBER}"
+        ISSUE_URL: "${GITLAB_ISSUE_URL}"
+        FULLSEND_FORGE: gitlab
+  # Jira-source overlay — provides provider-backed Jira API access so
+  # the sandbox can read work items directly through the credential
+  # boundary.  Ordered AFTER forge overlays so its env vars (especially
+  # ISSUE_URL) win under last-writer-wins merge semantics when both the
+  # Jira overlay and a forge overlay match.
+  # pre_script overrides the top-level default.  Post-script selection
+  # stays with the target forge (GitHub/GitLab).
+  # has(event.source) guards the field access: on non-Jira runs event is
+  # present but has no source, and unguarded event.source throws CEL
+  # "no such key: source" instead of skipping the overlay.
+  # The builtin `jira` provider (profile `fullsend-jira`, shipped with
+  # fullsend; fullsend-ai/fullsend#9233) gives the sandbox a placeholder,
+  # never the real credential. With FULLSEND_JIRA_TOKEN it is an ordinary
+  # provider. With only FULLSEND_JIRA_CLIENT_ID and
+  # FULLSEND_JIRA_CLIENT_SECRET, fullsend run mints the access token,
+  # refreshes it during the run, and keeps the current placeholder in
+  # /sandbox/fullsend-jira/token, which the skills read on every call.
+  - when: 'has(event.source) && event.source.system == "jira"'
+    providers:
+      - jira
+    # Parent Issue recipe for code-implementation's Jira parent read.
+    skills:
+      - skills/jira-forge
+    pre_script: scripts/pre-code-jira.sh
+    # JIRA_API_URL and JIRA_USER_EMAIL reach the sandbox through an
+    # expanded host file, not env.sandbox: a ${VAR} in env.sandbox fails the
+    # run when the host variable is unset, and older fullsend releases do
+    # not set JIRA_API_URL. fullsend run sets JIRA_USER_EMAIL from the
+    # optional FULLSEND_JIRA_EMAIL repository secret
+    # (fullsend-ai/fullsend#9411); there is no JIRA_USER_EMAIL secret. An
+    # unset value expands to empty here: the skills fall back to
+    # JIRA_BASE_URL, and an empty JIRA_USER_EMAIL selects Bearer auth
+    # (service account). There is no JIRA_TOKEN secret.
+    host_files:
+      - src: env/jira/code.env
+        dest: /sandbox/workspace/.env.d/jira-code.env
+        expand: true
+      # Jira document attachments
+      # (skills/code-implementation/references/jira-attachments.md, #2244).
+      # pre-code-jira stages a manifest and tar archive for the issue and its
+      # immediate parent in a directory named for this CI job under
+      # ${RUNNER_TEMP}/fullsend-code-jira-attachments. GitLab defaults
+      # RUNNER_TEMP to /tmp, which concurrent jobs can share, so job IDs
+      # prevent one job from replacing or deleting another's files.
+      # Keep these paths in step with _jira_code_attachments_dir in
+      # scripts/lib/jira-code-attachments.lib.sh. The src is ${VAR}-expanded
+      # because fullsend refuses a literal absolute path in a harness loaded
+      # from a URL or used as a `base:`. Both slots are optional: staging can
+      # fail or be skipped, including without RUNNER_TEMP or a job identifier.
+      - src: ${RUNNER_TEMP}/fullsend-code-jira-attachments/run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}-${CI_JOB_ID}/manifest.json
+        dest: /tmp/jira-attachments/manifest.json
+        optional: true
+      - src: ${RUNNER_TEMP}/fullsend-code-jira-attachments/run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}-${CI_JOB_ID}/attachments.tar
+        dest: /tmp/jira-attachments/attachments.tar
+        optional: true
+    env:
+      runner:
+        JIRA_BASE_URL: "${JIRA_BASE_URL}"
+        # Runner-only Jira credentials: pre-code can apply the configured
+        # started transition; post-code writes the stage update, PR/MR URL,
+        # no-op reason and failure details, and optional PR-ready transition.
+        # The sandbox never gets the real credential
+        # (the jira provider supplies a placeholder). They
+        # come from the FULLSEND_JIRA_TOKEN and optional FULLSEND_JIRA_EMAIL
+        # repository secrets (fullsend#9079). An absent email expands empty
+        # here, and post-code then uses service-account Bearer auth.
+        JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"
+        JIRA_USER_EMAIL: "${FULLSEND_JIRA_EMAIL}"
+        # OAuth 2.0 client credentials, the alternative to the token
+        # (#1926). Optional keys: an unset value is dropped. Runner only —
+        # never env.sandbox, a host file or a provider.
+        # scripts/lib/jira-auth.lib.sh refuses them next to a token.
+        FULLSEND_JIRA_CLIENT_ID: "${FULLSEND_JIRA_CLIENT_ID}"
+        FULLSEND_JIRA_CLIENT_SECRET: "${FULLSEND_JIRA_CLIENT_SECRET}"
+        # `fullsend issues` reads tracker.jira from this directory's config.
+        FULLSEND_DIR: "${FULLSEND_DIR}"
+        ISSUE_URL: "${FULLSEND_WORK_ITEM_URL}"
+        # A Jira source work item has a key, not a target-forge issue number.
+        # Override the inherited compatibility variable so harness expansion
+        # does not require ISSUE_NUMBER for cross-forge runs.
+        ISSUE_NUMBER: ""
+        FULLSEND_TRACKER: jira
+      sandbox:
+        FULLSEND_TRACKER: jira
+        ISSUE_NUMBER: ""
+        ISSUE_URL: "${FULLSEND_WORK_ITEM_URL}"
+        JIRA_BASE_URL: "${JIRA_BASE_URL}"
+  # A label added on Jira started this run. fullsend removes that label as
+  # the run starts (fullsend ADR 0096), so the code-implementation skill
+  # must not stop for the missing ready-to-code label. The condition is the
+  # one fullsend removes the label under; a /fs-code comment never sets it.
+  # Kept after the Jira overlay: scripts/harness-jira-test.sh reads every
+  # overlay whose when names jira and expects the Jira overlay first.
+  - when: >-
+      has(event.source) && event.source.system == "jira"
+      && has(event.transition) && event.transition.kind == "label_changed"
+      && has(event.transition.label) && event.transition.label.action == "added"
+    env:
+      sandbox:
+        CODE_STARTED_BY_LABEL: "true"

@@ -14,16 +14,25 @@ The policy controls two things:
 
 A request is allowed only when both the destination host and the calling
 binary match an entry in the policy. Even if a host is in the allowlist,
-only the listed binaries can reach it. `curl` is excluded from GitHub-forge policies to prevent raw HTTP
-access with injected credentials. The GitLab forge policy allows `curl`
-because GitLab API access requires it (the `gh` CLI is not available).
+only the listed binaries can reach it. `curl` is excluded from GitHub-forge profiles to prevent raw HTTP
+access with injected credentials. The GitLab and Jira forge profiles
+allow `curl` because their API access requires it (the `gh` CLI is not
+available for GitLab or Jira).
 
-Each agent has its own default policy under
-[`policies/`](../policies/). The defaults cover Vertex AI, the GitHub
-API, package registries, and gitleaks releases; other agents have
-smaller subsets (for example, the scribe agent only needs Vertex AI).
-See the individual policy files for the full list of allowed hosts and
-binaries.
+All agents share the base policy
+[`policies/base.yaml`](https://github.com/fullsend-ai/agents/blob/main/policies/base.yaml). GitHub and GitLab network
+access is provided by profiles under
+[`profiles/`](https://github.com/fullsend-ai/agents/tree/main/profiles) and wired in via forge-level or overlay
+sections in each harness file; see the individual profile files for the
+full list of allowed hosts and binaries. Jira access comes from the
+`jira` provider (profile `fullsend-jira`) built into fullsend, which the
+Jira overlays attach; see fullsend's
+[Jira integration guide](https://github.com/fullsend-ai/fullsend/blob/main/docs/guides/user/jira-integration.md).
+The older `providers/jira-ro.yaml` and `profiles/fullsend-jira-ro.yaml`
+are deprecated. They still work in this release and are removed in the
+next one. If your custom harness lists either file, replace it with `jira`
+under `providers`: listing both fails when fullsend mints the Jira token
+from client credentials.
 
 ## Before you start
 
@@ -40,7 +49,7 @@ binaries.
 ### 1. Create a policy file
 
 Copy the default policy for the agent you are configuring (for example,
-[`policies/code.yaml`](../policies/code.yaml) for the code agent) to
+[`policies/base.yaml`](https://github.com/fullsend-ai/agents/blob/main/policies/base.yaml) for the code agent) to
 `.fullsend/policies/<agent>.yaml` in your repository and append a
 block for the host you need:
 
@@ -93,12 +102,13 @@ succeeds.
 
 ### 4. Repeat for other agents
 
-Each agent has its own policy file with similar but not identical
-defaults. If multiple agents need the same custom hosts, create a
-separate override for each one. For example, the
-[code](code.md) and [fix](fix.md) agents use
-[`policies/code.yaml`](../policies/code.yaml) and
-[`policies/fix.yaml`](../policies/fix.yaml) respectively.
+All agents share `policies/base.yaml` with forge-specific network
+access provided by profiles. If multiple agents need the same custom
+hosts, create a separate override for each one. For example, the
+[code](code.md) and [fix](fix.md) agents both use
+[`policies/base.yaml`](https://github.com/fullsend-ai/agents/blob/main/policies/base.yaml)
+(GitLab network access is provided by forge-level profiles such as
+`fullsend-gitlab-code` and `fullsend-gitlab-ro`).
 
 ## Troubleshooting
 
@@ -123,5 +133,7 @@ To identify which host to add:
 
 - [Code agent](code.md) -- custom harness and sandbox image setup
 - [Fix agent](fix.md) -- fix agent overview
-- [`policies/`](../policies/) -- default network policies for all
-  agents
+- [`policies/base.yaml`](https://github.com/fullsend-ai/agents/blob/main/policies/base.yaml) -- shared base policy
+  for all agents
+- [`profiles/`](https://github.com/fullsend-ai/agents/tree/main/profiles) -- network profiles for forge-specific
+  access

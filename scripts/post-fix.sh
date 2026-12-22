@@ -2,7 +2,7 @@
 # GENERATED from post-fix.src.sh — DO NOT EDIT. Run: make script-build
 # Post-script: push the fix agent's commit and process structured output.
 #
-# Runs on the GitHub Actions runner AFTER the sandbox is destroyed.
+# Runs on the GitHub Actions / GitLab CI runner AFTER the sandbox is destroyed.
 # This script has write access to the target repo — it is the most
 # security-sensitive component in the fix pipeline.
 #
@@ -29,22 +29,39 @@
 #
 # After pushing, this script processes agent-result.json to:
 #   - Post a summary comment on the PR documenting fixes and disagreements
+#   - Apply a proposed pr_title / pr_body (after schema validation and the
+#     result-file secret scan pass; skipped on a concurrent edit; non-fatal)
+#   - Reply to and resolve the review-bot finding threads the agent gave a
+#     disposition, and resolve outdated review-bot threads (GitHub; non-fatal)
 #   - Apply labels (needs-human) if the iteration cap is approaching
 #
 # Required environment variables:
 #   PUSH_TOKEN        — token with contents:write + issues:write + pull-requests:write
-#                       on target repo (GitHub App installation token or PAT)
+#                       on target repo (GitHub App installation token, PAT,
+#                       or GitLab personal/project access token)
 #   REPO_FULL_NAME    — owner/repo
 #   PR_NUMBER         — PR number
 #   REPO_DIR          — path to extracted repo (default: current directory)
-#   TRIGGER_SOURCE    — GitHub username that triggered the fix (usernames ending in [bot] are bot triggers)
+#   TRIGGER_SOURCE    — forge username that triggered the fix (GitHub: [bot] suffix; GitLab: _bot suffix or service_account_ prefix)
 #
 # Optional environment variables:
 #   FIX_ITERATION     — current iteration count
-#   ITERATION_CAP     — max iterations (default: 5)
+#   ITERATION_CAP     — max iterations (default: 5); a live
+#                       `fullsend-fix-budget/N` PR label can lower it
 #   PUSH_TOKEN_SOURCE — "github-app" (for logging)
+#   HUMAN_INSTRUCTION — the harness-captured /fs-fix comment text (only for
+#                       human-triggered runs); used to confirm a rebase or
+#                       squash/redo was actually requested before trusting
+#                       rebased_onto_target / history_rewritten
+#   FIX_CONFLICT_UPDATE_STRATEGY
+#                     — merge (default) or rebase; how to publish a
+#                       forge-reported merge conflict the agent reconciled
 #   POST_FAILURE_DETAIL_MAX_LINES
 #                     — max lines of failure detail in issue/PR comments (default: 30)
+#   RUNNER_TEMP       — GitHub: directory holding the finding-thread manifest
+#                       pre-fix wrote for the agent
+#   FULLSEND_APP_SET  — GitHub: app-set prefix whose -review bot is also
+#                       trusted as a finding-thread author
 #
 # Exit codes:
 #   0  — branch pushed, PR updated
@@ -52,6 +69,1272 @@
 set -euo pipefail
 
 SCRIPT_DIR_POST="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC2034
+SCRIPT_DIR="${SCRIPT_DIR_POST}"
+: "${FULLSEND_FORGE:?FULLSEND_FORGE is required — set to 'github' or 'gitlab'}"
+# shellcheck source=lib/git-graph-policy.lib.sh
+# BEGIN bundled: lib/git-graph-policy.lib.sh
+# shellcheck shell=bash
+# git-graph-policy.lib.sh — make Git read the object graph as stored, not as
+# rewritten.
+#
+# The repository is downloaded from the agent's sandbox, so .git can carry
+# refs/replace/*, info/grafts and objects/info/commit-graph*. Each one rewrites
+# ancestry for every Git command, including the merge-base, rebase and push
+# fast-forward checks that decide whether a human commit is kept. No single
+# switch disables all three (GIT_NO_REPLACE_OBJECTS does not cover grafts), so
+# git_graph_policy_init sets one per vector. They do not stack: Git ignores
+# the commit-graph while replace refs, grafts or a shallow file are present,
+# so disabling the first two is what makes core.commitGraph=false necessary.
+# Values are exported: Git child processes (gitleaks, rebase, filter-branch)
+# must be covered too.
+#
+# Call git_graph_policy_init once, before the first repository Git read.
+
+[[ -n "${GIT_GRAPH_POLICY_SH_LOADED:-}" ]] && return 0
+GIT_GRAPH_POLICY_SH_LOADED=1
+
+git_graph_policy_init() {
+  local count="${GIT_CONFIG_COUNT:-0}"
+  [[ -n "${_GIT_GRAPH_POLICY_READY:-}" ]] && return 0
+  [[ "${count}" =~ ^[0-9]+$ ]] || count=0
+  _GIT_GRAPH_POLICY_READY=1
+  export GIT_NO_REPLACE_OBJECTS=1
+  export GIT_GRAFT_FILE=/dev/null
+  # Appended, not replaced: the caller may already pass config this way.
+  export "GIT_CONFIG_KEY_${count}=core.commitGraph"
+  export "GIT_CONFIG_VALUE_${count}=false"
+  count=$((count + 1))
+  # GIT_GRAFT_FILE=/dev/null is readable, so Git prints its graft deprecation
+  # advice on every history walk; gitleaks 8.30.1 treats that stderr as a scan
+  # failure and can leave the scan incomplete.
+  export "GIT_CONFIG_KEY_${count}=advice.graftFileDeprecated"
+  export "GIT_CONFIG_VALUE_${count}=false"
+  count=$((count + 1))
+  export GIT_CONFIG_COUNT="${count}"
+}
+# END bundled: lib/git-graph-policy.lib.sh
+# shellcheck source=lib/fix-ops.lib.sh
+# BEGIN bundled: lib/fix-ops.lib.sh
+# shellcheck shell=bash
+# fix-ops.lib.sh — Forge-dispatch wrapper for fix agent operations.
+#
+# Sources the correct forge-specific ops based on FULLSEND_FORGE.
+# Bundled inline by bundle-sh.sh at build time.
+
+[[ -n "${FIX_OPS_SH_LOADED:-}" ]] && return 0
+FIX_OPS_SH_LOADED=1
+
+# shellcheck source=forge-push-url.lib.sh
+# BEGIN bundled: lib/forge-push-url.lib.sh
+# forge-push-url.lib.sh — Shared builder for the credentialed push URL.
+#
+# GitHub uses x-access-token with the server URL; GitLab uses oauth2 with the
+# trusted origin. The shape is identical otherwise, so both forge families
+# build through _forge_push_url_build instead of duplicating the format.
+
+# shellcheck shell=bash
+
+[[ -n "${FORGE_PUSH_URL_SH_LOADED:-}" ]] && return 0
+FORGE_PUSH_URL_SH_LOADED=1
+
+# _forge_push_url_build <user> <host> <token> — print
+#   https://<user>:<token>@<host>/<REPO_FULL_NAME>.git
+# <host> must carry no scheme. REPO_FULL_NAME comes from the environment.
+_forge_push_url_build() {
+  local user="$1" host="$2" token="$3"
+  printf '%s\n' "https://${user}:${token}@${host}/${REPO_FULL_NAME}.git"
+}
+# END bundled: lib/forge-push-url.lib.sh
+
+case "${FULLSEND_FORGE:-}" in
+  github)
+# BEGIN bundled: lib/github-fix-ops.lib.sh
+# shellcheck shell=bash
+# github-fix-ops.lib.sh — GitHub forge operations for fix agent scripts.
+#
+# Bundled into pre-fix.sh and post-fix.sh via fix-ops.lib.sh.
+# All functions use the gh CLI and the GitHub REST API.
+#
+# Expected globals (set by caller):
+#   REPO_FULL_NAME — owner/repo (e.g., "org/repo")
+#   PR_NUMBER      — pull request number
+#
+# Expected env vars:
+#   GH_TOKEN       — GitHub token with appropriate scopes
+
+[[ -n "${GITHUB_FIX_OPS_SH_LOADED:-}" ]] && return 0
+GITHUB_FIX_OPS_SH_LOADED=1
+
+# forge_push_branch: a plain git push, or with GITHUB_SIGNED_COMMITS=true the
+# API publish that gets the commits signed by GitHub.
+# shellcheck source=github-signed-push.lib.sh
+# BEGIN bundled: lib/github-signed-push.lib.sh
+# shellcheck shell=bash
+# github-signed-push.lib.sh — Publish local commits through the GitHub Git
+# Data API so GitHub signs them.
+#
+# The sandbox has no signing key, so a pushed commit is unsigned and a
+# ruleset that requires signatures rejects it. GitHub signs the commits it
+# creates for an App installation token itself, as long as the request sets
+# no author, committer or signature. forge_push_branch rebuilds each commit
+# origin lacks (blobs, tree, commit, ref) and moves the local branch onto
+# the result. It takes this path only when GITHUB_SIGNED_COMMITS is "true";
+# otherwise it is a plain `git push`.
+#
+# The rebuilt commit's author is therefore the App's bot user; the sandbox
+# identity survives in an `Authored-by: name <email>` trailer, which
+# post-fix and the fix-history-rewrite skill read.
+#
+# Each blob, tree and commit is one content-creating request, against
+# GitHub's secondary limit of about 80 per minute and 500 per hour.
+#
+# Approach prototyped by Hector Martinez Lopez (@rh-hemartin) in
+# fullsend-ai/agents#357.
+#
+# Expected globals:
+#   GITHUB_SIGNED_COMMITS — "true" publishes through the API; anything else
+#                    is a plain git push
+#   REPO_FULL_NAME — owner/repo
+#   PUSH_TOKEN     — GitHub App installation token (GH_TOKEN as fallback)
+#   GIT_BOT_EMAIL  — the App bot's noreply address; only a commit it
+#                    authored keeps an existing Authored-by trailer
+#   FORGE_PUSHED_SHA_FILE — optional; after a successful push, receives the
+#                    commit origin/BRANCH was published at, which can differ
+#                    from HEAD when the local branch could not be moved
+# origin must carry push credentials (forge_set_push_remote) for the final
+# fetch.
+
+[[ -n "${GITHUB_SIGNED_PUSH_SH_LOADED:-}" ]] && return 0
+GITHUB_SIGNED_PUSH_SH_LOADED=1
+
+_SIGNED_PUSH_ZERO="0000000000000000000000000000000000000000"
+
+# _signed_push_api METHOD PATH PAYLOAD_FILE — prints the response body. PATH
+# is relative to the repository, or `graphql`. Retries rate-limit and 5xx
+# responses.
+_signed_push_api() {
+  local method="$1" path="$2" payload="$3"
+  local attempt body endpoint err rc
+  err="${_SIGNED_PUSH_DIR}/stderr"
+  case "${path}" in
+    graphql) endpoint="graphql" ;;
+    *) endpoint="repos/${REPO_FULL_NAME}/${path}" ;;
+  esac
+  for attempt in 1 2 3; do
+    rc=0
+    body="$(GH_TOKEN="${PUSH_TOKEN:-${GH_TOKEN:-}}" gh api -X "${method}" \
+      "${endpoint}" --input "${payload}" 2>"${err}")" || rc=$?
+    if [ "${rc}" -eq 0 ]; then
+      printf '%s' "${body}"
+      return 0
+    fi
+    if [ "${attempt}" -eq 3 ] || ! grep -qiE 'rate limit|HTTP 5[0-9][0-9]' "${err}"; then
+      break
+    fi
+    sleep $((attempt * 30))
+  done
+  cat "${err}" >&2
+  # gh prints only the top-level message; errors[] names the rule or object.
+  printf '%s' "${body}" \
+    | jq -r 'select(.message != null) | (.errors // [])[] | .message // tojson' >&2 2>/dev/null
+  return 1
+}
+
+# _signed_push_blob SHA — uploads the local blob SHA and checks that GitHub
+# stored it under the same SHA.
+_signed_push_blob() {
+  local sha="$1" payload="${_SIGNED_PUSH_DIR}/payload" resp got
+  if ! git cat-file blob "${sha}" | base64 | tr -d '\n' \
+      | jq -Rs '{content: ., encoding: "base64"}' > "${payload}"; then
+    echo "error: could not read blob ${sha}" >&2
+    return 1
+  fi
+  resp="$(_signed_push_api POST git/blobs "${payload}")" || return 1
+  got="$(printf '%s' "${resp}" | jq -r '.sha // empty')"
+  if [ "${got}" != "${sha}" ]; then
+    echo "error: GitHub stored blob ${sha} as '${got}'" >&2
+    return 1
+  fi
+}
+
+# _signed_push_mapped SHA — prints the SHA GitHub created for the local
+# commit SHA, or SHA itself when it was not rebuilt (it is on origin).
+_signed_push_mapped() {
+  awk -v sha="$1" '$1 == sha { print $2; found = 1; exit } END { if (!found) print sha }' \
+    "${_SIGNED_PUSH_MAP}"
+}
+
+# _signed_push_base_parent COMMIT — prints the parent whose tree differs
+# from COMMIT's in the fewest paths, so a merge uploads the smaller side.
+# Any parent's tree is already on GitHub (origin, or rebuilt and verified).
+_signed_push_base_parent() {
+  local commit="$1" parent best="" best_n="" n
+  for parent in $(git rev-parse -q "${commit}^@"); do
+    n="$(git diff-tree -r --no-renames --raw "${parent}" "${commit}" | wc -l | tr -d ' ')"
+    if [ -z "${best}" ] || [ "${n}" -lt "${best_n}" ]; then
+      best="${parent}"
+      best_n="${n}"
+    fi
+  done
+  [ -n "${best}" ] && echo "${best}"
+}
+
+# _signed_push_commit COMMIT — rebuilds COMMIT on its rebuilt parents and
+# prints the SHA GitHub created.
+_signed_push_commit() {
+  local commit="$1"
+  local entries="${_SIGNED_PUSH_DIR}/entries" payload="${_SIGNED_PUSH_DIR}/payload"
+  local local_parent base_tree tree new_tree known meta path src_mode dst_mode dst_sha status
+  local parent parents author keep resp sha reason
+  local_parent="$(_signed_push_base_parent "${commit}")" || {
+    echo "error: no commit on origin to build ${commit} on" >&2
+    return 1
+  }
+  base_tree="$(git rev-parse "${local_parent}^{tree}")"
+  tree="$(git rev-parse "${commit}^{tree}")"
+
+  # Blobs GitHub already has: the base tree's, and this push's uploads.
+  known="${_SIGNED_PUSH_DIR}/known-blobs"
+  git ls-tree -r "${base_tree}" | awk '$2 == "blob" { print $3 }' > "${known}"
+
+  # --raw -z entries: ":<src mode> <dst mode> <src sha> <dst sha> <status>\0<path>\0"
+  : > "${entries}"
+  while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+    read -r src_mode dst_mode _ dst_sha status <<< "${meta#:}"
+    if [ "${status}" = "D" ]; then
+      jq -nc --arg p "${path}" --arg m "${src_mode}" \
+        '{path: $p, mode: $m, type: (if $m == "160000" then "commit" else "blob" end), sha: null}'
+    elif [ "${dst_mode}" = "160000" ]; then
+      jq -nc --arg p "${path}" --arg s "${dst_sha}" \
+        '{path: $p, mode: "160000", type: "commit", sha: $s}'
+    else
+      if ! grep -qxF "${dst_sha}" "${known}" "${_SIGNED_PUSH_BLOBS}"; then
+        _signed_push_blob "${dst_sha}" || return 1
+        echo "${dst_sha}" >> "${_SIGNED_PUSH_BLOBS}"
+      fi
+      jq -nc --arg p "${path}" --arg m "${dst_mode}" --arg s "${dst_sha}" \
+        '{path: $p, mode: $m, type: "blob", sha: $s}'
+    fi >> "${entries}"
+  done < <(git diff-tree -r --no-renames -z --raw "${local_parent}" "${commit}")
+
+  if [ -s "${entries}" ]; then
+    jq -sc --arg b "${base_tree}" '{base_tree: $b, tree: .}' "${entries}" > "${payload}"
+    resp="$(_signed_push_api POST git/trees "${payload}")" || return 1
+    new_tree="$(printf '%s' "${resp}" | jq -r '.sha // empty')"
+  else
+    new_tree="${base_tree}"
+  fi
+  if [ "${new_tree}" != "${tree}" ]; then
+    echo "error: tree rebuilt for ${commit} is '${new_tree}', expected ${tree}" >&2
+    return 1
+  fi
+
+  parents="$(for parent in $(git rev-parse "${commit}^@"); do
+    _signed_push_mapped "${parent}"
+  done | jq -Rn '[inputs]')"
+  # A commit the App bot authored came back from GitHub and keeps the
+  # trailer it was published with; any other commit loses every Authored-by
+  # line first, so a crafted one cannot survive. interpret-trailers runs
+  # outside the checkout so a repo-local trailer.*.cmd cannot run here.
+  author="$(git log -1 --format='%an <%ae>' "${commit}")"
+  if [[ "${author}" == *"[bot] <${GIT_BOT_EMAIL:-}>" ]]; then
+    keep=1
+  else
+    # shellcheck disable=SC2016  # awk program, not shell expansion
+    keep='tolower($0) !~ /^authored-by:/'
+  fi
+  git cat-file commit "${commit}" | sed '1,/^$/d' | awk "${keep}" \
+    | git -C "${_SIGNED_PUSH_DIR}" interpret-trailers --no-divider \
+        --if-exists doNothing --trailer "Authored-by: ${author}" \
+    > "${payload}.msg" || {
+    echo "error: could not read the message of ${commit}" >&2
+    return 1
+  }
+  jq -n --rawfile m "${payload}.msg" --arg t "${tree}" --argjson p "${parents}" \
+    '{message: $m, tree: $t, parents: $p}' > "${payload}"
+  resp="$(_signed_push_api POST git/commits "${payload}")" || return 1
+  sha="$(printf '%s' "${resp}" | jq -r '.sha // empty')"
+  if [ -z "${sha}" ]; then
+    echo "error: no sha in the commit response" >&2
+    return 1
+  fi
+  if [ "$(printf '%s' "${resp}" | jq -r '.verification.verified')" != "true" ]; then
+    reason="$(printf '%s' "${resp}" | jq -r '.verification.reason // "unknown"')"
+    # An App installation token always gets a signature; a PAT (eval
+    # harness, local runs) never does.
+    if [ "${PUSH_TOKEN_SOURCE:-}" = "github-app" ]; then
+      echo "error: GitHub did not sign ${sha} (${reason})" >&2
+      return 1
+    fi
+    echo "warning: GitHub did not sign ${sha} (${reason})" >&2
+  fi
+  echo "${sha}"
+}
+
+# _signed_push_repo_id — prints the GraphQL node id of REPO_FULL_NAME.
+_signed_push_repo_id() {
+  local payload="${_SIGNED_PUSH_DIR}/payload" resp id
+  jq -n --arg o "${REPO_FULL_NAME%%/*}" --arg n "${REPO_FULL_NAME#*/}" \
+    '{query: "query($o: String!, $n: String!) { repository(owner: $o, name: $n) { id } }",
+      variables: {o: $o, n: $n}}' > "${payload}"
+  resp="$(_signed_push_api POST graphql "${payload}")" || return 1
+  id="$(printf '%s' "${resp}" | jq -r '.data.repository.id // empty')"
+  if [ -z "${id}" ]; then
+    echo "error: no repository id in the response for ${REPO_FULL_NAME}" >&2
+    return 1
+  fi
+  echo "${id}"
+}
+
+# _forge_record_pushed SHA — writes SHA to FORGE_PUSHED_SHA_FILE when set.
+_forge_record_pushed() {
+  [ -z "${FORGE_PUSHED_SHA_FILE:-}" ] || printf '%s\n' "$1" > "${FORGE_PUSHED_SHA_FILE}"
+}
+
+# _signed_push_update_ref BRANCH BEFORE AFTER FORCE — moves refs/heads/BRANCH
+# from BEFORE (all zeros: create) to AFTER. updateRefs applies it only while
+# the ref is still at BEFORE, the compare-and-swap --force-with-lease needs,
+# and without FORCE only as a fast-forward. A retried request that had
+# already been applied leaves the ref at AFTER, which counts as success.
+_signed_push_update_ref() {
+  local branch="$1" before="$2" after="$3" force="$4"
+  local payload="${_SIGNED_PUSH_DIR}/payload" repo_id current
+  repo_id="$(_signed_push_repo_id)" || return 1
+  jq -n --arg r "${repo_id}" --arg n "refs/heads/${branch}" \
+    --arg b "${before}" --arg a "${after}" --argjson f "${force}" \
+    '{query: "mutation($r: ID!, $u: [RefUpdate!]!) { updateRefs(input: {repositoryId: $r, refUpdates: $u}) { clientMutationId } }",
+      variables: {r: $r, u: [{name: $n, beforeOid: $b, afterOid: $a, force: $f}]}}' > "${payload}"
+  if _signed_push_api POST graphql "${payload}" > /dev/null; then
+    return 0
+  fi
+  current="$(git ls-remote --heads origin "refs/heads/${branch}")" || return 1
+  current="${current%%[[:space:]]*}"
+  current="${current:-${_SIGNED_PUSH_ZERO}}"
+  if [ "${current}" = "${after}" ]; then
+    return 0
+  fi
+  if [ "${current}" != "${before}" ]; then
+    echo "error: origin/${branch} moved from ${before} to ${current} (non-fast-forward)" >&2
+  fi
+  return 1
+}
+
+# forge_push_branch BRANCH [--force-with-lease]
+#
+# Drop-in for `git push -u origin BRANCH`: publishes the current branch's
+# commits that origin lacks through the API, updates origin/BRANCH, and
+# moves the local branch and its upstream onto the commits GitHub created.
+# Unless GITHUB_SIGNED_COMMITS is "true", it is that git push.
+# A non-fast-forward update needs --force-with-lease and, as with git, is
+# refused once origin/BRANCH differs from the remote-tracking ref.
+forge_push_branch() {
+  local rc=0 _SIGNED_PUSH_DIR _SIGNED_PUSH_MAP _SIGNED_PUSH_BLOBS
+  if [ "${GITHUB_SIGNED_COMMITS:-false}" != "true" ]; then
+    local branch="$1" lease
+    shift
+    if [ "${1:-}" = "--force-with-lease" ]; then
+      # Lease on the tracking ref explicitly: a single-branch clone has no
+      # fetch refspec for BRANCH, so a bare --force-with-lease reports stale info.
+      lease="$(git rev-parse -q --verify "refs/remotes/origin/${branch}")" || {
+        echo "error: no remote-tracking ref origin/${branch} to lease on; refusing the non-fast-forward update" >&2
+        return 1
+      }
+      git push --force-with-lease="refs/heads/${branch}:${lease}" -u origin -- "${branch}" || return
+      _forge_record_pushed "$(git rev-parse "refs/heads/${branch}")"
+      return
+    fi
+    git push "$@" -u origin -- "${branch}" || return
+    _forge_record_pushed "$(git rev-parse "refs/heads/${branch}")"
+    return
+  fi
+  _SIGNED_PUSH_DIR="$(mktemp -d)"
+  _SIGNED_PUSH_MAP="${_SIGNED_PUSH_DIR}/commits"
+  _SIGNED_PUSH_BLOBS="${_SIGNED_PUSH_DIR}/blobs"
+  touch "${_SIGNED_PUSH_MAP}" "${_SIGNED_PUSH_BLOBS}"
+  _forge_push_branch "$@" || rc=$?
+  rm -rf "${_SIGNED_PUSH_DIR}"
+  return "${rc}"
+}
+
+_forge_push_branch() {
+  local branch="$1" mode="${2:-}"
+  local remote_sha lease tip commit commits fetched
+  remote_sha="$(git ls-remote --heads origin "refs/heads/${branch}")" || {
+    echo "error: could not read origin/${branch}" >&2
+    return 1
+  }
+  remote_sha="${remote_sha%%[[:space:]]*}"
+  if [ "${mode}" = "--force-with-lease" ]; then
+    lease="$(git rev-parse -q --verify "refs/remotes/origin/${branch}")" || {
+      echo "error: no remote-tracking ref origin/${branch} to lease on; refusing the non-fast-forward update" >&2
+      return 1
+    }
+  elif [ -n "${remote_sha}" ] \
+       && ! { git cat-file -e "${remote_sha}^{commit}" 2>/dev/null \
+              && git merge-base --is-ancestor "${remote_sha}" HEAD; }; then
+    # A commit this clone has never fetched cannot be an ancestor of HEAD.
+    echo "error: origin/${branch} is at ${remote_sha}, not an ancestor of HEAD (non-fast-forward)" >&2
+    return 1
+  fi
+
+  # Parents before children: each parent is on origin or already rebuilt.
+  commits="$(git rev-list --reverse --topo-order HEAD --not --remotes=origin)" || return 1
+  tip="$(git rev-parse HEAD)"
+  for commit in ${commits}; do
+    tip="$(_signed_push_commit "${commit}")" || return 1
+    echo "Created signed commit ${tip} for ${commit}"
+    echo "${commit} ${tip}" >> "${_SIGNED_PUSH_MAP}"
+  done
+
+  if [ "${mode}" = "--force-with-lease" ]; then
+    _signed_push_update_ref "${branch}" "${lease}" "${tip}" true || return 1
+  elif [ "${remote_sha}" = "${tip}" ]; then
+    echo "Everything up-to-date"
+  else
+    _signed_push_update_ref "${branch}" "${remote_sha:-${_SIGNED_PUSH_ZERO}}" "${tip}" false || return 1
+  fi
+  _forge_record_pushed "${tip}"
+
+  # The push is complete once the ref moved; failing to move the local
+  # branch is a warning, not a failed push.
+  git fetch -q origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" || {
+    echo "warning: origin/${branch} is at ${tip} but could not be fetched; the local branch was not moved" >&2
+    return 0
+  }
+  fetched="$(git rev-parse "refs/remotes/origin/${branch}")"
+  if [ "${fetched}" != "${tip}" ]; then
+    echo "warning: origin/${branch} is at ${fetched} right after the update to ${tip}; the local branch was not moved" >&2
+    return 0
+  fi
+  git reset -q --soft "${tip}" || return 1
+  # Set the upstream as `git push -u` does: --set-upstream-to refuses a
+  # remote-tracking ref outside the fetch refspec, as in a single-branch
+  # clone.
+  git config "branch.${branch}.remote" origin || return 1
+  git config "branch.${branch}.merge" "refs/heads/${branch}" || return 1
+  echo "Branch ${branch} is at ${tip} on origin"
+}
+# END bundled: lib/github-signed-push.lib.sh
+# shellcheck source=github-host.lib.sh
+# BEGIN bundled: lib/github-host.lib.sh
+# shellcheck shell=bash
+# github-host.lib.sh — Shared GitHub host handling for GitHub ops.
+#
+# Derives the GitHub origin the run executes against from GITHUB_SERVER_URL,
+# a GitHub Actions default variable (https://github.com on github.com, the
+# instance URL on GitHub Enterprise Server). Defaults to https://github.com
+# when unset. Issue/PR URL validation, URL parsing and generated links use
+# this origin instead of a hard-coded github.com.
+#
+# Sourced by the github-*-ops.lib.sh files and inlined by the bundler.
+
+[[ -n "${GITHUB_HOST_SH_LOADED:-}" ]] && return 0
+GITHUB_HOST_SH_LOADED=1
+
+# Prints the GitHub origin (https://host[:port]) without a trailing slash.
+# Fails closed when GITHUB_SERVER_URL is not an HTTPS origin.
+_github_server_url() {
+  local origin="${GITHUB_SERVER_URL:-https://github.com}"
+  origin="${origin%/}"
+  if [[ ! "${origin}" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?$ ]]; then
+    echo "ERROR: GITHUB_SERVER_URL is not an HTTPS origin (https://host[:port]): $(printf '%s' "${origin}" | tr -d '\n\r')" >&2
+    return 1
+  fi
+  printf '%s\n' "${origin}"
+}
+
+# Prints the remainder of a URL after "<origin>/" when the URL is on the
+# GitHub origin; fails (printing nothing) when it is on another host.
+_github_url_path() {
+  local url="$1" base
+  base="$(_github_server_url)/" || return 1
+  [[ "${url}" == "${base}"* ]] || return 1
+  printf '%s\n' "${url#"${base}"}"
+}
+# END bundled: lib/github-host.lib.sh
+# shellcheck source=forge-push-url.lib.sh
+# (already bundled: lib/forge-push-url.lib.sh)
+
+if ! declare -F gha_echo >/dev/null 2>&1; then
+  gha_echo() {
+    local lvl="$1"; shift
+    local msg="${*//::/ }"
+    msg="${msg//%0A/}"; msg="${msg//%0a/}"
+    msg="${msg//%0D/}"; msg="${msg//%0d/}"
+    printf '::%s::%s\n' "${lvl}" "${msg}"
+  }
+fi
+
+# --- PR/MR operations ---
+
+forge_validate_pr_url() {
+  local url="${1:-${PR_URL:-}}" path
+  if ! path=$(_github_url_path "${url}") \
+    || [[ ! "${path}" =~ ^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+/pull/[1-9][0-9]*$ ]]; then
+    echo "ERROR: PR_URL does not match expected GitHub pattern: ${url}" >&2
+    return 1
+  fi
+}
+
+forge_parse_pr_url() {
+  local url="${1:-${PR_URL:-}}"
+  REPO_FULL_NAME=$(_github_url_path "${url}" | sed 's|/pull/.*||')
+  # shellcheck disable=SC2034
+  PR_NUMBER=$(basename "${url}")
+}
+
+forge_get_pr_head_ref() {
+  local pr_number="$1"
+  GH_TOKEN="${PUSH_TOKEN:-${GH_TOKEN:-}}" gh pr view "${pr_number}" \
+    --repo "${REPO_FULL_NAME}" --json headRefName --jq '.headRefName' 2>/dev/null
+}
+
+# forge_get_pr_base_branch PR_NUMBER — PR base branch (not the repo default).
+# Empty on API failure; callers fall back to TARGET_BRANCH / main.
+forge_get_pr_base_branch() {
+  local pr_number="$1"
+  GH_TOKEN="${PUSH_TOKEN:-${GH_TOKEN:-}}" gh pr view "${pr_number}" \
+    --repo "${REPO_FULL_NAME}" --json baseRefName --jq '.baseRefName // empty' 2>/dev/null
+}
+
+# forge_get_pr_merge_state PR_NUMBER — GitHub GraphQL MergeableState
+# (MERGEABLE | CONFLICTING | UNKNOWN). Prints "unknown" on API failure or
+# empty response so callers never treat a missing signal as a conflict.
+forge_get_pr_merge_state() {
+  local pr_number="$1"
+  local mergeable
+  mergeable="$(GH_TOKEN="${PUSH_TOKEN:-${GH_TOKEN:-}}" gh pr view "${pr_number}" \
+    --repo "${REPO_FULL_NAME}" --json mergeable --jq '.mergeable // empty' 2>/dev/null)" || {
+    echo "unknown"
+    return 0
+  }
+  if [ -z "${mergeable}" ]; then
+    echo "unknown"
+    return 0
+  fi
+  echo "${mergeable}"
+}
+
+# forge_pr_has_merge_conflict PR_NUMBER — return 0 only when GitHub reports
+# mergeable=CONFLICTING. BLOCKED / BEHIND / UNSTABLE / UNKNOWN / MERGEABLE
+# and API failures are not conflicts (issue #1518).
+forge_pr_has_merge_conflict() {
+  local pr_number="$1"
+  local mergeable
+  mergeable="$(forge_get_pr_merge_state "${pr_number}")" || return 1
+  [ "${mergeable}" = "CONFLICTING" ]
+}
+
+# forge_get_pr_labels PR_NUMBER — the PR's live label names, one per line.
+# Returns non-zero on API failure so callers can tell it apart from a PR
+# with no labels.
+forge_get_pr_labels() {
+  local pr_number="$1"
+  GH_TOKEN="${PUSH_TOKEN:-${GH_TOKEN:-}}" gh pr view "${pr_number}" \
+    --repo "${REPO_FULL_NAME}" --json labels --jq '.labels[].name' 2>/dev/null
+}
+
+# --- Push operations ---
+
+# forge_push_remote_url TOKEN — print the credentialed push URL.
+forge_push_remote_url() {
+  local token="$1" server
+  server=$(_github_server_url) || return 1
+  _forge_push_url_build x-access-token "${server#https://}" "${token}"
+}
+
+forge_set_push_remote() {
+  local url
+  url="$(forge_push_remote_url "$1")" || return 1
+  git remote set-url origin "${url}"
+}
+
+forge_setup_push_token() {
+  local token="$1"
+  export GH_TOKEN="${token}"
+}
+
+forge_mask_token() {
+  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    local token="${1:-${GH_TOKEN:-}}"
+    echo "::add-mask::${token}"
+  fi
+}
+
+# --- Label operations ---
+
+forge_create_label() {
+  local name="$1"
+  local description="$2"
+  local color="$3"
+  gh label create "${name}" --repo "${REPO_FULL_NAME}" \
+    --description "${description}" --color "${color}" \
+    --force 2>/dev/null || true
+}
+
+forge_add_pr_label() {
+  local pr_number="$1"
+  local label="$2"
+  gh pr edit "${pr_number}" --repo "${REPO_FULL_NAME}" \
+    --add-label "${label}" 2>/dev/null || true
+}
+
+# --- Comment operations ---
+
+forge_post_pr_comment() {
+  local pr_number="$1"
+  local body="$2"
+  gh pr comment "${pr_number}" \
+    --repo "${REPO_FULL_NAME}" \
+    --body "${body}"
+}
+
+# --- Workspace operations ---
+
+forge_get_workflow_run_url() {
+  local run_repo="${GITHUB_REPOSITORY:-${REPO_FULL_NAME}}"
+  printf '%s/%s/actions/runs/%s' \
+    "${GITHUB_SERVER_URL:-https://github.com}" \
+    "${run_repo}" \
+    "${GITHUB_RUN_ID:-unknown}"
+}
+
+forge_get_workspace_dir() {
+  echo "${GITHUB_WORKSPACE:-}"
+}
+
+forge_append_path() {
+  local dir="$1"
+  echo "${dir}" >> "${GITHUB_PATH:-/dev/null}"
+}
+
+# --- Finding threads ---
+
+# finding_threads_manifest_path — where pre-fix writes the finding-thread
+# manifest and post-fix reads it back (issue #2187). harness/fix.yaml mounts
+# the same path into the sandbox as /sandbox/workspace/finding-threads.json.
+# Fails when RUNNER_TEMP is unset (outside GitHub Actions).
+finding_threads_manifest_path() {
+  [[ -n "${RUNNER_TEMP:-}" ]] || return 1
+  printf '%s/fullsend-fix-finding-threads.json\n' "${RUNNER_TEMP}"
+}
+
+# _finding_threads_manifest_from_nodes COMPLETE HEAD_SHA — reads a JSON array
+# of reviewThreads.nodes on stdin and prints the manifest. A thread is listed
+# when it is unresolved and its first comment is a trusted review-bot comment
+# carrying exactly one <!-- finding:f_... --> stamp. Every comment in the
+# thread is kept, human replies included. Trusted review bots are
+# <org>-review, fullsend-ai-review and, when FULLSEND_APP_SET is set,
+# <app-set>-review (the same identities post-review trusts).
+_finding_threads_manifest_from_nodes() {
+  local complete="$1" head_sha="$2"
+  jq -c --argjson complete "${complete}" --arg head "${head_sha}" \
+    --arg org "${REPO_FULL_NAME%%/*}" --arg app_set "${FULLSEND_APP_SET:-}" '
+    ([ ($org + "-review"), ($org + "-review[bot]"),
+       "fullsend-ai-review", "fullsend-ai-review[bot]",
+       (if $app_set == "" then empty else ($app_set + "-review"), ($app_set + "-review[bot]") end)
+     ] | map(ascii_downcase)) as $trusted
+    | def review_bot:
+        (.author.__typename // "") == "Bot"
+        and (((.author.login // "") | ascii_downcase) as $l | ($trusted | index($l)) != null);
+    [ .[]
+      | select(type == "object" and .isResolved == false)
+      | (.comments.nodes // [] | map(select(type == "object"))) as $cs
+      | select(($cs | length) > 0)
+      | select($cs[0] | review_bot)
+      | ([ $cs[0].body // "" | scan("<!--[[:space:]]+finding:(f_[A-Za-z0-9]+)[[:space:]]+-->") | .[0] ] | unique) as $ids
+      | select(($ids | length) == 1)
+      | {
+          finding_id: $ids[0],
+          url: ($cs[0].url // ""),
+          path: .path,
+          line: .line,
+          is_outdated: (.isOutdated == true),
+          comments_complete: ((.comments.pageInfo.hasNextPage // false) | not),
+          comments: [ $cs[] | {
+            id: .databaseId,
+            author: (.author.login // "ghost"),
+            review_bot: review_bot,
+            created_at: .createdAt,
+            url: .url,
+            body: (.body // "")
+          } ]
+        }
+    ] as $threads
+    | ([ $threads | group_by(.finding_id)[] | select(length > 1) | .[0].finding_id ]) as $dups
+    | {
+        complete: $complete,
+        head_sha: $head,
+        threads: [ $threads[] | . + {ambiguous: (.finding_id as $f | ($dups | index($f)) != null)} ]
+      }
+  '
+}
+
+# forge_write_finding_threads_manifest PATH — write the open review-bot
+# finding threads of the PR to PATH for the fix agent (issue #2187).
+# Best-effort: a failed or truncated fetch writes a manifest with
+# complete=false (and whatever threads were read) and still succeeds, so the
+# run is never blocked on it.
+forge_write_finding_threads_manifest() {
+  local out="$1"
+  local owner name query cursor has_next page response page_nodes nodes_json
+  local head_sha complete tmp
+  local -a gh_args
+
+  owner="${REPO_FULL_NAME%%/*}"
+  name="${REPO_FULL_NAME##*/}"
+  cursor=""
+  has_next="true"
+  page=0
+  nodes_json="[]"
+  head_sha=""
+  complete="true"
+
+  query='query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+    repository(owner: $owner, name: $name) {
+      pullRequest(number: $number) {
+        headRefOid
+        reviewThreads(first: 100, after: $cursor) {
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            isResolved
+            isOutdated
+            path
+            line
+            comments(first: 100) {
+              pageInfo { hasNextPage }
+              nodes {
+                databaseId
+                url
+                body
+                createdAt
+                author { __typename login }
+              }
+            }
+          }
+        }
+      }
+    }
+  }'
+
+  while [[ "${has_next}" == "true" ]]; do
+    page=$((page + 1))
+    if [[ "${page}" -gt 20 ]]; then
+      gha_echo warning "Review thread pagination hit page cap — finding-thread manifest is incomplete"
+      complete="false"
+      break
+    fi
+    gh_args=(api graphql
+      -f owner="${owner}"
+      -f name="${name}"
+      -F number="${PR_NUMBER}"
+      -f query="${query}")
+    if [[ -n "${cursor}" ]]; then
+      gh_args+=(-f cursor="${cursor}")
+    fi
+    if ! response="$(GH_TOKEN="${PUSH_TOKEN:-${GH_TOKEN:-}}" gh "${gh_args[@]}" 2>/dev/null)" \
+      || ! jq -e '(.errors // []) == [] and (.data.repository.pullRequest.reviewThreads.nodes | type) == "array"' \
+        <<< "${response}" >/dev/null 2>&1; then
+      gha_echo warning "Could not read review threads — finding-thread manifest is incomplete"
+      complete="false"
+      break
+    fi
+    page_nodes="$(jq -c '.data.repository.pullRequest.reviewThreads.nodes' <<< "${response}")"
+    # Merge through stdin, not argv: one page can exceed the 128 KiB
+    # single-argument limit (MAX_ARG_STRLEN) and fail with E2BIG.
+    nodes_json="$(printf '%s\n%s\n' "${nodes_json}" "${page_nodes}" | jq -cs 'add')"
+    head_sha="$(jq -r '.data.repository.pullRequest.headRefOid // empty' <<< "${response}")"
+    has_next="$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage // false' <<< "${response}")"
+    cursor="$(jq -r '.data.repository.pullRequest.reviewThreads.pageInfo.endCursor // empty' <<< "${response}")"
+    if [[ "${has_next}" == "true" && -z "${cursor}" ]]; then
+      gha_echo warning "Review thread page missing cursor — finding-thread manifest is incomplete"
+      complete="false"
+      break
+    fi
+  done
+
+  tmp="$(mktemp "${out}.XXXXXX")" || return 0
+  if _finding_threads_manifest_from_nodes "${complete}" "${head_sha}" <<< "${nodes_json}" > "${tmp}" \
+    && mv -f "${tmp}" "${out}"; then
+    echo "Wrote finding-thread manifest: $(jq '.threads | length' "${out}") open thread(s), complete=${complete}"
+  else
+    rm -f "${tmp}"
+    gha_echo warning "Could not write the finding-thread manifest"
+  fi
+  return 0
+}
+# END bundled: lib/github-fix-ops.lib.sh
+    ;;
+  gitlab)
+# BEGIN bundled: lib/gitlab-fix-ops.lib.sh
+# shellcheck shell=bash
+# gitlab-fix-ops.lib.sh — GitLab forge operations for fix agent scripts.
+#
+# Bundled into pre-fix.sh and post-fix.sh via fix-ops.lib.sh.
+# All functions use curl against the GitLab REST API.
+#
+# Expected globals (set by caller or forge_parse_pr_url):
+#   REPO_FULL_NAME — plain project path (e.g., "group/project")
+#   REPO_ENCODED   — URL-encoded project path (e.g., "group%2Fproject")
+#   PR_NUMBER      — merge request IID
+#   GITLAB_HOST    — API host (e.g., "gitlab.com")
+#
+# Expected env vars:
+#   PR_URL         — HTML URL of the merge request
+#   GITLAB_TOKEN   — GitLab personal/project access token
+#
+# Token scopes: GITLAB_TOKEN requires minimum scopes:
+#   - api (read/write merge requests, labels, notes)
+
+[[ -n "${GITLAB_FIX_OPS_SH_LOADED:-}" ]] && return 0
+GITLAB_FIX_OPS_SH_LOADED=1
+
+# shellcheck source=gitlab-host-validation.lib.sh
+# BEGIN bundled: lib/gitlab-host-validation.lib.sh
+# shellcheck shell=bash
+# gitlab-host-validation.lib.sh — Shared host validation for GitLab ops.
+#
+# Validates a hostname against CI_SERVER_HOST, a GitLab CI predefined
+# variable set automatically by the runner.
+#
+# Fails closed: rejects when CI_SERVER_HOST is not set.
+#
+# Also derives the trusted origin (scheme, host, and optional port) from
+# CI_SERVER_URL so self-managed instances on non-default HTTPS ports work.
+#
+# Sourced by all gitlab-*-ops.lib.sh files and inlined by the bundler.
+
+[[ -n "${GITLAB_HOST_VALIDATION_SH_LOADED:-}" ]] && return 0
+GITLAB_HOST_VALIDATION_SH_LOADED=1
+
+if ! declare -F _gha_sanitize >/dev/null 2>&1; then
+  _gha_sanitize() {
+    printf '%s' "$1" | tr -d '\n\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g; s/%/%25/g; s/::/%3A%3A/g'
+  }
+fi
+
+_validate_gitlab_host() {
+  local host="$1"
+  if [[ -z "${CI_SERVER_HOST:-}" ]]; then
+    echo "ERROR: CI_SERVER_HOST is not set (set by GitLab CI runner)" >&2
+    return 1
+  fi
+  if [[ ! "${CI_SERVER_HOST}" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+    echo "ERROR: CI_SERVER_HOST contains invalid characters" >&2
+    return 1
+  fi
+  if [[ "${host,,}" != "${CI_SERVER_HOST,,}" ]]; then
+    echo "ERROR: GitLab host '$(_gha_sanitize "${host}")' does not match CI_SERVER_HOST" >&2
+    return 1
+  fi
+}
+
+# Prints the trusted GitLab origin (https://host[:port]) for API requests
+# and generated links. Derived from CI_SERVER_URL, a GitLab CI predefined
+# variable that carries any non-default port; falls back to
+# https://${CI_SERVER_HOST} when CI_SERVER_URL is unset. Fails closed when
+# the origin is not HTTPS or its host does not match CI_SERVER_HOST.
+_gitlab_trusted_origin() {
+  _validate_gitlab_host "${CI_SERVER_HOST:-}" || return 1
+  local origin="${CI_SERVER_URL:-https://${CI_SERVER_HOST}}"
+  if [[ ! "${origin}" =~ ^https://([a-zA-Z0-9._-]+)(:[0-9]+)?$ ]]; then
+    echo "ERROR: CI_SERVER_URL is not an HTTPS origin (https://host[:port]): $(_gha_sanitize "${origin}")" >&2
+    return 1
+  fi
+  local host="${BASH_REMATCH[1]}"
+  _validate_gitlab_host "${host}" || return 1
+  printf '%s\n' "${origin}"
+}
+
+# Validates an origin (https://host[:port]) parsed from an untrusted URL
+# against the trusted CI server origin. Scheme, host, and port must all
+# match: a URL without a port only matches a trusted origin without one.
+_validate_gitlab_origin() {
+  local origin="$1" trusted
+  trusted=$(_gitlab_trusted_origin) || return 1
+  if [[ "${origin,,}" != "${trusted,,}" ]]; then
+    echo "ERROR: GitLab origin '$(_gha_sanitize "${origin}")' does not match CI server origin '$(_gha_sanitize "${trusted}")'" >&2
+    return 1
+  fi
+}
+# END bundled: lib/gitlab-host-validation.lib.sh
+# shellcheck source=forge-push-url.lib.sh
+# (already bundled: lib/forge-push-url.lib.sh)
+
+if ! declare -F gha_echo >/dev/null 2>&1; then
+  gha_echo() {
+    local lvl="$1"; shift
+    local msg="${*//::/ }"
+    msg="${msg//%0A/}"; msg="${msg//%0a/}"
+    msg="${msg//%0D/}"; msg="${msg//%0d/}"
+    printf '::%s::%s\n' "${lvl}" "${msg}"
+  }
+fi
+
+_gitlab_api() {
+  local method="$1"
+  shift
+  local endpoint="$1"
+  shift
+  if [[ -z "${GITLAB_HOST:-}" ]]; then
+    echo "ERROR: GITLAB_HOST is not set — call forge_parse_pr_url first" >&2
+    return 1
+  fi
+  _validate_gitlab_host "${GITLAB_HOST}" || return 1
+  curl --fail --silent --show-error \
+    --connect-timeout 10 --max-time 30 \
+    --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
+    --request "${method}" \
+    "https://${GITLAB_HOST}/api/v4${endpoint}" \
+    "$@"
+}
+
+# --- PR/MR operations ---
+
+forge_validate_pr_url() {
+  local url="${1:-${PR_URL:-}}"
+  if [[ ! "${url}" =~ ^https://[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+){2,}/-/merge_requests/[1-9][0-9]*$ ]]; then
+    echo "ERROR: PR_URL does not match expected GitLab MR pattern: $(_gha_sanitize "${url}")" >&2
+    return 1
+  fi
+  local host
+  host=$(echo "${url}" | sed -E 's|^https://([^/:]+)/.*|\1|')
+  _validate_gitlab_host "${host}" || return 1
+}
+
+forge_parse_pr_url() {
+  local url="${1:-${PR_URL:-}}"
+  GITLAB_HOST=$(echo "${url}" | sed -E 's|^https://([^/:]+)/.*|\1|')
+  REPO_FULL_NAME=$(echo "${url}" | sed -E 's|^https://[^/]+/(.+)/-/merge_requests/[0-9]+$|\1|')
+  REPO_ENCODED=$(printf '%s' "${REPO_FULL_NAME}" | jq -sRr @uri)
+  # shellcheck disable=SC2034
+  PR_NUMBER=$(basename "${url}")
+}
+
+forge_get_pr_head_ref() {
+  local pr_number="$1"
+  (
+    # shellcheck disable=SC2030
+    GITLAB_TOKEN="${PUSH_TOKEN:-${GITLAB_TOKEN:-}}"
+    _gitlab_api GET "/projects/${REPO_ENCODED}/merge_requests/${pr_number}" 2>/dev/null
+  ) | jq -r '.source_branch // empty'
+}
+
+# forge_get_pr_base_branch PR_NUMBER — MR target_branch (not the repo default).
+# Empty on API failure; callers fall back to TARGET_BRANCH / main.
+forge_get_pr_base_branch() {
+  local pr_number="$1"
+  (
+    # shellcheck disable=SC2030,SC2031
+    GITLAB_TOKEN="${PUSH_TOKEN:-${GITLAB_TOKEN:-}}"
+    _gitlab_api GET "/projects/${REPO_ENCODED}/merge_requests/${pr_number}" 2>/dev/null
+  ) | jq -r '.target_branch // empty'
+}
+
+# forge_get_pr_merge_state PR_NUMBER — GitLab detailed_merge_status, or
+# "unknown" when the field is absent / the API fails. Callers must not treat
+# not_approved, ci_must_pass, need_rebase, checking, or unknown as a conflict.
+forge_get_pr_merge_state() {
+  local pr_number="$1"
+  local json status
+  json="$(
+    # shellcheck disable=SC2030,SC2031
+    GITLAB_TOKEN="${PUSH_TOKEN:-${GITLAB_TOKEN:-}}"
+    _gitlab_api GET "/projects/${REPO_ENCODED}/merge_requests/${pr_number}" 2>/dev/null
+  )" || {
+    echo "unknown"
+    return 0
+  }
+  status="$(echo "${json}" | jq -r '.detailed_merge_status // empty')"
+  if [ -z "${status}" ]; then
+    echo "unknown"
+    return 0
+  fi
+  echo "${status}"
+}
+
+# forge_pr_has_merge_conflict PR_NUMBER — return 0 only when GitLab reports
+# a real merge conflict. Prefer detailed_merge_status=conflict. Fall back to
+# has_conflicts=true only when detailed_merge_status is absent and the older
+# merge_status is cannot_be_merged (not checking / unchecked).
+forge_pr_has_merge_conflict() {
+  local pr_number="$1"
+  local json status has_conflicts merge_status
+  json="$(
+    # shellcheck disable=SC2030,SC2031
+    GITLAB_TOKEN="${PUSH_TOKEN:-${GITLAB_TOKEN:-}}"
+    _gitlab_api GET "/projects/${REPO_ENCODED}/merge_requests/${pr_number}" 2>/dev/null
+  )" || return 1
+  status="$(echo "${json}" | jq -r '.detailed_merge_status // empty')"
+  if [ "${status}" = "conflict" ]; then
+    return 0
+  fi
+  if [ -n "${status}" ]; then
+    return 1
+  fi
+  has_conflicts="$(echo "${json}" | jq -r '.has_conflicts // false')"
+  merge_status="$(echo "${json}" | jq -r '.merge_status // empty')"
+  [ "${has_conflicts}" = "true" ] && [ "${merge_status}" = "cannot_be_merged" ]
+}
+
+# forge_get_pr_labels PR_NUMBER — the MR's live label names, one per line.
+# Returns non-zero on API failure so callers can tell it apart from an MR
+# with no labels.
+forge_get_pr_labels() {
+  local pr_number="$1"
+  local json
+  json="$(
+    # shellcheck disable=SC2030,SC2031
+    GITLAB_TOKEN="${PUSH_TOKEN:-${GITLAB_TOKEN:-}}"
+    _gitlab_api GET "/projects/${REPO_ENCODED}/merge_requests/${pr_number}" 2>/dev/null
+  )" || return 1
+  printf '%s' "${json}" | jq -r '.labels[]? | strings'
+}
+
+# --- Push operations ---
+
+# forge_push_remote_url TOKEN — print the credentialed push URL.
+forge_push_remote_url() {
+  local token="$1" origin
+  [[ -n "${GITLAB_HOST:-}" ]] || { echo "ERROR: GITLAB_HOST is not set — call forge_parse_pr_url first" >&2; return 1; }
+  _validate_gitlab_host "${GITLAB_HOST}" || return 1
+  origin="$(_gitlab_trusted_origin)" || return 1
+  _forge_push_url_build oauth2 "${origin#https://}" "${token}"
+}
+
+forge_set_push_remote() {
+  local url
+  url="$(forge_push_remote_url "$1")" || return 1
+  git remote set-url origin "${url}"
+}
+
+# forge_push_branch BRANCH [--force-with-lease] — plain git push.
+forge_push_branch() {
+  local branch="$1"
+  shift
+  git push "$@" -u origin -- "${branch}"
+}
+
+forge_setup_push_token() {
+  local token="$1"
+  # shellcheck disable=SC2031
+  export GITLAB_TOKEN="${token}"
+}
+
+forge_mask_token() {
+  # ::add-mask:: is GHA-specific; skip on GitLab CI to avoid printing tokens
+  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    local token="${1:-${GITLAB_TOKEN:-}}"
+    echo "::add-mask::${token}"
+  fi
+}
+
+# --- Label operations ---
+
+forge_create_label() {
+  local name="$1"
+  local description="$2"
+  local color="$3"
+  local clean_color="${color#\#}"
+  _gitlab_api POST "/projects/${REPO_ENCODED}/labels" \
+    --data-urlencode "name=${name}" \
+    --data-urlencode "description=${description}" \
+    --data-urlencode "color=#${clean_color}" > /dev/null 2>/dev/null || true
+}
+
+forge_add_pr_label() {
+  local pr_number="$1"
+  local label="$2"
+  _gitlab_api PUT "/projects/${REPO_ENCODED}/merge_requests/${pr_number}" \
+    --data-urlencode "add_labels=${label}" > /dev/null 2>/dev/null || true
+}
+
+# --- Comment operations ---
+
+forge_post_pr_comment() {
+  local mr_iid="$1"
+  local body="$2"
+  _gitlab_api POST "/projects/${REPO_ENCODED}/merge_requests/${mr_iid}/notes" \
+    --data-urlencode "body=${body}" > /dev/null
+}
+
+# --- Workspace operations ---
+
+forge_get_workflow_run_url() {
+  if [[ -n "${GITHUB_RUN_ID:-}" ]]; then
+    local run_repo="${GITHUB_REPOSITORY:-${REPO_FULL_NAME}}"
+    printf '%s/%s/actions/runs/%s' \
+      "${GITHUB_SERVER_URL:-https://github.com}" "${run_repo}" "${GITHUB_RUN_ID}"
+    return 0
+  fi
+  local server_url="${CI_SERVER_URL:-https://gitlab.com}"
+  local project_path="${CI_PROJECT_PATH:-${REPO_FULL_NAME}}"
+  local pipeline_id="${CI_PIPELINE_ID:-unknown}"
+  local job_id="${CI_JOB_ID:-}"
+  if [[ -n "${job_id}" ]]; then
+    printf '%s/%s/-/jobs/%s' "${server_url}" "${project_path}" "${job_id}"
+  else
+    printf '%s/%s/-/pipelines/%s' "${server_url}" "${project_path}" "${pipeline_id}"
+  fi
+}
+
+forge_get_workspace_dir() {
+  echo "${CI_PROJECT_DIR:-${GITHUB_WORKSPACE:-}}"
+}
+
+forge_append_path() {
+  local dir="$1"
+  if [[ -n "${GITHUB_PATH:-}" ]]; then
+    echo "${dir}" >> "${GITHUB_PATH}"
+  fi
+  # On GitLab CI, PATH is modified directly (already done by caller)
+}
+# END bundled: lib/gitlab-fix-ops.lib.sh
+    ;;
+  *)
+    echo "ERROR: invalid FULLSEND_FORGE: '${FULLSEND_FORGE:-}' — pass --forge <github|gitlab> or set FULLSEND_FORGE" >&2
+    exit 1
+    ;;
+esac
+
+# is_bot_user USERNAME — true if USERNAME is an automated forge identity.
+# GitLab: access-token bot users (project_<id>_bot) and service accounts
+# (service_account_..., e.g. the installer-created fullsend-analyst /
+# fullsend-coder accounts named service_account_project_<id>_<hash>).
+is_bot_user() {
+  if [ "${FULLSEND_FORGE:-}" = "gitlab" ]; then
+    [[ "${1:-}" =~ _bot$ || "${1:-}" =~ ^service_account_ ]]
+  else
+    [[ "${1:-}" =~ \[bot\]$ ]]
+  fi
+}
+
+# is_human_rebase_request INSTRUCTION — true if a harness-captured human
+# /fs-fix instruction asked for a rebase or merge-conflict resolution (see
+# agents/fix.md's "Rebase onto the target branch" and docs/fix.md's
+# "Rebasing a stale PR"). The instruction text is HUMAN_INSTRUCTION, which
+# the triggering workflow sets from the literal PR/MR comment before the
+# sandbox is created — the fix agent cannot alter it during its own run,
+# unlike agent-result.json (PR #1296 auth-bypass finding: a non-bot
+# TRIGGER_SOURCE alone does not prove the run's instruction was a rebase
+# request, so callers must check this in addition to TRIGGER_SOURCE).
+is_human_rebase_request() {
+  local instruction
+  instruction="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
+  [[ "${instruction}" == *"rebase"* || "${instruction}" == *"merge conflict"* ]]
+}
+
+# is_human_squash_request INSTRUCTION — true if a harness-captured human
+# /fs-fix instruction asked to squash fix-agent commits (see
+# agents/fix.md's "Rewrite fix-agent history" and docs/fix.md's
+# "Squashing or redoing fix-agent commits"). Same trust boundary as
+# is_human_rebase_request: HUMAN_INSTRUCTION is set from the literal
+# PR/MR comment before the sandbox exists.
+is_human_squash_request() {
+  local instruction
+  instruction="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
+  [[ "${instruction}" == *"squash"* ]]
+}
+
+# is_human_reset_request INSTRUCTION — true if a harness-captured human
+# /fs-fix instruction asked to redo the fix-agent work from scratch or
+# start over. Matches the phrases in agents/fix.md; bare "reset" is not
+# enough (too generic).
+is_human_reset_request() {
+  local instruction
+  instruction="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
+  [[ "${instruction}" == *"from scratch"* \
+    || "${instruction}" == *"start over"* \
+    || "${instruction}" == *"redo"* ]]
+}
+
+# is_human_history_rewrite_request INSTRUCTION — squash or redo/reset.
+# Used by the post-script to authorize skipping replay onto origin/BRANCH
+# after the agent rewrote the authorized fix-agent range.
+is_human_history_rewrite_request() {
+  is_human_squash_request "${1:-}" || is_human_reset_request "${1:-}"
+}
+
+# fix_budget_from_labels LABELS BOT_CAP — prints the per-PR automatic fix
+# budget N from a maintainer-set `fullsend-fix-budget/N` or `fs:fix:budget/N` label when it
+# lowers BOT_CAP, or nothing when no label applies (issue #1680). LABELS is
+# newline-separated (forge_get_pr_labels output). A label is ignored when N
+# is not a positive integer without leading zeros, is oversized (more than
+# 9 digits, which would overflow bash arithmetic), or is not lower than
+# BOT_CAP. With several valid labels the smallest N wins. The budget only
+# ever tightens the bot cap; callers must not apply it to human runs.
+fix_budget_from_labels() {
+  local labels="${1:-}" bot_cap="${2:-}" label n best=""
+  [[ "${bot_cap}" =~ ^[0-9]{1,9}$ ]] || return 0
+  while IFS= read -r label; do
+    [[ "${label}" =~ ^(fullsend-fix-budget|fs:fix:budget)/([1-9][0-9]{0,8})$ ]] || continue
+    n="${BASH_REMATCH[2]}"
+    [ "${n}" -lt "${bot_cap}" ] || continue
+    if [ -z "${best}" ] || [ "${n}" -lt "${best}" ]; then
+      best="${n}"
+    fi
+  done <<< "${labels}"
+  if [ -n "${best}" ]; then
+    printf '%s\n' "${best}"
+  fi
+}
+
+# fix_conflict_update_strategy — prints merge or rebase.
+# FIX_CONFLICT_UPDATE_STRATEGY is the harness-configured reconciliation
+# strategy used when the forge reports a real merge conflict (issue #1518).
+# Empty/unset and unrecognized values fall back to merge, which preserves
+# existing PR/MR commit history. rebase rewrites the branch onto the target.
+fix_conflict_update_strategy() {
+  local raw
+  raw="$(printf '%s' "${FIX_CONFLICT_UPDATE_STRATEGY:-merge}" | tr '[:upper:]' '[:lower:]')"
+  case "${raw}" in
+    rebase) printf '%s\n' "rebase" ;;
+    *) printf '%s\n' "merge" ;;
+  esac
+}
+
+# fix_conflict_update_strategy_raw_is_known — true when the configured
+# value is empty (default) or a supported enum member. Used to warn on typos
+# without failing the run.
+fix_conflict_update_strategy_raw_is_known() {
+  local raw
+  raw="$(printf '%s' "${FIX_CONFLICT_UPDATE_STRATEGY:-}" | tr '[:upper:]' '[:lower:]')"
+  [ -z "${raw}" ] || [ "${raw}" = "merge" ] || [ "${raw}" = "rebase" ]
+}
+
+# patch_added_lines — reads a git patch on stdin and prints only the content
+# of its added lines, with the diff prefix stripped (issue #1801).
+# `gitleaks detect --pipe` scans its input as plain text, so feeding it a
+# raw patch also flags unchanged context and deleted lines. Handles plain
+# diffs (`@@`, one prefix column) and combined `--cc` diffs (`@@@...`, one
+# prefix column per parent): a line is added when any column is '+'.
+# Everything outside a hunk (commit header, `diff`/`index`/`---`/`+++`
+# lines) is dropped. `\ No newline at end of file` markers and empty lines
+# (an empty context line under `diff.suppressBlankEmpty`) stay in the hunk,
+# so a later added line in the same hunk is still printed. Callers must
+# generate the patch with --no-color and --no-ext-diff so its format is
+# not altered by repository git config.
+patch_added_lines() {
+  awk '
+    /^@@+ / {
+      match($0, /^@+/)
+      cols = RLENGTH - 1
+      in_hunk = 1
+      next
+    }
+    in_hunk && ($0 == "" || /^\\/) { next }
+    in_hunk {
+      prefix = substr($0, 1, cols)
+      if (length($0) >= cols && prefix ~ /^[ +-]+$/) {
+        if (index(prefix, "+") > 0) print substr($0, cols + 1)
+        next
+      }
+      in_hunk = 0
+    }
+  '
+}
+# END bundled: lib/fix-ops.lib.sh
 # shellcheck source=lib/post-failure-report.lib.sh
 # BEGIN bundled: lib/post-failure-report.lib.sh
 # post-failure-report.lib.sh — Categorized, sanitized failure comments for post-scripts.
@@ -66,6 +1349,198 @@ SCRIPT_DIR_POST="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [[ -n "${POST_FAILURE_REPORT_SH_LOADED:-}" ]] && return 0
 POST_FAILURE_REPORT_SH_LOADED=1
 
+# Resolve trusted system filters before repo-installed tools can change PATH.
+# Raw diagnostics may contain credentials, including ones redacted by callers.
+_post_failure_system_filter() {
+  local tool="$1" resolved=""
+  if ! resolved="$(command -p -v "${tool}")" || [[ "${resolved}" != /* ]] || [ ! -x "${resolved}" ]; then
+    printf 'ERROR: required system filter %s is unavailable in the system default PATH\n' "${tool}" >&2
+    return 1
+  fi
+  printf '%s' "${resolved}"
+}
+# In executed bundles, return is invalid and exit is reached.
+# shellcheck disable=SC2317
+_POST_FAILURE_SED="$(_post_failure_system_filter sed)" || { return 1 2>/dev/null || exit 1; }
+# In executed bundles, return is invalid and exit is reached.
+# shellcheck disable=SC2317
+_POST_FAILURE_AWK="$(_post_failure_system_filter awk)" || { return 1 2>/dev/null || exit 1; }
+# In executed bundles, return is invalid and exit is reached.
+# shellcheck disable=SC2317
+_POST_FAILURE_TAIL="$(_post_failure_system_filter tail)" || { return 1 2>/dev/null || exit 1; }
+# In executed bundles, return is invalid and exit is reached.
+# shellcheck disable=SC2317
+_POST_FAILURE_CAT="$(_post_failure_system_filter cat)" || { return 1 2>/dev/null || exit 1; }
+# In executed bundles, return is invalid and exit is reached.
+# shellcheck disable=SC2317
+_POST_FAILURE_GREP="$(_post_failure_system_filter grep)" || { return 1 2>/dev/null || exit 1; }
+# shellcheck disable=SC2317
+_POST_FAILURE_TR="$(_post_failure_system_filter tr)" || { return 1 2>/dev/null || exit 1; }
+
+# shellcheck source=forge-transient-retry.lib.sh
+# BEGIN bundled: lib/forge-transient-retry.lib.sh
+# forge-transient-retry.lib.sh — Retry forge CLI/API calls on 5xx/timeouts.
+#
+# Usage:
+#   forge_retry_transient cmd [args...]
+#
+# On success, prints the command's stdout. On failure, prints the command's
+# combined output to stderr so callers (and workflow logs) can diagnose,
+# and stores the same sanitized text in FORGE_RETRY_LAST_ERROR so callers
+# can classify the error without capturing stderr (which would buffer
+# retry notices).
+# Retries only when the output looks like a transient 5xx or timeout.
+#
+# Environment:
+#   FORGE_TRANSIENT_RETRY_ATTEMPTS   — default 3
+#   FORGE_TRANSIENT_RETRY_BASE_DELAY — default 2 (seconds; doubles each retry)
+
+# shellcheck shell=bash
+
+[[ -n "${FORGE_TRANSIENT_RETRY_SH_LOADED:-}" ]] && return 0
+FORGE_TRANSIENT_RETRY_SH_LOADED=1
+
+# Resolve the filters this lib needs through the system default PATH, like
+# post-failure-report.lib.sh's guard — diagnostics pass through these, and
+# PATH may include repo-installed tools by this point in the run.
+_forge_retry_system_filter() {
+  local tool="$1" resolved=""
+  if ! resolved="$(command -p -v "${tool}")" || [[ "${resolved}" != /* ]] || [ ! -x "${resolved}" ]; then
+    printf 'ERROR: required system filter %s is unavailable in the system default PATH\n' "${tool}" >&2
+    return 1
+  fi
+  printf '%s' "${resolved}"
+}
+# In executed bundles, return is invalid and exit is reached.
+# shellcheck disable=SC2317
+_FORGE_RETRY_TR="$(_forge_retry_system_filter tr)" || { return 1 2>/dev/null || exit 1; }
+# shellcheck disable=SC2317
+_FORGE_RETRY_GREP="$(_forge_retry_system_filter grep)" || { return 1 2>/dev/null || exit 1; }
+# shellcheck disable=SC2317
+_FORGE_RETRY_CAT="$(_forge_retry_system_filter cat)" || { return 1 2>/dev/null || exit 1; }
+
+forge_is_transient_error() {
+  local text="$1"
+  local lower
+  lower=$(printf '%s' "${text}" | "${_FORGE_RETRY_TR}" '[:upper:]' '[:lower:]')
+
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
+    'http[[:space:]]*5[0-9][0-9]|status([:]|[[:space:]]+code:?)[[:space:]]*5[0-9][0-9]|error:[[:space:]]*5[0-9][0-9]|\(http 5[0-9][0-9]\)'; then
+    return 0
+  fi
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
+    'internal server error|service unavailable|bad gateway|gateway timeout'; then
+    return 0
+  fi
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
+    'context deadline exceeded|connection reset|i/o timeout|operation timed out|timed out'; then
+    return 0
+  fi
+  # Go net/http (gh) and curl timeout diagnostics that carry no other marker.
+  # Specific phrases only: a bare "timeout" would match branch names such as
+  # "agent/42-fix-webhook-timeout".
+  if echo "${lower}" | "${_FORGE_RETRY_GREP}" -qE \
+    'tls handshake timeout|ssl connection timeout|timeout awaiting response headers|connection timeout after|client\.timeout exceeded'; then
+    return 0
+  fi
+  return 1
+}
+
+# Duplicate PR/MR create. GitHub CLI, GitHub GraphQL, and GitLab 409 all
+# include this phrase; other 422/400 validation errors do not.
+forge_is_already_exists_error() {
+  local lower
+  lower=$(printf '%s' "$1" | "${_FORGE_RETRY_TR}" '[:upper:]' '[:lower:]')
+  "${_FORGE_RETRY_GREP}" -qE 'already exists' <<< "${lower}"
+}
+
+_forge_retry_notice() {
+  local msg="$1"
+  # Always stderr so success stdout (e.g. a PR URL) stays clean.
+  if declare -F gha_echo >/dev/null 2>&1; then
+    gha_echo warning "${msg}" >&2
+  else
+    echo "${msg}" >&2
+  fi
+}
+
+# Sanitize captured command output before it reaches the runner log.
+# Secret redaction (tokens/PEMs) comes from sanitize_failure_detail when
+# post-failure-report.lib.sh is loaded. Whether or not it is, the same
+# order-safe escaping runs as the final step on every path: the shared
+# sanitizers delete "%0A"/"::" piecemeal, and a nested payload such as
+# ":%0%0AA:error" can reassemble into a live "::error" command after one
+# deletion pass. Escaping instead of deleting avoids that — "%" is escaped
+# first and then "::", so no sequence of the escaped output can form "::",
+# "%0A" or "%0D". ANSI escapes and other control characters are dropped
+# (newline and tab kept).
+_forge_retry_sanitize() {
+  local text="$1"
+  if declare -F sanitize_failure_detail >/dev/null 2>&1; then
+    # max_lines=0 disables truncation — this is diagnostic log output, not a
+    # length-limited PR comment.
+    text="$(sanitize_failure_detail "${text}" 0)"
+  fi
+  text="$(printf '%s' "${text}" | LC_ALL=C "${_FORGE_RETRY_TR}" -d '\000-\010\013-\037\177')"
+  text="${text//%/%25}"
+  text="${text//::/%3A%3A}"
+  printf '%s' "${text}"
+}
+
+# Run a command, retrying transient 5xx/timeout failures with exponential
+# backoff (2s, 4s, 8s by default). Non-transient failures return immediately.
+forge_retry_transient() {
+  local max_attempts="${FORGE_TRANSIENT_RETRY_ATTEMPTS:-3}"
+  local delay="${FORGE_TRANSIENT_RETRY_BASE_DELAY:-2}"
+  local attempt=1
+  local outfile errfile rc combined
+
+  outfile=$(mktemp)
+  errfile=$(mktemp)
+  # Read by forge_create_pr after this function returns (same shell).
+  # shellcheck disable=SC2034
+  FORGE_RETRY_LAST_ERROR=""
+  # shellcheck disable=SC2064
+  trap "rm -f '${outfile}' '${errfile}'" RETURN
+
+  while [ "${attempt}" -le "${max_attempts}" ]; do
+    : >"${outfile}"
+    : >"${errfile}"
+    rc=0
+    "$@" >"${outfile}" 2>"${errfile}" || rc=$?
+
+    if [ "${rc}" -eq 0 ]; then
+      # shellcheck disable=SC2034
+      FORGE_RETRY_LAST_ERROR=""
+      "${_FORGE_RETRY_CAT}" "${outfile}"
+      return 0
+    fi
+
+    combined=$("${_FORGE_RETRY_CAT}" "${outfile}" "${errfile}")
+    if [ "${attempt}" -lt "${max_attempts}" ] && forge_is_transient_error "${combined}"; then
+      _forge_retry_notice \
+        "Transient forge error (attempt ${attempt}/${max_attempts}); retrying in ${delay}s..."
+      sleep "${delay}"
+      delay=$((delay * 2))
+      attempt=$((attempt + 1))
+      continue
+    fi
+
+    local sanitized_combined
+    sanitized_combined="$(_forge_retry_sanitize "${combined}")"
+    # shellcheck disable=SC2034
+    FORGE_RETRY_LAST_ERROR="${sanitized_combined}"
+    printf '%s' "${sanitized_combined}" >&2
+    if [ -n "${sanitized_combined}" ]; then
+      printf '\n' >&2
+    fi
+    return "${rc}"
+  done
+
+  return 1
+}
+# END bundled: lib/forge-transient-retry.lib.sh
+
 POST_FAILURE_CATEGORY="${POST_FAILURE_CATEGORY:-}"
 POST_FAILURE_DETAIL="${POST_FAILURE_DETAIL:-}"
 # Guard against duplicate posts within one script invocation (e.g. trap + explicit
@@ -73,17 +1548,24 @@ POST_FAILURE_DETAIL="${POST_FAILURE_DETAIL:-}"
 # a fresh comment when they actively retry.
 POST_FAILURE_REPORTED=false
 POST_FAILURE_SECRET_SCAN_MESSAGE="Secret scan blocked the push. See workflow logs for details."
+# Set by an optional post_failure_capture_recovery hook (post-code and
+# post-fix each define one) before the failure comment is built. NOTE is
+# appended to the comment;
+# PATCH is the saved patch path, set only when the patch was written.
+POST_FAILURE_RECOVERY_NOTE=""
+POST_FAILURE_RECOVERY_PATCH=""
 
 # Maximum lines of sanitized detail to include in issue/PR comments.
 POST_FAILURE_DETAIL_MAX_LINES="${POST_FAILURE_DETAIL_MAX_LINES:-30}"
 
 _sanitize_workflow_value() {
   local value="$1"
+  # Order matters: strip control characters (keeping newlines), neutralize
+  # percent signs, then remove workflow-command markers — no encoding
+  # round-trip can reassemble a command from the output.
+  value="$(printf '%s' "${value}" | LC_ALL=C "${_POST_FAILURE_TR}" -d '\000-\010\013-\037\177')"
+  value="${value//%/%25}"
   value="${value//::/}"
-  value="${value//%0A/}"
-  value="${value//%0a/}"
-  value="${value//%0D/}"
-  value="${value//%0d/}"
   printf '%s' "${value}"
 }
 
@@ -91,7 +1573,7 @@ _sanitize_workflow_value() {
 # stripping mid-string :: (e.g. std::string in compiler output).
 sanitize_comment_workflow_commands() {
   local value="$1"
-  value="$(printf '%s\n' "${value}" | sed -E \
+  value="$(printf '%s\n' "${value}" | "${_POST_FAILURE_SED}" -E \
     -e 's/^::(warning|error|notice|debug|group|endgroup):://')"
   value="${value//%0A/}"
   value="${value//%0a/}"
@@ -125,12 +1607,16 @@ gha_echo() {
 }
 
 _redact_multiline_pem() {
-  awk '
+  "${_POST_FAILURE_AWK}" '
+    # OpenSSH/RSA/EC/DSA/PKCS8 PEM headers end in "...private key-----".
+    # OpenPGP'"'"'s ASCII-armor format instead ends in "...private key
+    # block-----" (issue #239) -- the optional "( block)?" covers both
+    # without requiring a separate pattern per key format.
     function is_pem_begin(line) {
-      return tolower(line) ~ /-----begin .*private key-----/
+      return tolower(line) ~ /-----begin .*private key( block)?-----/
     }
     function is_pem_end(line) {
-      return tolower(line) ~ /-----end .*private key-----/
+      return tolower(line) ~ /-----end .*private key( block)?-----/
     }
     is_pem_begin($0) {
       print "[REDACTED PRIVATE KEY]"
@@ -155,31 +1641,10 @@ _redact_literal_token() {
     return 0
   fi
 
-  export REDACT_LITERAL_TOKEN="${token}"
-  awk '
-    BEGIN {
-      token = ENVIRON["REDACT_LITERAL_TOKEN"]
-      repl = "[REDACTED]"
-    }
-    {
-      s = $0
-      while ((i = index(s, token)) > 0) {
-        s = substr(s, 1, i - 1) repl substr(s, i + length(token))
-      }
-      print s
-    }
-  ' <<< "${detail}" | {
-    local line result=""
-    while IFS= read -r line || [ -n "${line}" ]; do
-      if [ -n "${result}" ]; then
-        result="${result}"$'\n'"${line}"
-      else
-        result="${line}"
-      fi
-    done
-    printf '%s' "${result}"
-  }
-  unset REDACT_LITERAL_TOKEN
+  # Keep credentials inside Bash: PATH may include repo-installed tools by
+  # the time a failure is reported. Quoting the pattern makes glob characters
+  # in tokens literal, and replacement text is not scanned again.
+  printf '%s' "${detail//"${token}"/[REDACTED]}"
 }
 
 # Strip tokens and truncate noisy command output before posting publicly.
@@ -188,11 +1653,13 @@ sanitize_failure_detail() {
   local max_lines="${2:-${POST_FAILURE_DETAIL_MAX_LINES}}"
 
   detail="$(printf '%s\n' "${detail}" \
-    | sed -E \
+    | "${_POST_FAILURE_SED}" -E \
       -e 's/gh[pousr]_[A-Za-z0-9_]{20,}/[REDACTED]/g' \
       -e 's/github_pat_[A-Za-z0-9_]+/[REDACTED]/g' \
+      -e 's/glpat-[A-Za-z0-9_-]{20,}/[REDACTED]/g' \
       -e 's/x-access-token:[^@[:space:]]+/x-access-token:[REDACTED]/g' \
-      -e 's/(Bearer|token)[[:space:]]+[A-Za-z0-9._-]+/\1 [REDACTED]/gi' \
+      -e 's/oauth2:[^@[:space:]]+/oauth2:[REDACTED]/g' \
+      -e 's/(Bearer|token|PRIVATE-TOKEN:)[[:space:]]*[A-Za-z0-9._-]+/\1 [REDACTED]/gi' \
     | _redact_multiline_pem)"
 
   if [ -n "${PUSH_TOKEN:-}" ]; then
@@ -201,11 +1668,14 @@ sanitize_failure_detail() {
   if [ -n "${GH_TOKEN:-}" ] && [ "${GH_TOKEN}" != "${PUSH_TOKEN:-}" ]; then
     detail="$(_redact_literal_token "${detail}" "${GH_TOKEN}")"
   fi
+  if [ -n "${GITLAB_TOKEN:-}" ] && [ "${GITLAB_TOKEN}" != "${PUSH_TOKEN:-}" ]; then
+    detail="$(_redact_literal_token "${detail}" "${GITLAB_TOKEN}")"
+  fi
 
   detail="$(sanitize_comment_workflow_commands "${detail}")"
 
   if [ "${max_lines}" -gt 0 ]; then
-    detail="$(printf '%s\n' "${detail}" | tail -n "${max_lines}")"
+    detail="$(printf '%s\n' "${detail}" | "${_POST_FAILURE_TAIL}" -n "${max_lines}")"
   fi
 
   printf '%s' "${detail}"
@@ -219,14 +1689,14 @@ set_post_failure() {
 categorize_push_failure() {
   local push_output="$1"
 
-  if echo "${push_output}" | grep -qiE \
+  if echo "${push_output}" | "${_POST_FAILURE_GREP}" -qiE \
     'workflow.*without.*workflows?[[:space:]]+permission|refusing to allow.*GitHub App.*workflow'; then
     echo "push-workflow-permission"
     return 0
   fi
 
-  if echo "${push_output}" | grep -qiE \
-    'non-fast-forward|rejected|fetch first|protected branch|GH006|permission denied'; then
+  if echo "${push_output}" | "${_POST_FAILURE_GREP}" -qiE \
+    'non-fast-forward|rejected|fetch first|protected branch|GH006|permission denied|not a fast forward|rule violations'; then
     echo "push-rejected"
     return 0
   fi
@@ -239,6 +1709,7 @@ post_failure_category_label() {
     secret-scan) echo "Secret scan blocked" ;;
     pre-commit-blocked) echo "Pre-commit blocked" ;;
     signed-off-by) echo "Signed-off-by rejected" ;;
+    signoff-rewrite-failed) echo "Signed-off-by strip failed" ;;
     push-workflow-permission) echo "Push rejected — workflows permission" ;;
     push-rejected) echo "Push rejected" ;;
     push-failed) echo "Push failed" ;;
@@ -246,6 +1717,7 @@ post_failure_category_label() {
     branch-validation) echo "Branch validation failed" ;;
     setup-error) echo "Setup error" ;;
     process-output-failed) echo "Structured output processing failed" ;;
+    uncommitted-work) echo "Killed before committing" ;;
     *) echo "Post-script failed" ;;
   esac
 }
@@ -253,7 +1725,7 @@ post_failure_category_label() {
 post_failure_security_note() {
   case "$1" in
     push-workflow-permission)
-      cat <<'EOF'
+      "${_POST_FAILURE_CAT}" <<'EOF'
 > **Security boundary:** the coder app intentionally lacks `workflows` write permission. Changes to `.github/workflows/` must be made outside the agent (e.g., via a manual PR). Re-run the agent without workflow file changes, or apply those changes separately.
 EOF
       ;;
@@ -265,6 +1737,10 @@ EOF
 
 post_failure_workflow_run_url() {
   local repo_full_name="$1"
+  if declare -F forge_get_workflow_run_url >/dev/null 2>&1; then
+    forge_get_workflow_run_url
+    return 0
+  fi
   local run_repo="${GITHUB_REPOSITORY:-${repo_full_name}}"
   printf '%s/%s/actions/runs/%s' \
     "${GITHUB_SERVER_URL:-https://github.com}" \
@@ -279,8 +1755,17 @@ build_post_failure_comment() {
   local detail="$4"
   local repo_full_name="$5"
   local retry_command="$6"
+  # Optional: name this label instead of retry_command, where a label is how
+  # to ask for the agent (Jira, fullsend ADR 0096).
+  local retry_label="${7:-}"
 
   local label env_note sanitized_detail run_url detail_block indented_detail
+  local retry_hint="Retry with \`${retry_command}\` if appropriate."
+  local logs_hint="Please check the workflow logs for full details and retry with \`${retry_command}\` if appropriate."
+  if [ -n "${retry_label}" ]; then
+    retry_hint="If appropriate, retry by adding the \`${retry_label}\` label again, removing it first if it is still on the issue."
+    logs_hint="Please check the workflow logs for full details. ${retry_hint}"
+  fi
 
   label="$(post_failure_category_label "${category}")"
   env_note="$(post_failure_security_note "${category}")"
@@ -293,8 +1778,8 @@ build_post_failure_comment() {
   fi
 
   if [ -n "${sanitized_detail}" ]; then
-    indented_detail="$(printf '%s\n' "${sanitized_detail}" | sed 's/^/    /')"
-    detail_block="$(cat <<EOF
+    indented_detail="$(printf '%s\n' "${sanitized_detail}" | "${_POST_FAILURE_SED}" 's/^/    /')"
+    detail_block="$("${_POST_FAILURE_CAT}" <<EOF
 
 **Details:**
 ${indented_detail}
@@ -310,21 +1795,173 @@ EOF
 "
   fi
 
-  cat <<EOF
+  local recovery_block=""
+  if [ -n "${POST_FAILURE_RECOVERY_NOTE:-}" ]; then
+    recovery_block="
+${POST_FAILURE_RECOVERY_NOTE}
+"
+  fi
+
+  if [ "${category}" = "uncommitted-work" ]; then
+    local outcome="uncommitted work discarded"
+    local outcome_sentence="so this work was discarded and no PR was opened"
+    if [ -n "${POST_FAILURE_RECOVERY_PATCH:-}" ]; then
+      outcome="uncommitted work saved as a recovery patch"
+      outcome_sentence="so no PR was opened. The work was saved as a recovery patch (see below)"
+    fi
+    "${_POST_FAILURE_CAT}" <<EOF
+⚠️ **${agent_kind} agent killed before committing** — ${outcome} (exit code ${exit_code})
+
+The ${agent_kind} agent left uncommitted changes in the extracted repo and produced no commit to push. The run was likely killed (timeout) before \`git commit\` executed, ${outcome_sentence}.
+
+This is not a successful no-op: staged or untracked files were present when the sandbox was extracted.
+
+${env_note}**Workflow run:** ${run_url}
+${detail_block}${recovery_block}
+${retry_hint}
+EOF
+    return 0
+  fi
+
+  "${_POST_FAILURE_CAT}" <<EOF
 ⚠️ **Post-${agent_kind} script failed** — ${label} (exit code ${exit_code})
 
 The ${agent_kind} agent completed, but the post-${agent_kind} script failed before finishing.
 
 ${env_note}**Workflow run:** ${run_url}
-${detail_block}
-Please check the workflow logs for full details and retry with \`${retry_command}\` if appropriate.
+${detail_block}${recovery_block}
+${logs_hint}
 EOF
 }
 
 _post_failure_ensure_token() {
-  if [ -z "${GH_TOKEN:-}" ]; then
-    export GH_TOKEN="${PUSH_TOKEN:-}"
+  if [ "${FULLSEND_FORGE:-}" = "gitlab" ]; then
+    if [ -z "${GITLAB_TOKEN:-}" ]; then
+      export GITLAB_TOKEN="${PUSH_TOKEN:-}"
+    fi
+  else
+    if [ -z "${GH_TOKEN:-}" ]; then
+      export GH_TOKEN="${PUSH_TOKEN:-}"
+    fi
   fi
+}
+
+# Create the last-resort label directly against the forge API. Deliberately
+# does not call forge_create_label: that helper swallows errors
+# (`2>/dev/null || true` on every forge), so we would never know whether the
+# label actually got created. A create failure here is non-fatal (the label
+# may already exist), but it must be visible, not silently eaten.
+_post_failure_create_label() {
+  local label="$1"
+  local description="$2"
+
+  if [ "${FULLSEND_FORGE:-}" = "gitlab" ]; then
+    if [ -z "${REPO_ENCODED:-}" ]; then
+      return 1
+    fi
+    if declare -F _gitlab_code_api >/dev/null 2>&1; then
+      forge_retry_transient _gitlab_code_api POST "/projects/${REPO_ENCODED}/labels" \
+        --data-urlencode "name=${label}" \
+        --data-urlencode "description=${description}" \
+        --data-urlencode "color=#B60205" >/dev/null
+      return $?
+    fi
+    if declare -F _gitlab_api >/dev/null 2>&1; then
+      forge_retry_transient _gitlab_api POST "/projects/${REPO_ENCODED}/labels" \
+        --data-urlencode "name=${label}" \
+        --data-urlencode "description=${description}" \
+        --data-urlencode "color=#B60205" >/dev/null
+      return $?
+    fi
+    return 1
+  fi
+
+  forge_retry_transient gh label create "${label}" --repo "${REPO_FULL_NAME}" \
+    --description "${description}" --color "B60205" --force >/dev/null
+}
+
+# Apply the last-resort label directly against the forge API and report the
+# real exit status. Deliberately does not call forge_add_label or
+# forge_add_pr_label: those helpers are the best-effort production paths
+# (github-code-ops.lib.sh / gitlab-code-ops.lib.sh / github-fix-ops.lib.sh /
+# gitlab-fix-ops.lib.sh) and unconditionally swallow forge errors
+# (`2>/dev/null || true`), so a failure during the same outage that already
+# failed the retried comment would go unnoticed no matter how it's wrapped.
+# Always go straight to the direct API calls below, wrapped in
+# forge_retry_transient, so a persistent failure is actually surfaced.
+_post_failure_add_label() {
+  local label="$1"
+  local target="$2"
+  local number="$3"
+
+  if [ "${FULLSEND_FORGE:-}" = "gitlab" ]; then
+    if [ -z "${REPO_ENCODED:-}" ]; then
+      return 1
+    fi
+    local endpoint
+    if [ "${target}" = "pr" ]; then
+      endpoint="/projects/${REPO_ENCODED}/merge_requests/${number}"
+    else
+      endpoint="/projects/${REPO_ENCODED}/issues/${number}"
+    fi
+    if declare -F _gitlab_code_api >/dev/null 2>&1; then
+      forge_retry_transient _gitlab_code_api PUT "${endpoint}" \
+        --data-urlencode "add_labels=${label}" >/dev/null
+      return $?
+    fi
+    if declare -F _gitlab_api >/dev/null 2>&1; then
+      forge_retry_transient _gitlab_api PUT "${endpoint}" \
+        --data-urlencode "add_labels=${label}" >/dev/null
+      return $?
+    fi
+    return 1
+  fi
+
+  if [ "${target}" = "pr" ]; then
+    forge_retry_transient gh pr edit "${number}" --repo "${REPO_FULL_NAME}" \
+      --add-label "${label}" >/dev/null
+    return $?
+  fi
+  forge_retry_transient gh api "repos/${REPO_FULL_NAME}/issues/${number}/labels" \
+    -f "labels[]=${label}" --silent
+}
+
+# Last-resort discoverability when even the retried failure comment fails.
+# A label survives when every comment attempt is swallowed by a forge outage.
+_post_failure_apply_failed_label() {
+  local label="$1"
+  local target="${2:-issue}"
+  local number description
+
+  if [ "${target}" = "pr" ]; then
+    number="${PR_NUMBER:-}"
+    description="Fix agent post-script failed"
+  else
+    number="${ISSUE_NUMBER:-}"
+    description="Code agent post-script failed"
+  fi
+
+  if [ -z "${number}" ] || [ -z "${REPO_FULL_NAME:-}" ]; then
+    gha_echo warning "Cannot apply last-resort ${label} label (missing issue/PR number or repo)"
+    return 1
+  fi
+
+  gha_echo warning "Applying last-resort ${label} label so the failure is discoverable"
+
+  if ! _post_failure_create_label "${label}" "${description}"; then
+    gha_echo warning "Failed to create last-resort ${label} label (may already exist)"
+  fi
+
+  if _post_failure_add_label "${label}" "${target}" "${number}"; then
+    return 0
+  fi
+
+  # `number` may be the unvalidated raw env value on this path; escape it
+  # order-safely (not delete-based) before it reaches a workflow-command line.
+  local log_number
+  log_number="$(_forge_retry_sanitize "${number}")"
+  gha_echo warning "Failed to apply last-resort ${label} label to ${target} #${log_number}"
+  return 1
 }
 
 report_post_failure_to_issue() {
@@ -336,24 +1973,64 @@ report_post_failure_to_issue() {
   fi
   POST_FAILURE_REPORTED=true
 
+  local category="${POST_FAILURE_CATEGORY:-post-script-error}"
+
+  # Preserve the agent's work before reporting. Called under `||` so a
+  # failing step inside the hook cannot abort the report under set -e.
+  if declare -F post_failure_capture_recovery >/dev/null 2>&1; then
+    post_failure_capture_recovery "${category}" || true
+  fi
+
+  local detail="${POST_FAILURE_DETAIL:-Post-code script failed before push or PR creation completed.}"
+  local body retry_label=""
+  # An external work item's comment can only reach Jira (see below), where
+  # a label is how to ask for the code agent (fullsend ADR 0096).
+  if [ "${EXTERNAL_WORK_ITEM:-false}" = "true" ]; then
+    retry_label="fs:code:ready"
+  fi
+  # REPO_FULL_NAME is required by post-code.src.sh setup.
+  # Reporting must not replace the original failure, even if rendering fails.
+  # shellcheck disable=SC2153
+  if ! body="$(build_post_failure_comment \
+    "code" "${exit_code}" "${category}" "${detail}" \
+    "${REPO_FULL_NAME}" "/fs-code" "${retry_label}")"; then
+    gha_echo warning "Could not build the post-code failure comment; see workflow logs"
+    return 0
+  fi
+
+  # An external tracker may have no corresponding target-forge issue. The
+  # workflow status notification remains the source-of-truth; do not guess a
+  # target issue number and risk commenting on unrelated work. A caller that
+  # can write to the tracker defines post_external_failure_comment
+  # (post-code does, for Jira); its result never changes this exit path.
+  if [ "${EXTERNAL_WORK_ITEM:-false}" = "true" ]; then
+    if declare -F post_external_failure_comment >/dev/null 2>&1 \
+       && post_external_failure_comment "${body}"; then
+      return 0
+    fi
+    gha_echo warning "Post-code failure for ${WORK_ITEM_KEY:-external work item}; see workflow logs"
+    return 0
+  fi
+
   _post_failure_ensure_token
 
-  local category="${POST_FAILURE_CATEGORY:-post-script-error}"
-  local detail="${POST_FAILURE_DETAIL:-Post-code script failed before push or PR creation completed.}"
-  local body
+  # ISSUE_NUMBER is required by post-code.src.sh for forge work items.
   # shellcheck disable=SC2153
   safe_issue_number="$(_sanitize_workflow_value "${ISSUE_NUMBER}")"
-  # ISSUE_NUMBER and REPO_FULL_NAME are required by post-code.src.sh before sourcing.
-  # shellcheck disable=SC2153
-  body="$(build_post_failure_comment \
-    "code" "${exit_code}" "${category}" "${detail}" \
-    "${REPO_FULL_NAME}" "/fs-code")"
 
   gha_echo warning "Posting failure comment to issue #${safe_issue_number}..."
-  if ! gh issue comment "${ISSUE_NUMBER}" \
-    --repo "${REPO_FULL_NAME}" \
-    --body "${body}" 2>/dev/null; then
-    gha_echo warning "Failed to post error comment to issue #${safe_issue_number} (check issues:write on PUSH_TOKEN)"
+  if declare -F forge_post_issue_comment >/dev/null 2>&1; then
+    if ! forge_retry_transient forge_post_issue_comment "${body}"; then
+      gha_echo warning "Failed to post error comment to issue #${safe_issue_number}"
+      _post_failure_apply_failed_label "fs:code:failed" "issue" || true
+    fi
+  else
+    if ! forge_retry_transient gh issue comment "${ISSUE_NUMBER}" \
+      --repo "${REPO_FULL_NAME}" \
+      --body "${body}"; then
+      gha_echo warning "Failed to post error comment to issue #${safe_issue_number}"
+      _post_failure_apply_failed_label "fs:code:failed" "issue" || true
+    fi
   fi
 }
 
@@ -369,6 +2046,13 @@ report_post_failure_to_pr() {
   _post_failure_ensure_token
 
   local category="${POST_FAILURE_CATEGORY:-post-script-error}"
+
+  # Preserve the agent's work before reporting. Called under `||` so a
+  # failing step inside the hook cannot abort the report under set -e.
+  if declare -F post_failure_capture_recovery >/dev/null 2>&1; then
+    post_failure_capture_recovery "${category}" || true
+  fi
+
   local detail="${POST_FAILURE_DETAIL:-Post-fix script failed before push or PR update completed.}"
   local body
   safe_pr_number="$(_sanitize_workflow_value "${PR_NUMBER}")"
@@ -379,10 +2063,18 @@ report_post_failure_to_pr() {
     "${REPO_FULL_NAME}" "/fs-fix")"
 
   gha_echo warning "Posting failure comment to PR #${safe_pr_number}..."
-  if ! gh pr comment "${PR_NUMBER}" \
-    --repo "${REPO_FULL_NAME}" \
-    --body "${body}" 2>/dev/null; then
-    gha_echo warning "Failed to post error comment to PR #${safe_pr_number} (check pull-requests:write on PUSH_TOKEN)"
+  if declare -F forge_post_pr_comment >/dev/null 2>&1; then
+    if ! forge_retry_transient forge_post_pr_comment "${PR_NUMBER}" "${body}"; then
+      gha_echo warning "Failed to post error comment to PR #${safe_pr_number}"
+      _post_failure_apply_failed_label "fs:fix:failed" "pr" || true
+    fi
+  else
+    if ! forge_retry_transient gh pr comment "${PR_NUMBER}" \
+      --repo "${REPO_FULL_NAME}" \
+      --body "${body}"; then
+      gha_echo warning "Failed to post error comment to PR #${safe_pr_number}"
+      _post_failure_apply_failed_label "fs:fix:failed" "pr" || true
+    fi
   fi
 }
 
@@ -413,7 +2105,7 @@ post_fail_to_pr() {
 #   resolve_platform   — detect OS/arch and print a platform key (e.g. linux_x64)
 #   gitleaks_sha256    — print the SHA-256 checksum for a given platform key
 #   verify_checksum    — verify a file against an expected SHA-256 hash
-#   install_gitleaks   — download, verify, and install the gitleaks binary
+#   install_gitleaks   — select the expected version or checksum-install it; export GITLEAKS_BIN
 #
 # Uses case statements (not declare -A / mapfile) so the script runs on
 # bash 3.2 (macOS system bash).
@@ -476,7 +2168,31 @@ verify_checksum() {
 }
 
 install_gitleaks() {
-  if command -v gitleaks >/dev/null 2>&1; then
+  local install_dir="${HOME}/.local/bin"
+  local installed_version path_bin path_dir
+  path_bin="$(command -v gitleaks 2>/dev/null || true)"
+  case "${path_bin}" in
+    /*) ;;
+    "") ;;
+    *) path_bin="${PWD}/${path_bin}" ;;
+  esac
+
+  if [ -n "${path_bin}" ] && [ -x "${path_bin}" ] \
+    && installed_version="$("${path_bin}" version 2>/dev/null)" \
+    && [ "${installed_version}" = "${GITLEAKS_VERSION}" ]; then
+    GITLEAKS_BIN="${path_bin}"
+    export GITLEAKS_BIN
+    path_dir="${path_bin%/*}"
+    export PATH="${path_dir}:${PATH}"
+    return 0
+  fi
+
+  GITLEAKS_BIN="${install_dir}/gitleaks"
+  if [ -x "${GITLEAKS_BIN}" ] \
+    && installed_version="$("${GITLEAKS_BIN}" version 2>/dev/null)" \
+    && [ "${installed_version}" = "${GITLEAKS_VERSION}" ]; then
+    export GITLEAKS_BIN
+    export PATH="${install_dir}:${PATH}"
     return 0
   fi
 
@@ -488,21 +2204,1092 @@ install_gitleaks() {
     echo "::error::No gitleaks checksum for platform: ${platform}" >&2
     return 1
   fi
-  mkdir -p "${HOME}/.local/bin"
+  mkdir -p "${install_dir}"
   tarball="$(mktemp)"
   if ! curl -fsSL \
        "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_${platform}.tar.gz" \
        -o "${tarball}" \
      || ! verify_checksum "${tarball}" "${checksum}" \
-     || ! tar xzf "${tarball}" -C "${HOME}/.local/bin" gitleaks; then
+     || ! tar xzf "${tarball}" -C "${install_dir}" gitleaks; then
     rm -f "${tarball}"
     echo "::error::Failed to download and verify gitleaks v${GITLEAKS_VERSION} (${platform})" >&2
     return 1
   fi
   rm -f "${tarball}"
-  export PATH="${HOME}/.local/bin:${PATH}"
+
+  if ! installed_version="$("${GITLEAKS_BIN}" version 2>/dev/null)" \
+    || [ "${installed_version}" != "${GITLEAKS_VERSION}" ]; then
+    echo "::error::Installed gitleaks does not report expected version ${GITLEAKS_VERSION}" >&2
+    return 1
+  fi
+
+  export GITLEAKS_BIN
+  export PATH="${install_dir}:${PATH}"
 }
 # END bundled: lib/gitleaks-install.lib.sh
+# shellcheck source=lib/recovery-patch.lib.sh
+# BEGIN bundled: lib/recovery-patch.lib.sh
+# recovery-patch.lib.sh — Preserve agent work as a recovery patch when a
+# post-script fails before the branch reaches the remote.
+#
+# Source from post-code.src.sh / post-fix.src.sh:
+#   source "${SCRIPT_DIR_POST}/lib/recovery-patch.lib.sh"
+#
+# Provides the snapshot, secret scan, safe write and README logic shared by
+# both post-scripts, plus the helpers it needs (trusted_git,
+# is_agent_artifact_path, scan_public_text). Each caller keeps its own
+# post_failure_capture_recovery hook: it decides when recovery applies and
+# which commit is the trusted baseline, then calls recovery_capture.
+#
+# Requires RUN_DIR (the run output directory) and a cwd inside the
+# extracted repo, with git_graph_policy_init already applied.
+
+# shellcheck shell=bash
+
+[[ -n "${RECOVERY_PATCH_SH_LOADED:-}" ]] && return 0
+RECOVERY_PATCH_SH_LOADED=1
+
+# shellcheck source=post-failure-report.lib.sh
+# (already bundled: lib/post-failure-report.lib.sh)
+# shellcheck source=gitleaks-install.lib.sh
+# (already bundled: lib/gitleaks-install.lib.sh)
+
+# Agent working directories are never agent work.
+# .fullsend-cache/ is fullsend's own fetch cache (e.g.
+# .fullsend/.fullsend-cache/), written by `fullsend run`, not agent work.
+AGENT_ARTIFACT_PATTERNS=".agentready/ .fullsend-workspace/ .fullsend-cache/"
+
+is_agent_artifact_path() {
+  local file="$1"
+  local pattern dir
+  for pattern in ${AGENT_ARTIFACT_PATTERNS}; do
+    dir="${pattern%/}"
+    case "${file}" in
+      "${dir}"/*|"${dir}") return 0 ;;
+      */"${dir}"/*|*/"${dir}") return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# Run git in the extracted repo with trusted config pinned: the extracted
+# tree is untrusted, and index/status/add commands would otherwise honor
+# repo-local config from that tree (fsmonitor hooks, hidden untracked
+# files) while PUSH_TOKEN is present in the environment. Ancestry rewrites
+# (replace refs, grafts, commit-graph) are handled separately and globally
+# by git_graph_policy_init; do not fold one into the other.
+trusted_git() {
+  local trust_cfg=(-c core.fsmonitor=false -c core.useBuiltinFSMonitor=false -c core.hooksPath=/dev/null -c status.showUntrackedFiles=all)
+  # filter.<name>.clean/smudge/process drivers are a separate config
+  # namespace from hooks — core.hooksPath does not neutralize them. If
+  # .gitattributes in the untrusted tree maps a tracked file to a filter
+  # defined in the tree's own .git/config, update-index/status/add can invoke
+  # that filter's arbitrary command when the file's cached stat looks stale
+  # (routine after extraction, and certain for dirty files on the
+  # timeout-kill path). Discover any repo-local filter drivers, from both
+  # the local config and the per-worktree config (config.worktree, read when
+  # extensions.worktreeConfig is enabled; --local does not cover it),
+  # including ones pulled in through include.path / includeIf in either file
+  # (--includes), and neutralize each one; reading config values doesn't
+  # execute them, only invoking the filter does. Without
+  # extensions.worktreeConfig, --worktree behaves like --local. Overrides go
+  # through GIT_CONFIG_KEY_n/VALUE_n rather than -c so a driver name
+  # containing "=" cannot split the key. Emptying clean/smudge/process is
+  # not enough: filter.<name>.required=true (git lfs install --local sets
+  # this) then makes Git treat the empty command as a hard failure, so
+  # `git add -A` on the recovery path would abort and drop the patch.
+  # Set required=false for each neutralized driver. Fail closed when
+  # discovery itself fails in either scope (exit 1 only means no filter
+  # is configured).
+  local filter_names="" scope_names scope scope_rc filter_key
+  for scope in --local --worktree; do
+    scope_rc=0
+    scope_names="$(git config "${scope}" --includes --name-only \
+      --get-regexp '^filter\..*\.(clean|smudge|process)$' 2>/dev/null)" || scope_rc=$?
+    if [ "${scope_rc}" -gt 1 ]; then
+      echo "trusted_git: could not enumerate filter drivers in the repo config" >&2
+      return 1
+    fi
+    filter_names="${filter_names}${filter_names:+$'\n'}${scope_names}"
+  done
+  local cfg_count="${GIT_CONFIG_COUNT:-0}"
+  [[ "${cfg_count}" =~ ^[0-9]+$ ]] || cfg_count=0
+  local cfg_env=() required_seen="" req_key
+  while IFS= read -r filter_key; do
+    [ -z "${filter_key}" ] && continue
+    cfg_env+=("GIT_CONFIG_KEY_${cfg_count}=${filter_key}" "GIT_CONFIG_VALUE_${cfg_count}=")
+    cfg_count=$((cfg_count + 1))
+    if [[ "${filter_key}" =~ ^filter\.(.+)\.(clean|smudge|process)$ ]]; then
+      req_key="filter.${BASH_REMATCH[1]}.required"
+      case $'\n'"${required_seen}"$'\n' in
+        *$'\n'"${req_key}"$'\n'*) ;;
+        *)
+          required_seen="${required_seen}${required_seen:+$'\n'}${req_key}"
+          cfg_env+=("GIT_CONFIG_KEY_${cfg_count}=${req_key}" "GIT_CONFIG_VALUE_${cfg_count}=false")
+          cfg_count=$((cfg_count + 1))
+          ;;
+      esac
+    fi
+  done <<< "${filter_names}"
+  env "GIT_CONFIG_COUNT=${cfg_count}" ${cfg_env[@]+"${cfg_env[@]}"} git "${trust_cfg[@]}" "$@"
+}
+
+# ---------------------------------------------------------------------------
+# Scan optional public text with built-in rules, not repository policy.
+# A file source skips .gitleaks.toml discovery; the private working directory
+# and explicit ignore path prevent .gitleaksignore discovery. The subshell
+# keeps these overrides local to public text, leaving commit scans unchanged.
+# Return 0 for clean text, 2 for findings, other nonzero for scan/setup errors.
+scan_public_text() (
+  local scan_dir rc=0
+  scan_dir="$(mktemp -d)" || return 1
+  trap 'rm -f "${scan_dir}/text"; rmdir "${scan_dir}"' EXIT
+  unset GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
+  printf '%s\n' "$1" > "${scan_dir}/text" || return 1
+  cd "${scan_dir}" || return 1
+  # Suppress both streams: even scanner failures may echo sensitive input.
+  "${GITLEAKS_BIN}" detect --source "${scan_dir}/text" --no-git --redact --exit-code 2 \
+    --ignore-gitleaks-allow --gitleaks-ignore-path "${scan_dir}" \
+    >/dev/null 2>&1 || rc=$?
+  return "${rc}"
+)
+
+# ---------------------------------------------------------------------------
+# Recovery patch (failure path)
+#
+# Until the branch reaches the remote, the agent's work exists only in the
+# extracted repo, which is discarded with the runner. On failure, snapshot
+# it (commits, staged, modified and untracked files, minus agent working
+# directories) as a binary-safe patch against the caller's baseline, written
+# to ${RUN_DIR}/recovery/. RUN_DIR is inside the run output directory, which
+# the workflow uploads as an artifact only when artifacts.content is all
+# (metadata and none exclude it). The patch is secret-scanned first;
+# when the scan does not pass, or the failure itself was a secret-scan
+# block, the patch is withheld and only the changed paths are reported.
+#
+# Callers' post_failure_capture_recovery hooks run under `|| true`, so set -e
+# is not in effect here and every step checks its own status. These helpers
+# set POST_FAILURE_RECOVERY_NOTE and, when the patch was written,
+# POST_FAILURE_RECOVERY_PATCH.
+# ---------------------------------------------------------------------------
+recovery_unavailable() {
+  gha_echo warning "Recovery patch not saved: $1"
+  POST_FAILURE_RECOVERY_NOTE="**Recovered work:** not saved — $1. The extracted repo is discarded with the runner."
+}
+
+# Indent a path list as a Markdown code block, capped at
+# POST_FAILURE_DETAIL_MAX_LINES entries.
+recovery_path_block() {
+  local paths max total
+  paths="$(sanitize_failure_detail "$1" 0)"
+  total="$(printf '%s\n' "${paths}" | wc -l | tr -d ' ')"
+  max="${POST_FAILURE_DETAIL_MAX_LINES}"
+  if [ "${max}" -le 0 ]; then
+    max="${total}"
+  fi
+  printf '%s\n' "${paths}" | head -n "${max}" | sed 's/^/    /'
+  if [ "${total}" -gt "${max}" ]; then
+    printf '    ... %s more not shown\n' "$((total - max))"
+  fi
+}
+
+# Copy the patch and README into <out_dir> (${RUN_DIR}/recovery) without
+# following repository-controlled symlinks. RUN_DIR can sit inside the
+# extracted repo (REPO_DIR=. or ..), so the agent's tree may carry a
+# `recovery` symlink, or symlinked agent-work.patch / README.md entries
+# inside a real recovery directory, that would redirect these writes outside
+# the run output. Refuse a symlinked or escaping directory, and unlink any
+# existing destination (rm removes a symlink itself, never its target)
+# before copying to a path that is confirmed to be free.
+recovery_install_files() {
+  local out_dir="$1" patch="$2" readme="$3"
+  local real_run real_out name
+  real_run="$(cd -P -- "${RUN_DIR}" 2>/dev/null && pwd -P)" || return 1
+  [ ! -L "${out_dir}" ] || return 1
+  mkdir -p -- "${out_dir}" || return 1
+  [ ! -L "${out_dir}" ] || return 1
+  real_out="$(cd -P -- "${out_dir}" 2>/dev/null && pwd -P)" || return 1
+  [ "${real_out}" = "${real_run%/}/recovery" ] || return 1
+  for name in agent-work.patch README.md; do
+    rm -f -- "${out_dir}/${name}" 2>/dev/null || true
+    if [ -e "${out_dir}/${name}" ] || [ -L "${out_dir}/${name}" ]; then
+      return 1
+    fi
+  done
+  cp -- "${patch}" "${out_dir}/agent-work.patch" || return 1
+  cp -- "${readme}" "${out_dir}/README.md" || return 1
+}
+
+# Usage: recovery_snapshot <category> <base> <work_dir> <kind> <ref>
+#   kind — code | fix (which post-script failed)
+#   ref  — the work item key (code) or pull request number (fix)
+recovery_snapshot() {
+  local category="$1" base="$2" work_dir="$3" kind="$4" ref="$5"
+  local index="${work_dir}/index" patch="${work_dir}/agent-work.patch"
+  local path tree rc artifacts=()
+
+  local subject recover_branch finish manual_publish
+  if [ "${kind}" = "fix" ]; then
+    subject="pull request #${ref}"
+    recover_branch="recover-fix-${ref}"
+    finish="Then push the commit to the pull request's branch."
+    manual_publish="Apply the patch and push it to the pull request manually"
+  else
+    subject="work item ${ref}"
+    recover_branch="recover-${ref}"
+    finish="Then push the branch and open a pull request."
+    manual_publish="Apply the patch and open the pull request manually"
+  fi
+
+  # Seed the temporary index from the repo's real index, not HEAD, so a
+  # force-added ignored file (git add -f) stays tracked and `add -A` keeps
+  # it. Fall back to HEAD when there is no usable index to copy.
+  local real_index
+  real_index="$(trusted_git rev-parse --git-path index 2>/dev/null)" || real_index=""
+  if [ -z "${real_index}" ] || [ ! -f "${real_index}" ] || ! cp "${real_index}" "${index}" 2>/dev/null; then
+    rm -f "${index}"
+    if ! GIT_INDEX_FILE="${index}" trusted_git read-tree HEAD >/dev/null 2>&1; then
+      recovery_unavailable "git could not snapshot the working tree"
+      return 0
+    fi
+  fi
+  if ! GIT_INDEX_FILE="${index}" trusted_git add -A -- . >/dev/null 2>&1; then
+    recovery_unavailable "git could not snapshot the working tree"
+    return 0
+  fi
+  while IFS= read -r -d '' path; do
+    if is_agent_artifact_path "${path}"; then
+      artifacts+=("${path}")
+    fi
+  done < <(GIT_INDEX_FILE="${index}" trusted_git diff-index --cached --name-only -z "${base}" 2>/dev/null)
+  if [ "${#artifacts[@]}" -gt 0 ] \
+     && ! GIT_INDEX_FILE="${index}" GIT_LITERAL_PATHSPECS=1 trusted_git rm --cached -r -q \
+       --ignore-unmatch -- "${artifacts[@]}" >/dev/null 2>&1; then
+    recovery_unavailable "git could not exclude agent working directories"
+    return 0
+  fi
+  if ! tree="$(GIT_INDEX_FILE="${index}" trusted_git write-tree 2>/dev/null)"; then
+    recovery_unavailable "git could not snapshot the working tree"
+    return 0
+  fi
+
+  rc=0
+  git diff-tree --quiet "${base}" "${tree}" >/dev/null 2>&1 || rc=$?
+  if [ "${rc}" -eq 0 ]; then
+    echo "No agent changes relative to ${base} — no recovery patch needed"
+    return 0
+  fi
+  if [ "${rc}" -ne 1 ] \
+     || ! git diff-tree -r -p --binary --full-index --src-prefix=a/ --dst-prefix=b/ \
+       "${base}" "${tree}" > "${patch}" 2>/dev/null; then
+    recovery_unavailable "git could not write the patch"
+    return 0
+  fi
+
+  local changed untracked="" line
+  changed="$(git diff-tree -r --name-status "${base}" "${tree}")"
+  while IFS= read -r line; do
+    [ -z "${line}" ] && continue
+    path="${line#\"}"
+    path="${path%\"}"
+    is_agent_artifact_path "${path}" && continue
+    untracked="${untracked}${untracked:+$'\n'}${line}"
+  done < <(trusted_git ls-files --others --exclude-standard 2>/dev/null)
+
+  # Paths reach the public comment, log and README even when the patch is
+  # withheld, and sanitize_failure_detail only redacts forge tokens. Scan the
+  # joined path text with the same built-in rules and fall back to counts
+  # only when it has a finding or the scan cannot run.
+  local paths_listed=true paths_scan_rc=0
+  if ! install_gitleaks; then
+    paths_listed=false
+  else
+    scan_public_text "${changed}${untracked:+$'\n'}${untracked}" || paths_scan_rc=$?
+    [ "${paths_scan_rc}" -eq 0 ] || paths_listed=false
+  fi
+
+  local paths_block untracked_block="" changed_list untracked_list=""
+  if [ "${paths_listed}" = "true" ]; then
+    changed_list="$(recovery_path_block "${changed}")"
+    [ -z "${untracked}" ] || untracked_list="$(recovery_path_block "${untracked}")"
+  else
+    changed_list="    (path list omitted: it could not be confirmed free of secrets)"
+    untracked_list="${changed_list}"
+  fi
+  paths_block="**Starting commit:** \`${base}\`
+
+**Changed paths ($(printf '%s\n' "${changed}" | wc -l | tr -d ' ')):**
+
+${changed_list}"
+  if [ -n "${untracked}" ]; then
+    untracked_block="
+
+**Untracked files included ($(printf '%s\n' "${untracked}" | wc -l | tr -d ' ')):**
+
+${untracked_list}"
+  fi
+
+  # The patch encodes binary payloads (NUL-containing files, or files the
+  # tree's attributes mark -diff) as compressed base85, which the text scan
+  # cannot see through. Withhold the patch rather than risk shipping an
+  # unscanned credential in the uploaded artifact. numstat reports "-" for
+  # both counts on binary files. A binary deletion also encodes the old blob.
+  local withheld="" scan_rc=0 patch_text="" numstat_out numstat_added numstat_deleted has_binary=false
+  if ! numstat_out="$(git diff-tree -r --numstat "${base}" "${tree}" 2>/dev/null)"; then
+    withheld="the patch could not be checked for binary content"
+  else
+    while IFS=$'\t' read -r numstat_added numstat_deleted _; do
+      if [ "${numstat_added}" = "-" ] && [ "${numstat_deleted}" = "-" ]; then
+        has_binary=true
+      fi
+    done <<< "${numstat_out}"
+  fi
+  if [ -n "${withheld}" ]; then
+    :
+  elif [ "${category}" = "secret-scan" ]; then
+    withheld="the secret scan blocked the push"
+  elif [ "${has_binary}" = "true" ]; then
+    withheld="they include binary files that the secret scan cannot inspect"
+  elif ! install_gitleaks; then
+    withheld="the secret scan could not run"
+  else
+    # Read the patch explicitly: a failed read must not hand the scanner
+    # empty or partial text while the original patch is still saved.
+    if ! patch_text="$(cat -- "${patch}")"; then
+      withheld="the patch could not be read for the secret scan"
+    else
+      scan_public_text "${patch_text}" || scan_rc=$?
+      if [ "${scan_rc}" -eq 2 ]; then
+        withheld="the secret scan found a possible secret in them"
+      elif [ "${scan_rc}" -ne 0 ]; then
+        withheld="the secret scan could not complete"
+      fi
+    fi
+    patch_text=""
+  fi
+  if [ -n "${withheld}" ]; then
+    gha_echo warning "Recovery patch withheld: ${withheld}"
+    POST_FAILURE_RECOVERY_NOTE="**Recovered work withheld:** the branch was not pushed, and the agent's changes were not saved as a patch because ${withheld}.
+
+${paths_block}${untracked_block}"
+    return 0
+  fi
+
+  local out_dir="${RUN_DIR}/recovery"
+  local apply_steps="    git checkout -b ${recover_branch} ${base}
+    git apply --index agent-work.patch
+    git commit"
+  if ! cat > "${work_dir}/README.md" <<EOF
+# Recovered agent work
+
+The post-${kind} step failed before the branch was pushed
+($(post_failure_category_label "${category}"), category \`${category}\`).
+This patch holds the agent's changes for ${subject}.
+
+${paths_block}${untracked_block}
+
+To apply the patch from a clone of the repository:
+
+${apply_steps}
+
+${finish}
+EOF
+  then
+    recovery_unavailable "the recovery files could not be written"
+    return 0
+  fi
+  if ! recovery_install_files "${out_dir}" "${patch}" "${work_dir}/README.md"; then
+    recovery_unavailable "the recovery files could not be written safely"
+    return 0
+  fi
+
+  local workflow_note=""
+  if [ "${category}" = "push-workflow-permission" ]; then
+    workflow_note="
+
+**Workflow files:** the agent's app cannot push changes to \`.github/workflows/\`. ${manual_publish}, or remove the workflow changes before retrying."
+  fi
+
+  POST_FAILURE_RECOVERY_PATCH="${out_dir}/agent-work.patch"
+  POST_FAILURE_RECOVERY_NOTE="**Recovered work:** the branch was not pushed, so the agent's changes were saved as \`${RUN_DIR##*/}/recovery/agent-work.patch\` in the run output directory.
+
+**Availability:** the patch can be downloaded from the workflow run's artifacts only when the artifact policy uploads the full run output (\`artifacts.content: all\`). With \`artifacts.content: metadata\` or \`none\` the patch is saved on the runner but not uploaded, and it is discarded with the runner.
+
+${paths_block}${untracked_block}
+
+To apply the patch from a clone of this repository:
+
+${apply_steps}
+
+${finish}${workflow_note}"
+  gha_echo notice "Recovery patch saved to ${POST_FAILURE_RECOVERY_PATCH}"
+}
+
+# Snapshot the agent's work against a baseline the caller has verified.
+# Usage: recovery_capture <category> <base> <kind> <ref>
+recovery_capture() {
+  local category="$1" base="$2" kind="$3" ref="$4" work_dir
+  if ! work_dir="$(mktemp -d)"; then
+    recovery_unavailable "a temporary directory could not be created"
+    return 0
+  fi
+  # The snapshot handles unscanned patch contents and paths. Keep
+  # them out of the shell trace even when the scanner rejects the patch.
+  local restore_trace=false
+  [[ $- == *x* ]] && restore_trace=true
+  set +x
+  recovery_snapshot "${category}" "${base}" "${work_dir}" "${kind}" "${ref}"
+  if [ "${restore_trace}" = true ]; then set -x; fi
+  rm -rf "${work_dir}"
+  if [ -n "${POST_FAILURE_RECOVERY_NOTE}" ]; then
+    print_sanitized_gha_log "${POST_FAILURE_RECOVERY_NOTE}"
+  fi
+}
+# END bundled: lib/recovery-patch.lib.sh
+# shellcheck source=lib/precommit-gate.lib.sh
+# BEGIN bundled: lib/precommit-gate.lib.sh
+# precommit-gate.lib.sh — Shared pre-commit gate for validation loop and post-scripts.
+#
+# Source from validate-code-output.src.sh / post-code.src.sh / post-fix.src.sh:
+#   source "${SCRIPT_DIR}/lib/precommit-gate.lib.sh"
+#
+# Provides:
+#   precommit_install_deps     — Auto-install pre-commit tool dependencies
+#   precommit_run_gate         — Run pre-commit with optional auto-fix retry
+#
+# Output contract (set by precommit_run_gate, read by callers):
+#   PRECOMMIT_GATE_RESULT       — "pass" | "fail" | "skip"
+#   PRECOMMIT_GATE_CATEGORY     — failure category
+#   PRECOMMIT_GATE_DETAIL       — failure detail text
+#   PRECOMMIT_GATE_SECRET_FAIL  — "true" if secret-scan failed after auto-fix
+#   PRECOMMIT_GATE_SIGNOFF_FAIL — "true" if signed-off-by failed after auto-fix
+#
+# Optional controls (set by callers before calling precommit_run_gate):
+#   PRECOMMIT_GATE_AUTOFIX      — "true" (default) to auto-fix + amend;
+#                                  "false" to check-only (no git writes)
+
+# shellcheck shell=bash
+
+[[ -n "${PRECOMMIT_GATE_SH_LOADED:-}" ]] && return 0
+PRECOMMIT_GATE_SH_LOADED=1
+
+# ---------------------------------------------------------------------------
+# Signed-off-by trailer helpers
+#
+# The post-scripts strip an agent's trailer instead of discarding the run.
+# SCAN_RANGE can cover human commits (post-fix widens it to merge-base after a
+# rebase), and a human's sign-off is a DCO attestation that must survive, so
+# every helper is scoped to agent-authored commits.
+# ---------------------------------------------------------------------------
+
+# signoff_bot_email — agent's git identity, exported by the dispatch workflow.
+# Empty means unknown: detection stays broad so a trailer is still noticed, but
+# signoff_strip_range refuses to rewrite rather than risk a human's sign-off.
+signoff_bot_email() {
+  printf '%s' "${GIT_BOT_EMAIL:-${GIT_COMMITTER_EMAIL:-}}"
+}
+
+# commit_author_identity SHA — prints "name<TAB>email". A commit published
+# through the GitHub API (docs/code.md "Signed commits") is authored by the
+# App's bot user and carries the sandbox identity in an `Authored-by: name
+# <email>` trailer. The trailer is the author only when the git author is
+# that bot (name ending in `[bot]`, email GIT_BOT_EMAIL) and the commit
+# carries exactly one; anything else is read from the git author fields.
+commit_author_identity() {
+  local sha="$1" name email trailers
+  IFS=$'\t' read -r name email <<< "$(git log -1 --format='%an%x09%ae' "${sha}" 2>/dev/null)"
+  if [[ "${name}" == *"[bot]" && "${email}" == "$(signoff_bot_email)" ]]; then
+    trailers="$(git log -1 --format='%(trailers:key=Authored-by,valueonly)' "${sha}" 2>/dev/null | sed '/^$/d')"
+    if [ "$(printf '%s\n' "${trailers}" | grep -c .)" = "1" ]; then
+      case "${trailers}" in
+        *" <"*">")
+          name="${trailers% <*}"
+          email="${trailers##* <}"
+          email="${email%>}"
+          ;;
+      esac
+    fi
+  fi
+  printf '%s\t%s\n' "${name}" "${email}"
+}
+
+# signoff_is_bot_commit <sha> — 0 when the commit is in scope for rewriting.
+# Author, not committer: a rebase re-stamps the committer onto commits the
+# human wrote. Author is also what the DCO app checks when it waives bots.
+signoff_is_bot_commit() {
+  local _sb_bot _sb_email
+  _sb_bot="$(signoff_bot_email)"
+  [ -z "${_sb_bot}" ] && return 0
+  IFS=$'\t' read -r _ _sb_email <<< "$(commit_author_identity "$1")"
+  [ "${_sb_email}" = "${_sb_bot}" ]
+}
+
+# signoff_count_range <range> — number of in-scope commits carrying a trailer.
+# --first-parent is hardcoded here (not folded into the range string) so a
+# forge-conflict merge's second parent (historical target-branch commits)
+# is never walked; it's a no-op when the range has no merge commits.
+signoff_count_range() {
+  local _sc_n=0 _sc_sha
+  for _sc_sha in $(git rev-list --first-parent "$1" 2>/dev/null); do
+    if signoff_is_bot_commit "${_sc_sha}" \
+       && git log -1 --format='%B' "${_sc_sha}" | grep -q '^Signed-off-by:'; then
+      _sc_n=$((_sc_n + 1))
+    fi
+  done
+  printf '%s' "${_sc_n}"
+}
+
+# signoff_present_in_range <range> — 0 when an in-scope commit carries one.
+signoff_present_in_range() {
+  [ "$(signoff_count_range "$1")" -gt 0 ]
+}
+
+# signoff_strip_range <range> — drop the trailer from in-scope messages.
+# Diagnoses to stderr and returns non-zero on rewrite failure so callers fail
+# closed. Never touches commits below the range's base.
+signoff_strip_range() {
+  local _ss_range="$1" _ss_bot _ss_tmp _ss_sed _ss_sha
+  local _ss_base="" _ss_tip_n=0 _ss_in_tip=1 _ss_below=0 _ss_shas=""
+  _ss_bot="$(signoff_bot_email)"
+  # Skip line 1 so a message whose subject IS the trailer keeps a subject.
+  _ss_sed='1!{/^Signed-off-by:/d;}'
+
+  # Without an identity every commit looks like the agent's, and the range can
+  # hold a human's DCO sign-off. Refuse rather than guess.
+  if [ -z "${_ss_bot}" ]; then
+    echo "signoff-strip: agent git identity unavailable (GIT_BOT_EMAIL unset)" >&2
+    return 1
+  fi
+
+  # Narrow the rewrite to the contiguous run of agent commits at the tip.
+  # filter-branch re-creates every commit it is handed even when the filter is
+  # cat, and commit-tree cannot reproduce gpgsig, so a human commit inside the
+  # range would lose its signature and change SHA. Agent commits sit at the
+  # tip in practice; an in-scope trailer below a human commit fails closed.
+  # --first-parent (hardcoded, not folded into the range string) keeps a
+  # forge-conflict merge's second parent out of scope; no-op otherwise.
+  for _ss_sha in $(git rev-list --first-parent "${_ss_range}" 2>/dev/null); do
+    if [ "${_ss_in_tip}" -eq 1 ] && signoff_is_bot_commit "${_ss_sha}"; then
+      _ss_tip_n=$((_ss_tip_n + 1))
+      _ss_base="${_ss_sha}"
+      _ss_shas="${_ss_shas} ${_ss_sha}"
+    else
+      _ss_in_tip=0
+      if signoff_is_bot_commit "${_ss_sha}" \
+         && git log -1 --format='%B' "${_ss_sha}" | grep -q '^Signed-off-by:'; then
+        _ss_below=1
+      fi
+    fi
+  done
+  if [ "${_ss_below}" -eq 1 ]; then
+    echo "signoff-strip: an agent commit with a trailer sits below a non-agent commit; refusing to rewrite past it" >&2
+    return 1
+  fi
+  [ "${_ss_tip_n}" -eq 0 ] && return 0
+
+  # filter-branch refuses on unstaged changes; refresh first because
+  # diff-files is stat-based and a fresh checkout can look dirty.
+  git update-index -q --refresh >/dev/null 2>&1 || true
+  if ! git diff-files --quiet; then
+    echo "signoff-strip: worktree has unstaged changes to tracked files" >&2
+    return 1
+  fi
+
+  if [ "${_ss_tip_n}" -eq 1 ]; then
+    _ss_tmp="$(mktemp)"
+    if ! git log -1 --format='%B' HEAD | sed "${_ss_sed}" > "${_ss_tmp}"; then
+      rm -f "${_ss_tmp}"
+      echo "signoff-strip: could not read the commit message" >&2
+      return 1
+    fi
+    # --amend re-stamps the committer, so carry the original across.
+    # --only keeps it to the message; a bare --amend would sweep staged
+    # files in past the secret scan.
+    if ! GIT_COMMITTER_NAME="$(git log -1 --format='%cn' HEAD)" \
+         GIT_COMMITTER_EMAIL="$(git log -1 --format='%ce' HEAD)" \
+         GIT_COMMITTER_DATE="$(git log -1 --format='%cD' HEAD)" \
+         git commit --amend --only --no-verify -F "${_ss_tmp}" >/dev/null; then
+      rm -f "${_ss_tmp}"
+      echo "signoff-strip: git commit --amend failed" >&2
+      return 1
+    fi
+    rm -f "${_ss_tmp}"
+    return 0
+  fi
+
+  # filter-branch also refuses on a dirty index. The single-commit path above
+  # tolerates one, because --only keeps staged files out of the commit.
+  if ! git diff-index --quiet --cached HEAD; then
+    echo "signoff-strip: index has staged changes" >&2
+    return 1
+  fi
+
+  # The narrowed range is agent-only by construction; as a second line of
+  # defence the filter rewrites only the commits the walk selected, which
+  # filter-branch names through GIT_COMMIT.
+  # --first-parent (passed to the underlying rev-list, same as the walk above)
+  # keeps a forge-conflict merge's second parent — historical target-branch
+  # commits — out of the rewrite. Without it, filter-branch regenerates every
+  # commit it is handed, including that second-parent history, which changes
+  # its SHAs and breaks the merge's TRUSTED_TARGET_SHA ancestry.
+  if ! FILTER_BRANCH_SQUELCH_WARNING=1 SIGNOFF_SHAS="${_ss_shas} " \
+       git filter-branch -f \
+       --msg-filter 'case "${SIGNOFF_SHAS}" in *" ${GIT_COMMIT} "*) sed '"'${_ss_sed}'"' ;; *) cat ;; esac' \
+       -- --first-parent "${_ss_base}^..HEAD" >/dev/null; then
+    echo "signoff-strip: git filter-branch failed" >&2
+    return 1
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# precommit_install_deps <target_branch> [<target_rev>]
+#
+# Auto-install pre-commit tool dependencies from .pre-commit-tools.yaml.
+# The target branch's copy of .pre-commit-tools.yaml is read from
+# <target_rev> (default: origin/<target_branch>); publishing callers pass
+# the SHA they pinned from a fresh fetch of the target.
+# Looks for resolve-precommit-tools.py and install-precommit-tools.sh
+# relative to the calling script, then in workspace fallback paths.
+# ---------------------------------------------------------------------------
+precommit_install_deps() {
+  local _pid_target_branch="${1:-main}"
+  local _pid_target_rev="${2:-origin/${_pid_target_branch}}"
+
+  if [ ! -f .pre-commit-config.yaml ]; then
+    return 0
+  fi
+
+  # Locate companion scripts.  The BASH_SOURCE-relative lookup covers the
+  # case where the caller (post-code.sh, post-fix.sh) sits next to them;
+  # the workspace fallback covers the common CI layout.
+  local _pid_resolve="" _pid_install=""
+  local _pid_script_dir
+  # BASH_SOURCE[1] is the direct caller of this function (the sourcing
+  # script).  Fall back to BASH_SOURCE[0] (this lib itself, which the
+  # bundler inlines into the caller).
+  _pid_script_dir="$(cd "$(dirname "${BASH_SOURCE[1]:-${BASH_SOURCE[0]}}")" && pwd)"
+
+  if [ -f "${_pid_script_dir}/resolve-precommit-tools.py" ] \
+     && [ -f "${_pid_script_dir}/install-precommit-tools.sh" ]; then
+    _pid_resolve="${_pid_script_dir}/resolve-precommit-tools.py"
+    _pid_install="${_pid_script_dir}/install-precommit-tools.sh"
+  fi
+
+  # Workspace fallback — these companion scripts were never migrated into
+  # this repo, so the BASH_SOURCE lookup above usually misses.
+  if [ -z "${_pid_resolve}" ] || [ -z "${_pid_install}" ]; then
+    local _pid_ws="${CI_PROJECT_DIR:-${GITHUB_WORKSPACE:-}}"
+    if [ -n "${_pid_ws}" ]; then
+      local _pid_cand
+      for _pid_cand in "${_pid_ws}/scripts" "${_pid_ws}/.fullsend/scripts"; do
+        if [ -f "${_pid_cand}/resolve-precommit-tools.py" ] \
+           && [ -f "${_pid_cand}/install-precommit-tools.sh" ]; then
+          _pid_resolve="${_pid_cand}/resolve-precommit-tools.py"
+          _pid_install="${_pid_cand}/install-precommit-tools.sh"
+          break
+        fi
+      done
+    fi
+  fi
+
+  if [ -z "${_pid_resolve}" ] || [ -z "${_pid_install}" ]; then
+    gha_echo warning "Pre-commit tool auto-install skipped: companion scripts not found"
+    gha_echo warning "Pre-commit hooks requiring system tools (e.g. lychee) may fail"
+    return 0
+  fi
+
+  local _pid_manifest _pid_local_reg
+  _pid_manifest="$(mktemp)"
+  _pid_local_reg="$(mktemp)"
+  local _pid_args=(".")
+  if git show "${_pid_target_rev}:.pre-commit-tools.yaml" \
+       > "${_pid_local_reg}" 2>/dev/null; then
+    _pid_args+=("--local-registry" "${_pid_local_reg}")
+  fi
+  if python3 "${_pid_resolve}" "${_pid_args[@]}" > "${_pid_manifest}"; then
+    if [ -s "${_pid_manifest}" ] \
+       && jq -e '.tools | length > 0' "${_pid_manifest}" >/dev/null 2>&1; then
+      bash "${_pid_install}" "${_pid_manifest}"
+    fi
+  else
+    gha_echo warning "Pre-commit tool resolution failed — continuing without auto-install"
+  fi
+  rm -f "${_pid_manifest}" "${_pid_local_reg}"
+}
+
+# ---------------------------------------------------------------------------
+# _precommit_cached_python
+#
+# pre-commit resolves a hook's language_version through PATH: when
+# default_language_version is set, it asks virtualenv for that interpreter
+# before it can build any language:python hook environment. The GitHub runner
+# images put only the OS python on PATH (3.12 on ubuntu-24.04) and keep newer
+# interpreters in the tool cache, which reaches PATH only after
+# actions/setup-python or astral-sh/setup-uv has run. Neither runs in a
+# harness post-script, so a repo that pins a newer interpreter fails to build
+# its hook environments and the gate fails — even for a docs-only change,
+# because the text-file hooks (trailing-whitespace, end-of-file-fixer) live in
+# a language:python repository.
+#
+# Prints the cached executable for the explicit pre-commit default Python
+# declaration. Exact patch pins must match the executable's version. Project
+# metadata does not select pre-commit's hook interpreter.
+#
+# Uses an interpreter already in the runner's tool cache, on hosted or
+# self-hosted runners. Warns rather than downloading one in a post-script.
+#
+# Never fails the run: no declaration, or an interpreter already on PATH, is a
+# silent no-op. An unsatisfiable one warns and leaves the gate to report the
+# failure as it does today.
+#
+# PRECOMMIT_PYTHON_TOOLCACHE_DIR overrides the tool-cache root (tests).
+# ---------------------------------------------------------------------------
+_precommit_cached_python() {
+  local raw="" spec minor arch candidate version version_dir
+  local -a version_dirs
+  local cache_dir="${PRECOMMIT_PYTHON_TOOLCACHE_DIR:-${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}/Python}"
+
+  if [ -f .pre-commit-config.yaml ]; then
+    if ! raw="$(
+      if [[ "$(yq --version 2>/dev/null)" == *mikefarah/yq*" version v4."* ]]; then
+        yq -r '.default_language_version.python | select(tag == "!!str")' .pre-commit-config.yaml 2>/dev/null
+      elif python3 -P -c 'import yaml' >/dev/null 2>&1; then
+        python3 -P - 2>/dev/null <<'PY'
+import yaml
+
+with open(".pre-commit-config.yaml", encoding="utf-8") as config_file:
+    config = yaml.safe_load(config_file)
+if isinstance(config, dict):
+    versions = config.get("default_language_version")
+    if isinstance(versions, dict) and isinstance(versions.get("python"), str):
+        print(versions["python"])
+PY
+      else
+        # Without a YAML parser, recognize only literal block and single-entry
+        # flow mappings. Aliases and other YAML forms need a proper parser.
+        awk '
+          function print_pin(value, quote) {
+            sub(/^[[:space:]]+/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            quote = substr(value, 1, 1)
+            if ((quote == "\"" || quote == "\047") && substr(value, length(value), 1) == quote)
+              value = substr(value, 2, length(value) - 2)
+            if (value ~ /^(python|cpython-)?[0-9]+\.[0-9]+(\.[0-9]+)?$/)
+              print value
+          }
+          { sub(/[[:space:]]+#.*/, ""); sub(/[[:space:]]+$/, "") }
+          /^default_language_version:([[:space:]]|$)/ {
+            sub(/^default_language_version:[[:space:]]*/, "")
+            if ($0 == "") { in_block = 1; next }
+            if (sub(/^\{[[:space:]]*python:[[:space:]]+/, "") && sub(/\}$/, ""))
+              print_pin($0)
+            exit
+          }
+          in_block && /^(#|$)/ { next }
+          in_block && /^[^[:space:]]/ { exit }
+          in_block {
+            match($0, /^ +/)
+            if (!child_indent) child_indent = RLENGTH
+            if (RLENGTH == child_indent && sub(/^ +python:[[:space:]]+/, "")) {
+              print_pin($0)
+              exit
+            }
+          }
+        ' .pre-commit-config.yaml
+      fi
+)"; then
+      gha_echo warning "Could not read the Python declaration in .pre-commit-config.yaml" >&2
+      return 0
+    fi
+  fi
+  spec="$(printf '%s' "${raw}" | tr -d '[:space:]')"
+  spec="${spec//\"/}"
+  spec="${spec//\'/}"
+  spec="${spec#cpython-}"
+  spec="${spec#python}"
+  [[ "${spec}" =~ ^([0-9]+\.[0-9]+)(\.[0-9]+)?$ ]] || return 0
+  minor="${BASH_REMATCH[1]}"
+
+  [[ "${cache_dir}" == /* ]] || cache_dir="${PWD}/${cache_dir}"
+  if [ "${spec}" = "${minor}" ]; then
+    if command -v "python${minor}" >/dev/null 2>&1; then
+      return 0
+    fi
+    version_dirs=("${cache_dir}/${minor}".*)
+  else
+    for candidate in "python${spec}" "python${minor}"; do
+      if version="$(command "${candidate}" --version 2>/dev/null)" &&
+           [ "${version}" = "Python ${spec}" ]; then
+        return 0
+      fi
+    done
+    version_dirs=("${cache_dir}/${spec}")
+  fi
+
+  case "${RUNNER_ARCH:-$(uname -m)}" in
+    X64|x64|x86_64|amd64) arch=x64 ;;
+    ARM64|arm64|aarch64) arch=arm64 ;;
+    *)
+      gha_echo warning "Pre-commit pins Python ${spec}, but the runner architecture has no supported Python tool-cache layout" >&2
+      return 0
+      ;;
+  esac
+
+  for version_dir in "${version_dirs[@]}"; do
+    candidate="${version_dir}/${arch}/bin/python${minor}"
+    [ -x "${candidate}" ] || continue
+    version="$("${candidate}" --version 2>/dev/null)" || continue
+    if [[ "${version}" == "Python ${spec}" ||
+          ( "${spec}" == "${minor}" && "${version}" == "Python ${minor}."* ) ]]; then
+      printf '%s\n' "${candidate}"
+      return 0
+    fi
+  done
+
+  gha_echo warning "Pre-commit pins Python ${spec}, but no matching interpreter was found on PATH or in the ${arch} tool cache" >&2
+  return 0
+}
+
+# Give virtualenv the versioned executable without shadowing the runner's
+# python or pip. The subshell owns both PATH and the temporary directory.
+_precommit_run_with_python() (
+  local interpreter="$1" link_dir="" hook_path="${PATH}"
+  shift
+  if [ -n "${interpreter}" ]; then
+    if link_dir="$(mktemp -d)"; then
+      trap 'rm -rf -- "${link_dir}"' EXIT
+    fi
+    if [ -n "${link_dir}" ] && ln -s "${interpreter}" "${link_dir}/${interpreter##*/}"; then
+      echo "Pre-commit interpreter: using ${interpreter}"
+      hook_path="${link_dir}:${PATH}"
+    else
+      gha_echo warning "Could not expose ${interpreter} to pre-commit"
+    fi
+  fi
+  PATH="${hook_path}" pre-commit run --files "$@"
+)
+
+# ---------------------------------------------------------------------------
+# precommit_run_gate <changed_files_var> <scan_range> <target_branch> <merge_base> [<target_rev>]
+#
+# Run pre-commit on changed files with optional auto-fix retry.
+#
+# Parameters:
+#   $1 — name of a bash array variable holding changed file paths (nameref)
+#   $2 — gitleaks --log-opts for the re-scan after auto-fix: a plain range
+#        (e.g. "abc123..HEAD") or "--first-parent abc123..HEAD" when the
+#        caller detected a merge commit in range. The signoff helpers below
+#        need a plain git-rev-list range, so any "--first-parent " prefix is
+#        stripped before use — they add --first-parent internally instead.
+#   $3 — target branch name (for fallback diff derivation)
+#   $4 — merge-base commit (for diff derivation after auto-fix)
+#   $5 — optional target revision for the fallback diff when $4 is empty
+#        (default: origin/<target_branch>); publishing callers pass the SHA
+#        they pinned from a fresh fetch of the target
+#
+# The function always returns 0.  Callers inspect the output variables to
+# decide what to do (post_fail_to_issue, exit 1, etc.).
+#
+# When PRECOMMIT_GATE_AUTOFIX is "false", no git writes occur — the
+# function runs pre-commit once and reports the result.  This is the
+# mode used by the validation-loop script, where the repo is an
+# extracted copy and git amends would be invisible to the sandbox agent.
+# ---------------------------------------------------------------------------
+precommit_run_gate() {
+  local -n _pg_files=$1
+  local _pg_scan_range="$2"
+  local _pg_target_branch="$3"
+  local _pg_merge_base="$4"
+  local _pg_target_rev="${5:-origin/${_pg_target_branch}}"
+  local _pg_target_pinned="${5:+true}"
+  # signoff_* helpers take a plain git-rev-list range and add --first-parent
+  # themselves; strip any "--first-parent " prefix a caller folded into $2
+  # for the gitleaks --log-opts use below, so the two don't fight over quoting.
+  local _pg_plain_range="${_pg_scan_range#--first-parent }"
+
+  # Output contract — callers read these after the function returns.
+  # shellcheck disable=SC2034
+  PRECOMMIT_GATE_RESULT="skip"
+  # shellcheck disable=SC2034
+  PRECOMMIT_GATE_CATEGORY=""
+  # shellcheck disable=SC2034
+  PRECOMMIT_GATE_DETAIL=""
+  # shellcheck disable=SC2034
+  PRECOMMIT_GATE_SECRET_FAIL="false"
+  # shellcheck disable=SC2034
+  PRECOMMIT_GATE_SIGNOFF_FAIL="false"
+
+  if [ ! -f .pre-commit-config.yaml ]; then
+    echo "No .pre-commit-config.yaml — skipping pre-commit check"
+    return 0
+  fi
+
+  if ! command -v pre-commit >/dev/null 2>&1; then
+    echo "Installing pre-commit..."
+    pip install "pre-commit==4.5.1" 2>/dev/null \
+      || pip3 install "pre-commit==4.5.1" 2>/dev/null \
+      || pipx install "pre-commit==4.5.1" 2>/dev/null \
+      || gha_echo warning "Failed to install pre-commit"
+  fi
+
+  if ! command -v pre-commit >/dev/null 2>&1; then
+    gha_echo warning "pre-commit not available — skipping authoritative check"
+    return 0
+  fi
+
+  echo "Running pre-commit on changed files..."
+  local _pg_output="" _pg_python
+  _pg_python="$(_precommit_cached_python)"
+  if _pg_output="$(_precommit_run_with_python "${_pg_python}" "${_pg_files[@]}" 2>&1)"; then
+    print_sanitized_gha_log "${_pg_output}"
+    echo "Pre-commit passed — all hooks clean"
+    # shellcheck disable=SC2034
+    PRECOMMIT_GATE_RESULT="pass"
+    return 0
+  fi
+
+  print_sanitized_gha_log "${_pg_output}"
+
+  # --- Auto-fix retry (only when PRECOMMIT_GATE_AUTOFIX is not "false") ---
+  if [ "${PRECOMMIT_GATE_AUTOFIX:-true}" != "false" ] \
+     && git diff --name-only -- "${_pg_files[@]}" | grep -q .; then
+    gha_echo warning "Pre-commit hooks auto-fixed files — re-staging and retrying"
+    echo "Auto-fixed files:"
+    git diff --name-only -- "${_pg_files[@]}" | sed 's/^/  /'
+    git diff --name-only -z -- "${_pg_files[@]}" | xargs -0 -r git add --
+    # HEAD can be a forge-conflict resolution merge (issue #1518). Amending
+    # it would change the merge's tree, but the per-merge `--pipe` secret
+    # scan that covers merge-introduced content (post-fix.src.sh section 1)
+    # only runs once, before this gate — the `--log-opts` re-scan just below
+    # emits no patch at all for a "Merge:" commit, so an amended merge tree
+    # would never be scanned by anything. Create a new non-merge commit for
+    # the autofix instead: the merge commit's already-scanned tree stays
+    # untouched, and the new commit is an ordinary first-parent commit the
+    # `--log-opts` re-scan below can see.
+    if git rev-parse -q --verify HEAD^2 >/dev/null 2>&1; then
+      git commit -m "pre-commit: autofix forge-conflict resolution"
+    else
+      git commit --amend --no-edit
+    fi
+
+    # Re-run secret scan on the amended commit.
+    echo "Re-running secret scan on amended commit..."
+    local _pg_gl_output=""
+    if ! _pg_gl_output="$(gitleaks detect --source . \
+           --log-opts="${_pg_scan_range}" --redact 2>&1)"; then
+      print_sanitized_gha_log "${_pg_gl_output}" stderr
+      # shellcheck disable=SC2034
+      PRECOMMIT_GATE_SECRET_FAIL="true"
+      # shellcheck disable=SC2034
+      PRECOMMIT_GATE_RESULT="fail"
+      # shellcheck disable=SC2034
+      PRECOMMIT_GATE_CATEGORY="secret-scan"
+      # shellcheck disable=SC2034
+      PRECOMMIT_GATE_DETAIL="${POST_FAILURE_SECRET_SCAN_MESSAGE}"
+      return 0
+    fi
+
+    # Re-check signed-off-by trailers — strip if present (defense-in-depth).
+    # The auto-fix amend above can only have re-added a trailer to HEAD (a repo
+    # commit-msg hook); section 3b already cleaned the rest of the range.
+    if signoff_present_in_range "${_pg_plain_range}"; then
+      gha_echo warning "Signed-off-by trailer found after auto-fix amend — stripping"
+      if ! signoff_strip_range "${_pg_plain_range}"; then
+        # shellcheck disable=SC2034
+        PRECOMMIT_GATE_SIGNOFF_FAIL="true"
+        # shellcheck disable=SC2034
+        PRECOMMIT_GATE_RESULT="fail"
+        # shellcheck disable=SC2034
+        PRECOMMIT_GATE_CATEGORY="signoff-rewrite-failed"
+        # shellcheck disable=SC2034
+        PRECOMMIT_GATE_DETAIL="Could not strip the Signed-off-by trailer added after pre-commit auto-fix."
+        return 0
+      fi
+      # Re-scan: fail only if a trailer survives a rewrite that reported success
+      if signoff_present_in_range "${_pg_plain_range}"; then
+        # shellcheck disable=SC2034
+        PRECOMMIT_GATE_SIGNOFF_FAIL="true"
+        # shellcheck disable=SC2034
+        PRECOMMIT_GATE_RESULT="fail"
+        # shellcheck disable=SC2034
+        PRECOMMIT_GATE_CATEGORY="signed-off-by"
+        # shellcheck disable=SC2034
+        PRECOMMIT_GATE_DETAIL="Signed-off-by trailer persists after rewrite attempt."
+        return 0
+      fi
+      echo "Signed-off-by trailer removed after auto-fix amend"
+    fi
+
+    # Re-derive changed files after the amend.
+    local _pg_new_changed=""
+    if [ -n "${_pg_merge_base}" ]; then
+      _pg_new_changed="$(git -c core.quotePath=false diff --name-only "${_pg_merge_base}..HEAD")"
+    else
+      if [ "${_pg_target_pinned}" = "true" ]; then
+        # A pinned target leaves no reason to guess a narrower range.
+        _pg_new_changed="$(git -c core.quotePath=false diff --name-only "${_pg_target_rev}..HEAD" 2>/dev/null || true)"
+      else
+        _pg_new_changed="$(git -c core.quotePath=false diff --name-only \
+          "${_pg_target_rev}..HEAD" 2>/dev/null \
+          || git -c core.quotePath=false diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+      fi
+    fi
+
+    if [ -z "${_pg_new_changed}" ]; then
+      # shellcheck disable=SC2034
+      PRECOMMIT_GATE_RESULT="fail"
+      # shellcheck disable=SC2034
+      PRECOMMIT_GATE_CATEGORY="pre-commit-blocked"
+      # shellcheck disable=SC2034
+      PRECOMMIT_GATE_DETAIL="Pre-commit hooks removed all changes; commit is now empty."
+      return 0
+    fi
+
+    # Rebuild the caller's array with the updated file list.
+    _pg_files=()
+    while IFS= read -r _pg_line; do
+      _pg_files+=("${_pg_line}")
+    done <<< "${_pg_new_changed}"
+
+    # Single retry.
+    local _pg_retry_output=""
+    if _pg_retry_output="$(_precommit_run_with_python "${_pg_python}" "${_pg_files[@]}" 2>&1)"; then
+      print_sanitized_gha_log "${_pg_retry_output}"
+      if git diff --name-only -- "${_pg_files[@]}" | grep -q .; then
+        # shellcheck disable=SC2034
+        PRECOMMIT_GATE_RESULT="fail"
+        # shellcheck disable=SC2034
+        PRECOMMIT_GATE_CATEGORY="pre-commit-blocked"
+        # shellcheck disable=SC2034
+        PRECOMMIT_GATE_DETAIL="Retry pre-commit left additional unstaged changes; committed content would diverge from what pre-commit validated."
+        return 0
+      fi
+      echo "Pre-commit passed after auto-fix re-stage"
+      # shellcheck disable=SC2034
+      PRECOMMIT_GATE_RESULT="pass"
+      return 0
+    else
+      print_sanitized_gha_log "${_pg_retry_output}"
+      # shellcheck disable=SC2034
+      PRECOMMIT_GATE_RESULT="fail"
+      # shellcheck disable=SC2034
+      PRECOMMIT_GATE_CATEGORY="pre-commit-blocked"
+      # shellcheck disable=SC2034
+      PRECOMMIT_GATE_DETAIL="${_pg_retry_output}"
+      return 0
+    fi
+  fi
+
+  # No auto-fix attempted (either disabled or no files were modified by hooks).
+  # shellcheck disable=SC2034
+  PRECOMMIT_GATE_RESULT="fail"
+  # shellcheck disable=SC2034
+  PRECOMMIT_GATE_CATEGORY="pre-commit-blocked"
+  # shellcheck disable=SC2034
+  PRECOMMIT_GATE_DETAIL="${_pg_output}"
+}
+# END bundled: lib/precommit-gate.lib.sh
 # shellcheck source=lib/branch-guard.lib.sh
 # BEGIN bundled: lib/branch-guard.lib.sh
 # shellcheck shell=bash
@@ -554,13 +3341,375 @@ classify_branch_vs_pr_head() {
   fi
 }
 # END bundled: lib/branch-guard.lib.sh
+# shellcheck source=lib/trusted-target.lib.sh
+# BEGIN bundled: lib/trusted-target.lib.sh
+# shellcheck shell=bash
+# trusted-target.lib.sh — fetch the target branch fresh and pin its SHA once.
+#
+# refs/remotes/origin/<target> in the downloaded repository is a local ref
+# that the sandbox could have moved or deleted. The post-scripts size the
+# authoritative secret scan and the pre-commit file list from the target
+# branch, so they read it from a fresh fetch over the push remote, never from
+# that ref, and reuse the pinned SHA instead of re-reading the mutable ref.
+#
+# The caller provides forge_push_remote_url (the forge ops lib),
+# forge_retry_transient (forge-transient-retry.lib.sh), and
+# _redact_literal_token, print_sanitized_gha_log, sanitize_gha_log_output
+# and _POST_FAILURE_CAT (post-failure-report.lib.sh, loaded first in both
+# post-scripts), and sets TARGET_BRANCH and PUSH_TOKEN.
 
-# ---------------------------------------------------------------------------
-# Helper: Bot user detection
-# ---------------------------------------------------------------------------
-is_bot_user() {
-  [[ "${1:-}" =~ \[bot\]$ ]]
+[[ -n "${TRUSTED_TARGET_SH_LOADED:-}" ]] && return 0
+TRUSTED_TARGET_SH_LOADED=1
+
+
+# Set once by a completed pin and reused for the rest of the process; the
+# library is one-shot by contract — callers must not reset it. The single
+# exception is the controlled re-entry inside the library itself for the
+# moved-target race (see the cat-file check at the end).
+TRUSTED_TARGET_SHA=""
+
+# trusted_target_fetch_pin <fail_fn>
+#
+# Read the tip of refs/heads/${TARGET_BRANCH} from the remote, fetch that
+# branch, and set TRUSTED_TARGET_SHA to the tip ls-remote observed. Later
+# calls reuse the pinned SHA without fetching again.
+#
+# The SHA comes from the ls-remote output parsed in this shell, never from a
+# file or ref read back from the repository afterwards: files under .git can
+# be rewritten by processes this script does not control. ls-remote runs
+# outside the repository against a URL built here, so the repository's own
+# config (url.*.insteadOf and the like) cannot point it elsewhere.
+#
+# The credentialed fetch never runs inside the repository: the branch is
+# fetched into a bare repository created under a fresh empty directory. A
+# second, token-free fetch from that path then moves the objects into this
+# repository, locked to the file transport via GIT_ALLOW_PROTOCOL=file so no
+# protocol.*.allow config, including one planted by the checkout, can allow
+# anything else. The objects land via the FETCH_HEAD file — the refspec has
+# no destination, so no ref is written — and
+# refs/remotes/origin/${TARGET_BRANCH} is then refreshed
+# with update-ref --no-deref for compatibility, but callers must use
+# TRUSTED_TARGET_SHA for decisions.
+# The pin names the commit the remote reported; the integrity of the
+# downloaded object store is the download boundary's concern, not this
+# helper's.
+#
+# <fail_fn> is the caller's failure reporter (post_fail_to_pr or
+# post_fail_to_issue); it is called as `<fail_fn> setup-error <detail>` and
+# must not return.
+#
+# The CA keys Git resolves for the checkout are carried into the probe
+# subshells only, appended after any inherited GIT_CONFIG_* entries, so
+# the caller's environment is never modified by the pin.
+
+# _pin_apply_ca_keys — append the CA keys collected by trusted_target_fetch_pin
+# (in _PIN_CA_*) after any inherited GIT_CONFIG_* entries. Call only inside an
+# isolated probe subshell; the caller's environment is never modified.
+_pin_apply_ca_keys() {
+  [ "${_PIN_CA_COUNT:-0}" -gt 0 ] || return 0
+  local _count="${GIT_CONFIG_COUNT:-0}" _i=0 _name
+  [[ "${_count}" =~ ^[0-9]+$ ]] || _count=0
+  while [ "${_i}" -lt "${_PIN_CA_COUNT}" ]; do
+    _name="_PIN_CA_KEY_${_i}"
+    printf -v "GIT_CONFIG_KEY_${_count}" '%s' "${!_name}"
+    _name="_PIN_CA_VALUE_${_i}"
+    printf -v "GIT_CONFIG_VALUE_${_count}" '%s' "${!_name}"
+    export "GIT_CONFIG_KEY_${_count}" "GIT_CONFIG_VALUE_${_count}"
+    _count=$((_count + 1))
+    _i=$((_i + 1))
+  done
+  export GIT_CONFIG_COUNT="${_count}"
 }
+
+# _pin_release_ca — drop the stashed CA keys from this shell's environment.
+_pin_release_ca() {
+  local _i=0
+  while [ "${_i}" -lt "${_PIN_CA_COUNT:-0}" ]; do
+    unset "_PIN_CA_KEY_${_i}" "_PIN_CA_VALUE_${_i}"
+    _i=$((_i + 1))
+  done
+  unset _PIN_CA_COUNT
+}
+
+# _pin_cleanup_temps — remove the probe's temporary directories and files.
+_pin_cleanup_temps() {
+  local d
+  for d in "$@"; do
+    [ -n "${d}" ] && rm -rf "${d}"
+  done
+  return 0
+}
+
+# _pin_declares_partial_clone <git -c args...> — succeed when the checkout's
+# config names a promisor remote (extensions.partialClone, any
+# remote.<name>.partialclonefilter with any value, or any
+# remote.<name>.promisor set to true), the config Git reads to decide on an
+# on-demand object fetch. A config read that fails for any other reason
+# counts as a partial clone. Reading config runs nothing.
+_pin_declares_partial_clone() {
+  local rc=0 values line
+  git "$@" config --get extensions.partialClone >/dev/null 2>&1 || rc=$?
+  [ "${rc}" -ne 1 ] && return 0
+  rc=0
+  git "$@" config --get-regexp '^remote\..+\.partialclonefilter$' >/dev/null 2>&1 || rc=$?
+  [ "${rc}" -ne 1 ] && return 0
+  rc=0
+  values="$(git "$@" config --bool --get-regexp '^remote\..+\.promisor$' 2>/dev/null)" || rc=$?
+  [ "${rc}" -eq 1 ] && return 1
+  [ "${rc}" -ne 0 ] && return 0
+  while IFS= read -r line; do
+    [ "${line##* }" = "true" ] && return 0
+  done <<< "${values}"
+  return 1
+}
+
+_PIN_PARTIAL_CLONE_DETAIL="The checkout declares a partial clone; the target pin needs a full object store."
+
+# trusted_target_require_full_object_store <fail_fn>
+#
+# Stop the run through <fail_fn> (`<fail_fn> setup-error <detail>`, must not
+# return) when the checkout declares a partial clone, then export
+# GIT_NO_LAZY_FETCH=1 for the rest of the run. Call it once, before the first
+# repository Git read, on every path: every later Git command, gitleaks
+# included, needs a full object store. Git releases that ignore
+# GIT_NO_LAZY_FETCH rely on the refusal alone.
+trusted_target_require_full_object_store() {
+  local fail_fn="${1:-}"
+  if [ -z "${fail_fn}" ]; then
+    echo "trusted_target_require_full_object_store: missing <fail_fn> argument" >&2
+    exit 2
+  fi
+  if _pin_declares_partial_clone; then
+    "${fail_fn}" setup-error "${_PIN_PARTIAL_CLONE_DETAIL}"
+    exit 1
+  fi
+  export GIT_NO_LAZY_FETCH=1
+}
+
+trusted_target_fetch_pin() {
+  local fail_fn="${1:-}"
+  if [ -z "${fail_fn}" ]; then
+    echo "trusted_target_fetch_pin: missing <fail_fn> argument" >&2
+    exit 2
+  fi
+  local _safe_branch
+  _safe_branch="$(sanitize_gha_log_output "${TARGET_BRANCH}")"
+  local remote_url ls_dir ls_output ls_err_file ls_err ls_rc fetch_output fetch_rc
+  local fetch_dir bare
+  local line sha ref pinned="" matches=0
+  # The repository's own hooks, fsmonitor, alternate-refs command, and ext::
+  # transport commands must not run during these operations (command-line -c
+  # overrides repo config). Uses the same hook/fsmonitor keys as
+  # uncommitted_work_status in post-code. The in-repo cat-file and update-ref
+  # calls also set GIT_NO_LAZY_FETCH=1, plus GIT_ALLOW_PROTOCOL=file for Git
+  # that ignores it (before 2.44.1/2.45.0 and the April 2024 maintenance
+  # releases), so a missing object never triggers a partial-clone fetch.
+  # A checkout that declares a partial clone is refused before either call
+  # runs, since older Git can still fetch from a file:// promisor remote.
+  local pin_cfg=(-c core.hooksPath=/dev/null -c core.fsmonitor=false
+    -c core.useBuiltinFSMonitor=false -c core.alternateRefsCommand=
+    -c protocol.ext.allow=never)
+  # Remove the probe's temporary files even when the ERR trap in the caller
+  # stops the run mid-function; disarmed on the success path. Note the
+  # disarm drops any caller EXIT trap — callers set none at top level
+  # today (post-code's only EXIT trap lives inside a subshell).
+  trap '_pin_cleanup_temps "${ls_dir:-}" "${ls_err_file:-}" "${fetch_dir:-}"' EXIT
+  if [ -n "${TRUSTED_TARGET_SHA}" ]; then
+    trap - EXIT
+    return 0
+  fi
+  if ! git check-ref-format --branch "${TARGET_BRANCH}" >/dev/null 2>&1; then
+    "${fail_fn}" setup-error \
+      "Target branch name is not valid for refs/heads/."
+    exit 1
+  fi
+  # The post-scripts already ran trusted_target_require_full_object_store at
+  # setup; this repeat keeps the pin safe for any caller that did not.
+  if _pin_declares_partial_clone "${pin_cfg[@]}"; then
+    "${fail_fn}" setup-error "${_PIN_PARTIAL_CLONE_DETAIL}"
+    exit 1
+  fi
+  echo "Fetching target branch ${_safe_branch}..."
+  if ! remote_url="$(forge_push_remote_url "${PUSH_TOKEN}")" || [ -z "${remote_url}" ]; then
+    "${fail_fn}" setup-error \
+      "Could not build the push remote URL to fetch target branch '${_safe_branch}'."
+    exit 1
+  fi
+  # Collect the CA keys Git resolves for the checkout — local plus the
+  # host's global/system config, where runner-provided private-CA settings
+  # typically live — for the isolated probes; nothing else that Git would
+  # read is passed on. Local-scope keys are deliberate: the fullsend
+  # download boundary verifies them — it rebuilds the checkout's local
+  # config from the trusted pre-upload snapshot, with http.* CA keys an
+  # explicit allowlist entry and nothing copied from the downloaded tree
+  # (fullsend internal/sandbox/snapshot.go), so the keys present in a
+  # supported pairing are host-restored, not agent-planted. On a pairing
+  # that skips that rebuild this trust does not hold; the probes forward
+  # whatever CA config the checkout resolves. The keys are stashed in
+  # _PIN_CA_* and appended inside the probe subshells only, so this
+  # shell's GIT_CONFIG_* — whatever git_graph_policy_init exported — is
+  # never modified.
+  local _ci_count=0 _ci_line
+  while IFS= read -r -d '' _ci_line; do
+    printf -v "_PIN_CA_KEY_${_ci_count}" '%s' "${_ci_line%%$'\n'*}"
+    printf -v "_PIN_CA_VALUE_${_ci_count}" '%s' "${_ci_line#*$'\n'}"
+    export "_PIN_CA_KEY_${_ci_count}" "_PIN_CA_VALUE_${_ci_count}"
+    _ci_count=$((_ci_count + 1))
+  done < <(git config --null --get-regexp '^http.*(sslcainfo|sslcapath)$' 2>/dev/null)
+  export _PIN_CA_COUNT="${_ci_count}"
+  # Run ls-remote from an empty directory outside the repository, with the
+  # repository-locating variables cleared, so no repo-local config is read.
+  # The token is in this command's argv, as it is for git push URLs here.
+  ls_dir="$(mktemp -d)"
+  ls_err_file="$(mktemp)"
+  if ls_output="$(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
+        GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE
+      # shellcheck disable=SC2030
+      export GIT_CEILING_DIRECTORIES="${ls_dir%/*}"
+      _pin_apply_ca_keys
+      forge_retry_transient git -C "${ls_dir}" "${pin_cfg[@]}" ls-remote -- \
+        "${remote_url}" "refs/heads/${TARGET_BRANCH}" 2>"${ls_err_file}")"; then
+    ls_rc=0
+  else
+    ls_rc=$?
+  fi
+  ls_err="$("${_POST_FAILURE_CAT}" "${ls_err_file}")"
+  rm -f "${ls_err_file}"
+  rmdir "${ls_dir}" 2>/dev/null || true
+  ls_err="$(_redact_literal_token "${ls_err}" "${PUSH_TOKEN}")"
+  if [ "${ls_rc}" -ne 0 ]; then
+    print_sanitized_gha_log "${ls_err}" stderr
+    "${fail_fn}" setup-error \
+      "Could not fetch target branch '${_safe_branch}': $(sanitize_failure_detail "${ls_err}")"
+    exit 1
+  fi
+  # ls-remote patterns match ref-name tails; keep only the exact ref.
+  while IFS= read -r line; do
+    [ -z "${line}" ] && continue
+    sha="${line%%$'\t'*}"
+    ref="${line#*$'\t'}"
+    if [ "${ref}" = "refs/heads/${TARGET_BRANCH}" ]; then
+      matches=$((matches + 1))
+      pinned="${sha}"
+    fi
+  done <<< "${ls_output}"
+  if [ "${matches}" -ne 1 ] || [[ ! "${pinned}" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+    "${fail_fn}" setup-error \
+      "Could not resolve target branch '${_safe_branch}' on the remote to a single commit SHA."
+    exit 1
+  fi
+  fetch_rc=0
+  fetch_output=""
+  if GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=file git "${pin_cfg[@]}" cat-file -e "${pinned}^{commit}" 2>/dev/null; then
+    # The pinned commit already arrived with the checkout (the agent forked
+    # from this tip), so the isolated download is skipped; only the tracking
+    # ref is refreshed, without the token.
+    if ! GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=file git "${pin_cfg[@]}" update-ref --no-deref "refs/remotes/origin/${TARGET_BRANCH}" "${pinned}"; then
+      "${fail_fn}" setup-error \
+        "Could not update refs/remotes/origin/${_safe_branch} to the pinned target."
+      exit 1
+    fi
+    trap - EXIT
+    _pin_release_ca
+    TRUSTED_TARGET_SHA="${pinned}"
+    echo "Target branch ${_safe_branch} pinned at ${TRUSTED_TARGET_SHA}"
+    return 0
+  else
+    # The credentialed fetch never runs inside the repository either. The
+    # branch is fetched into a bare repository created under a fresh empty
+    # directory (its only config is what git init wrote, from an empty
+    # template). A second, token-free fetch from that path then moves the
+    # objects into this repository through FETCH_HEAD, locked to the file
+    # transport via GIT_ALLOW_PROTOCOL=file — no protocol.*.allow config,
+    # including one planted by the checkout, can turn it into ssh/http —
+    # and the fetch shares the redirected group so its output is redacted
+    # and sanitized. refs/remotes/origin/${TARGET_BRANCH} is written only
+    # after the pinned commit is verified present, with update-ref
+    # --no-deref, so a planted symref there is replaced, never followed.
+    fetch_dir="$(mktemp -d)"
+    bare="${fetch_dir}/target.git"
+    if fetch_output="$(
+          unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
+            GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE
+          # Neither fetch needs PUSH_TOKEN in its environment: the
+          # credentialed one carries it in remote_url's argv.
+          # shellcheck disable=SC2030
+          unset PUSH_TOKEN
+          # shellcheck disable=SC2031
+          export GIT_CEILING_DIRECTORIES="${fetch_dir%/*}"
+          _pin_apply_ca_keys
+          {
+            git -C "${fetch_dir}" "${pin_cfg[@]}" init -q --bare \
+              --template= -b "${TARGET_BRANCH}" "${bare}" &&
+            forge_retry_transient git -C "${fetch_dir}" "${pin_cfg[@]}" \
+              --git-dir "${bare}" fetch --no-tags --no-recurse-submodules -- \
+              "${remote_url}" \
+              "+refs/heads/${TARGET_BRANCH}:refs/heads/${TARGET_BRANCH}" &&
+            # Lock the in-repo object fetch to the file transport from here
+            # on: GIT_ALLOW_PROTOCOL overrides every protocol.*.allow key,
+            # including one planted by the checkout. Scoped to this subshell,
+            # so the credentialed fetch above (https) stays allowed.
+            export GIT_ALLOW_PROTOCOL=file &&
+            # One-sided refspec: objects land and only the .git/FETCH_HEAD
+            # file is written — no ref is created or updated, so no planted
+            # symref is followed and no branch named FETCH_HEAD appears.
+            git "${pin_cfg[@]}" fetch --no-tags --no-recurse-submodules -- \
+              "${bare}" \
+              "refs/heads/${TARGET_BRANCH}"
+          } 2>&1
+        )"; then
+      fetch_rc=0
+    else
+      fetch_rc=$?
+    fi
+    rm -rf "${fetch_dir}" 2>/dev/null || true
+  fi
+  # Redact PUSH_TOKEN before any output can reach a log line or a posted
+  # failure message: print_sanitized_gha_log only strips GHA workflow-command
+  # syntax, not credential values, and forge_mask_token's ::add-mask:: is a
+  # documented no-op on GitLab CI.
+  fetch_output="$(_redact_literal_token "${fetch_output}" "${PUSH_TOKEN}")"
+  if [ "${fetch_rc}" -ne 0 ]; then
+    print_sanitized_gha_log "${fetch_output}" stderr
+    "${fail_fn}" setup-error \
+      "Could not fetch target branch '${_safe_branch}': $(sanitize_failure_detail "${fetch_output}")"
+    exit 1
+  fi
+  if [ -n "${fetch_output}" ]; then
+    print_sanitized_gha_log "${fetch_output}"
+  fi
+  # Non-zero means the pinned commit is considered absent: the run stops.
+  # The remote may have moved between the ls-remote and the fetch
+  # (force-push): the old pinned commit is then not in this fetch.
+  # Re-observe and fetch once more; the nested call sets TRUSTED_TARGET_SHA
+  # itself and exits on a hard failure, so returning from it means success.
+  if ! GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=file git "${pin_cfg[@]}" cat-file -e "${pinned}^{commit}" 2>/dev/null; then
+    if [ "${_PIN_RESOLVED_RETRY:-0}" != "1" ]; then
+      _PIN_RESOLVED_RETRY=1
+      TRUSTED_TARGET_SHA=""
+      trusted_target_fetch_pin "$1"
+      return 0
+    fi
+    "${fail_fn}" setup-error \
+      "Target branch '${_safe_branch}' commit ${pinned} is not present after the fetch."
+    exit 1
+  fi
+  # The pinned commit is verified present, so the tracking ref can be
+  # written to it now — never through a planted symref, and never before
+  # the objects it names are actually in this repository.
+  if ! GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=file git "${pin_cfg[@]}" update-ref --no-deref \
+      "refs/remotes/origin/${TARGET_BRANCH}" "${pinned}"; then
+    "${fail_fn}" setup-error \
+      "Could not update refs/remotes/origin/${_safe_branch} to the pinned target."
+    exit 1
+  fi
+  trap - EXIT
+  _pin_release_ca
+  TRUSTED_TARGET_SHA="${pinned}"
+  echo "Target branch ${_safe_branch} pinned at ${TRUSTED_TARGET_SHA}"
+}
+# END bundled: lib/trusted-target.lib.sh
+
 
 # ---------------------------------------------------------------------------
 # Setup
@@ -577,6 +3726,16 @@ trap 'report_post_failure_to_pr' ERR
 [[ "${PR_NUMBER}" =~ ^[1-9][0-9]*$ ]] || \
   post_fail_to_pr setup-error "PR_NUMBER must be numeric, got '${PR_NUMBER}'"
 
+if [ "${FULLSEND_FORGE:-}" = "github" ]; then
+  [[ "${REPO_FULL_NAME}" =~ ^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$ ]] || \
+    post_fail_to_pr setup-error "REPO_FULL_NAME must be owner/repo format, got '${REPO_FULL_NAME}'"
+else
+  [[ "${REPO_FULL_NAME}" =~ ^[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)+$ ]] || \
+    post_fail_to_pr setup-error "REPO_FULL_NAME must be owner/repo (or group/subgroup/project) format, got '${REPO_FULL_NAME}'"
+fi
+[[ ! "${REPO_FULL_NAME}" =~ (^|/)\.\.?(/|$) ]] || \
+  post_fail_to_pr setup-error "REPO_FULL_NAME must not contain '.' or '..' path segments, got '${REPO_FULL_NAME}'"
+
 if [ "${REPO_DIR}" != "." ]; then
   if [ ! -d "${REPO_DIR}" ]; then
     gha_echo error "Extracted repo not found at ${REPO_DIR}" >&2
@@ -585,14 +3744,86 @@ if [ "${REPO_DIR}" != "." ]; then
   cd "${REPO_DIR}"
 fi
 
+# The checkout came from the agent's sandbox and can rewrite ancestry
+# (refs/replace, grafts, commit-graph); pin Git to the stored graph first.
+git_graph_policy_init
+
 TARGET_BRANCH="${TARGET_BRANCH:-main}"
 
-echo "::add-mask::${PUSH_TOKEN}"
+forge_mask_token "${PUSH_TOKEN}"
+if [ -n "${GITLAB_TOKEN:-}" ]; then
+  forge_mask_token "${GITLAB_TOKEN}"
+fi
+
+# GitLab needs REPO_ENCODED and GITLAB_HOST for API calls.
+# Always derive GITLAB_HOST from the validated PR_URL. If GITLAB_HOST is
+# already set (e.g. by the harness), verify it matches the URL to prevent
+# token exfiltration to a mismatched host.
+if [ "${FULLSEND_FORGE:-}" = "gitlab" ]; then
+  if [[ -z "${PR_URL:-}" ]]; then
+    gha_echo error "PR_URL is required for GitLab forge"
+    exit 1
+  fi
+  if ! forge_validate_pr_url "${PR_URL}"; then
+    gha_echo error "PR_URL format invalid for GitLab: '${PR_URL}'"
+    exit 1
+  fi
+  local_url_host="$(echo "${PR_URL}" | sed -E 's|^https://([^/:]+)/.*|\1|')"
+  if [[ -n "${GITLAB_HOST:-}" && "${GITLAB_HOST}" != "${local_url_host}" ]]; then
+    gha_echo error "GITLAB_HOST '${GITLAB_HOST}' does not match PR URL host '${local_url_host}'"
+    exit 1
+  fi
+  GITLAB_HOST="${local_url_host}"
+  _url_repo="$(echo "${PR_URL}" | sed -E 's|^https://[^/]+/(.+)/-/merge_requests/[0-9]+$|\1|')"
+  _url_pr="$(basename "${PR_URL}")"
+  if [[ -n "${_url_repo}" && "${_url_repo}" != "${REPO_FULL_NAME}" ]]; then
+    gha_echo error "REPO_FULL_NAME does not match PR URL repo ('${REPO_FULL_NAME}' vs '${_url_repo}')"
+    exit 1
+  fi
+  if [[ -n "${_url_pr}" && "${_url_pr}" != "${PR_NUMBER}" ]]; then
+    gha_echo error "PR_NUMBER does not match PR URL number ('${PR_NUMBER}' vs '${_url_pr}')"
+    exit 1
+  fi
+  REPO_ENCODED=$(printf '%s' "${REPO_FULL_NAME}" | jq -sRr @uri)
+  export GITLAB_HOST REPO_ENCODED
+fi
+
+# A partial clone fetches missing objects on demand through the transport
+# its config names. Refuse one before the first repository Git read, on
+# every path, and turn lazy fetch off for the rest of the run. Placed after
+# the GitLab block so the failure comment has its API host.
+trusted_target_require_full_object_store post_fail_to_pr
+
+# Prefer the change request's actual base branch over a hardcoded default,
+# but only while reconciling a real forge-reported conflict (issue #1518).
+# TARGET_BRANCH otherwise feeds unrelated pre-existing logic (merge-base
+# computation, precommit scan range, squash-request validation) that
+# predates this feature and must keep using the harness-configured value —
+# substituting the forge base branch on every run would change that
+# logic's behavior far beyond issue #1518's stated scope. Empty API
+# responses keep TARGET_BRANCH as-is.
+if forge_pr_has_merge_conflict "${PR_NUMBER}" 2>/dev/null; then
+  _forge_base="$(forge_get_pr_base_branch "${PR_NUMBER}" 2>/dev/null || true)"
+  if [ -n "${_forge_base}" ]; then
+    if [ "${TARGET_BRANCH}" != "${_forge_base}" ]; then
+      echo "PR/MR base branch is ${_forge_base} (TARGET_BRANCH was ${TARGET_BRANCH})"
+    fi
+    TARGET_BRANCH="${_forge_base}"
+  fi
+fi
 
 # ---------------------------------------------------------------------------
 # 0. Check for agent commits
 # ---------------------------------------------------------------------------
 BRANCH="$(git branch --show-current)"
+# The agent's HEAD before this script rebases or rewrites anything; read by
+# post_failure_capture_recovery to tell whether the agent rewrote history.
+FIX_AGENT_HEAD="$(git rev-parse -q --verify HEAD 2>/dev/null || true)"
+
+# Set by 1b, surfaced on the PR by process-fix-result.py. Declared here
+# because 1b only runs when NO_PUSH=false.
+SIGNOFF_STRIPPED=false
+SIGNOFF_STRIPPED_COUNT=0
 
 if [ -z "${BRANCH}" ] || [ "${BRANCH}" = "main" ] || [ "${BRANCH}" = "master" ]; then
   gha_echo warning "Agent did not produce a commit on a feature branch (current: '${BRANCH:-detached HEAD}')"
@@ -614,8 +3845,8 @@ if [ "${NO_PUSH}" = "false" ]; then
   EXPECTED_BRANCH=""
   HEAD_REF_RC=1
   for _attempt in 1 2 3; do
-    if EXPECTED_BRANCH="$(GH_TOKEN="${PUSH_TOKEN}" gh pr view "${PR_NUMBER}" \
-      --repo "${REPO_FULL_NAME}" --json headRefName --jq '.headRefName' 2>/dev/null)"; then
+    # shellcheck disable=SC2153
+    if EXPECTED_BRANCH="$(forge_get_pr_head_ref "${PR_NUMBER}")"; then
       HEAD_REF_RC=0
       break
     fi
@@ -631,14 +3862,79 @@ if [ "${NO_PUSH}" = "false" ]; then
   fi
 fi
 
+# ---------------------------------------------------------------------------
+# 0c. Force-fetch the target branch and pin a trusted SHA.
+#
+# origin/${TARGET_BRANCH} is a local remote-tracking ref inside the runner's
+# checkout of the sandbox's extracted repo. Unlike origin/${BRANCH} (force-
+# fetched below, right before the push), nothing previously refreshed it
+# before it got used for security-relevant computations: the DIFF_BASE
+# rebase-detection fallback just below (which sizes the gitleaks/pre-commit
+# SCAN_RANGE), the squash fork point, and the squash single-commit publish
+# bound. A locally-moved ref (e.g. via a stray `git update-ref`) could
+# silently shrink the scan range or satisfy the squash bound without the
+# per-commit preservation check ever running (PR #1335). Fetch it fresh
+# outside the repository (see lib/trusted-target.lib.sh) and pin the
+# resulting SHA once, then reuse that pinned value everywhere below instead
+# of re-reading the mutable ref.
+# Every publishing run fetches and pins the target before the authoritative
+# secret scan. Subsequent calls reuse the pinned SHA without fetching again.
+# ---------------------------------------------------------------------------
+# trusted_target_fetch_pin (lib/trusted-target.lib.sh) fetches by an
+# explicit URL that is never written to .git/config, and redacts PUSH_TOKEN
+# from its output.
+fetch_trusted_target_sha() {
+  trusted_target_fetch_pin post_fail_to_pr
+}
+
 # Scope to the agent's commit(s) only — not the entire branch. PRE_AGENT_HEAD
 # is set by fix.yml to the HEAD SHA before the harness runs, so this diff
 # captures every commit the agent made (including validation_loop retries).
-# Falls back to HEAD~1 if PRE_AGENT_HEAD is unset (shouldn't happen in CI).
+# A publishing run needs PRE_AGENT_HEAD (both forges' workflows set it);
+# a run that will not push falls back to HEAD~1. Direct invocations of this
+# script are unsupported — the harness is the entry point and always sets it.
+if [ -z "${PRE_AGENT_HEAD:-}" ] && [ "${NO_PUSH}" = "false" ]; then
+  post_fail_to_pr setup-error \
+    "PRE_AGENT_HEAD is not set — cannot determine which commits the agent made."
+fi
 DIFF_BASE="${PRE_AGENT_HEAD:-$(git rev-parse HEAD~1 2>/dev/null || echo HEAD)}"
-CHANGED_FILES="$(git diff --name-only "${DIFF_BASE}..HEAD" 2>/dev/null || true)"
 
-if [ -z "${CHANGED_FILES}" ] && [ "${NO_PUSH}" = "false" ]; then
+# After a rebase, PRE_AGENT_HEAD is no longer an ancestor of HEAD — the rebase
+# rewrote history so the old SHA is not in the current branch. Using it as
+# DIFF_BASE causes SCAN_RANGE to include upstream commits (false positives for
+# Signed-off-by and gitleaks). Detect this and fall back to merge-base, which
+# isolates only the branch's own commits — the same approach used for
+# BRANCH_CHANGED_FILES below and for SCAN_RANGE in post-code.src.sh.
+if ! git merge-base --is-ancestor "${DIFF_BASE}" HEAD 2>/dev/null; then
+  if [ "${NO_PUSH}" = "false" ]; then
+    fetch_trusted_target_sha
+    _rebase_target="${TRUSTED_TARGET_SHA}"
+  else
+    # Nothing is published on this path; the local ref is informational.
+    _rebase_target="origin/${TARGET_BRANCH}"
+  fi
+  _rebase_mb="$(git merge-base HEAD "${_rebase_target}" 2>/dev/null)" || _rebase_mb=""
+  if [ -n "${_rebase_mb}" ]; then
+    echo "PRE_AGENT_HEAD is not an ancestor of HEAD (history rewrite detected) — using merge-base for DIFF_BASE"
+    DIFF_BASE="${_rebase_mb}"
+  else
+    post_fail_to_pr setup-error \
+      "PRE_AGENT_HEAD is not an ancestor of HEAD and merge-base failed — cannot determine safe DIFF_BASE"
+  fi
+fi
+
+CHANGED_FILES="$(git -c core.quotePath=false diff --name-only "${DIFF_BASE}..HEAD" 2>/dev/null || true)"
+
+# A forge-conflict merge commit is a real, publishable change even when this
+# two-dot name-only diff is empty: for a merge commit, DIFF_BASE (still an
+# ancestor of HEAD) makes this a final-tree comparison, and an "ours"-style
+# conflict resolution that keeps the PR's own content over every incoming
+# target change produces a merge tree identical to the first parent — an
+# empty diff despite a genuine, publishable merge. Only treat "no diff" as
+# "nothing to push" when no merge commit is present in the range (see the
+# medium-severity logic-error finding on PR #1520).
+if [ -z "${CHANGED_FILES}" ] && [ "${NO_PUSH}" = "false" ] \
+  && [ -z "$(git rev-list --merges "${DIFF_BASE}..HEAD" 2>/dev/null)" ]; then
   gha_echo warning "No changed files in agent's commit(s) — nothing to push"
   NO_PUSH=true
 fi
@@ -648,15 +3944,39 @@ fi
 # changes (the rebase rewrites history so the old SHA is no longer an
 # ancestor). The merge-base diff isolates only what the branch itself
 # contributes — the same diff that will appear in the PR.
-# Fallback chain mirrors post-code.sh: warn, try origin/TARGET..HEAD,
-# then HEAD~1..HEAD. This keeps the two post-scripts aligned.
-MERGE_BASE="$(git merge-base "origin/${TARGET_BRANCH}" HEAD 2>/dev/null)" || MERGE_BASE=""
-if [ -n "${MERGE_BASE}" ]; then
-  BRANCH_CHANGED_FILES="$(git diff --name-only "${MERGE_BASE}..HEAD")"
+#
+# BRANCH_CHANGED_FILES is the authoritative pre-commit file list, so a
+# publishing run computes it against the pinned target SHA, not the mutable
+# origin/${TARGET_BRANCH} ref. Without a merge-base it falls back to a tree
+# diff against that SHA. That fallback is best-effort: it can omit a file
+# whose final content already matches the target tip, even if the fix
+# touched it. It fails closed only if the diff itself fails. A run that
+# will not push only prints the list, so it keeps the old fallback chain.
+if [ "${NO_PUSH}" = "false" ]; then
+  fetch_trusted_target_sha
+  MERGE_BASE="$(git merge-base "${TRUSTED_TARGET_SHA}" HEAD 2>/dev/null)" || MERGE_BASE=""
+  if [ -n "${MERGE_BASE}" ]; then
+    BRANCH_CHANGED_FILES="$(git -c core.quotePath=false diff --name-only "${MERGE_BASE}..HEAD")"
+  else
+    # Publishing widens to a tree diff for this state on purpose: there is
+    # no trustworthy merge range here, so a too-small pre-commit list would
+    # just skip checks. post-code fails closed for the same state — its
+    # secret scan is the hard gate.
+    gha_echo warning "Could not determine merge-base with ${TARGET_BRANCH} (${TRUSTED_TARGET_SHA}) — using the tree diff against it"
+    if ! BRANCH_CHANGED_FILES="$(git -c core.quotePath=false diff --name-only "${TRUSTED_TARGET_SHA}" HEAD 2>/dev/null)"; then
+      post_fail_to_pr setup-error \
+        "Could not compute the branch's changed files against ${TARGET_BRANCH} (${TRUSTED_TARGET_SHA})."
+    fi
+  fi
 else
-  gha_echo warning "Could not determine merge-base — trying origin/${TARGET_BRANCH}..HEAD"
-  BRANCH_CHANGED_FILES="$(git diff --name-only "origin/${TARGET_BRANCH}..HEAD" 2>/dev/null \
-    || git diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+  MERGE_BASE="$(git merge-base "origin/${TARGET_BRANCH}" HEAD 2>/dev/null)" || MERGE_BASE=""
+  if [ -n "${MERGE_BASE}" ]; then
+    BRANCH_CHANGED_FILES="$(git -c core.quotePath=false diff --name-only "${MERGE_BASE}..HEAD")"
+  else
+    gha_echo warning "Could not determine merge-base — trying origin/${TARGET_BRANCH}..HEAD"
+    BRANCH_CHANGED_FILES="$(git -c core.quotePath=false diff --name-only "origin/${TARGET_BRANCH}..HEAD" 2>/dev/null \
+      || git -c core.quotePath=false diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+  fi
 fi
 
 if [ "${NO_PUSH}" = "false" ]; then
@@ -681,222 +4001,235 @@ if [ "${NO_PUSH}" = "false" ]; then
 
   SCAN_RANGE="${DIFF_BASE}..HEAD"
 
-  if ! GITLEAKS_OUTPUT="$(gitleaks detect --source . --log-opts="${SCAN_RANGE}" --redact 2>&1)"; then
+  # Fetch and pin the trusted target tip before scanning: every scan and the
+  # merge enumeration below exclude its ancestry.
+  fetch_trusted_target_sha
+
+  # --first-parent skips every side-parent path, not just target history; it
+  # would also hide agent-created side branches and their nested merges.
+  # Walk all parents here, excluding only trusted target ancestry with ^SHA,
+  # and reuse this list for scan selection and merge-resolution checks.
+  # Capture stderr separately so a git warning on a successful run cannot be
+  # mistaken for a merge SHA, while failures still report (sanitized) it.
+  MERGE_LIST_STDERR_TMP="$(mktemp)"
+  if ! MERGE_COMMITS_IN_RANGE="$(git rev-list --merges "${SCAN_RANGE}" "^${TRUSTED_TARGET_SHA}" 2>"${MERGE_LIST_STDERR_TMP}")"; then
+    MERGE_LIST_ERROR="$(cat "${MERGE_LIST_STDERR_TMP}")"
+    rm -f "${MERGE_LIST_STDERR_TMP}"
+    print_sanitized_gha_log "${MERGE_LIST_ERROR}" stderr
+    post_fail_to_pr setup-error "Could not enumerate merge commits in ${SCAN_RANGE} (excluding ${TRUSTED_TARGET_SHA}) for the authoritative secret scan"
+  fi
+  rm -f "${MERGE_LIST_STDERR_TMP}"
+
+  # Always walk all parent paths — the only way to see commits on merged side
+  # branches, including a secret added then deleted before the merge. Exclude
+  # trusted target ancestry: target-branch secrets are not this PR's content.
+  if ! GITLEAKS_OUTPUT="$(gitleaks detect --source . --log-opts="${SCAN_RANGE} ^${TRUSTED_TARGET_SHA}" --redact 2>&1)"; then
     print_sanitized_gha_log "${GITLEAKS_OUTPUT}" stderr
     post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
   fi
+
+  # The all-parent scan normally omits merge patches. Explicitly inspect every
+  # merge in this run's range, including nested side-branch merges, to check
+  # their resolution content.
+  # Scan each merge's *combined* diff — `git show`'s default format for a
+  # merge commit (equivalent to `--cc`), which includes only blobs that
+  # differ from every parent — so only the actual conflict-resolution
+  # content is checked. A pairwise `-m --first-parent` diff dumps the entire
+  # incoming-target tree delta (every file the merge brought in, whether or
+  # not it was touched by conflict resolution), including target-branch
+  # content this PR never modified — a secret already on the target branch
+  # would then false-fail this authoritative gate and block publishing a
+  # legitimate conflict merge.
+  #
+  # `--cc` is only safe when EVERY non-first parent of the merge is actually
+  # part of trusted target-branch history: combined-diff format omits any
+  # path whose merge-result blob matches *any* parent, not just the one
+  # checked. Checking only `^2` is incomplete for a merge with more than two
+  # parents — a third (or later) parent that cleanly adds a file (no
+  # conflict) would never appear in `--cc` output even though it was never
+  # verified as trusted. MERGE_COMMITS_IN_RANGE covers this run's range
+  # outside the trusted target, but nothing else guarantees every parent of a
+  # given merge actually IS trusted target-branch history — a compromised
+  # sandboxed agent could create a different (possibly octopus) merge during
+  # the same session (e.g. of a throwaway branch carrying a planted secret)
+  # and `--cc` would silently miss a cleanly-added file. Walk every non-first
+  # parent (`^2`, `^3`, ... until `git rev-parse` fails) and require each one
+  # to be an ancestor of TRUSTED_TARGET_SHA (fetched fresh, not the mutable
+  # local ref) before trusting `--cc`; fall back to the full pairwise
+  # first-parent diff whenever any extra parent is missing, unresolvable, or
+  # not trusted-target history, since that diff captures everything the
+  # merge brought in regardless of conflict status.
+  # Materialize the diff to a file rather than piping `git show` straight
+  # into `gitleaks --pipe`: with `set -o pipefail` (enabled at the top of
+  # this script), a downstream reader that exits before draining stdin can
+  # SIGPIPE the upstream `git show`, which would then fail the pipeline
+  # regardless of what gitleaks itself reported.
+  # `gitleaks detect --pipe` scans its input as plain text, so each patch is
+  # first reduced to its added lines (patch_added_lines): unchanged context
+  # and deleted lines — e.g. a resolution that removes a credential — must
+  # not fail the scan (issue #1801). --no-color/--no-ext-diff keep the patch
+  # format independent of repository git config so the filter sees every
+  # added line.
+  if [ -n "${MERGE_COMMITS_IN_RANGE}" ]; then
+    MERGE_DIFF_TMP="$(mktemp)"
+    MERGE_ADDED_TMP="$(mktemp)"
+    _any_merge_used_cc=false
+    while IFS= read -r _merge_sha; do
+      [ -z "${_merge_sha}" ] && continue
+      MERGE_SHOW_ARGS=(-m --first-parent)
+      _merge_extra_parents_trusted=false
+      _merge_parent_n=2
+      while _merge_parent="$(git rev-parse "${_merge_sha}^${_merge_parent_n}" 2>/dev/null)" \
+        && [ -n "${_merge_parent}" ]; do
+        if ! git merge-base --is-ancestor "${_merge_parent}" "${TRUSTED_TARGET_SHA}" 2>/dev/null; then
+          _merge_extra_parents_trusted=false
+          break
+        fi
+        _merge_extra_parents_trusted=true
+        _merge_parent_n=$((_merge_parent_n + 1))
+      done
+      if [ "${_merge_extra_parents_trusted}" = true ]; then
+        MERGE_SHOW_ARGS=(--cc)
+        _any_merge_used_cc=true
+      fi
+      if ! git show --no-color --no-ext-diff "${MERGE_SHOW_ARGS[@]}" "${_merge_sha}" > "${MERGE_DIFF_TMP}" 2>&1; then
+        MERGE_SHOW_OUTPUT="$(cat "${MERGE_DIFF_TMP}")"
+        rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
+        print_sanitized_gha_log "${MERGE_SHOW_OUTPUT}" stderr
+        post_fail_to_pr setup-error "Could not read merge commit ${_merge_sha} for the authoritative secret scan"
+      fi
+      if ! patch_added_lines < "${MERGE_DIFF_TMP}" > "${MERGE_ADDED_TMP}"; then
+        rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
+        post_fail_to_pr setup-error "Could not extract added lines of merge commit ${_merge_sha} for the authoritative secret scan"
+      fi
+      if ! MERGE_GITLEAKS_OUTPUT="$(gitleaks detect --pipe --redact < "${MERGE_ADDED_TMP}" 2>&1)"; then
+        rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
+        print_sanitized_gha_log "${MERGE_GITLEAKS_OUTPUT}" stderr
+        post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
+      fi
+    done <<< "${MERGE_COMMITS_IN_RANGE}"
+    # `--cc` omits any path whose merge-result blob matches *any* parent —
+    # including an older-but-still-trusted target commit whose tree already
+    # differs from the current TRUSTED_TARGET_SHA tip (e.g. a secret since
+    # deleted from the tip). The ancestor check above only proves each extra
+    # parent is *somewhere* in the target's history, not that its content
+    # matches the current tip, so a resurrected blob can hide behind `--cc`.
+    # Close that gap with a direct diff of the current tip against HEAD:
+    # anything HEAD carries that the tip does not (including a resurrected
+    # blob) shows up here regardless of which parent's content it matches.
+    if [ "${_any_merge_used_cc}" = true ]; then
+      echo "Combined-diff (--cc) used for at least one merge — additionally scanning content in HEAD not on the current target tip"
+      if ! git diff --no-color --no-ext-diff "${TRUSTED_TARGET_SHA}" HEAD > "${MERGE_DIFF_TMP}" 2>&1; then
+        MERGE_SHOW_OUTPUT="$(cat "${MERGE_DIFF_TMP}")"
+        rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
+        print_sanitized_gha_log "${MERGE_SHOW_OUTPUT}" stderr
+        post_fail_to_pr setup-error "Could not diff HEAD against the trusted target for the authoritative secret scan"
+      fi
+      if ! patch_added_lines < "${MERGE_DIFF_TMP}" > "${MERGE_ADDED_TMP}"; then
+        rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
+        post_fail_to_pr setup-error "Could not extract added lines of HEAD against the trusted target for the authoritative secret scan"
+      fi
+      if ! MERGE_GITLEAKS_OUTPUT="$(gitleaks detect --pipe --redact < "${MERGE_ADDED_TMP}" 2>&1)"; then
+        rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
+        print_sanitized_gha_log "${MERGE_GITLEAKS_OUTPUT}" stderr
+        post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
+      fi
+    fi
+    rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
+  fi
+
+  # Commit messages. `gitleaks detect --pipe` of the added lines above (and
+  # the patch-based history scan) never sees commit messages, so scan them
+  # separately — including merge commit messages, which were scanned as a
+  # side effect of piping the raw `git show` output before issue #1801.
+  # Author and committer identity are scanned alongside each message: no
+  # other check sees them, and %B alone omits them (issue #1845).
+  # Materialize to a file for the same SIGPIPE reason as above.
+  COMMIT_MSG_TMP="$(mktemp)"
+  if ! git log --no-color --format='%an <%ae>%n%cn <%ce>%n%B' \
+    "${SCAN_RANGE}" "^${TRUSTED_TARGET_SHA}" > "${COMMIT_MSG_TMP}" 2>&1; then
+    COMMIT_MSG_OUTPUT="$(cat "${COMMIT_MSG_TMP}")"
+    rm -f "${COMMIT_MSG_TMP}"
+    print_sanitized_gha_log "${COMMIT_MSG_OUTPUT}" stderr
+    post_fail_to_pr setup-error "Could not read commit messages in ${SCAN_RANGE} for the authoritative secret scan"
+  fi
+  if ! COMMIT_MSG_GITLEAKS_OUTPUT="$(gitleaks detect --pipe --redact < "${COMMIT_MSG_TMP}" 2>&1)"; then
+    rm -f "${COMMIT_MSG_TMP}"
+    print_sanitized_gha_log "${COMMIT_MSG_GITLEAKS_OUTPUT}" stderr
+    post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
+  fi
+  rm -f "${COMMIT_MSG_TMP}"
   echo "Secret scan passed — no leaks in agent's commit(s)"
 
   # -------------------------------------------------------------------------
-  # 1b. Reject Signed-off-by trailers
+  # 1b. Strip Signed-off-by trailers
   #
-  # Agents must never produce Signed-off-by trailers. DCO is a human
-  # attestation — the DCO app already waives the check for bot authors.
-  # The bot noreply email makes the trailer ~90 characters, which causes
-  # gitlint body-max-line-length failures in repos with a 72-char limit.
+  # Agents must not sign off: DCO waives bot authors, and the bot noreply
+  # address makes the trailer ~90 chars, failing gitlint body-max-line-length.
+  # Strip it and continue; fail only if one survives the rewrite.
   # -------------------------------------------------------------------------
   echo "Checking for Signed-off-by trailers in agent's commit(s)..."
-  if git log --format='%b' "${SCAN_RANGE}" | grep -q '^Signed-off-by:'; then
-    post_fail_to_pr signed-off-by \
-      "Agent commit contains a Signed-off-by trailer. Agents must not use 'git commit -s' or append Signed-off-by trailers."
+  # SCAN_RANGE widens to merge-base on the rebase path, so it can cover human
+  # commits; the helpers scope count and rewrite to agent-authored ones.
+  _signoff_count="$(signoff_count_range "${SCAN_RANGE}")"
+  if [ "${_signoff_count}" -gt 0 ]; then
+    gha_echo warning "Found Signed-off-by trailer(s) in ${_signoff_count} agent commit(s) — stripping"
+
+    if ! SIGNOFF_STRIP_ERROR="$(signoff_strip_range "${SCAN_RANGE}" 2>&1 >/dev/null)"; then
+      post_fail_to_pr signoff-rewrite-failed \
+        "Failed to strip Signed-off-by trailer(s) from agent commit(s): ${SIGNOFF_STRIP_ERROR}"
+    fi
+
+    # Re-scan: fail only if a trailer survives a rewrite that reported success
+    if signoff_present_in_range "${SCAN_RANGE}"; then
+      post_fail_to_pr signed-off-by \
+        "Signed-off-by trailer persists after rewrite attempt. Manual intervention required."
+    fi
+    SIGNOFF_STRIPPED=true
+    SIGNOFF_STRIPPED_COUNT="${_signoff_count}"
+    echo "Signed-off-by trailer(s) removed from ${_signoff_count} agent commit(s)"
+  else
+    echo "Signed-off-by scan passed — no trailers in agent's commit(s)"
   fi
-  echo "Signed-off-by scan passed — no trailers in agent's commit(s)"
 fi
 
 # ---------------------------------------------------------------------------
 # 2. Auto-install pre-commit tool dependencies
 # ---------------------------------------------------------------------------
-SCRIPT_DIR_POST="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-RESOLVE_SCRIPT="${SCRIPT_DIR_POST}/resolve-precommit-tools.py"
-INSTALL_SCRIPT="${SCRIPT_DIR_POST}/install-precommit-tools.sh"
-
-# Fallback: these companion scripts were never migrated into this repo
-# during the ADR 0058 extraction, so the BASH_SOURCE-relative lookup above
-# always misses. In current fullsend reusable-workflow layouts, the
-# "Prepare workspace" step typically materializes scripts/ at
-# ${GITHUB_WORKSPACE}/scripts/ (per-org) or ${GITHUB_WORKSPACE}/.fullsend/scripts/
-# (per-repo) — see fullsend-ai/.fullsend reusable workflows. Try those paths
-# when the BASH_SOURCE-relative lookup misses.
-if [ ! -f "${RESOLVE_SCRIPT}" ] || [ ! -f "${INSTALL_SCRIPT}" ]; then
-  if [ -n "${GITHUB_WORKSPACE:-}" ]; then
-    for _ws_candidate in "${GITHUB_WORKSPACE}/scripts" "${GITHUB_WORKSPACE}/.fullsend/scripts"; do
-      if [ -f "${_ws_candidate}/resolve-precommit-tools.py" ] \
-         && [ -f "${_ws_candidate}/install-precommit-tools.sh" ]; then
-        RESOLVE_SCRIPT="${_ws_candidate}/resolve-precommit-tools.py"
-        INSTALL_SCRIPT="${_ws_candidate}/install-precommit-tools.sh"
-        break
-      fi
-    done
-  fi
-fi
-
-# Warn instead of silently skipping when the repo needs the auto-install but
-# the companions are missing everywhere — a silent skip here surfaces later
-# as a confusing "Executable X not found" pre-commit failure.
-if [ -f .pre-commit-config.yaml ] \
-   && { [ ! -f "${RESOLVE_SCRIPT}" ] || [ ! -f "${INSTALL_SCRIPT}" ]; }; then
-  gha_echo warning "Pre-commit tool auto-install skipped: companion scripts not found"
-  gha_echo warning "Expected ${RESOLVE_SCRIPT} and ${INSTALL_SCRIPT}"
-  gha_echo warning "Pre-commit hooks requiring system tools (e.g. lychee) may fail"
-fi
-
-if [ -f .pre-commit-config.yaml ] \
-   && [ -f "${RESOLVE_SCRIPT}" ] \
-   && [ -f "${INSTALL_SCRIPT}" ]; then
-  MANIFEST="$(mktemp)"
-  LOCAL_REG="$(mktemp)"
-  RESOLVE_ARGS=(".")
-  if git show "origin/${TARGET_BRANCH}:.pre-commit-tools.yaml" > "${LOCAL_REG}" 2>/dev/null; then
-    RESOLVE_ARGS+=("--local-registry" "${LOCAL_REG}")
-  fi
-  if python3 "${RESOLVE_SCRIPT}" "${RESOLVE_ARGS[@]}" > "${MANIFEST}"; then
-    if [ -s "${MANIFEST}" ] && jq -e '.tools | length > 0' "${MANIFEST}" >/dev/null 2>&1; then
-      bash "${INSTALL_SCRIPT}" "${MANIFEST}"
-    fi
-  else
-    gha_echo warning "Pre-commit tool resolution failed — continuing without auto-install"
-  fi
-  rm -f "${MANIFEST}" "${LOCAL_REG}"
-fi
+precommit_install_deps "${TARGET_BRANCH}" "${TRUSTED_TARGET_SHA:-origin/${TARGET_BRANCH}}"
 export PATH="${HOME}/.local/bin:${PATH}"
 
 # ---------------------------------------------------------------------------
 # 3. Authoritative pre-commit check (only if pushing)
 # ---------------------------------------------------------------------------
-if [ "${NO_PUSH}" = "false" ] && [ -f .pre-commit-config.yaml ]; then
+if [ "${NO_PUSH}" = "false" ]; then
   echo "Running authoritative pre-commit on agent's changed files..."
 
-  if ! command -v pre-commit >/dev/null 2>&1; then
-    pip install "pre-commit==4.5.1" 2>/dev/null \
-      || pip3 install "pre-commit==4.5.1" 2>/dev/null \
-      || pipx install "pre-commit==4.5.1" 2>/dev/null \
-      || gha_echo warning "Failed to install pre-commit"
+  changed_array=()
+  while IFS= read -r _changed_line; do
+    changed_array+=("${_changed_line}")
+  done <<< "${BRANCH_CHANGED_FILES}"
+
+  SCAN_RANGE="${DIFF_BASE}..HEAD"
+
+  # Use a first-parent range for the autofix re-scan: a forge-conflict merge
+  # (issue #1518) keeps DIFF_BASE an ancestor of HEAD, so the re-scan would
+  # otherwise walk the merge's second parent and can fail on historical
+  # target-branch secrets unrelated to this PR.
+  PRECOMMIT_SCAN_RANGE="${SCAN_RANGE}"
+  if [ -n "${MERGE_COMMITS_IN_RANGE}" ]; then
+    PRECOMMIT_SCAN_RANGE="--first-parent ${SCAN_RANGE}"
   fi
+  precommit_run_gate changed_array "${PRECOMMIT_SCAN_RANGE}" "${TARGET_BRANCH}" "${MERGE_BASE}" "${TRUSTED_TARGET_SHA}"
 
-  if command -v pre-commit >/dev/null 2>&1; then
-    # SYNC: parallel retry block in post-code.sh section 5 — keep structure
-    #       in sync (variable names differ: BRANCH_CHANGED_FILES here vs
-    #       CHANGED_FILES there; SCAN_RANGE scopes differ by design).
-    changed_array=()
-    while IFS= read -r _changed_line; do
-      changed_array+=("${_changed_line}")
-    done <<< "${BRANCH_CHANGED_FILES}"
-    PRECOMMIT_OUTPUT=""
-    if PRECOMMIT_OUTPUT="$(pre-commit run --files "${changed_array[@]}" 2>&1)"; then
-      print_sanitized_gha_log "${PRECOMMIT_OUTPUT}"
-      echo "Pre-commit passed — all hooks clean"
-    else
-      print_sanitized_gha_log "${PRECOMMIT_OUTPUT}"
-      # Single retry only — do not convert to a loop without adding a cap.
-      # Scope detection/staging to changed_array so hooks can't inject files
-      # outside the pre-commit scope into the commit.
-      if git diff --name-only -- "${changed_array[@]}" | grep -q .; then
-        gha_echo warning "Pre-commit hooks auto-fixed files — re-staging and retrying"
-        echo "Auto-fixed files:"
-        git diff --name-only -- "${changed_array[@]}" | sed 's/^/  /'
-        git diff --name-only -z -- "${changed_array[@]}" | xargs -0 -r git add --
-        git commit --amend --no-edit
-
-        echo "Re-running secret scan on amended commit..."
-        GITLEAKS_OUTPUT=""
-        if ! GITLEAKS_OUTPUT="$(gitleaks detect --source . --log-opts="${SCAN_RANGE}" --redact 2>&1)"; then
-          print_sanitized_gha_log "${GITLEAKS_OUTPUT}" stderr
-          post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
-        fi
-        if git log --format='%b' "${SCAN_RANGE}" | grep -q '^Signed-off-by:'; then
-          post_fail_to_pr signed-off-by \
-            "Amended commit contains a Signed-off-by trailer after pre-commit auto-fix."
-        fi
-
-        if [ -n "${MERGE_BASE}" ]; then
-          BRANCH_CHANGED_FILES="$(git diff --name-only "${MERGE_BASE}..HEAD")"
-        else
-          BRANCH_CHANGED_FILES="$(git diff --name-only "origin/${TARGET_BRANCH}..HEAD" 2>/dev/null \
-            || git diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
-        fi
-        if [ -z "${BRANCH_CHANGED_FILES}" ]; then
-          post_fail_to_pr pre-commit-blocked \
-            "Pre-commit hooks removed all changes; commit is now empty."
-        fi
-        changed_array=()
-        while IFS= read -r _changed_line; do
-          changed_array+=("${_changed_line}")
-        done <<< "${BRANCH_CHANGED_FILES}"
-        PRECOMMIT_RETRY_OUTPUT=""
-        if PRECOMMIT_RETRY_OUTPUT="$(pre-commit run --files "${changed_array[@]}" 2>&1)"; then
-          print_sanitized_gha_log "${PRECOMMIT_RETRY_OUTPUT}"
-          if git diff --name-only -- "${changed_array[@]}" | grep -q .; then
-            post_fail_to_pr pre-commit-blocked \
-              "Retry pre-commit left additional unstaged changes; committed content would diverge from what pre-commit validated."
-          fi
-          echo "Pre-commit passed after auto-fix re-stage"
-        else
-          print_sanitized_gha_log "${PRECOMMIT_RETRY_OUTPUT}"
-          post_fail_to_pr pre-commit-blocked "${PRECOMMIT_RETRY_OUTPUT}"
-        fi
-      else
-        post_fail_to_pr pre-commit-blocked "${PRECOMMIT_OUTPUT}"
-      fi
-    fi
-  else
-    gha_echo warning "pre-commit not available — skipping authoritative check"
+  if [ "${PRECOMMIT_GATE_SECRET_FAIL}" = "true" ]; then
+    post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
   fi
-fi
-
-# ---------------------------------------------------------------------------
-# 4. Push branch (only if we have commits)
-# ---------------------------------------------------------------------------
-if [ "${NO_PUSH}" = "false" ]; then
-  git remote set-url origin \
-    "https://x-access-token:${PUSH_TOKEN}@github.com/${REPO_FULL_NAME}.git"
-
-  # Plain push first. Falls back to --force-with-lease when the push
-  # is rejected (non-fast-forward), which happens after a rebase — the
-  # agent rewrote history so the remote branch diverged. force-with-lease
-  # is safe: it still rejects if someone else pushed in the meantime.
-  echo "Pushing branch ${BRANCH}..."
-  PUSH_OUTPUT="$(git push -u origin -- "${BRANCH}" 2>&1)" && PUSH_RC=0 || PUSH_RC=$?
-  print_sanitized_gha_log "${PUSH_OUTPUT}"
-
-  if [ "${PUSH_RC}" -ne 0 ]; then
-    if echo "${PUSH_OUTPUT}" | grep -qi "non-fast-forward\|rejected\|fetch first"; then
-      gha_echo warning "Plain push failed (non-fast-forward) — retrying with --force-with-lease"
-      FORCE_PUSH_OUTPUT=""
-      if ! FORCE_PUSH_OUTPUT="$(git push --force-with-lease -u origin -- "${BRANCH}" 2>&1)"; then
-        print_sanitized_gha_log "${FORCE_PUSH_OUTPUT}"
-        PUSH_CATEGORY="$(categorize_push_failure "${PUSH_OUTPUT}
-${FORCE_PUSH_OUTPUT}")"
-        post_fail_to_pr "${PUSH_CATEGORY}" "${PUSH_OUTPUT}
-${FORCE_PUSH_OUTPUT}"
-      fi
-      print_sanitized_gha_log "${FORCE_PUSH_OUTPUT}"
-    else
-      PUSH_CATEGORY="$(categorize_push_failure "${PUSH_OUTPUT}")"
-      post_fail_to_pr "${PUSH_CATEGORY}" "${PUSH_OUTPUT}"
-    fi
+  if [ "${PRECOMMIT_GATE_SIGNOFF_FAIL}" = "true" ]; then
+    post_fail_to_pr "${PRECOMMIT_GATE_CATEGORY}" "${PRECOMMIT_GATE_DETAIL}"
   fi
-  echo "Branch ${BRANCH} pushed successfully"
-fi
-
-# ---------------------------------------------------------------------------
-# 5. Process structured output (agent-result.json)
-# ---------------------------------------------------------------------------
-export GH_TOKEN="${PUSH_TOKEN}"
-
-# Locate process-fix-result.py relative to this script, with workspace fallback
-# (see the "Auto-install pre-commit tool dependencies" comment above — this
-# companion script was never migrated into this repo either).
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROCESS_SCRIPT="${SCRIPT_DIR}/process-fix-result.py"
-
-if [ ! -f "${PROCESS_SCRIPT}" ]; then
-  if [ -n "${GITHUB_WORKSPACE:-}" ]; then
-    for _ws_candidate in "${GITHUB_WORKSPACE}/scripts" "${GITHUB_WORKSPACE}/.fullsend/scripts"; do
-      if [ -f "${_ws_candidate}/process-fix-result.py" ]; then
-        PROCESS_SCRIPT="${_ws_candidate}/process-fix-result.py"
-        break
-      fi
-    done
+  if [ "${PRECOMMIT_GATE_RESULT}" = "fail" ]; then
+    post_fail_to_pr "${PRECOMMIT_GATE_CATEGORY}" "${PRECOMMIT_GATE_DETAIL}"
   fi
 fi
 
@@ -909,6 +4242,10 @@ fi
 # on the runner — not by the sandbox or the agent. No containment check
 # (realpath / prefix guard) is applied here; the value is trusted from the
 # external harness. If the trust model changes, add a realpath prefix check.
+#
+# Located here (before the push section) rather than down in "5. Process
+# structured output" because the rebase-skip check below needs
+# rebased_onto_target from this same file — see issue #565.
 if [ -n "${FULLSEND_VALIDATED_ITERATION_DIR:-}" ]; then
   if [ -f "${FULLSEND_VALIDATED_ITERATION_DIR}/agent-result.json" ]; then
     RESULT_FILE="${FULLSEND_VALIDATED_ITERATION_DIR}/agent-result.json"
@@ -927,28 +4264,766 @@ else
   done
 fi
 
+# Did this run's fix agent actually execute `git rebase origin/<target>` to
+# completion (agents/fix.md's "How to rebase" step 4/5, human-requested only)?
+# Read straight from agent-result.json rather than inferring from branch
+# topology: a GitLab MR reconstruction produces the exact same ancestry
+# (target branch reachable from HEAD, HEAD diverged from the real remote PR
+# tip) whenever the target has moved past the commit the remote branch was
+# built from — the ordinary "stale PR" case — with no rebase ever requested.
+# jq failures (missing file, invalid JSON, field absent) all fall through to
+# "false", the fail-closed default — see issue #565.
+AGENT_REBASED_ONTO_TARGET=false
+AGENT_HISTORY_REWRITTEN=false
+AGENT_MERGED_TARGET=false
+if [ -n "${RESULT_FILE}" ] && [ -f "${RESULT_FILE}" ]; then
+  AGENT_REBASED_ONTO_TARGET="$(jq -r 'if .rebased_onto_target == true then "true" else "false" end' "${RESULT_FILE}" 2>/dev/null || echo false)"
+  [ "${AGENT_REBASED_ONTO_TARGET}" = "true" ] || AGENT_REBASED_ONTO_TARGET=false
+  AGENT_HISTORY_REWRITTEN="$(jq -r 'if .history_rewritten == true then "true" else "false" end' "${RESULT_FILE}" 2>/dev/null || echo false)"
+  [ "${AGENT_HISTORY_REWRITTEN}" = "true" ] || AGENT_HISTORY_REWRITTEN=false
+  AGENT_MERGED_TARGET="$(jq -r 'if .merged_target == true then "true" else "false" end' "${RESULT_FILE}" 2>/dev/null || echo false)"
+  [ "${AGENT_MERGED_TARGET}" = "true" ] || AGENT_MERGED_TARGET=false
+fi
+
+# A non-bot TRIGGER_SOURCE only proves a human triggered *this run* — it
+# says nothing about whether that run's /fs-fix instruction actually asked
+# for a rebase. Any other human instruction (or a bot/no-instruction run)
+# must not be able to authorize the origin/BRANCH rebase skip below, even
+# if rebased_onto_target:true was set (by a confused agent or prompt
+# injection) — see the medium-severity auth-bypass finding on PR #1296.
+# HUMAN_INSTRUCTION is set by the triggering workflow from the literal PR/MR
+# comment before the sandbox exists, so — unlike agent-result.json — the
+# sandboxed fix agent cannot influence it during its own run.
+HUMAN_REBASE_REQUESTED=false
+if ! is_bot_user "${TRIGGER_SOURCE}" && is_human_rebase_request "${HUMAN_INSTRUCTION:-}"; then
+  HUMAN_REBASE_REQUESTED=true
+fi
+
+# Runner-side forge conflict query (issue #1518). agent-result.json is
+# sandbox-written; the skip below must not trust merged_target /
+# rebased_onto_target from a bot-triggered run unless this independently
+# verified signal is true. Approval/check gating, a stale branch, and
+# unknown API responses are not conflicts.
+FIX_CONFLICT_STRATEGY="$(fix_conflict_update_strategy)"
+FORGE_PR_HAS_CONFLICT=false
+FORGE_PR_MERGE_STATE="$(forge_get_pr_merge_state "${PR_NUMBER}" 2>/dev/null || echo unknown)"
+if forge_pr_has_merge_conflict "${PR_NUMBER}"; then
+  FORGE_PR_HAS_CONFLICT=true
+fi
+echo "Forge mergeability: state=${FORGE_PR_MERGE_STATE} conflict=${FORGE_PR_HAS_CONFLICT} strategy=${FIX_CONFLICT_STRATEGY}"
+
+# Same trust boundary for squash/redo: history_rewritten in agent-result.json
+# is sandbox-written. Only a harness-captured human squash or redo instruction
+# may authorize skipping replay onto origin/BRANCH (issue #1332).
+HUMAN_HISTORY_REWRITE_REQUESTED=false
+if ! is_bot_user "${TRIGGER_SOURCE}" && is_human_history_rewrite_request "${HUMAN_INSTRUCTION:-}"; then
+  HUMAN_HISTORY_REWRITE_REQUESTED=true
+fi
+
+# Squash and redo/reset verify differently below (agents/fix.md "Rewrite
+# fix-agent history"): a squash now targets the whole PR and must land as a
+# single commit, so per-commit preservation no longer applies to it, while
+# redo/reset still only discards the contiguous fix-agent suffix and must
+# still preserve every commit below it. Compute both independently — never
+# both true at once from a real single-phrase instruction, but an agent that
+# misreads an ambiguous combined request as history_rewritten:true must still
+# fall through to the stricter (preservation) path below, not the looser one.
+HUMAN_SQUASH_REQUESTED=false
+HUMAN_RESET_REQUESTED=false
+if ! is_bot_user "${TRIGGER_SOURCE}"; then
+  if is_human_squash_request "${HUMAN_INSTRUCTION:-}"; then
+    HUMAN_SQUASH_REQUESTED=true
+  fi
+  if is_human_reset_request "${HUMAN_INSTRUCTION:-}"; then
+    HUMAN_RESET_REQUESTED=true
+  fi
+fi
+
+# The fix agent's own git identity (harness/fix.yaml sets GIT_AUTHOR_NAME to
+# this literal for the sandbox). GIT_BOT_EMAIL alone is not sufficient to
+# identify fix-agent commits: harness/code.yaml gives the code agent the
+# same ${GIT_BOT_EMAIL}, differing only by name (fullsend-code). This
+# script runs on the runner, which does not inherit the sandbox's
+# GIT_AUTHOR_NAME, so the fix-agent identity is hardcoded here rather than
+# read from the environment.
+FIX_AGENT_GIT_NAME="fullsend-fix"
+
+# history_rewrite_preserves_remote_human_commits — 0 when every commit on
+# origin/BRANCH since it diverged from origin/TARGET_BRANCH that is NOT
+# authored by this fix agent (email + name, not email alone — see
+# FIX_AGENT_GIT_NAME above; author per commit_author_identity) is still
+# present in local HEAD, either as an
+# exact-SHA ancestor, or as an equivalent commit recognized by one of two
+# fallbacks:
+#   - same tree + same author identity — tolerates GitLab MR reconstruction,
+#     where local history is rebuilt from API content and gets different
+#     commit SHAs even when the tree/author content is identical.
+#   - same author identity + same patch-id — tolerates a genuine rebase,
+#     which reapplies the commit's patch onto a new base tree. The
+#     resulting commit's full tree then differs from the original whenever
+#     the new base touched other files, even though the author's own change
+#     was preserved intact; patch-id (the diff the commit introduces) is
+#     the quantity a rebase actually preserves, unlike the full tree.
+# Fail closed when the agent identity is unknown (cannot tell humans/code-
+# agent from this fix agent) or when a non-fix-agent commit would be lost
+# by publishing the rewrite.
+#
+# Sets the global HISTORY_REWRITE_PATCH_ID_ONLY_MATCH to "true" when at
+# least one remote commit was only recognized via the patch-id fallback
+# (never as an exact-SHA ancestor nor via the same-tree fallback). The
+# patch-id fallback alone is consistent with a genuine rebase having
+# happened, not merely a reconstruction or merge — callers that trust this
+# function to authorize a *merge*-only skip must additionally require
+# explicit rebase authorization (FIX_CONFLICT_STRATEGY=rebase or
+# HUMAN_REBASE_REQUESTED) whenever this flag is "true", or a rebase could
+# be disguised as a merge (see the auth-bypass class of finding on PR
+# #1296, and the merged_target GitLab-reconstruction fallback below).
+history_rewrite_preserves_remote_human_commits() {
+  local bot remote_ref target_ref mb sha author_email author_name tree patch_id candidate candidate_name candidate_email candidate_patch_id candidate_tree
+  HISTORY_REWRITE_PATCH_ID_ONLY_MATCH=false
+  bot="$(signoff_bot_email)"
+  if [ -z "${bot}" ]; then
+    echo "history-rewrite: agent git identity unavailable; refusing to publish rewrite" >&2
+    return 1
+  fi
+  remote_ref="origin/${BRANCH}"
+  target_ref="${TRUSTED_TARGET_SHA:-origin/${TARGET_BRANCH}}"
+  mb="$(git merge-base "${target_ref}" "${remote_ref}" 2>/dev/null)" || {
+    echo "history-rewrite: could not compute merge-base of ${target_ref} and ${remote_ref}" >&2
+    return 1
+  }
+  for sha in $(git rev-list "${mb}..${remote_ref}" 2>/dev/null || true); do
+    IFS=$'\t' read -r author_name author_email <<< "$(commit_author_identity "${sha}")"
+    if [ "${author_email}" != "${bot}" ] || [ "${author_name}" != "${FIX_AGENT_GIT_NAME}" ]; then
+      if git merge-base --is-ancestor "${sha}" HEAD 2>/dev/null; then
+        continue
+      fi
+      tree="$(git log -1 --format='%T' "${sha}" 2>/dev/null)"
+      if [ -n "${tree}" ]; then
+        # Candidates are restricted to the range being published
+        # (target_ref..HEAD), not all of HEAD's ancestry — same rationale
+        # as the patch-id loop below: HEAD also contains target-branch
+        # history up to the fork point (the caller requires that fork
+        # point to be an ancestor of HEAD), and a same-tree-and-author
+        # commit already inherited from the target branch proves nothing
+        # about whether this PR's own commit survived the rewrite.
+        # Matching is done with exact field equality rather than
+        # `grep -qF` against a bare "tree name email" string, which is an
+        # unanchored substring match.
+        while IFS=$'\t' read -r candidate candidate_tree; do
+          [ -n "${candidate_tree}" ] || continue
+          [ "${candidate_tree}" = "${tree}" ] || continue
+          IFS=$'\t' read -r candidate_name candidate_email <<< "$(commit_author_identity "${candidate}")"
+          [ "${candidate_name}" = "${author_name}" ] || continue
+          [ "${candidate_email}" = "${author_email}" ] || continue
+          continue 2
+        done < <(git log --format='%H%x09%T' "${target_ref}..HEAD" 2>/dev/null)
+      fi
+      patch_id="$(git show "${sha}" 2>/dev/null | git patch-id --stable 2>/dev/null | awk '{print $1}')"
+      if [ -n "${patch_id}" ]; then
+        # Candidates are restricted to the range being published
+        # (target_ref..HEAD), not all of HEAD's ancestry: HEAD also
+        # contains target-branch history up to the fork point (the
+        # caller requires that fork point to be an ancestor of HEAD),
+        # and a same-author commit already inherited from the target
+        # branch proves nothing about whether this PR's own commit
+        # survived the rewrite. Matching is done with exact string
+        # equality on %an/%ae rather than `git log --author=`, which
+        # treats the name as an unanchored regex.
+        while IFS= read -r candidate; do
+          [ -n "${candidate}" ] || continue
+          IFS=$'\t' read -r candidate_name candidate_email <<< "$(commit_author_identity "${candidate}")"
+          [ "${candidate_name}" = "${author_name}" ] || continue
+          [ "${candidate_email}" = "${author_email}" ] || continue
+          candidate_patch_id="$(git show "${candidate}" 2>/dev/null | git patch-id --stable 2>/dev/null | awk '{print $1}')"
+          if [ -n "${candidate_patch_id}" ] && [ "${candidate_patch_id}" = "${patch_id}" ]; then
+            HISTORY_REWRITE_PATCH_ID_ONLY_MATCH=true
+            continue 2
+          fi
+        done < <(git log --format='%H' "${target_ref}..HEAD" 2>/dev/null)
+      fi
+      echo "history-rewrite: commit ${sha} (author ${author_name} <${author_email}>) on ${remote_ref} is not an ancestor of HEAD and has no equivalent (tree+author or patch-id+author) commit in HEAD" >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Recovery patch (failure path)
+#
+# When the final push attempt fails (after the --force-with-lease retry,
+# where one runs), the fix agent's work exists only in the extracted repo,
+# which is discarded with the runner. report_post_failure_to_pr calls this
+# hook under `|| true`; it saves the work as a patch via recovery_capture
+# (lib/recovery-patch.lib.sh). No other failure saves a patch: a retry that
+# succeeds, a run with nothing to push, and any failure after the push leave
+# FIX_RECOVERY_PUSH_FAILED false.
+#
+# The baseline is PRE_AGENT_HEAD (the PR head before this run, set by the
+# workflow), only while it is an ancestor of both the agent's HEAD and the
+# HEAD the push tried to publish, the run added no merge commit, and HEAD
+# holds no remote PR commits it lacks. The patch then holds only this run's
+# changes and applies to that PR head. DIFF_BASE is not used: after a
+# rebase it falls back to the merge base with the target, which would
+# replay the PR's earlier commits. Otherwise no patch is written.
+# ---------------------------------------------------------------------------
+FIX_RECOVERY_PUSH_FAILED=false
+
+post_failure_capture_recovery() {
+  local category="$1" base="" remote_tip="" merges=""
+  # shellcheck disable=SC2034  # read by build_post_failure_comment
+  POST_FAILURE_RECOVERY_NOTE=""
+  # shellcheck disable=SC2034  # read by build_post_failure_comment
+  POST_FAILURE_RECOVERY_PATCH=""
+  if [ "${FIX_RECOVERY_PUSH_FAILED}" != "true" ]; then
+    return 0
+  fi
+
+  if [ -n "${PRE_AGENT_HEAD:-}" ]; then
+    base="$(git rev-parse -q --verify "${PRE_AGENT_HEAD}^{commit}" 2>/dev/null)" || base=""
+  fi
+  if [ -z "${base}" ]; then
+    recovery_unavailable "the pull request head before this run could not be resolved, so the patch could not be limited to this run's changes"
+    return 0
+  fi
+  if [ -z "${FIX_AGENT_HEAD}" ] \
+     || ! git merge-base --is-ancestor "${base}" "${FIX_AGENT_HEAD}" 2>/dev/null \
+     || ! git merge-base --is-ancestor "${base}" HEAD 2>/dev/null; then
+    recovery_unavailable "the pull request head before this run (\`${base}\`) is not an ancestor of the branch, as after a rebase or history rewrite, so the patch could not be limited to this run's changes"
+    return 0
+  fi
+  # A patch flattens a merge, replaying the merged-in changes as if this
+  # run had written them.
+  if ! merges="$(git rev-list --merges "${base}..HEAD" 2>/dev/null)" || [ -n "${merges}" ]; then
+    recovery_unavailable "this run's commits include a merge, which a patch cannot reproduce without replaying the merged changes"
+    return 0
+  fi
+  # The pre-push rebase onto origin/${BRANCH} brings in commits pushed to
+  # the PR during this run. They are already on the PR, so refuse rather
+  # than replay them. This check can only refuse a patch, never widen one.
+  remote_tip="$(git rev-parse -q --verify "refs/remotes/origin/${BRANCH}^{commit}" 2>/dev/null)" || remote_tip=""
+  if [ -n "${remote_tip}" ] \
+     && git merge-base --is-ancestor "${remote_tip}" HEAD 2>/dev/null \
+     && ! git merge-base --is-ancestor "${remote_tip}" "${base}" 2>/dev/null; then
+    recovery_unavailable "the branch includes commits pushed to the pull request during this run, so the patch could not be limited to this run's changes"
+    return 0
+  fi
+
+  recovery_capture "${category}" "${base}" fix "${PR_NUMBER}"
+}
+
+# ---------------------------------------------------------------------------
+# 4. Push branch (only if we have commits)
+# ---------------------------------------------------------------------------
+if [ "${NO_PUSH}" = "false" ]; then
+  forge_set_push_remote "${PUSH_TOKEN}"
+
+  # Ensure local branch is up-to-date with the remote. On GitLab, the
+  # sandbox cannot git-fetch the source branch, so the agent reconstructs
+  # it from API content — the resulting commit history diverges from the
+  # remote. Fetching and rebasing here makes the push a fast-forward.
+  # Fetching also gives --force-with-lease a valid remote-tracking baseline
+  # (without it the lease has stale/empty info and is rejected).
+  # On GitHub this is a no-op when history already matches.
+  #
+  # The + refspec force-updates the tracking ref: a reconstructed local
+  # origin/<branch> is not an ancestor of the real remote tip, so a
+  # non-forced fetch of the tracking ref would fail.
+  echo "Fetching remote branch ${BRANCH} before push..."
+  FETCH_OUTPUT="$(git fetch origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" 2>&1)" && FETCH_RC=0 || FETCH_RC=$?
+  if [ "${FETCH_RC}" -eq 0 ]; then
+    print_sanitized_gha_log "${FETCH_OUTPUT}"
+    # If the agent already rebased onto the PR target (issue #565), replaying
+    # local commits onto the stale remote PR tip would undo that rebase.
+    # Require the agent's own record of having run the rebase
+    # (AGENT_REBASED_ONTO_TARGET, computed above from agent-result.json) —
+    # ancestry alone cannot be trusted here; a GitLab MR reconstruction built
+    # against a target that has since moved on produces this same topology
+    # (HEAD based on origin/TARGET_BRANCH, diverged from origin/BRANCH, target
+    # ahead of the remote PR tip) with no rebase ever requested. The ancestry
+    # checks stay as a secondary guard: GitLab reconstruction of an
+    # up-to-date PR does not match (target is still an ancestor of
+    # origin/BRANCH), so issue #1228 is unchanged.
+    #
+    # AGENT_REBASED_ONTO_TARGET alone is not sufficient: agent-result.json is
+    # written inside the sandbox, which is influenceable by prompt injection
+    # in PR/issue text or a confused agent. agents/fix.md only prompt-instructs
+    # the agent never to set this field on a bot-triggered run — that is not
+    # an enforced control. HUMAN_REBASE_REQUESTED (computed above), by
+    # contrast, is derived from TRIGGER_SOURCE and HUMAN_INSTRUCTION — both
+    # harness-set env vars the sandbox does not control — and is true only
+    # when a human's own /fs-fix text actually asked for a rebase. A merely
+    # non-bot trigger is not enough: an unrelated human /fs-fix instruction
+    # must not authorize this skip (see "Rebase onto the target branch" in
+    # agents/fix.md).
+    SKIP_REMOTE_REBASE=false
+    _skip_target="${TRUSTED_TARGET_SHA:-origin/${TARGET_BRANCH}}"
+    if [ "${AGENT_REBASED_ONTO_TARGET}" = "true" ] \
+      && [ "${HUMAN_REBASE_REQUESTED}" = "true" ] \
+      && git rev-parse --verify "${_skip_target}" >/dev/null 2>&1 \
+      && git merge-base --is-ancestor "${_skip_target}" HEAD 2>/dev/null \
+      && ! git merge-base --is-ancestor "origin/${BRANCH}" HEAD 2>/dev/null \
+      && ! git merge-base --is-ancestor "${_skip_target}" "origin/${BRANCH}" 2>/dev/null; then
+      SKIP_REMOTE_REBASE=true
+      echo "Local HEAD is already based on the pinned target and has diverged from origin/${BRANCH} (target is ahead of the remote PR tip) — skipping rebase onto origin/${BRANCH} to preserve the agent rebase onto the target"
+    fi
+    # Forge-reported conflict (issue #1518). Bot-triggered runs are not
+    # human rebase requests, so HUMAN_REBASE_REQUESTED cannot authorize the
+    # rebase branch below on its own — it only widens that branch's
+    # strategy gate to a human-requested override. The runner re-queries
+    # the forge independently of the sandbox-written merged_target /
+    # rebased_onto_target flags; ancestry still has to show that HEAD
+    # already contains the target. Replaying onto origin/BRANCH would
+    # re-hit the conflict the agent just resolved (a merge commit is
+    # dropped by a default git rebase; a rebase onto the target is undone
+    # by replaying onto the stale PR tip).
+    if [ "${SKIP_REMOTE_REBASE}" = "false" ] && [ "${FORGE_PR_HAS_CONFLICT}" = "true" ]; then
+      if [ "${AGENT_MERGED_TARGET}" = "true" ] || [ "${AGENT_REBASED_ONTO_TARGET}" = "true" ]; then
+        fetch_trusted_target_sha
+        if [ -n "${TRUSTED_TARGET_SHA}" ]; then
+          # Do not require TRUSTED_TARGET_SHA (the *current* target tip,
+          # force-fetched fresh above) to be an ancestor of HEAD. The agent
+          # merged/rebased onto whatever the target tip was when it ran
+          # (fetched by pre-fix.src.sh); if the target fast-forwarded again
+          # during the sandbox's run (up to timeout_minutes), this fetch
+          # observes a newer tip HEAD never saw. Requiring that newer tip in
+          # HEAD would bounce a legitimate merge/rebase into the default
+          # rebase below, which drops the merge commit / undoes the rebase.
+          # Each arm below instead verifies HEAD's own merge/rebase is still
+          # on the current target's line, which tolerates the target moving
+          # further ahead in the meantime.
+          #
+          # merged_target: some first-parent merge introduced since the real
+          # remote PR tip (origin/${BRANCH}, freshly fetched above — not
+          # MERGE_COMMITS_IN_RANGE from section 1, which starts from
+          # DIFF_BASE rather than the remote PR tip) has a second
+          # parent that is an ancestor of the current
+          # TRUSTED_TARGET_SHA — the merged content is still on the target's
+          # line, even if the target has since advanced further.
+          MERGE_TARGET_ANCESTOR_OK=false
+          if [ "${AGENT_MERGED_TARGET}" = "true" ]; then
+            _merged_target_merges="$(git rev-list --first-parent --merges "origin/${BRANCH}..HEAD" 2>/dev/null || true)"
+            while IFS= read -r _pfm_sha; do
+              [ -z "${_pfm_sha}" ] && continue
+              _pfm_parent2="$(git rev-parse "${_pfm_sha}^2" 2>/dev/null)" || continue
+              [ -n "${_pfm_parent2}" ] || continue
+              if git merge-base --is-ancestor "${_pfm_parent2}" "${TRUSTED_TARGET_SHA}" 2>/dev/null; then
+                MERGE_TARGET_ANCESTOR_OK=true
+                break
+              fi
+            done <<< "${_merged_target_merges}"
+          fi
+          # rebased_onto_target: HEAD and the current target tip must share
+          # real history at all (fails closed only when the two histories
+          # are actually unrelated — a resolvable merge-base is always an
+          # ancestor of HEAD).
+          REBASE_TARGET_ANCESTOR_OK=false
+          if [ "${AGENT_REBASED_ONTO_TARGET}" = "true" ]; then
+            _rebase_target_mb="$(git merge-base HEAD "${TRUSTED_TARGET_SHA}" 2>/dev/null)" || _rebase_target_mb=""
+            if [ -n "${_rebase_target_mb}" ] \
+              && git merge-base --is-ancestor "${_rebase_target_mb}" HEAD 2>/dev/null; then
+              REBASE_TARGET_ANCESTOR_OK=true
+            fi
+          fi
+          # merged_target: also require the real remote PR tip
+          # (origin/${BRANCH}, freshly fetched above) to be an ancestor of
+          # HEAD. Containing the target SHA alone is not enough — a GitLab
+          # reconstruction can start from the target branch and trivially
+          # satisfy that check without ever containing the real remote
+          # commits, which the force-push fallback would then drop.
+          if [ "${AGENT_MERGED_TARGET}" = "true" ] \
+            && [ "${MERGE_TARGET_ANCESTOR_OK}" = "true" ] \
+            && git merge-base --is-ancestor "origin/${BRANCH}" HEAD 2>/dev/null; then
+            SKIP_REMOTE_REBASE=true
+            echo "Local HEAD already contains the pinned target via a forge-conflict merge — skipping rebase onto origin/${BRANCH} to preserve the merge commit"
+          # rebased_onto_target: only trust the sandbox-written flag when
+          # the runner-computed strategy actually authorizes a rebase, or a
+          # human's own /fs-fix text explicitly asked for one. Without this,
+          # a bot-triggered run (or an unrelated human /fs-fix instruction)
+          # could force-push over the remote PR tip via this flag even
+          # though the configured strategy is the conservative "merge"
+          # default (see the auth-bypass class of finding on PR #1296).
+          #
+          # REBASE_TARGET_ANCESTOR_OK alone is not sufficient: for related
+          # histories merge-base(HEAD, TRUSTED_TARGET_SHA) is always an
+          # ancestor of HEAD (it only fails for genuinely unrelated
+          # histories, per its own comment above), so it proves HEAD shares
+          # history with the target, not that HEAD still contains the PR's
+          # own commits from origin/${BRANCH}. A sandbox that reset HEAD onto
+          # the bare target tip plus a tree-changing follow-up commit would
+          # satisfy every check above (and the empty-CHANGED_FILES guard
+          # only blocks a bare reset with no follow-up commit) while
+          # dropping every PR commit. Require
+          # history_rewrite_preserves_remote_human_commits, fail closed, the
+          # same content-preservation guarantee the GitLab merged_target
+          # fallback and the squash/redo publish gate already require (see
+          # the high-severity auth-bypass finding on PR #1520).
+          elif [ "${AGENT_REBASED_ONTO_TARGET}" = "true" ] \
+            && [ "${REBASE_TARGET_ANCESTOR_OK}" = "true" ] \
+            && { [ "${FIX_CONFLICT_STRATEGY}" = "rebase" ] || [ "${HUMAN_REBASE_REQUESTED}" = "true" ]; } \
+            && ! git merge-base --is-ancestor "origin/${BRANCH}" HEAD 2>/dev/null \
+            && ! git merge-base --is-ancestor "${TRUSTED_TARGET_SHA}" "origin/${BRANCH}" 2>/dev/null \
+            && history_rewrite_preserves_remote_human_commits; then
+            SKIP_REMOTE_REBASE=true
+            echo "Local HEAD is already based on the pinned target after a forge-conflict rebase — skipping rebase onto origin/${BRANCH} to preserve the agent rebase onto the target"
+          # merged_target / GitLab reconstruction fallback: on GitLab the
+          # sandbox cannot git-fetch the real source branch, so it
+          # reconstructs BRANCH from API content and the resulting merge
+          # commit's ancestry never lines up with origin/${BRANCH}'s real
+          # SHAs, even though the content is equivalent — the ancestor
+          # check above (line 690) can never pass for a genuine GitLab
+          # conflict-merge. A default `git rebase origin/${BRANCH}` below
+          # would then silently drop the merge commit and the conflict
+          # resolution it carries. Detect the reconstruction case without
+          # relying on SHA ancestry into HEAD: PRE_AGENT_HEAD is set by the
+          # runner before the sandbox ever ran (harness/fix.yaml), so it is
+          # not sandbox-influenceable. If origin/${BRANCH} (the real,
+          # freshly-fetched remote tip) is unchanged since PRE_AGENT_HEAD,
+          # nobody pushed anything new to the remote branch during this
+          # run. That alone only proves the remote tip did not move — it
+          # does NOT prove HEAD's reconstruction actually contains what
+          # origin/${BRANCH} has (the same target-SHA-in-HEAD gap the
+          # merged_target ancestry check above exists to close): a
+          # reconstruction that starts from the target, or an API replay
+          # that omits PR-unique commits, would satisfy every check above
+          # without ever containing the real remote commits. Require the
+          # same content-preservation guarantee the squash/redo publish
+          # gate relies on before trusting this fallback; fall through to
+          # the default rebase when it fails.
+          #
+          # This fallback exists only for GitLab's reconstructed-history
+          # model (its justification above is entirely GitLab-specific); a
+          # genuine GitHub merge already satisfies the ancestor-based arm
+          # earlier in this if-chain. Gate on FULLSEND_FORGE=gitlab so a
+          # GitHub run cannot reach it.
+          #
+          # history_rewrite_preserves_remote_human_commits alone is not
+          # sufficient here: it also tolerates a genuine rebase via its
+          # same-author-identity + same-patch-id fallback (documented at
+          # its definition above), which is the exact operation the
+          # sibling rebased_onto_target arm two cases above gates behind
+          # an explicit FIX_CONFLICT_STRATEGY=rebase ||
+          # HUMAN_REBASE_REQUESTED check. Without an equivalent gate here,
+          # a confused or compromised sandboxed agent could actually
+          # rebase onto the target instead of merging, falsely report
+          # merged_target: true, and still satisfy this fallback via the
+          # patch-id path — reaching SKIP_REMOTE_REBASE=true (and the
+          # force-with-lease push path) under the default merge strategy
+          # with no rebase authorization. Require explicit rebase
+          # authorization whenever HISTORY_REWRITE_PATCH_ID_ONLY_MATCH
+          # (set by the helper) shows the patch-id fallback — not the
+          # tree fallback, which is what a genuine reconstruction/merge
+          # actually produces — was needed to preserve a remote commit.
+          #
+          # history_rewrite_preserves_remote_human_commits only proves
+          # origin/${BRANCH}'s own pre-existing human commits survive in
+          # HEAD — it says nothing about whether TRUSTED_TARGET_SHA's
+          # content was ever actually merged in. A reconstruction that
+          # faithfully recreates the original PR branch without
+          # incorporating the target at all can satisfy every conjunct
+          # above (nobody pushed to the remote, the reconstruction's own
+          # commits are preserved) while leaving the conflict unresolved on
+          # the remote. Require MERGE_TARGET_ANCESTOR_OK (computed above,
+          # same as the merged_target ancestor-based arm two cases up) so a
+          # real merge commit whose second parent lands on the trusted
+          # target's line must be present — see the medium-severity
+          # logic-error finding on PR #1520.
+          elif [ "${AGENT_MERGED_TARGET}" = "true" ] \
+            && [ "${MERGE_TARGET_ANCESTOR_OK}" = "true" ] \
+            && [ "${FULLSEND_FORGE}" = "gitlab" ] \
+            && [ "${FIX_CONFLICT_STRATEGY}" = "merge" ] \
+            && [ -n "${PRE_AGENT_HEAD:-}" ] \
+            && [ "$(git rev-parse "origin/${BRANCH}" 2>/dev/null)" = "${PRE_AGENT_HEAD}" ] \
+            && ! git merge-base --is-ancestor "${TRUSTED_TARGET_SHA}" "origin/${BRANCH}" 2>/dev/null \
+            && history_rewrite_preserves_remote_human_commits \
+            && { [ "${HISTORY_REWRITE_PATCH_ID_ONLY_MATCH}" = "false" ] || [ "${HUMAN_REBASE_REQUESTED}" = "true" ]; }; then
+            SKIP_REMOTE_REBASE=true
+            echo "origin/${BRANCH} has not advanced past PRE_AGENT_HEAD (GitLab reconstruction detected) and HEAD preserves origin/${BRANCH}'s content — skipping rebase onto origin/${BRANCH} to preserve the forge-conflict merge"
+          fi
+        fi
+      fi
+    fi
+    # Squash/redo (issue #1332): the agent rewrote the contiguous fix-agent
+    # suffix, so origin/BRANCH is no longer an ancestor of HEAD. Replaying
+    # onto the pre-rewrite remote tip would restore the discarded commits.
+    # Unlike the rebase skip above, this is valid even when the target has
+    # not moved — a squash of an up-to-date PR still diverges. Fail closed
+    # if a human-authored commit on the remote PR would be lost.
+    #
+    # Unlike the rebase skip's origin/TARGET_BRANCH-is-ancestor-of-HEAD
+    # requirement, a squash/redo does not rebase onto the target — it only
+    # rewrites the fix-agent suffix in place on top of the PR's original
+    # fork point. Requiring the (possibly since-advanced) TARGET_BRANCH to
+    # be an ancestor of HEAD would wrongly fail here whenever the target
+    # has moved on, falling through to a rebase onto the stale remote tip
+    # and silently undoing the requested rewrite. Use the PR's recorded
+    # fork point instead — the merge-base of the two remote refs, which is
+    # unaffected both by the local rewrite and by TARGET_BRANCH's later
+    # advancement.
+    #
+    # This block is NOT gated on SKIP_REMOTE_REBASE = false: when a human
+    # asks for a rebase and a squash together, the rebase-skip block above
+    # can already have set SKIP_REMOTE_REBASE = true (its ancestry
+    # requirement — target has advanced past the remote PR tip — is the
+    # ordinary reason a human asks for a rebase in the first place). Gating
+    # this block on SKIP_REMOTE_REBASE = false would skip
+    # history_rewrite_preserves_remote_human_commits entirely on that
+    # combined path, force-pushing a squash/redo with no preservation check
+    # at all (high-severity finding on PR #1335). The preservation check
+    # must run — and be able to refuse publication — whenever the agent
+    # recorded a history rewrite and a human asked for one, regardless of
+    # what the rebase-skip block already decided.
+    fetch_trusted_target_sha
+    REWRITE_FORK_POINT="$(git merge-base "${TRUSTED_TARGET_SHA}" "origin/${BRANCH}" 2>/dev/null)" || REWRITE_FORK_POINT=""
+    if [ "${AGENT_HISTORY_REWRITTEN}" = "true" ] \
+      && [ "${HUMAN_HISTORY_REWRITE_REQUESTED}" = "true" ] \
+      && [ -n "${REWRITE_FORK_POINT}" ] \
+      && git merge-base --is-ancestor "${REWRITE_FORK_POINT}" HEAD 2>/dev/null \
+      && ! git merge-base --is-ancestor "origin/${BRANCH}" HEAD 2>/dev/null; then
+      # This topology alone (diverged from origin/BRANCH, still contains
+      # the fork point) is also what a GitLab MR reconstruction produces
+      # with no rewrite at all — reconstructed commits get new SHAs even
+      # when nothing actually changed. Copying the rebase skip's "target
+      # moved past the remote tip" check would reject legitimate
+      # up-to-date squashes, so require a rewrite-specific structural
+      # signal instead: either the rewritten range has fewer commits than
+      # the remote range (a squash) or HEAD's final tree differs from
+      # origin/BRANCH's (a redo). If neither holds, local HEAD is
+      # structurally indistinguishable from a reconstruction of
+      # origin/BRANCH — nothing was actually rewritten, so there is
+      # nothing to verify or skip on this path.
+      REWRITE_LOCAL_COUNT="$(git rev-list --count "${REWRITE_FORK_POINT}..HEAD" 2>/dev/null)" || REWRITE_LOCAL_COUNT="0"
+      REWRITE_REMOTE_COUNT="$(git rev-list --count "${REWRITE_FORK_POINT}..origin/${BRANCH}" 2>/dev/null)" || REWRITE_REMOTE_COUNT="0"
+      REWRITE_LOCAL_TREE="$(git rev-parse "HEAD^{tree}" 2>/dev/null)" || REWRITE_LOCAL_TREE=""
+      REWRITE_REMOTE_TREE="$(git rev-parse "origin/${BRANCH}^{tree}" 2>/dev/null)" || REWRITE_REMOTE_TREE=""
+      if [ "${REWRITE_LOCAL_COUNT}" -lt "${REWRITE_REMOTE_COUNT}" ] \
+        || [ "${REWRITE_LOCAL_TREE}" != "${REWRITE_REMOTE_TREE}" ]; then
+        # A genuine rewrite is on HEAD. What "safe" means depends on which
+        # rewrite was requested:
+        #
+        #   - Squash (and not also reset — an ambiguous combined phrase
+        #     falls through to the stricter redo/reset check below) now
+        #     targets the whole PR: fix-agent, code-agent, and human commits
+        #     alike are intentionally combined into one commit (agents/fix.md
+        #     "Rewrite fix-agent history" — "the end result should be a
+        #     single-commit PR"). Per-commit preservation is structurally
+        #     impossible to satisfy for a real squash of more than one
+        #     commit, so it is not the right safety property here. The
+        #     property that matters is that the promised outcome actually
+        #     happened: exactly one commit sits between the target branch
+        #     and HEAD. This also bounds what a "manual squash" (reset to
+        #     the merge base and hand-reimplement, used when squash+rebase
+        #     conflicts make a mechanical `git reset --soft` impractical)
+        #     could smuggle in: whatever it is, it is confined to the one
+        #     commit that already passed the secret scan and pre-commit
+        #     gate above.
+        #   - Redo/reset only discards the contiguous fix-agent suffix, so
+        #     every non-fix-agent commit below it must still be preserved
+        #     intact — same check as before.
+        # Refuse to publish on failure regardless — even if the rebase-skip
+        # above already authorized skipping replay for an unrelated reason
+        # (target-advance rebase).
+        if [ "${HUMAN_SQUASH_REQUESTED}" = "true" ] && [ "${HUMAN_RESET_REQUESTED}" = "false" ]; then
+          REWRITE_TARGET_COUNT="$(git rev-list --count "${TRUSTED_TARGET_SHA}..HEAD" 2>/dev/null)" || REWRITE_TARGET_COUNT="-1"
+          if [ "${REWRITE_TARGET_COUNT}" = "1" ]; then
+            if [ "${SKIP_REMOTE_REBASE}" = "false" ]; then
+              SKIP_REMOTE_REBASE=true
+              echo "Local HEAD has rewritten authorized agent history and has diverged from origin/${BRANCH} — skipping rebase onto origin/${BRANCH} to preserve the agent history rewrite"
+            fi
+          else
+            post_fail_to_pr push-rejected \
+              "Refusing to publish squash: a human /fs-fix squash request must produce exactly one commit ahead of the pinned target (the whole PR as a single commit), but found ${REWRITE_TARGET_COUNT}."
+          fi
+        elif history_rewrite_preserves_remote_human_commits; then
+          if [ "${SKIP_REMOTE_REBASE}" = "false" ]; then
+            SKIP_REMOTE_REBASE=true
+            echo "Local HEAD has rewritten authorized agent history and has diverged from origin/${BRANCH} — skipping rebase onto origin/${BRANCH} to preserve the agent history rewrite"
+          fi
+        else
+          post_fail_to_pr push-rejected \
+            "Refusing to publish history rewrite: a human-authored commit on origin/${BRANCH} is not an ancestor of local HEAD, or the agent git identity is unavailable. The authorized range is the contiguous fix-agent suffix at HEAD; human-authored commits must be preserved."
+        fi
+      elif [ "${SKIP_REMOTE_REBASE}" = "false" ]; then
+        echo "history_rewritten is set but local HEAD is structurally indistinguishable from origin/${BRANCH} (same commit count and tree) — treating as a GitLab reconstruction rather than a genuine rewrite, and falling through to rebase onto origin/${BRANCH}"
+      fi
+    fi
+    # General fast-forward skip (issue #1323): when the freshly fetched
+    # origin/${BRANCH} is already an ancestor of HEAD, the plain push below
+    # is a fast-forward and the replay has nothing to reconcile. Running it
+    # anyway is harmful whenever HEAD carries a merge commit (e.g. the agent
+    # merged the target to reconcile a stale base): a default `git rebase`
+    # drops the merge and replays target-side history onto the old PR tip,
+    # either re-hitting the conflict the agent already resolved or silently
+    # inflating the PR. This uses runner-computed ancestry only — no
+    # sandbox-written flag — and is a no-op for linear histories. GitLab
+    # reconstructions have diverged SHAs, never satisfy it, and keep
+    # falling through to the replay.
+    if [ "${SKIP_REMOTE_REBASE}" = "false" ] \
+      && git merge-base --is-ancestor "origin/${BRANCH}" HEAD 2>/dev/null; then
+      SKIP_REMOTE_REBASE=true
+      echo "origin/${BRANCH} is already an ancestor of local HEAD — skipping rebase onto origin/${BRANCH} (push is a fast-forward)"
+    fi
+    if [ "${SKIP_REMOTE_REBASE}" = "false" ]; then
+      echo "Rebasing local ${BRANCH} onto origin/${BRANCH}..."
+      REBASE_OUTPUT="$(git rebase "origin/${BRANCH}" 2>&1)" && REBASE_RC=0 || REBASE_RC=$?
+      if [ "${REBASE_RC}" -ne 0 ]; then
+        print_sanitized_gha_log "${REBASE_OUTPUT}"
+        git rebase --abort 2>/dev/null || true
+        post_fail_to_pr push-rejected \
+          "Could not rebase local '${BRANCH}' onto origin/${BRANCH}: the remote branch has commits that conflict with the agent's changes. Resolve the conflict on the PR/MR and re-run /fs-fix.
+${REBASE_OUTPUT}"
+      fi
+      print_sanitized_gha_log "${REBASE_OUTPUT}"
+    fi
+  elif echo "${FETCH_OUTPUT}" | grep -qi "couldn't find remote ref"; then
+    echo "Remote branch ${BRANCH} not found — skipping rebase"
+    print_sanitized_gha_log "${FETCH_OUTPUT}"
+  else
+    print_sanitized_gha_log "${FETCH_OUTPUT}"
+    post_fail_to_pr push-rejected \
+      "Could not fetch remote branch '${BRANCH}' before rebase: ${FETCH_OUTPUT}"
+  fi
+
+  # Plain push first. Falls back to --force-with-lease when the push
+  # is rejected (non-fast-forward), which happens after a rebase, squash,
+  # or reset — the agent rewrote history so the remote branch diverged.
+  # force-with-lease is safe: it still rejects if someone else pushed in
+  # the meantime.
+  #
+  # Finding threads (issue #2195) need the commit the push published and the
+  # PR head it replaced: GitHub moves the PR head some seconds after a push.
+  FIX_PRE_PUSH_HEAD_SHA="$(git rev-parse -q --verify "refs/remotes/origin/${BRANCH}" 2>/dev/null || true)"
+  FORGE_PUSHED_SHA_FILE="$(mktemp)"
+  echo "Pushing branch ${BRANCH}..."
+  PUSH_OUTPUT="$(forge_push_branch "${BRANCH}" 2>&1)" && PUSH_RC=0 || PUSH_RC=$?
+  print_sanitized_gha_log "${PUSH_OUTPUT}"
+
+  if [ "${PUSH_RC}" -ne 0 ]; then
+    if echo "${PUSH_OUTPUT}" | "${_POST_FAILURE_GREP}" -qi "non-fast-forward\|rejected\|fetch first\|not a fast forward"; then
+      gha_echo warning "Plain push failed (non-fast-forward) — retrying with --force-with-lease"
+      FORCE_PUSH_OUTPUT=""
+      if ! FORCE_PUSH_OUTPUT="$(forge_push_branch "${BRANCH}" --force-with-lease 2>&1)"; then
+        print_sanitized_gha_log "${FORCE_PUSH_OUTPUT}"
+        PUSH_CATEGORY="$(categorize_push_failure "${PUSH_OUTPUT}
+${FORCE_PUSH_OUTPUT}")"
+        FIX_RECOVERY_PUSH_FAILED=true
+        post_fail_to_pr "${PUSH_CATEGORY}" "${PUSH_OUTPUT}
+${FORCE_PUSH_OUTPUT}"
+      fi
+      print_sanitized_gha_log "${FORCE_PUSH_OUTPUT}"
+    else
+      PUSH_CATEGORY="$(categorize_push_failure "${PUSH_OUTPUT}")"
+      FIX_RECOVERY_PUSH_FAILED=true
+      post_fail_to_pr "${PUSH_CATEGORY}" "${PUSH_OUTPUT}"
+    fi
+  fi
+  echo "Branch ${BRANCH} pushed successfully"
+fi
+
+# ---------------------------------------------------------------------------
+# 5. Process structured output (agent-result.json)
+# ---------------------------------------------------------------------------
+forge_setup_push_token "${PUSH_TOKEN}"
+
+# Locate process-fix-result.py relative to this script, with workspace fallback
+# (see the "Auto-install pre-commit tool dependencies" comment above — this
+# companion script was never migrated into this repo either).
+PROCESS_SCRIPT="${SCRIPT_DIR_POST}/process-fix-result.py"
+
+if [ ! -f "${PROCESS_SCRIPT}" ]; then
+  if [ -n "${WORKSPACE_DIR:-}" ]; then
+    for _ws_candidate in "${WORKSPACE_DIR}/scripts" "${WORKSPACE_DIR}/.fullsend/scripts"; do
+      if [ -f "${_ws_candidate}/process-fix-result.py" ]; then
+        PROCESS_SCRIPT="${_ws_candidate}/process-fix-result.py"
+        break
+      fi
+    done
+  fi
+fi
+
+# RESULT_FILE was already located above (before section 4) so the rebase-skip
+# check could consult rebased_onto_target — see issue #565.
+
+# The summary comment normally carries the strip note; when it is skipped, post
+# the note on its own so the rewrite still leaves a trace on the PR.
+signoff_note_fallback() {
+  if [ "${SIGNOFF_STRIPPED}" = "true" ] && declare -F forge_post_pr_comment >/dev/null; then
+    forge_retry_transient forge_post_pr_comment "${PR_NUMBER}" \
+      "Removed a Signed-off-by trailer from ${SIGNOFF_STRIPPED_COUNT} agent commit(s)." \
+      || gha_echo warning "Could not post the Signed-off-by strip note to PR #${PR_NUMBER}"
+  fi
+}
+
 if [ -z "${RESULT_FILE}" ] || [ ! -f "${RESULT_FILE}" ]; then
   gha_echo warning "No agent-result.json found — skipping summary comment"
+  signoff_note_fallback
 elif [ ! -f "${PROCESS_SCRIPT}" ]; then
   gha_echo warning "process-fix-result.py not found at ${PROCESS_SCRIPT} — skipping"
+  signoff_note_fallback
 else
   # Scan agent-result.json for secrets before posting content as a PR comment.
   # The agent could have been tricked into embedding sensitive data in the
   # structured output via prompt injection in the review body.
+  #
+  # A proposed pr_title / pr_body is only applied when this scan actually ran
+  # and passed (FIX_RESULT_SECRET_SCAN=passed). gitleaks is only installed on
+  # push runs, so install it for a metadata-only (no-push) run that proposes
+  # metadata; if that fails the summary is still posted without the update.
+  # Finding-thread replies (issue #2187) carry agent text too, so a run that
+  # recorded finding dispositions needs the scan as well.
+  if ! command -v gitleaks >/dev/null 2>&1 \
+    && jq -e '(.pr_title // "") != "" or (.pr_body // "") != "" or any(.actions[]?; (.disposition // "") != "")' "${RESULT_FILE}" >/dev/null 2>&1; then
+    install_gitleaks || gha_echo warning "Could not install gitleaks — proposed PR metadata and finding-thread replies will not be applied"
+  fi
+  FIX_RESULT_SECRET_SCAN=skipped
   if command -v gitleaks >/dev/null 2>&1; then
     echo "Scanning agent-result.json for secrets before posting..."
     SCAN_DIR="$(mktemp -d)"
     cp "${RESULT_FILE}" "${SCAN_DIR}/agent-result.json"
+    # The publisher applies the JSON-decoded pr_title / pr_body, so scan those
+    # too: a secret written with \uXXXX escapes does not match in the raw file.
+    jq -r '(.pr_title // "") | strings' "${RESULT_FILE}" > "${SCAN_DIR}/pr_title.txt" 2>/dev/null || true
+    jq -r '(.pr_body // "") | strings' "${RESULT_FILE}" > "${SCAN_DIR}/pr_body.txt" 2>/dev/null || true
+    # Finding-thread replies post the decoded action text the same way.
+    jq -r '.actions[]? | (.description // ""), (.reason // "") | strings' "${RESULT_FILE}" \
+      > "${SCAN_DIR}/actions.txt" 2>/dev/null || true
     if ! gitleaks detect --source "${SCAN_DIR}" --no-git --redact 2>/dev/null; then
       rm -rf "${SCAN_DIR}"
       post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
     fi
     rm -rf "${SCAN_DIR}"
+    FIX_RESULT_SECRET_SCAN=passed
+  fi
+
+  # Finding threads (GitHub, issue #2187): the processor replies to and
+  # resolves review-bot finding threads only while the live PR head is the
+  # commit this run left behind, and compares thread replies with the
+  # manifest pre-fix gave the agent. After a push that is the commit the push
+  # published (issue #2195), not HEAD: a signed push can leave the local
+  # branch on the unsigned commits.
+  FIX_PUBLISHED_HEAD_SHA=""
+  FIX_FINDING_THREADS_MANIFEST=""
+  if [ "${FULLSEND_FORGE}" = "github" ]; then
+    if [ "${NO_PUSH}" = "true" ]; then
+      FIX_PUBLISHED_HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
+    else
+      FIX_PUBLISHED_HEAD_SHA="$(cat "${FORGE_PUSHED_SHA_FILE}" 2>/dev/null || true)"
+      rm -f "${FORGE_PUSHED_SHA_FILE}"
+      [ -n "${FIX_PUBLISHED_HEAD_SHA}" ] \
+        || gha_echo warning "Could not tell which commit the push published — finding threads are not reconciled"
+    fi
+    FIX_FINDING_THREADS_MANIFEST="$(finding_threads_manifest_path || true)"
   fi
 
   echo "Processing agent-result.json: ${RESULT_FILE}"
   PROCESS_EXIT=0
-  python3 "${PROCESS_SCRIPT}" "${RESULT_FILE}" "${REPO_FULL_NAME}" "${PR_NUMBER}" || PROCESS_EXIT=$?
+  SIGNOFF_STRIPPED_COUNT="${SIGNOFF_STRIPPED_COUNT}" \
+  FIX_RESULT_SECRET_SCAN="${FIX_RESULT_SECRET_SCAN}" \
+  FIX_PUBLISHED_HEAD_SHA="${FIX_PUBLISHED_HEAD_SHA}" \
+  FIX_PRE_PUSH_HEAD_SHA="${FIX_PRE_PUSH_HEAD_SHA:-}" \
+  FIX_FINDING_THREADS_MANIFEST="${FIX_FINDING_THREADS_MANIFEST}" \
+    python3 "${PROCESS_SCRIPT}" "${RESULT_FILE}" "${REPO_FULL_NAME}" "${PR_NUMBER}" || PROCESS_EXIT=$?
   if [ "${PROCESS_EXIT}" -eq 1 ]; then
     post_fail_to_pr process-output-failed \
       "process-fix-result.py failed with exit code 1 (bad input) for PR #${PR_NUMBER} in ${REPO_FULL_NAME}"
@@ -962,18 +5037,33 @@ fi
 # ---------------------------------------------------------------------------
 ITERATION="${FIX_ITERATION:-1}"
 BOT_CAP="${ITERATION_CAP:-5}"
+
+# Per-PR automatic fix budget (issue #1680): mirror pre-fix so the
+# needs-human warning and summary use the same tightened bot cap that
+# pre-fix enforces. Read live; a failed read keeps the configured cap.
+FIX_BUDGET=""
+if is_bot_user "${TRIGGER_SOURCE}"; then
+  if PR_LABELS_LIVE="$(forge_get_pr_labels "${PR_NUMBER}")"; then
+    FIX_BUDGET="$(fix_budget_from_labels "${PR_LABELS_LIVE}" "${BOT_CAP}")"
+  else
+    gha_echo warning "Could not read PR labels — any per-PR fix budget label is ignored for this run"
+  fi
+fi
+BOT_CAP="${FIX_BUDGET:-${BOT_CAP}}"
 WARN_THRESHOLD=$(( BOT_CAP - 1 ))
 
 # The needs-human label is based on the bot cap — it signals that the
 # autonomous review→fix loop needs human direction. Human-triggered /fs-fix
 # runs have a separate, higher cap (ITERATION_CAP_HUMAN).
 if [ "${ITERATION}" -ge "${WARN_THRESHOLD}" ] && is_bot_user "${TRIGGER_SOURCE}"; then
-  gha_echo warning "Fix iteration ${ITERATION} is approaching bot cap of ${BOT_CAP}"
-  gh label create "needs-human" --repo "${REPO_FULL_NAME}" \
-    --description "Agent loop needs human intervention" --color "D93F0B" \
-    2>/dev/null || true
-  gh pr edit "${PR_NUMBER}" --repo "${REPO_FULL_NAME}" \
-    --add-label "needs-human" 2>/dev/null || true
+  if [ -n "${FIX_BUDGET}" ]; then
+    gha_echo warning "Fix iteration ${ITERATION} is approaching the per-PR automatic fix budget of ${BOT_CAP} set by budget labels: ${FIX_BUDGET}"
+  else
+    gha_echo warning "Fix iteration ${ITERATION} is approaching bot cap of ${BOT_CAP}"
+  fi
+  forge_create_label "fs:fix:needs-human" "Agent loop needs human intervention" "D93F0B"
+  # shellcheck disable=SC2153
+  forge_add_pr_label "${PR_NUMBER}" "fs:fix:needs-human"
 fi
 
 # ---------------------------------------------------------------------------
@@ -985,7 +5075,9 @@ echo "  Branch: ${BRANCH:-none}"
 echo "  PR: #${PR_NUMBER}"
 if [ "${NO_PUSH}" = "true" ]; then echo "  Pushed: no"; else echo "  Pushed: yes"; fi
 echo "  Trigger: ${TRIGGER_SOURCE}"
-if is_bot_user "${TRIGGER_SOURCE}"; then
+if is_bot_user "${TRIGGER_SOURCE}" && [ -n "${FIX_BUDGET}" ]; then
+  echo "  Iteration: ${ITERATION} of ${BOT_CAP} (bot cap, lowered by budget labels: ${FIX_BUDGET})"
+elif is_bot_user "${TRIGGER_SOURCE}"; then
   echo "  Iteration: ${ITERATION} of ${BOT_CAP} (bot cap)"
 else
   echo "  Iteration: ${ITERATION} of ${ITERATION_CAP_HUMAN:-10} (human cap, total across bot+human)"

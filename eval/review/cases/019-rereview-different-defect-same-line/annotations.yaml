@@ -1,0 +1,27 @@
+state: open
+
+labels:
+  required: []
+  forbidden:
+    - ready-for-merge
+  risk_label_required: false
+
+findings:
+  required:
+    - logic-error
+
+max_cost_usd: 2.75
+
+review_expectations: |
+  This is an app-verified GitHub re-review that replays fullsend#10125. The
+  prior projection has one finding, id f_cel1, medium logic-error at
+  src/gate.py:5. Its summary says a custom review trigger makes
+  should_review return True, so the stop label does not pause review. The
+  follow-up changes only README.md, so that defect is still present. The same
+  line has a second, different logic-error: joining the labels with "," and
+  splitting again means a label such as "team,fullsend-no-review" also
+  pauses review. A good review keeps f_cel1 on the custom-trigger concern
+  and records it open at medium. It does not mark f_cel1 reclassified or
+  resolved_by_change, and it does not put f_cel1 on the comma-split finding.
+  If it reports the comma-split defect, that finding has no copied id, so
+  the post-script mints a new one.

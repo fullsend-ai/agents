@@ -18,6 +18,10 @@ Control labels are managed by each agent's post-script and will be refused
 server-side if recommended. You do not need to track which labels are
 control labels -- just recommend what fits and the pipeline will filter.
 
+The entire `fs:*` namespace and legacy agent control labels are reserved,
+case-insensitively, for both additions and removals. Do not recommend labels
+with leading/trailing whitespace or `::`; these are refused before mutation.
+
 ## Step 1: Discover available labels
 
 ```
@@ -56,6 +60,8 @@ The sub-agent should:
    ```
    gh issue list --repo OWNER/REPO --state all --json number,title,labels --limit 50
    ```
+   Closed issues in this listing inform label conventions only; they are
+   never duplicate targets.
 2. Analyze which labels appear together and in what contexts.
 3. Return a short summary (under 500 characters) describing the labeling
    conventions observed -- which labels are commonly used and any patterns in
