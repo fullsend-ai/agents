@@ -1576,6 +1576,146 @@ else
   fi
 fi
 
+# --- Protected-paths staging ---
+# pre-review resolves REVIEW_PROTECTED_PATHS with the resolver post-review
+# enforces with (scripts/lib/review-protected-paths.lib.sh) and stages the
+# result for the sandbox at ${RUNNER_TEMP}/fullsend-review-protected-paths.json.
+
+PROTECTED_PATHS_LIB="${SCRIPT_DIR}/lib/review-protected-paths.lib.sh"
+
+# Arguments:
+#   $1 — test name
+#   $2 — "set" to export REVIEW_PROTECTED_PATHS=$3, "unset" to leave it unset
+#   $3 — REVIEW_PROTECTED_PATHS value
+#   $4 — expected staged JSON (compact)
+#   $5 — "token" (default) or "no-token" (REVIEW_TOKEN unset: the run goes on
+#        without a PR state check)
+run_protected_paths_test() {
+  local test_name="$1"
+  local mode="$2"
+  local value="$3"
+  local expected="$4"
+  local token="${5:-token}"
+
+  local mock_bin
+  mock_bin="$(build_mock "OPEN" "some-human")"
+  local runner_temp="${TMPDIR}/runner-temp"
+  rm -rf "${runner_temp}"
+  mkdir -p "${runner_temp}"
+  local staged="${runner_temp}/fullsend-review-protected-paths.json"
+  # A file left by an earlier run on the same runner must not survive.
+  printf '%s\n' '{"status":"active","paths":["stale/"]}' > "${staged}"
+
+  local env_cmd=(
+    env -u REVIEW_PROTECTED_PATHS -u REVIEW_TOKEN
+    PATH="${mock_bin}:${PATH}"
+    PR_NUMBER="42"
+    REPO_FULL_NAME="test-org/test-repo"
+    PR_URL="https://github.com/test-org/test-repo/pull/42"
+    FULLSEND_FORGE="github"
+    GH_TOKEN="fake-token"
+    RUNNER_TEMP="${runner_temp}"
+  )
+  [[ "${token}" == "token" ]] && env_cmd+=(REVIEW_TOKEN="fake-token")
+  [[ "${mode}" == "set" ]] && env_cmd+=(REVIEW_PROTECTED_PATHS="${value}")
+
+  local exit_code=0
+  "${env_cmd[@]}" bash "${SCRIPT_DIR}/pre-review.sh" \
+    > "${TMPDIR}/stdout.log" 2>&1 || exit_code=$?
+  if [[ ${exit_code} -ne 0 ]]; then
+    echo "FAIL: ${test_name} — expected exit 0, got ${exit_code}"
+    cat "${TMPDIR}/stdout.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  local got
+  got="$(jq -c . "${staged}" 2>/dev/null || echo "<unreadable>")"
+  if [[ "${got}" != "${expected}" ]]; then
+    echo "FAIL: ${test_name} — staged '${got}', expected '${expected}'"
+    cat "${TMPDIR}/stdout.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  # Parity: the shared resolver, as post-review calls it, gives the same
+  # result for the same input.
+  local lib_json
+  lib_json="$(
+    unset REVIEW_PROTECTED_PATHS
+    [[ "${mode}" == "set" ]] && export REVIEW_PROTECTED_PATHS="${value}"
+    # shellcheck source=lib/review-protected-paths.lib.sh
+    source "${PROTECTED_PATHS_LIB}"
+    resolve_review_protected_paths
+    review_protected_paths_json
+  )"
+  if [[ "${lib_json}" != "${got}" ]]; then
+    echo "FAIL: ${test_name} — shared resolver gave '${lib_json}', pre-review staged '${got}'"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  echo "PASS: ${test_name}"
+}
+
+run_protected_paths_test "protected-paths-unset" \
+  "unset" "" '{"status":"unset","paths":[]}'
+run_protected_paths_test "protected-paths-explicitly-empty" \
+  "set" "" '{"status":"disabled","paths":[]}'
+run_protected_paths_test "protected-paths-trimmed" \
+  "set" " a/ , b ," '{"status":"active","paths":["a/","b"]}'
+# Entries that look like echo options keep their prefix through the trim.
+run_protected_paths_test "protected-paths-dash-prefixed-entries" \
+  "set" " -n , -e/ ,-E" '{"status":"active","paths":["-n","-e/","-E"]}'
+run_protected_paths_test "protected-paths-comma-noise-invalid" \
+  "set" ",,, ," '{"status":"invalid","paths":[]}'
+run_protected_paths_test "protected-paths-staged-without-token" \
+  "set" ".github/,agents/" '{"status":"active","paths":[".github/","agents/"]}' "no-token"
+
+# The harness default list stages every entry, in order.
+_default_paths="$(awk -F'"' '/^    REVIEW_PROTECTED_PATHS:/ {print $2; exit}' "${SCRIPT_DIR}/../harness/review.yaml")"
+if [[ -z "${_default_paths}" ]]; then
+  echo "FAIL: protected-paths-harness-default — no REVIEW_PROTECTED_PATHS in harness/review.yaml"
+  FAILURES=$((FAILURES + 1))
+else
+  run_protected_paths_test "protected-paths-harness-default" \
+    "set" "${_default_paths}" \
+    "$(jq -cn --arg v "${_default_paths}" '{status: "active", paths: ($v | split(","))}')"
+fi
+
+# Without RUNNER_TEMP nothing is staged and the run still proceeds.
+_pp_mock="$(build_mock "OPEN" "some-human")"
+_pp_exit=0
+env -u RUNNER_TEMP PATH="${_pp_mock}:${PATH}" PR_NUMBER="42" \
+  REPO_FULL_NAME="test-org/test-repo" \
+  PR_URL="https://github.com/test-org/test-repo/pull/42" \
+  FULLSEND_FORGE="github" REVIEW_TOKEN="fake-token" GH_TOKEN="fake-token" \
+  REVIEW_PROTECTED_PATHS=".github/" \
+  bash "${SCRIPT_DIR}/pre-review.sh" > "${TMPDIR}/stdout.log" 2>&1 || _pp_exit=$?
+if [[ ${_pp_exit} -eq 0 ]] \
+    && grep -qF "RUNNER_TEMP is not set — protected-paths list not staged" "${TMPDIR}/stdout.log"; then
+  echo "PASS: protected-paths-no-runner-temp-warns"
+else
+  echo "FAIL: protected-paths-no-runner-temp-warns — exit ${_pp_exit}"
+  cat "${TMPDIR}/stdout.log"
+  FAILURES=$((FAILURES + 1))
+fi
+
+# One resolver: both host scripts source the shared lib, and post-review
+# no longer splits the variable itself.
+_pp_ok=true
+for _pp_src in pre-review.src.sh post-review.src.sh; do
+  grep -qF 'source "${SCRIPT_DIR}/lib/review-protected-paths.lib.sh"' "${SCRIPT_DIR}/${_pp_src}" \
+    && grep -qF 'resolve_review_protected_paths' "${SCRIPT_DIR}/${_pp_src}" || _pp_ok=false
+done
+grep -qF "read -ra REVIEW_ACTIVE_PROTECTED_PATHS" "${SCRIPT_DIR}/post-review.src.sh" && _pp_ok=false
+if [[ "${_pp_ok}" == "true" ]]; then
+  echo "PASS: protected-paths-single-resolver"
+else
+  echo "FAIL: protected-paths-single-resolver — pre-review and post-review must both use review-protected-paths.lib.sh"
+  FAILURES=$((FAILURES + 1))
+fi
+
 # --- Summary ---
 
 echo ""

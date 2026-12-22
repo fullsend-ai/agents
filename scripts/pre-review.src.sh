@@ -13,6 +13,9 @@
 #   PRIOR_REVIEW_FILE   — prior sticky review body; rewritten to validated JSON
 #   PRIOR_REVIEW_PROVENANCE — authenticated provenance for the prior review
 #   PRIOR_REVIEW_SHA    — head SHA the prior review evaluated
+#   REVIEW_PROTECTED_PATHS — protected path prefixes; resolved and staged
+#                         for the agent (see below)
+#   RUNNER_TEMP         — directory the resolved protected paths are staged in
 #
 # A closed/merged PR, a REVIEW_SKIP_AUTHORS author, or a push re-review of a
 # cleanly approved PR with an unchanged file set writes skipped=true via the
@@ -30,6 +33,8 @@ source "${SCRIPT_DIR}/lib/prescript-output.lib.sh"
 source "${SCRIPT_DIR}/lib/review-ops.lib.sh"
 # shellcheck source=lib/review-categories.lib.sh
 source "${SCRIPT_DIR}/lib/review-categories.lib.sh"
+# shellcheck source=lib/review-protected-paths.lib.sh
+source "${SCRIPT_DIR}/lib/review-protected-paths.lib.sh"
 
 forge_validate_pr_url
 echo "::notice::🔗 Review target: $(_gha_sanitize "${PR_URL}")"
@@ -39,6 +44,37 @@ echo "Input validation passed:"
 echo "  PR_NUMBER=${PR_NUMBER}"
 echo "  REPO=${REPO}"
 echo "  PR_URL=${PR_URL}"
+
+# ---------------------------------------------------------------------------
+# Resolve REVIEW_PROTECTED_PATHS with the resolver post-review enforces with
+# and stage the result for the agent: harness/review.yaml copies
+# ${RUNNER_TEMP}/fullsend-review-protected-paths.json into the sandbox as
+# /sandbox/workspace/protected-paths.json. The file is
+# {"status": "active"|"disabled"|"unset"|"invalid", "paths": [...]}. Done
+# before any exit that still runs the agent. A stale file from an earlier run
+# on the same runner is removed first; when nothing is staged the agent finds
+# no file and treats the list as unknown.
+# ---------------------------------------------------------------------------
+if [[ -n "${RUNNER_TEMP:-}" ]]; then
+  PROTECTED_PATHS_FILE="${RUNNER_TEMP}/fullsend-review-protected-paths.json"
+  rm -f "${PROTECTED_PATHS_FILE}"
+  resolve_review_protected_paths
+  # Write to a temp file in the same directory and rename it into place, so a
+  # concurrent host_files copy sees either no file or complete JSON.
+  PROTECTED_PATHS_TMP="$(mktemp "${PROTECTED_PATHS_FILE}.XXXXXX" 2>/dev/null || true)"
+  if [[ -n "${PROTECTED_PATHS_TMP}" ]] \
+    && review_protected_paths_json > "${PROTECTED_PATHS_TMP}" \
+    && chmod 644 "${PROTECTED_PATHS_TMP}" \
+    && mv -f "${PROTECTED_PATHS_TMP}" "${PROTECTED_PATHS_FILE}"; then
+    echo "Protected paths staged: status=${REVIEW_PROTECTED_PATHS_STATUS}, ${#REVIEW_ACTIVE_PROTECTED_PATHS[@]} path(s)"
+  else
+    rm -f "${PROTECTED_PATHS_TMP:-}" "${PROTECTED_PATHS_FILE}"
+    echo "::warning::Could not stage the protected-paths list for the agent"
+  fi
+  unset PROTECTED_PATHS_TMP
+else
+  echo "::warning::RUNNER_TEMP is not set — protected-paths list not staged for the agent"
+fi
 
 # Assign opaque ids to prior findings that predate the ledger, before the
 # sandbox reads this file. Same mint as post-review: f_ plus 16 hex chars
