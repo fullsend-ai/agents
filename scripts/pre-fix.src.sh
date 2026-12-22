@@ -33,6 +33,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${FULLSEND_FORGE:?FULLSEND_FORGE is required — set to 'github' or 'gitlab'}"
 # shellcheck source=lib/fix-ops.lib.sh
 source "${SCRIPT_DIR}/lib/fix-ops.lib.sh"
+# shellcheck source=lib/runner-usr-owner.lib.sh
+source "${SCRIPT_DIR}/lib/runner-usr-owner.lib.sh"
 
 errors=0
 
@@ -91,6 +93,8 @@ if [[ "${errors}" -gt 0 ]]; then
   gha_echo error "Input validation failed with ${errors} error(s). Aborting."
   exit 1
 fi
+
+runner_restore_usr_owner
 
 # ---------------------------------------------------------------------------
 # Human instruction length cap (defense against DoS via oversized input).

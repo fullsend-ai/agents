@@ -1430,6 +1430,155 @@ for slot in 1 2 3 4 5 6 7 8 9 10; do
     grep -qxF "        dest: /tmp/issue-attachments/image-${slot}" "${CODE_HARNESS}"
 done
 
+# --- runner_restore_usr_owner (pre-script /usr ownership workaround) --------
+_run_usr_owner_tests() {
+  local td="${TMPDIR}/usr-owner"
+  mkdir -p "${td}/target" "${td}/bin"
+  ln -s "${td}/target" "${td}/target-link"
+  local lib="${SCRIPT_DIR}/lib/runner-usr-owner.lib.sh"
+
+  # 1. Wrong owner + passwordless sudo works -> one chown root:root <path>, notice, rc 0
+  printf '1001\n' > "${td}/owner"
+  : > "${td}/sudo.log"
+  cat > "${td}/bin/stat-stub" <<EOF
+#!/usr/bin/env bash
+cat "${td}/owner"
+EOF
+  cat > "${td}/bin/sudo-ok" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${td}/sudo.log"
+if [ "\$1 \$2" = "-n true" ]; then exit 0; fi
+if [ "\$1 \$2 \$3" = "-n chown root:root" ]; then printf '0\n' > "${td}/owner"; exit 0; fi
+exit 1
+EOF
+  chmod +x "${td}/bin/stat-stub" "${td}/bin/sudo-ok"
+  local out="" rc=0
+  out="$(GITHUB_ACTIONS=true bash -c 'source "$1"; _runner_restore_owner_of "$2" "$3" "$4" linux-gnu 1001' _ \
+    "${lib}" "${td}/target" "${td}/bin/sudo-ok" "${td}/bin/stat-stub" 2>&1)" || rc=$?
+  local chown_n=""
+  chown_n="$(grep -cxF -- "-n chown root:root ${td}/target" "${td}/sudo.log" || true)"
+  if [[ "${rc}" -eq 0 && "${chown_n}" -eq 1 ]] \
+     && grep -qF "::notice::${td}/target was owned by uid 1001; restored to root" <<< "${out}"; then
+    echo "PASS: usr-owner-restores-wrong-owner-with-sudo"
+  else
+    echo "FAIL: usr-owner-restores-wrong-owner-with-sudo (rc=${rc} chown_n=${chown_n} out=${out})"
+    FAILURES=$((FAILURES + 1))
+  fi
+
+  # 2. Owner already 0 -> no sudo call, no output
+  printf '0\n' > "${td}/owner"
+  : > "${td}/sudo.log"
+  rc=0
+  out="$(GITHUB_ACTIONS=true bash -c 'source "$1"; _runner_restore_owner_of "$2" "$3" "$4" linux-gnu 1001' _ \
+    "${lib}" "${td}/target" "${td}/bin/sudo-ok" "${td}/bin/stat-stub" 2>&1)" || rc=$?
+  if [[ "${rc}" -eq 0 && ! -s "${td}/sudo.log" && -z "${out}" ]]; then
+    echo "PASS: usr-owner-noop-when-already-root"
+  else
+    echo "FAIL: usr-owner-noop-when-already-root (rc=${rc} out=${out})"
+    FAILURES=$((FAILURES + 1))
+  fi
+
+  # 3. sudo -n true fails -> no chown, warning with exact command, rc 0
+  printf '1001\n' > "${td}/owner"
+  : > "${td}/sudo.log"
+  cat > "${td}/bin/sudo-nopw" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${td}/sudo.log"
+exit 1
+EOF
+  chmod +x "${td}/bin/sudo-nopw"
+  rc=0
+  out="$(GITHUB_ACTIONS=true bash -c 'source "$1"; _runner_restore_owner_of "$2" "$3" "$4" linux-gnu 1001' _ \
+    "${lib}" "${td}/target" "${td}/bin/sudo-nopw" "${td}/bin/stat-stub" 2>&1)" || rc=$?
+  if [[ "${rc}" -eq 0 ]] && ! grep -q "chown" "${td}/sudo.log" \
+     && grep -qF "::warning::" <<< "${out}" && grep -qF "sudo chown root:root /usr" <<< "${out}"; then
+    echo "PASS: usr-owner-warns-when-sudo-unavailable"
+  else
+    echo "FAIL: usr-owner-warns-when-sudo-unavailable (rc=${rc} out=${out})"
+    FAILURES=$((FAILURES + 1))
+  fi
+
+  # 4. chown fails -> warning with exact command, rc 0
+  printf '1001\n' > "${td}/owner"
+  : > "${td}/sudo.log"
+  cat > "${td}/bin/sudo-chown-fail" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${td}/sudo.log"
+if [ "\$1 \$2" = "-n true" ]; then exit 0; fi
+exit 1
+EOF
+  chmod +x "${td}/bin/sudo-chown-fail"
+  rc=0
+  out="$(GITHUB_ACTIONS=true bash -c 'source "$1"; _runner_restore_owner_of "$2" "$3" "$4" linux-gnu 1001' _ \
+    "${lib}" "${td}/target" "${td}/bin/sudo-chown-fail" "${td}/bin/stat-stub" 2>&1)" || rc=$?
+  if [[ "${rc}" -eq 0 ]] && grep -qF "::warning::" <<< "${out}" && grep -qF "sudo chown root:root /usr" <<< "${out}"; then
+    echo "PASS: usr-owner-warns-when-chown-fails"
+  else
+    echo "FAIL: usr-owner-warns-when-chown-fails (rc=${rc} out=${out})"
+    FAILURES=$((FAILURES + 1))
+  fi
+
+  # 5. GITHUB_ACTIONS unset (GitLab / local) -> no sudo call, no output
+  printf '1001\n' > "${td}/owner"
+  : > "${td}/sudo.log"
+  rc=0
+  out="$(env -u GITHUB_ACTIONS bash -c 'source "$1"; _runner_restore_owner_of "$2" "$3" "$4" linux-gnu 1001' _ \
+    "${lib}" "${td}/target" "${td}/bin/sudo-ok" "${td}/bin/stat-stub" 2>&1)" || rc=$?
+  if [[ "${rc}" -eq 0 && ! -s "${td}/sudo.log" && -z "${out}" ]]; then
+    echo "PASS: usr-owner-noop-outside-github-actions"
+  else
+    echo "FAIL: usr-owner-noop-outside-github-actions (rc=${rc} out=${out})"
+    FAILURES=$((FAILURES + 1))
+  fi
+
+  # 6. Symlink target -> no sudo call, no output
+  printf '1001\n' > "${td}/owner"
+  : > "${td}/sudo.log"
+  rc=0
+  out="$(GITHUB_ACTIONS=true bash -c 'source "$1"; _runner_restore_owner_of "$2" "$3" "$4" linux-gnu 1001' _ \
+    "${lib}" "${td}/target-link" "${td}/bin/sudo-ok" "${td}/bin/stat-stub" 2>&1)" || rc=$?
+  if [[ "${rc}" -eq 0 && ! -s "${td}/sudo.log" && -z "${out}" ]]; then
+    echo "PASS: usr-owner-noop-when-target-is-symlink"
+  else
+    echo "FAIL: usr-owner-noop-when-target-is-symlink (rc=${rc} out=${out})"
+    FAILURES=$((FAILURES + 1))
+  fi
+
+  # 7. runner_restore_usr_owner takes no input from _RUNNER_USR_* environment variables
+  if [[ "${OSTYPE:-}" != linux* || "${EUID}" -eq 0 ]]; then
+    echo "SKIP: usr-owner-ignores-env-target-override (requires non-root Linux)"
+  else
+    printf '1001\n' > "${td}/owner"
+    : > "${td}/sudo.log"
+    rc=0
+    out="$(GITHUB_ACTIONS=true _RUNNER_USR_TARGET="${td}/target" _RUNNER_USR_SUDO="${td}/bin/sudo-ok" \
+      _RUNNER_USR_STAT="${td}/bin/stat-stub" bash -c 'source "$1"; runner_restore_usr_owner' _ "${lib}" 2>&1)" || rc=$?
+    if [[ "${rc}" -eq 0 && ! -s "${td}/sudo.log" && "$(cat "${td}/owner")" == "1001" ]] \
+       && ! grep -qF "${td}/target" "${td}/sudo.log" && ! grep -qF "_RUNNER_USR_" "${lib}"; then
+      echo "PASS: usr-owner-ignores-env-target-override"
+    else
+      echo "FAIL: usr-owner-ignores-env-target-override (rc=${rc} out=${out})"
+      FAILURES=$((FAILURES + 1))
+    fi
+  fi
+
+  # 7. Static check: all three pre-scripts call runner_restore_usr_owner, and post-scripts/validator do not
+  local ps_ok=1 _f
+  for _f in pre-code.src.sh pre-code-jira.src.sh pre-fix.src.sh; do
+    grep -qxF 'runner_restore_usr_owner' "${SCRIPT_DIR}/${_f}" || ps_ok=0
+  done
+  for _f in post-code.src.sh post-fix.src.sh validate-code-output.src.sh; do
+    if grep -qF 'runner_restore_usr_owner' "${SCRIPT_DIR}/${_f}"; then ps_ok=0; fi
+  done
+  if (( ps_ok )); then
+    echo "PASS: usr-owner-called-by-all-three-prescripts-only"
+  else
+    echo "FAIL: usr-owner-called-by-all-three-prescripts-only"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+_run_usr_owner_tests
+
 # --- Summary ---
 
 echo ""

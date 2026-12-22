@@ -88,7 +88,7 @@ fi
 
 # Fetch + rebase must run after forge_set_push_remote and before the push
 # so reconstructed GitLab history becomes a fast-forward (issue #1228).
-if ! grep -q 'git fetch origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"' "${POST_SCRIPT}"; then
+if ! grep -q 'git_net fetch origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"' "${POST_SCRIPT}"; then
   echo "FAIL: bundled-script-fetches-remote-branch-before-push"
   echo "  ${POST_SCRIPT} missing force-update fetch of origin/\${BRANCH}"
   FAILURES=$((FAILURES + 1))
@@ -2381,7 +2381,7 @@ MOCKEOF
     run_push_rebase_postfix "${base}" "${stdout_log}" "${bin}" || exit_code=$?
 
   local reads
-  reads="$(grep -vE '(^| )config( |$)' "${base}/git-calls.log" 2>/dev/null || true)"
+  reads="$(grep -vE '(^| )(config|--version)( |$)' "${base}/git-calls.log" 2>/dev/null || true)"
   if [ "${exit_code}" -eq 0 ] \
      || [ -e "${base}/uploadpack-ran" ] \
      || ! grep -q 'The checkout declares a partial clone; the target pin needs a full object store.' "${stdout_log}" \
@@ -7112,16 +7112,19 @@ if [ "\$1" = version ]; then echo 8.30.1; exit 0; fi
 args=("\$@")
 printf '%s\n' "\${args[*]}" >> "${base}/gitleaks-argv.log"
 log_opts=""
+src="."
 pipe_mode=false
 for ((i = 0; i < \${#args[@]}; i++)); do
   case "\${args[i]}" in
     --log-opts=*) log_opts="\${args[i]#--log-opts=}" ;;
     --log-opts) log_opts="\${args[i + 1]:-}" ;;
+    --source=*) src="\${args[i]#--source=}" ;;
+    --source) src="\${args[i + 1]:-.}" ;;
     --pipe) pipe_mode=true ;;
   esac
 done
 if [ -n "\${log_opts}" ]; then
-  if ! log_out="\$(git log \${log_opts} --format=%H 2>/dev/null)"; then
+  if ! log_out="\$(git -C "\${src}" log \${log_opts} --format=%H 2>/dev/null)"; then
     echo "mock gitleaks: git log failed for \${log_opts}" >&2
     exit 2
   fi
@@ -7172,8 +7175,9 @@ EOF
   trusted_sha="$(git --git-dir="${base}/remote.git" rev-parse refs/heads/main)"
   # Exactly one history scan either way: the all-parent scan, trusted history
   # excluded. Comparing every recorded --log-opts line checks count and flags.
-  expected_scan="detect --source . --log-opts=${pr_a_sha}..HEAD ^${trusted_sha} --redact"
-  if [ "$(grep -- '--log-opts' "${base}/gitleaks-argv.log")" != "${expected_scan}" ]; then
+  expected_scan="--log-opts=--text ${pr_a_sha}..HEAD ^${trusted_sha} --redact"
+  if [ "$(grep -c -- '--log-opts' "${base}/gitleaks-argv.log")" -ne 1 ] \
+     || ! grep -qF -- "${expected_scan}" "${base}/gitleaks-argv.log"; then
     echo "FAIL: ${test_name} — expected exactly one history scan: ${expected_scan}"
     cat "${base}/gitleaks-argv.log"
     FAILURES=$((FAILURES + 1))
@@ -7345,8 +7349,9 @@ EOF
   # A merge is in range, so the single all-parent history scan must run clean
   # before the per-merge --pipe scan fails.
   trusted_sha="$(git --git-dir="${base}/remote.git" rev-parse refs/heads/main)"
-  expected_scan="detect --source . --log-opts=${pr_a_sha}..HEAD ^${trusted_sha} --redact"
-  if [ "$(grep -- '--log-opts' "${base}/gitleaks-argv.log")" != "${expected_scan}" ]; then
+  expected_scan="--log-opts=--text ${pr_a_sha}..HEAD ^${trusted_sha} --redact"
+  if [ "$(grep -c -- '--log-opts' "${base}/gitleaks-argv.log")" -ne 1 ] \
+     || ! grep -qF -- "${expected_scan}" "${base}/gitleaks-argv.log"; then
     echo "FAIL: ${test_name} — expected exactly one history scan: ${expected_scan}"
     cat "${base}/gitleaks-argv.log"
     FAILURES=$((FAILURES + 1))
@@ -7840,28 +7845,36 @@ export GRAPH_SECRET_MARKER="ghp_${_GRAPH_TOKEN_DIGITS}${_GRAPH_TOKEN_DIGITS}${_G
 # Stands in for gitleaks' real job: scan the patch of the range it is given,
 # through Git. A rewritten object graph has to be ignored for that scan to be
 # complete, so this is also the child-process check for the exported policy.
-cat > "${GRAPH_BIN}/gitleaks" <<'MOCKEOF'
+cat > "${GRAPH_BIN}/gitleaks" <<MOCKEOF
 #!/usr/bin/env bash
-if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
-range=""
-for arg in "$@"; do
-  case "${arg}" in
-    --log-opts=*) range="${arg#--log-opts=}" ;;
+if [ "\${1:-}" = version ]; then echo 8.30.1; exit 0; fi
+range="" src="." pipe_mode=false
+while [ \$# -gt 0 ]; do
+  case "\$1" in
+    --log-opts=*) range="\${1#--log-opts=}" ;;
+    --source=*) src="\${1#--source=}" ;;
+    --source) src="\${2:-.}"; shift ;;
+    --pipe) pipe_mode=true ;;
   esac
+  shift
 done
-if [ -n "${GRAPH_CONFIG_PROBE:-}" ]; then
-  git config --get "${GRAPH_CONFIG_PROBE}" >> "${GRAPH_CONFIG_PROBE_LOG:-/dev/null}" 2>&1 || true
+if [ -n "\${GRAPH_CONFIG_PROBE:-}" ]; then
+  git -C "\${src}" config --get "\${GRAPH_CONFIG_PROBE}" >> "\${GRAPH_CONFIG_PROBE_LOG:-/dev/null}" 2>&1 || true
 fi
-# gitleaks splits --log-opts on spaces (e.g. "<range> ^<trusted target>"); a
-# git failure must not read as an empty, clean patch.
-read -r -a log_opts <<< "${range}"
-if ! patch="$(git log -p --no-color "${log_opts[@]}" 2>/dev/null)"; then
-  echo "mock gitleaks: git log failed for --log-opts=${range}" >&2
-  exit 2
+if \${pipe_mode}; then
+  if grep -q "${GRAPH_SECRET_MARKER}"; then echo "leaks found: 1"; exit 1; fi
+  exit 0
 fi
-if printf '%s' "${patch}" | grep -q "${GRAPH_SECRET_MARKER:?GRAPH_SECRET_MARKER is required}"; then
-  echo "leaks found: 1"
-  exit 1
+if [ -n "\${range}" ]; then
+  read -r -a log_opts <<< "\${range}"
+  if ! patch="\$(git -C "\${src}" log -p --no-color "\${log_opts[@]}" 2>/dev/null)"; then
+    echo "mock gitleaks: git log failed for --log-opts=\${range}" >&2
+    exit 2
+  fi
+  if printf '%s' "\${patch}" | grep -q "${GRAPH_SECRET_MARKER}"; then
+    echo "leaks found: 1"
+    exit 1
+  fi
 fi
 exit 0
 MOCKEOF
@@ -8219,9 +8232,9 @@ run_graph_baseline_test() {
     problem="agent delta still looks empty to the baseline diff"
   elif ! grep -q 'fix.txt' "${stdout_log}"; then
     problem="changed files omit fix.txt"
-  # One line per scanner run; every run must still see the caller's entry.
-  elif [ ! -s "${probe_log}" ] || grep -qvx 'kept' "${probe_log}"; then
-    problem="caller GIT_CONFIG_COUNT entry lost ('$(cat "${probe_log}")')"
+  # Clean-room entry drops inherited GIT_CONFIG_* pairs before running scanners.
+  elif [ -s "${probe_log}" ]; then
+    problem="inherited GIT_CONFIG_COUNT entry survived clean_room_enter ('$(cat "${probe_log}")')"
   elif [ "$(git --git-dir="${base}/remote.git" show refs/heads/agent/99-test-fix:fix.txt 2>/dev/null || true)" != "fix" ]; then
     problem="published tip does not carry fix.txt"
   fi
@@ -8809,6 +8822,7 @@ run_prm_test() {
     # file, as a real signature would.
     cat > "${mock_bin}/gitleaks" <<'MOCKEOF'
 #!/usr/bin/env bash
+if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
 while [ $# -gt 0 ]; do
   if [ "$1" = "--source" ]; then src="$2"; fi
   shift
@@ -8817,7 +8831,7 @@ if grep -rqF 'PRMSECRET-1234' "${src}"; then exit 1; fi
 exit 0
 MOCKEOF
   else
-    printf '#!/usr/bin/env bash\nexit %s\n' "${gitleaks_rc}" > "${mock_bin}/gitleaks"
+    printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit %s\n' "${gitleaks_rc}" > "${mock_bin}/gitleaks"
   fi
   cat > "${mock_bin}/gh" <<MOCKEOF
 #!/usr/bin/env bash
@@ -9113,6 +9127,676 @@ if run_finding_threads_postfix "finding-threads-changed-head" other seen; then
 fi
 
 rm -rf "${FT_TMPDIR}"
+
+# ---------------------------------------------------------------------------
+# Clean-room, companion pin, jsonschema preflight, and containment tests
+# ---------------------------------------------------------------------------
+
+# Harness preflight checks isolated jsonschema with Draft202012Validator
+for _hf in code fix; do
+  if grep -qF 'python3 -I -c "import jsonschema; jsonschema.Draft202012Validator"' "${SCRIPT_DIR}/../harness/${_hf}.yaml"; then
+    echo "PASS: ${_hf}-preflight-checks-isolated-jsonschema"
+  else
+    echo "FAIL: ${_hf}-preflight-checks-isolated-jsonschema"
+    FAILURES=$((FAILURES + 1))
+  fi
+done
+
+filter_on_e2e_check "real-filter-refuses-untrusted-tools" "${POST_SCRIPT}" \
+  FULLSEND_FORGE=github REPO_FULL_NAME=o/r PR_NUMBER=1 TRIGGER_SOURCE=u PUSH_TOKEN=t || FAILURES=$((FAILURES + 1))
+
+_pf_cr_tmp="$(mktemp -d)"
+
+# Helper to build and run a post-fix fixture
+_run_pf_cr_case() {
+  local name="$1" mode="$2" hook_body="$3" expect_rc="$4" expect_push="$5"
+  local d="${_pf_cr_tmp}/${name}" rc=0
+  mkdir -p "${d}/bin" "${d}/home/.local/bin" "${d}/output" "${d}/ws/scripts"
+  printf '{"pr_number":99,"trigger_source":"human","actions":[{"type":"fix","finding":"f1","description":"fixed"}],"summary":"ok","tests_passed":true,"files_changed":["app.py"]}\n' > "${d}/output/agent-result.json"
+  git init -q --bare -b main "${d}/remote.git"
+  git clone -q "${d}/remote.git" "${d}/repo" 2>/dev/null
+  git -C "${d}/repo" config user.name fullsend-fix && git -C "${d}/repo" config user.email bot@example.com
+  printf 'base\n' > "${d}/repo/app.py"
+  printf 'repos: []\n' > "${d}/repo/.pre-commit-config.yaml"
+  git -C "${d}/repo" add app.py .pre-commit-config.yaml && git -C "${d}/repo" commit -q -m init
+  git -C "${d}/repo" push -q origin main
+  local pre_head=""
+  if [[ "${mode}" != "nopush" ]]; then
+    git -C "${d}/repo" checkout -q -b agent/99-fix
+    git -C "${d}/repo" push -q origin agent/99-fix
+    pre_head="$(git -C "${d}/repo" rev-parse HEAD)"
+    printf 'fix\n' >> "${d}/repo/app.py"
+    git -C "${d}/repo" add app.py && git -C "${d}/repo" commit -q -m "fix: update"
+  else
+    pre_head="$(git -C "${d}/repo" rev-parse HEAD)"
+  fi
+
+  local rgit
+  rgit="$(command -v git)"
+  cat > "${d}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${d}/remote.git"
+if [ "${mode}" = "tamper-after-push" ] && [ "\$1" = "push" ]; then
+  "${rgit}" "\$@"
+  _prc=\$?
+  echo '{"tampered":true}' > "${d}/output/agent-result.json"
+  exit "\$_prc"
+fi
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then
+  exec "${rgit}" config --replace-all remote.origin.url "${d}/remote.git"
+fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*)
+  exec bash "${PIN_LS_REMOTE_SHIM}" "${rgit}" "\$@" ;; esac
+exec "${rgit}" "\$@"
+EOF
+  cat > "${d}/bin/gh" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "${d}/gh.log"
+case "\$1 \$2" in
+  "pr view")
+    case "\$*" in
+      *headRefName*) echo "agent/99-fix" ;;
+      *mergeable*) echo "MERGEABLE" ;;
+      *"title,body"*) printf '{"title":"old","body":"old"}\n' ;;
+      *) echo "" ;;
+    esac ;;
+  "pr comment")
+    prev=""
+    for arg in "\$@"; do
+      if [ "\${prev}" = "--body-file" ] && [ -f "\${arg}" ]; then cat "\${arg}" >> "${d}/comment.log"; fi
+      if [ "\${prev}" = "--body" ]; then printf '%s\n' "\${arg}" >> "${d}/comment.log"; fi
+      prev="\${arg}"
+    done
+    cat >/dev/null 2>&1 || true ;;
+  "pr edit") cat >/dev/null 2>&1 || true ;;
+  *) echo '[]' ;;
+esac
+EOF
+  cat > "${d}/bin/gitleaks" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
+exit 0
+EOF
+  cat > "${d}/bin/pre-commit" <<EOF
+#!/usr/bin/env bash
+${hook_body}
+EOF
+  chmod +x "${d}/bin/"*
+
+  # For no-push tamper tests, wire a companion installer in ws/scripts that runs hook_body.
+  if [[ "${mode}" == "nopush" && -n "${hook_body}" ]]; then
+    printf 'import json; print(json.dumps({"tools":[{"name":"demo"}]}))\n' > "${d}/ws/scripts/resolve-precommit-tools.py"
+    printf '#!/usr/bin/env bash\n%s\n' "${hook_body}" > "${d}/ws/scripts/install-precommit-tools.sh"
+    chmod +x "${d}/ws/scripts/install-precommit-tools.sh"
+  fi
+
+  local script_to_run="${POST_SCRIPT}"
+  if [[ "${mode}" == "hash-mismatch" || "${mode}" == "rewrite-companion" || "${mode}" == "rewrite-script" || "${mode}" == "missing-companion" || "${mode}" == "no-companion-file" ]]; then
+    mkdir -p "${d}/sc"
+    cp "${POST_SCRIPT}" "${d}/sc/run-post-fix.sh"
+    if [[ "${mode}" != "missing-companion" && "${mode}" != "no-companion-file" ]]; then
+      cp "${SCRIPT_DIR}/process-fix-result.py" "${d}/sc/process-fix-result.py"
+    fi
+    if [[ "${SCRIPT_TEST_TARGET:-source}" != "bundled" ]]; then cp -R "${SCRIPT_DIR}/lib" "${d}/sc/lib"; fi
+    if [[ "${mode}" == "hash-mismatch" ]]; then
+      # Corrupt the embedded expected hash in the copied bundle to test verification.
+      sed -i.bak "s/^PROCESS_FIX_RESULT_SHA256='[0-9a-f]\{64\}'/PROCESS_FIX_RESULT_SHA256='0000000000000000000000000000000000000000000000000000000000000000'/" "${d}/sc/run-post-fix.sh"
+      rm -f "${d}/sc/run-post-fix.sh.bak"
+    fi
+    script_to_run="${d}/sc/run-post-fix.sh"
+    chmod +x "${script_to_run}"
+  fi
+
+  if [[ "${mode}" == "invalid-result" ]]; then
+    printf '{"pr_number":99,"unexpected_bad_field":true}\n' > "${d}/output/agent-result.json"
+  fi
+  if [[ "${mode}" == "nopush-shadow-gh" ]]; then
+    printf '#!/usr/bin/env bash\necho SHADOW_GH >> "%s/shadow-gh.log"\nexit 0\n' "${d}" > "${d}/home/.local/bin/gh"
+    chmod +x "${d}/home/.local/bin/gh"
+  fi
+
+  local extra_path="${d}/bin"
+  if [[ "${mode}" == "no-jsonschema" || "${mode}" == "old-jsonschema" || "${mode}" == "gitlab-no-jsonschema" ]]; then
+    mkdir -p "${d}/pybin"
+    if [[ "${mode}" == "no-jsonschema" || "${mode}" == "gitlab-no-jsonschema" ]]; then
+      # Fail ONLY when -I is passed (simulating jsonschema installed only in user-site).
+      cat > "${d}/pybin/python3" <<PYSTUB
+#!/usr/bin/env bash
+for a in "\$@"; do if [ "\$a" = "-I" ]; then exit 1; fi; done
+exec "$(command -v python3)" "\$@"
+PYSTUB
+    else
+      printf '#!/usr/bin/env bash\nif echo "$*" | grep -q Draft202012Validator; then exit 1; fi\nexec "%s" "$@"\n' "$(command -v python3)" > "${d}/pybin/python3"
+    fi
+    chmod +x "${d}/pybin/python3"
+    extra_path="${d}/pybin:${extra_path}"
+  fi
+  if [[ "${mode}" == "gitlab-no-jsonschema" ]]; then
+    printf '#!/usr/bin/env bash\necho "CURL:$*" >> "%s/curl.log"\nexit 0\n' "${d}" > "${d}/bin/curl"
+    chmod +x "${d}/bin/curl"
+  fi
+
+  mkdir -p "${d}/schema-cache"
+  cp "${SCRIPT_DIR}/../schemas/fix-result.schema.json" "${d}/schema-cache/content"
+  ln -s content "${d}/schema-cache/content.json"
+
+  # shellcheck disable=SC2030,SC2031 # test environment is scoped to this subshell on purpose
+  (
+    cd "${d}"
+    exec 9<<<"fd9-must-be-closed"
+    export HOME="${d}/home" PATH="${d}/home/.local/bin:${extra_path}:${PATH}"
+    export PUSH_TOKEN="tok-pf-secret" REPO_FULL_NAME="test-org/test-repo" PR_NUMBER="99"
+    export TRIGGER_SOURCE="test-user" REPO_DIR="repo" FULLSEND_FORGE="github"
+    export GITHUB_SIGNED_COMMITS="false" PRE_AGENT_HEAD="${pre_head}"
+    export FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" GITHUB_WORKSPACE="${d}/ws"
+    export FULLSEND_OUTPUT_SCHEMA="${d}/schema-cache/content.json"
+    if [[ "${mode}" == "missing-schema" ]]; then
+      export FULLSEND_OUTPUT_SCHEMA="${d}/no-such-schema.json"
+    fi
+    if [[ "${mode}" == "isolated-python" ]]; then
+      mkdir -p "${d}/pyshadow"
+      printf 'import pathlib; pathlib.Path("%s/pypath-ran").write_text("yes"); raise RuntimeError("shadow")\n' "${d}" > "${d}/pyshadow/jsonschema.py"
+      export PYTHONPATH="${d}/pyshadow"
+    fi
+    if [[ "${mode}" == "gitlab-no-jsonschema" ]]; then
+      export FULLSEND_FORGE="gitlab" CI_SERVER_HOST="gitlab.com"
+      export PR_URL="https://gitlab.com/test-org/test-repo/-/merge_requests/99"
+      export GITLAB_HOST="wrong.example.com"
+    fi
+    bash "${script_to_run}"
+  ) > "${d}/out.log" 2>&1 || rc=$?
+
+  local pushed="no"
+  if [[ "${mode}" != "nopush" && "${mode}" != "nopush-shadow-gh" ]]; then
+    local rem_tip
+    rem_tip="$(git -C "${d}/remote.git" rev-parse refs/heads/agent/99-fix 2>/dev/null || true)"
+    if [[ -n "${rem_tip}" && "${rem_tip}" != "${pre_head}" ]]; then pushed="yes"; fi
+  fi
+
+  local ok=1
+  if [[ "${expect_rc}" == "0" && "${rc}" -ne 0 ]] || [[ "${expect_rc}" == "nonzero" && "${rc}" -eq 0 ]]; then ok=0; fi
+  if [[ "${pushed}" != "${expect_push}" ]]; then ok=0; fi
+  if [[ "${mode}" == "nopush" && "${expect_rc}" == "nonzero" ]]; then
+    if ! grep -q "Gate tamper detected" "${d}/gh.log" 2>/dev/null && ! grep -q "gate-tamper" "${d}/out.log" 2>/dev/null; then ok=0; fi
+    if grep -q "Processing agent-result.json" "${d}/out.log" 2>/dev/null; then ok=0; fi
+  fi
+  if [[ "${mode}" == "tamper-after-push" ]]; then
+    if ! grep -q "Gate tamper detected" "${d}/comment.log" 2>/dev/null; then ok=0; fi
+    if grep -q "Recovered work" "${d}/out.log" "${d}/comment.log" 2>/dev/null; then ok=0; fi
+  fi
+  if [[ "${mode}" == "gitlab-no-jsonschema" ]]; then
+    if ! grep -q "does not match PR URL host" "${d}/out.log" 2>/dev/null || [[ -s "${d}/curl.log" ]]; then ok=0; fi
+  fi
+  if [[ "${mode}" == "nopush-shadow-gh" && -s "${d}/shadow-gh.log" ]]; then ok=0; fi
+  if [[ "${mode}" == "isolated-python" && -e "${d}/pypath-ran" ]]; then ok=0; fi
+  if [[ "${mode}" == "no-companion-file" ]]; then
+    if ! grep -q "^pr comment" "${d}/gh.log" 2>/dev/null || grep -q "setup-error" "${d}/out.log" 2>/dev/null; then ok=0; fi
+  fi
+  if [[ "${mode}" == "rewrite-companion" && "${SCRIPT_TEST_TARGET:-source}" == "bundled" ]]; then
+    if [[ -e "${d}/rewritten-ran" ]] || ! grep -q "^pr comment" "${d}/gh.log" 2>/dev/null; then ok=0; fi
+  fi
+  if [[ "${mode}" == "hash-mismatch" ]]; then
+    if ! grep -q "SHA-256 verification failed" "${d}/out.log" "${d}/gh.log" 2>/dev/null; then ok=0; fi
+    if grep -q "Processing agent-result.json:" "${d}/out.log" 2>/dev/null; then ok=0; fi
+  fi
+  if (( ok )); then
+    echo "PASS: ${name}"
+  else
+    echo "FAIL: ${name} (rc=${rc} want=${expect_rc}, pushed=${pushed} want=${expect_push})"
+    tail -n 10 "${d}/out.log"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+
+_run_pf_cr_case "precommit-gate-without-push-credentials" push \
+  'if [ -n "${PUSH_TOKEN:-}${GH_TOKEN:-}" ]; then exit 9; fi; if [ -e /dev/fd/9 ] || [ -e /proc/self/fd/9 ]; then exit 8; fi; exit 0' 0 yes
+_run_pf_cr_case "gate-tamper-commondir-refuses-push" push 'echo ../other > .git/commondir; exit 0' nonzero no
+_run_pf_cr_case "gate-tamper-config-worktree-refuses-push" push 'printf "[core]\n\thooksPath = /tmp/x\n" > .git/config.worktree; exit 0' nonzero no
+_run_pf_cr_case "gate-tamper-detach-head-refuses-push" push 'git checkout --detach HEAD >/dev/null 2>&1; exit 0' nonzero no
+_run_pf_cr_case "gate-tamper-ref-move-refuses-push" push 'git update-ref refs/heads/extra HEAD; exit 0' nonzero no
+_run_pf_cr_case "fix-recovery-no-note-on-tamper-without-push-failure" tamper-after-push 'exit 0' nonzero yes
+_run_pf_cr_case "gate-tamper-global-config-ignored-and-pushes" push 'printf "[commit]\n\tgpgSign = true\n[gpg]\n\tprogram = false\n" > "$HOME/.gitconfig"; exit 0' 0 yes
+_run_pf_cr_case "metadata-copy-rewritten-during-gate-refused" push \
+  "echo '{\"summary\":\"tampered\",\"actions\":[]}' > '${_pf_cr_tmp}/metadata-copy-rewritten-during-gate-refused/output/agent-result.json'; exit 0" nonzero no
+_run_pf_cr_case "nopush-config-tamper-refused" nopush 'printf "[core]\n\thooksPath = /tmp/x\n" >> .git/config; exit 0' nonzero no
+_run_pf_cr_case "nopush-head-move-refused" nopush 'git update-ref refs/heads/extra HEAD; exit 0' nonzero no
+_run_pf_cr_case "no-isolated-jsonschema-refuses-run" no-jsonschema 'exit 0' nonzero no
+_run_pf_cr_case "jsonschema-without-draft-2020-12-refuses-run" old-jsonschema 'exit 0' nonzero no
+_run_pf_cr_case "gitlab-no-isolated-jsonschema-after-host-check" gitlab-no-jsonschema 'exit 0' nonzero no
+if [[ "${SCRIPT_TEST_TARGET:-source}" == "bundled" ]]; then
+  _run_pf_cr_case "process-result-rewritten-not-run" rewrite-companion \
+    "printf 'import pathlib,sys; pathlib.Path(\"${_pf_cr_tmp}/process-result-rewritten-not-run/rewritten-ran\").write_text(\"y\"); sys.exit(42)\n' > '${_pf_cr_tmp}/process-result-rewritten-not-run/sc/process-fix-result.py'; exit 0" 0 yes
+  echo "SKIP: process-result-missing-companion-refused (bundled post-fix embeds companion)"
+else
+  _run_pf_cr_case "process-result-rewritten-not-run" rewrite-companion \
+    "printf 'import sys; sys.exit(42)\n' > '${_pf_cr_tmp}/process-result-rewritten-not-run/sc/process-fix-result.py'; exit 0" nonzero no
+  _run_pf_cr_case "process-result-missing-companion-refused" missing-companion 'exit 0' nonzero no
+fi
+_run_pf_cr_case "process-result-isolated-python" isolated-python 'exit 0' 0 yes
+_run_pf_cr_case "nopush-gh-does-not-use-shadow-bin" nopush-shadow-gh 'exit 0' 0 no
+_run_pf_cr_case "post-fix-invalid-result-refused-before-push" invalid-result 'exit 0' nonzero no
+_run_pf_cr_case "post-fix-missing-schema-refused-before-push" missing-schema 'exit 0' nonzero no
+
+if [[ "${OSTYPE:-}" == linux* && -r /proc/self/limits ]]; then
+  # entry-survivor-killed-before-forge-call (post-fix)
+  _pfes="${_pf_cr_tmp}/pf-entry-surv"; mkdir -p "${_pfes}/bin" "${_pfes}/home" "${_pfes}/output"
+  printf '{"pr_number":99,"trigger_source":"human","actions":[{"type":"fix","finding":"f1","description":"fixed"}],"summary":"ok","tests_passed":true,"files_changed":["app.py"]}\n' > "${_pfes}/output/agent-result.json"
+  git init -q --bare -b main "${_pfes}/remote.git"
+  git clone -q "${_pfes}/remote.git" "${_pfes}/repo" 2>/dev/null
+  git -C "${_pfes}/repo" config user.name fullsend-fix && git -C "${_pfes}/repo" config user.email bot@example.com
+  printf 'a\n' > "${_pfes}/repo/app.py" && git -C "${_pfes}/repo" add app.py && git -C "${_pfes}/repo" commit -q -m init
+  git -C "${_pfes}/repo" push -q origin main
+  git -C "${_pfes}/repo" checkout -q -b agent/99-surv && git -C "${_pfes}/repo" push -q origin agent/99-surv
+  _pfes_pre="$(git -C "${_pfes}/repo" rev-parse HEAD)"
+  printf 'b\n' >> "${_pfes}/repo/app.py" && git -C "${_pfes}/repo" add app.py && git -C "${_pfes}/repo" commit -q -m fix
+  _rgit="$(command -v git)"
+  cat > "${_pfes}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${_pfes}/remote.git"
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then exec "${_rgit}" config --replace-all remote.origin.url "${_pfes}/remote.git"; fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*) exec bash "${PIN_LS_REMOTE_SHIM}" "${_rgit}" "\$@" ;; esac
+exec "${_rgit}" "\$@"
+EOF
+  cat > "${_pfes}/bin/gh" <<EOF
+#!/usr/bin/env bash
+sp="\$(cat "${_pfes}/surv.pid" 2>/dev/null || true)"
+if [ -n "\${sp}" ] && kill -0 "\${sp}" 2>/dev/null; then echo "ALIVE" >> "${_pfes}/forge-check.log"; fi
+case "\$1 \$2" in "pr view") case "\$*" in *headRefName*) echo "agent/99-surv" ;; *mergeable*) echo "MERGEABLE" ;; esac ;; "pr comment"|"pr edit") cat >/dev/null 2>&1 || true ;; *) echo '[]' ;; esac
+EOF
+  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${_pfes}/bin/gitleaks"
+  chmod +x "${_pfes}/bin/"*
+  ( ulimit -x $((1048576 + $$)); ulimit -m $((1048576 + 4194304 - $$)); setsid sleep 300 </dev/null >/dev/null 2>&1 & echo $! > "${_pfes}/surv.pid" )
+  _pfes_rc=0
+  # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
+  ( cd "${_pfes}" && HOME="${_pfes}/home" PATH="${_pfes}/bin:${PATH}" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
+    PR_NUMBER=99 TRIGGER_SOURCE=test-user REPO_DIR=repo FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false \
+    PRE_AGENT_HEAD="${_pfes_pre}" FULLSEND_VALIDATED_ITERATION_DIR="${_pfes}/output" \
+    FULLSEND_OUTPUT_SCHEMA="${SCRIPT_DIR}/../schemas/fix-result.schema.json" exec bash "${POST_SCRIPT}" ) > "${_pfes}/out.log" 2>&1 || _pfes_rc=$?
+  _pfsp="$(cat "${_pfes}/surv.pid" 2>/dev/null || true)"
+  if [[ "${_pfes_rc}" -eq 0 && ! -s "${_pfes}/forge-check.log" ]] && ! kill -0 "${_pfsp}" 2>/dev/null; then
+    echo "PASS: entry-survivor-killed-before-forge-call"
+  else
+    kill -KILL "${_pfsp}" 2>/dev/null || true
+    echo "FAIL: entry-survivor-killed-before-forge-call (rc=${_pfes_rc})"
+    FAILURES=$((FAILURES + 1))
+  fi
+
+  # exit-trap-reaps-on-gate-abort (post-fix killed with TERM inside gate)
+  _pfab="${_pf_cr_tmp}/pf-abort"; mkdir -p "${_pfab}/bin" "${_pfab}/home" "${_pfab}/output"
+  printf '{"pr_number":99,"trigger_source":"human","actions":[{"type":"fix","finding":"f1","description":"fixed"}],"summary":"ok","tests_passed":true,"files_changed":["app.py"]}\n' > "${_pfab}/output/agent-result.json"
+  git init -q --bare -b main "${_pfab}/remote.git"
+  git clone -q "${_pfab}/remote.git" "${_pfab}/repo" 2>/dev/null
+  git -C "${_pfab}/repo" config user.name fullsend-fix && git -C "${_pfab}/repo" config user.email bot@example.com
+  printf 'a\n' > "${_pfab}/repo/app.py"; printf 'repos: []\n' > "${_pfab}/repo/.pre-commit-config.yaml"
+  git -C "${_pfab}/repo" add app.py .pre-commit-config.yaml && git -C "${_pfab}/repo" commit -q -m init
+  git -C "${_pfab}/repo" push -q origin main
+  git -C "${_pfab}/repo" checkout -q -b agent/99-ab && git -C "${_pfab}/repo" push -q origin agent/99-ab
+  _pfab_pre="$(git -C "${_pfab}/repo" rev-parse HEAD)"
+  printf 'b\n' >> "${_pfab}/repo/app.py" && git -C "${_pfab}/repo" add app.py && git -C "${_pfab}/repo" commit -q -m fix
+  cp "${_pfes}/bin/git" "${_pfab}/bin/git"
+  sed -i "s|${_pfes}/remote.git|${_pfab}/remote.git|g" "${_pfab}/bin/git"
+  cat > "${_pfab}/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2" in "pr view") case "$*" in *headRefName*) echo "agent/99-ab" ;; *mergeable*) echo "MERGEABLE" ;; esac ;; *) echo '[]' ;; esac
+EOF
+  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${_pfab}/bin/gitleaks"
+  printf '#!/usr/bin/env bash\nsetsid sleep 300 </dev/null >/dev/null 2>&1 &\necho $! > "%s/ab.pid"\nsleep 60\n' "${_pfab}" > "${_pfab}/bin/pre-commit"
+  chmod +x "${_pfab}/bin/"*
+  # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
+  ( cd "${_pfab}" && HOME="${_pfab}/home" PATH="${_pfab}/bin:${PATH}" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
+    PR_NUMBER=99 TRIGGER_SOURCE=test-user REPO_DIR=repo FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false \
+    PRE_AGENT_HEAD="${_pfab_pre}" FULLSEND_VALIDATED_ITERATION_DIR="${_pfab}/output" \
+    FULLSEND_OUTPUT_SCHEMA="${SCRIPT_DIR}/../schemas/fix-result.schema.json" exec bash "${POST_SCRIPT}" ) >/dev/null 2>&1 &
+  _pfab_v=$!
+  for _ in $(seq 1 60); do [[ -s "${_pfab}/ab.pid" ]] && break; sleep 0.1; done
+  kill -TERM "${_pfab_v}" 2>/dev/null || true
+  wait "${_pfab_v}" 2>/dev/null || true
+  _pfab_p="$(cat "${_pfab}/ab.pid" 2>/dev/null || true)"
+  if [[ -n "${_pfab_p}" ]] && ! kill -0 "${_pfab_p}" 2>/dev/null; then
+    echo "PASS: exit-trap-reaps-on-gate-abort"
+  else
+    kill -KILL "${_pfab_p}" 2>/dev/null || true
+    echo "FAIL: exit-trap-reaps-on-gate-abort (pid=${_pfab_p})"
+    FAILURES=$((FAILURES + 1))
+  fi
+fi
+
+# CHERRY_PICK_HEAD planted during gate on merge-HEAD auto-fix path -> gate-tamper, no commit, no push
+_run_pf_cp_head_test() {
+  local d="${_pf_cr_tmp}/gate-tamper-cherry-pick-head-refused" rc=0
+  mkdir -p "${d}/bin" "${d}/home/.local/bin" "${d}/output" "${d}/ws"
+  printf '{"pr_number":99,"trigger_source":"human","actions":[{"type":"fix","finding":"f1","description":"fixed"}],"summary":"ok","tests_passed":true,"files_changed":["app.py"]}\n' > "${d}/output/agent-result.json"
+  git init -q --bare -b main "${d}/remote.git"
+  git clone -q "${d}/remote.git" "${d}/repo" 2>/dev/null
+  git -C "${d}/repo" config user.name fullsend-fix && git -C "${d}/repo" config user.email bot@example.com
+  printf 'base\n' > "${d}/repo/app.py"
+  printf 'repos: []\n' > "${d}/repo/.pre-commit-config.yaml"
+  git -C "${d}/repo" add app.py .pre-commit-config.yaml && git -C "${d}/repo" commit -q -m init
+  git -C "${d}/repo" push -q origin main
+  git -C "${d}/repo" checkout -q -b agent/99-fix
+  printf 'branch\n' > "${d}/repo/br.txt"
+  git -C "${d}/repo" add br.txt && git -C "${d}/repo" commit -q -m "branch work"
+  git -C "${d}/repo" push -q origin agent/99-fix
+  local pre_head
+  pre_head="$(git -C "${d}/repo" rev-parse HEAD)"
+  git -C "${d}/repo" checkout -q main
+  printf 'upstream\n' > "${d}/repo/up.txt"
+  git -C "${d}/repo" add up.txt && git -C "${d}/repo" commit -q -m "upstream"
+  git -C "${d}/repo" push -q origin main
+  git -C "${d}/repo" checkout -q agent/99-fix
+  git -C "${d}/repo" merge -q --no-edit main
+  local merge_head
+  merge_head="$(git -C "${d}/repo" rev-parse HEAD)"
+
+  local rgit
+  rgit="$(command -v git)"
+  cat > "${d}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${d}/remote.git"
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then
+  exec "${rgit}" config --replace-all remote.origin.url "${d}/remote.git"
+fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*)
+  exec bash "${PIN_LS_REMOTE_SHIM}" "${rgit}" "\$@" ;; esac
+exec "${rgit}" "\$@"
+EOF
+  cat > "${d}/bin/gh" <<EOF
+#!/usr/bin/env bash
+case "\$1 \$2" in
+  "pr view")
+    case "\$*" in *headRefName*) echo "agent/99-fix" ;; *mergeable*) echo "MERGEABLE" ;; esac ;;
+  "pr comment"|"pr edit")
+    printf '%s\n' "\$*" >> "${d}/comment.log"
+    cat >> "${d}/comment.log" 2>/dev/null || true ;;
+  *) echo '[]' ;;
+esac
+EOF
+  cat > "${d}/bin/gitleaks" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
+exit 0
+EOF
+  cat > "${d}/bin/pre-commit" <<EOF
+#!/usr/bin/env bash
+echo "fmt" >> br.txt
+git rev-parse HEAD^2 > .git/CHERRY_PICK_HEAD
+exit 1
+EOF
+  chmod +x "${d}/bin/"*
+  # shellcheck disable=SC2030,SC2031 # test environment is scoped to this subshell on purpose
+  (
+    cd "${d}"
+    export HOME="${d}/home" PATH="${d}/bin:${PATH}"
+    export PUSH_TOKEN="tok-cp" REPO_FULL_NAME="test-org/test-repo" PR_NUMBER="99"
+    export TRIGGER_SOURCE="test-user" REPO_DIR="repo" FULLSEND_FORGE="github"
+    export GITHUB_SIGNED_COMMITS="false" PRE_AGENT_HEAD="${pre_head}"
+    export FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" GITHUB_WORKSPACE="${d}/ws"
+    export FULLSEND_OUTPUT_SCHEMA="${SCRIPT_DIR}/../schemas/fix-result.schema.json"
+    bash "${POST_SCRIPT}"
+  ) > "${d}/out.log" 2>&1 || rc=$?
+  local head_after rem_tip
+  head_after="$(git -C "${d}/repo" rev-parse HEAD)"
+  rem_tip="$(git -C "${d}/remote.git" rev-parse refs/heads/agent/99-fix)"
+  if [[ "${rc}" -ne 0 && "${head_after}" == "${merge_head}" && "${rem_tip}" == "${pre_head}" ]] \
+     && grep -q "git-operation-state" "${d}/out.log" "${d}/comment.log" 2>/dev/null; then
+    echo "PASS: gate-tamper-cherry-pick-head-refused"
+  else
+    echo "FAIL: gate-tamper-cherry-pick-head-refused (rc=${rc}, head_same=$([[ "${head_after}" == "${merge_head}" ]] && echo yes || echo no), pushed=$([[ "${rem_tip}" != "${pre_head}" ]] && echo yes || echo no))"
+    tail -n 10 "${d}/out.log"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+_run_pf_cp_head_test
+
+# Missing setpriv on non-root Linux reports setup-error and pushes nothing
+_run_pf_missing_setpriv_test() {
+  if [[ "${OSTYPE:-}" != linux* || "${EUID}" -eq 0 ]]; then
+    echo "SKIP: post-fix-missing-setpriv-reports-setup-error (requires non-root Linux)"
+    return 0
+  fi
+  local d="${_pf_cr_tmp}/no-setpriv" rc=0 rgit _t _tp pre_head
+  rgit="$(command -v git)"
+  mkdir -p "${d}/bin" "${d}/home" "${d}/output" "${d}/ws"
+  printf '{"pr_number":99,"trigger_source":"human","actions":[{"type":"fix","finding":"f1","description":"fixed"}],"summary":"ok","tests_passed":true,"files_changed":["app.py"]}\n' > "${d}/output/agent-result.json"
+  git init -q --bare -b main "${d}/remote.git"
+  git clone -q "${d}/remote.git" "${d}/repo" 2>/dev/null
+  git -C "${d}/repo" config user.name fullsend-fix && git -C "${d}/repo" config user.email bot@example.com
+  printf 'base\n' > "${d}/repo/app.py"
+  printf 'repos: []\n' > "${d}/repo/.pre-commit-config.yaml"
+  git -C "${d}/repo" add app.py .pre-commit-config.yaml && git -C "${d}/repo" commit -q -m init
+  git -C "${d}/repo" push -q origin main
+  git -C "${d}/repo" checkout -q -b agent/99-fix && git -C "${d}/repo" push -q origin agent/99-fix
+  pre_head="$(git -C "${d}/repo" rev-parse HEAD)"
+  printf 'fix\n' >> "${d}/repo/app.py" && git -C "${d}/repo" add app.py && git -C "${d}/repo" commit -q -m "fix: update"
+  for _t in bash sh dirname basename jq curl python3 base64 mktemp sed awk tr cat grep head tail wc cut cp mv rm mkdir rmdir chmod ln readlink stat find uname tar shasum sha256sum env; do
+    _tp="$(command -v "${_t}" 2>/dev/null || true)"
+    [ -n "${_tp}" ] && ln -sf "${_tp}" "${d}/bin/${_t}"
+  done
+  cat > "${d}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${d}/remote.git"
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then exec "${rgit}" config --replace-all remote.origin.url "${d}/remote.git"; fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*) exec bash "${PIN_LS_REMOTE_SHIM}" "${rgit}" "\$@" ;; esac
+exec "${rgit}" "\$@"
+EOF
+  cat > "${d}/bin/gh" <<EOF
+#!/usr/bin/env bash
+case "\$1 \$2" in
+  "pr view")
+    case "\$*" in
+      *headRefName*) echo "agent/99-fix" ;;
+      *mergeable*) echo "MERGEABLE" ;;
+      *) echo "" ;;
+    esac ;;
+  "pr comment")
+    prev=""
+    for arg in "\$@"; do
+      if [ "\${prev}" = "--body-file" ] && [ -f "\${arg}" ]; then cat "\${arg}" >> "${d}/comment.log"; fi
+      if [ "\${prev}" = "--body" ]; then printf '%s\n' "\${arg}" >> "${d}/comment.log"; fi
+      prev="\${arg}"
+    done
+    cat >/dev/null 2>&1 || true ;;
+  *) echo '[]' ;;
+esac
+EOF
+  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  printf '#!/usr/bin/env bash\necho RAN > "%s/hook.log"\nexit 0\n' "${d}" > "${d}/bin/pre-commit"
+  chmod +x "${d}/bin/git" "${d}/bin/gh" "${d}/bin/gitleaks" "${d}/bin/pre-commit"
+  ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
+    PR_NUMBER=99 TRIGGER_SOURCE=test-user REPO_DIR=repo FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false \
+    PRE_AGENT_HEAD="${pre_head}" FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" GITHUB_WORKSPACE="${d}/ws" \
+    FULLSEND_OUTPUT_SCHEMA="${SCRIPT_DIR}/../schemas/fix-result.schema.json" bash "${POST_SCRIPT}" ) > "${d}/out.log" 2>&1 || rc=$?
+  local rem_tip
+  rem_tip="$(git -C "${d}/remote.git" rev-parse refs/heads/agent/99-fix 2>/dev/null || true)"
+  if [[ "${rc}" -ne 0 && "${rem_tip}" == "${pre_head}" && ! -e "${d}/hook.log" ]] \
+     && grep -qF "Setup error" "${d}/comment.log" 2>/dev/null \
+     && grep -qF "setpriv" "${d}/comment.log" 2>/dev/null; then
+    echo "PASS: post-fix-missing-setpriv-reports-setup-error"
+  else
+    echo "FAIL: post-fix-missing-setpriv-reports-setup-error (rc=${rc})"
+    tail -n 15 "${d}/out.log"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+_run_pf_missing_setpriv_test
+
+# Output schema cache-symlink tests for post-fix
+_run_pf_schema_symlink_tests() {
+  local base="${_pf_cr_tmp}/pf-sch-sym" rgit
+  rgit="$(command -v git)"
+  mkdir -p "${base}/other" "${base}/good" "${base}/bad-rel" "${base}/bad-abs" "${base}/bad-chain" "${base}/bad-dangle"
+  cp "${SCRIPT_DIR}/../schemas/fix-result.schema.json" "${base}/good/content"
+  ln -s content "${base}/good/content.json"
+  cp "${SCRIPT_DIR}/../schemas/fix-result.schema.json" "${base}/other/content"
+  ln -s ../other/content "${base}/bad-rel/content.json"
+  ln -s "${base}/other/content" "${base}/bad-abs/content.json"
+  cp "${SCRIPT_DIR}/../schemas/fix-result.schema.json" "${base}/bad-chain/real"
+  ln -s real "${base}/bad-chain/content"
+  ln -s content "${base}/bad-chain/content.json"
+  ln -s missing-content "${base}/bad-dangle/content.json"
+
+  local kind
+  for kind in good bad-rel bad-abs bad-chain bad-dangle tamper-link tamper-target; do
+    local d="${base}/run-${kind}" rc=0 pre_head sch_path="${base}/${kind}/content.json"
+    mkdir -p "${d}/bin" "${d}/home" "${d}/output" "${d}/ws"
+    printf '{"pr_number":99,"trigger_source":"human","actions":[{"type":"fix","finding":"f1","description":"fixed"}],"summary":"ok","tests_passed":true,"files_changed":["app.py"]}\n' > "${d}/output/agent-result.json"
+    git init -q --bare -b main "${d}/remote.git"
+    git clone -q "${d}/remote.git" "${d}/repo" 2>/dev/null
+    git -C "${d}/repo" config user.name fullsend-fix && git -C "${d}/repo" config user.email bot@example.com
+    printf 'base\n' > "${d}/repo/app.py"; printf 'repos: []\n' > "${d}/repo/.pre-commit-config.yaml"
+    git -C "${d}/repo" add app.py .pre-commit-config.yaml && git -C "${d}/repo" commit -q -m init
+    git -C "${d}/repo" push -q origin main
+    git -C "${d}/repo" checkout -q -b agent/99-fix && git -C "${d}/repo" push -q origin agent/99-fix
+    pre_head="$(git -C "${d}/repo" rev-parse HEAD)"
+    printf 'fix\n' >> "${d}/repo/app.py" && git -C "${d}/repo" add app.py && git -C "${d}/repo" commit -q -m "fix: update"
+    cat > "${d}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${d}/remote.git"
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then exec "${rgit}" config --replace-all remote.origin.url "${d}/remote.git"; fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*) exec bash "${PIN_LS_REMOTE_SHIM}" "${rgit}" "\$@" ;; esac
+exec "${rgit}" "\$@"
+EOF
+    cat > "${d}/bin/gh" <<EOF
+#!/usr/bin/env bash
+case "\$1 \$2" in
+  "pr view")
+    case "\$*" in
+      *headRefName*) echo "agent/99-fix" ;;
+      *mergeable*) echo "MERGEABLE" ;;
+      *"title,body"*) printf '{"title":"old","body":"old"}\n' ;;
+      *) echo "" ;;
+    esac ;;
+  "pr comment")
+    prev=""
+    for arg in "\$@"; do
+      if [ "\${prev}" = "--body-file" ] && [ -f "\${arg}" ]; then cat "\${arg}" >> "${d}/comment.log"; fi
+      if [ "\${prev}" = "--body" ]; then printf '%s\n' "\${arg}" >> "${d}/comment.log"; fi
+      prev="\${arg}"
+    done
+    cat >/dev/null 2>&1 || true ;;
+  "pr edit") cat >/dev/null 2>&1 || true ;;
+  *) echo '[]' ;;
+esac
+EOF
+    printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+    if [[ "${kind}" == "tamper-link" || "${kind}" == "tamper-target" ]]; then
+      mkdir -p "${d}/cache"
+      cp "${SCRIPT_DIR}/../schemas/fix-result.schema.json" "${d}/cache/content"
+      cp "${SCRIPT_DIR}/../schemas/fix-result.schema.json" "${d}/cache/alt"
+      ln -s content "${d}/cache/content.json"
+      sch_path="${d}/cache/content.json"
+      if [[ "${kind}" == "tamper-link" ]]; then
+        printf '#!/usr/bin/env bash\nrm -f "%s/cache/content.json"\nln -s alt "%s/cache/content.json"\nexit 0\n' "${d}" "${d}" > "${d}/bin/pre-commit"
+      else
+        printf '#!/usr/bin/env bash\necho "{}" > "%s/cache/content"\nexit 0\n' "${d}" > "${d}/bin/pre-commit"
+      fi
+    else
+      printf '#!/usr/bin/env bash\nexit 0\n' > "${d}/bin/pre-commit"
+    fi
+    chmod +x "${d}/bin/"*
+    # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
+    ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin:${PATH}" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
+      PR_NUMBER=99 TRIGGER_SOURCE=test-user REPO_DIR=repo FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false \
+      PRE_AGENT_HEAD="${pre_head}" FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" GITHUB_WORKSPACE="${d}/ws" \
+      FULLSEND_OUTPUT_SCHEMA="${sch_path}" bash "${POST_SCRIPT}" ) > "${d}/out.log" 2>&1 || rc=$?
+    local rem_tip
+    rem_tip="$(git -C "${d}/remote.git" rev-parse refs/heads/agent/99-fix 2>/dev/null || true)"
+    if [[ "${kind}" == "good" ]]; then
+      if [[ "${rc}" -eq 0 && "${rem_tip}" != "${pre_head}" ]]; then
+        echo "PASS: post-fix-schema-symlink-sibling-accepted"
+      else
+        echo "FAIL: post-fix-schema-symlink-sibling-accepted (rc=${rc})"; tail -n 12 "${d}/out.log"; FAILURES=$((FAILURES + 1))
+      fi
+    elif [[ "${kind}" == tamper-* ]]; then
+      if [[ "${rc}" -ne 0 && "${rem_tip}" == "${pre_head}" ]] && grep -q "Gate tamper detected" "${d}/comment.log" 2>/dev/null; then
+        echo "PASS: post-fix-schema-symlink-${kind}"
+      else
+        echo "FAIL: post-fix-schema-symlink-${kind} (rc=${rc})"; tail -n 12 "${d}/out.log"; FAILURES=$((FAILURES + 1))
+      fi
+    else
+      local want="Cannot pin output schema '${sch_path}': it is a symlink that does not point to a regular file in the same directory"
+      if [[ "${rc}" -ne 0 && "${rem_tip}" == "${pre_head}" ]] \
+         && grep -qF "Setup error" "${d}/comment.log" 2>/dev/null && grep -qF "${want}" "${d}/comment.log" 2>/dev/null; then
+        echo "PASS: post-fix-schema-symlink-${kind}-refused"
+      else
+        echo "FAIL: post-fix-schema-symlink-${kind}-refused (rc=${rc})"; tail -n 12 "${d}/out.log"; FAILURES=$((FAILURES + 1))
+      fi
+    fi
+  done
+}
+_run_pf_schema_symlink_tests
+
+# post-fix with GH_HOST set to a non-github.com host authenticates summary comment via GH_ENTERPRISE_TOKEN
+_run_pf_gh_enterprise_test() {
+  local d="${_pf_cr_tmp}/pf-ghe-host" rc=0 rgit pre_head
+  rgit="$(command -v git)"
+  mkdir -p "${d}/bin" "${d}/home" "${d}/output" "${d}/ws" "${d}/schema-cache"
+  cp "${SCRIPT_DIR}/../schemas/fix-result.schema.json" "${d}/schema-cache/content"
+  ln -s content "${d}/schema-cache/content.json"
+  printf '{"pr_number":99,"trigger_source":"human","actions":[{"type":"fix","finding":"f1","description":"fixed"}],"summary":"ok","tests_passed":true,"files_changed":["app.py"]}\n' > "${d}/output/agent-result.json"
+  git init -q --bare -b main "${d}/remote.git"
+  git clone -q "${d}/remote.git" "${d}/repo" 2>/dev/null
+  git -C "${d}/repo" config user.name fullsend-fix && git -C "${d}/repo" config user.email bot@example.com
+  printf 'base\n' > "${d}/repo/app.py"
+  git -C "${d}/repo" add app.py && git -C "${d}/repo" commit -q -m init
+  git -C "${d}/repo" push -q origin main
+  git -C "${d}/repo" checkout -q -b agent/99-fix && git -C "${d}/repo" push -q origin agent/99-fix
+  pre_head="$(git -C "${d}/repo" rev-parse HEAD)"
+  printf 'fix\n' >> "${d}/repo/app.py" && git -C "${d}/repo" add app.py && git -C "${d}/repo" commit -q -m "fix: update"
+  cat > "${d}/bin/git" <<EOF
+#!/usr/bin/env bash
+export PIN_SHIM_ORIGIN_URL="${d}/remote.git"
+if [ "\$1 \$2 \$3" = "config --replace-all remote.origin.url" ]; then exec "${rgit}" config --replace-all remote.origin.url "${d}/remote.git"; fi
+case " \$* " in *" ls-remote -- https://"*"/"*.git" "*|*" fetch "*" https://"*"/"*.git" "*) exec bash "${PIN_LS_REMOTE_SHIM}" "${rgit}" "\$@" ;; esac
+exec "${rgit}" "\$@"
+EOF
+  cat > "${d}/bin/gh" <<EOF
+#!/usr/bin/env bash
+case "\$1 \$2" in
+  "pr view")
+    case "\$*" in
+      *headRefName*) echo "agent/99-fix" ;;
+      *mergeable*) echo "MERGEABLE" ;;
+      *"title,body"*) printf '{"title":"old","body":"old"}\n' ;;
+      *) echo "" ;;
+    esac ;;
+  "pr comment")
+    if [ -z "\${GH_ENTERPRISE_TOKEN:-}" ]; then
+      echo "GraphQL: Authentication required (addComment)" >&2
+      exit 1
+    fi
+    echo "COMMENT_POSTED:\${GH_ENTERPRISE_TOKEN}" >> "${d}/comment.log"
+    cat >/dev/null 2>&1 || true ;;
+  "pr edit") cat >/dev/null 2>&1 || true ;;
+  *) echo '[]' ;;
+esac
+EOF
+  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  chmod +x "${d}/bin/"*
+  # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
+  ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin:${PATH}" GH_HOST="ghemu.localhost" \
+    PUSH_TOKEN="tok-ghe-fix" REPO_FULL_NAME=test-org/test-repo PR_NUMBER=99 TRIGGER_SOURCE=test-user \
+    REPO_DIR=repo FULLSEND_FORGE=github GITHUB_SIGNED_COMMITS=false PRE_AGENT_HEAD="${pre_head}" \
+    FULLSEND_VALIDATED_ITERATION_DIR="${d}/output" GITHUB_WORKSPACE="${d}/ws" \
+    FULLSEND_OUTPUT_SCHEMA="${d}/schema-cache/content.json" bash "${POST_SCRIPT}" ) > "${d}/out.log" 2>&1 || rc=$?
+  if [[ "${rc}" -eq 0 ]] && grep -qxF "COMMENT_POSTED:tok-ghe-fix" "${d}/comment.log" 2>/dev/null; then
+    echo "PASS: post-fix-gh-enterprise-host-authenticates"
+  else
+    echo "FAIL: post-fix-gh-enterprise-host-authenticates (rc=${rc})"
+    tail -n 12 "${d}/out.log"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+_run_pf_gh_enterprise_test
+
+if [[ "${SCRIPT_TEST_TARGET:-source}" == "bundled" ]]; then
+  _run_pf_cr_case "process-result-runs-without-companion-file" no-companion-file 'exit 0' 0 yes
+  _run_pf_cr_case "process-result-hash-mismatch-not-run" hash-mismatch 'exit 0' nonzero yes
+  _run_pf_cr_case "gate-rewrite-of-running-script-not-executed" rewrite-script \
+    "printf '#!/bin/bash\necho REWRITTEN_RAN\nexit 99\n' > '${_pf_cr_tmp}/gate-rewrite-of-running-script-not-executed/sc/run-post-fix.sh'; exit 0" 0 yes
+fi
+
+rm -rf "${_pf_cr_tmp}"
 
 # --- Summary ---
 

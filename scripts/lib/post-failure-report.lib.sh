@@ -169,6 +169,7 @@ sanitize_failure_detail() {
   if [ -n "${GH_TOKEN:-}" ] && [ "${GH_TOKEN}" != "${PUSH_TOKEN:-}" ]; then
     detail="$(_redact_literal_token "${detail}" "${GH_TOKEN}")"
   fi
+  # shellcheck disable=SC2031 # GITLAB_TOKEN is set in a subshell for one command on purpose
   if [ -n "${GITLAB_TOKEN:-}" ] && [ "${GITLAB_TOKEN}" != "${PUSH_TOKEN:-}" ]; then
     detail="$(_redact_literal_token "${detail}" "${GITLAB_TOKEN}")"
   fi
@@ -217,6 +218,7 @@ post_failure_category_label() {
     pr-creation-failed) echo "PR creation failed" ;;
     branch-validation) echo "Branch validation failed" ;;
     setup-error) echo "Setup error" ;;
+    gate-tamper) echo "Gate tamper detected" ;;
     process-output-failed) echo "Structured output processing failed" ;;
     uncommitted-work) echo "Killed before committing" ;;
     *) echo "Post-script failed" ;;
@@ -337,12 +339,15 @@ EOF
 
 _post_failure_ensure_token() {
   if [ "${FULLSEND_FORGE:-}" = "gitlab" ]; then
+    # shellcheck disable=SC2031 # GITLAB_TOKEN is set in a subshell for one command on purpose
     if [ -z "${GITLAB_TOKEN:-}" ]; then
-      export GITLAB_TOKEN="${PUSH_TOKEN:-}"
+      if declare -F cred_set >/dev/null 2>&1; then cred_set GITLAB_TOKEN "${PUSH_TOKEN:-}"
+      else export GITLAB_TOKEN="${PUSH_TOKEN:-}"; fi
     fi
   else
     if [ -z "${GH_TOKEN:-}" ]; then
-      export GH_TOKEN="${PUSH_TOKEN:-}"
+      if declare -F cred_set >/dev/null 2>&1; then cred_set GH_TOKEN "${PUSH_TOKEN:-}"
+      else export GH_TOKEN="${PUSH_TOKEN:-}"; fi
     fi
   fi
 }
@@ -469,8 +474,11 @@ report_post_failure_to_issue() {
   local exit_code="${1:-$?}"
   local safe_issue_number
 
-  if [ "${POST_FAILURE_REPORTED}" = "true" ]; then
+  if [ "${CLEAN_ROOM_FATAL:-0}" = "1" ] || [ "${POST_FAILURE_REPORTED}" = "true" ]; then
     return 0
+  fi
+  if [ "${GATE_OPEN:-0}" = "1" ] && declare -F gate_barrier >/dev/null 2>&1; then
+    gate_barrier
   fi
   POST_FAILURE_REPORTED=true
 
@@ -539,8 +547,11 @@ report_post_failure_to_pr() {
   local exit_code="${1:-$?}"
   local safe_pr_number
 
-  if [ "${POST_FAILURE_REPORTED}" = "true" ]; then
+  if [ "${CLEAN_ROOM_FATAL:-0}" = "1" ] || [ "${POST_FAILURE_REPORTED}" = "true" ]; then
     return 0
+  fi
+  if [ "${GATE_OPEN:-0}" = "1" ] && declare -F gate_barrier >/dev/null 2>&1; then
+    gate_barrier
   fi
   POST_FAILURE_REPORTED=true
 

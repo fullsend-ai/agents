@@ -66,8 +66,8 @@ cat > "${SHIM}" <<SHIMEOF
 set -euo pipefail
 gha_echo() { printf '::%s::%s\n' "\${1:-}" "\${2:-}"; }
 source "${SCRIPT_DIR}/lib/precommit-gate.lib.sh"
-cached_python="\$(_precommit_cached_python)"
-printf '__PYTHON__=<%s>\n' "\${cached_python}"
+_precommit_cached_python
+printf '__PYTHON__=<%s>\n' "\${PRECOMMIT_CACHED_PYTHON:-}"
 SHIMEOF
 chmod +x "${SHIM}"
 
@@ -118,48 +118,83 @@ printf 'default_language_version:\n  python: python9.14\nrepos: []\n' \
 runner_bin="${TMPROOT}/runner-bin"
 cache_bin="${CACHE}/9.14.7/x64/bin"
 mkdir -p "${runner_bin}"
-for tool in awk cat ln mktemp readlink rm tr; do
+for tool in awk cat chmod env ln mktemp readlink rm tr; do
   ln -s "$(command -v "${tool}")" "${runner_bin}/${tool}"
 done
+if command -v setpriv >/dev/null 2>&1; then
+  ln -s "$(command -v setpriv)" "${runner_bin}/setpriv"
+fi
 cp "${cache_bin}/python3" "${cache_bin}/python"
 cp "${cache_bin}/python3" "${cache_bin}/pip"
 printf '#!/bin/sh\nexit 127\n' > "${runner_bin}/python3"
 cp "${runner_bin}/python3" "${runner_bin}/python"
-cat > "${runner_bin}/pip" <<'EOF'
+cat > "${runner_bin}/pip" <<EOF
 #!/bin/sh
 set -eu
 if command -v python9.14 >/dev/null 2>&1; then exit 1; fi
-ln -s "${PRE_COMMIT_STUB}" "${RUNNER_BIN}/pre-commit"
+ln -s "${TMPROOT}/pre-commit-stub" "${runner_bin}/pre-commit"
 EOF
-cat > "${TMPROOT}/pre-commit-stub" <<'EOF'
+cat > "${TMPROOT}/pre-commit-stub" <<EOF
 #!/bin/sh
 set -eu
-link="$(command -v python9.14)"
-test "$(readlink "${link}")" = "${EXPECTED_GATE_PYTHON}"
-test "$(command -v python3)" = "${RUNNER_BIN}/python3"
-test "$(command -v python)" = "${RUNNER_BIN}/python"
-test "$(command -v pip)" = "${RUNNER_BIN}/pip"
-printf '%s\n' "${link}" > "${GATE_LINK_FILE}"
+link="\$(command -v python9.14)"
+test "\$(readlink "\${link}")" = "${cache_bin}/python9.14"
+test "\$(command -v python3)" = "${runner_bin}/python3"
+test "\$(command -v python)" = "${runner_bin}/python"
+test "\$(command -v pip)" = "${runner_bin}/pip"
+printf '%s\n' "\${link}" > "${TMPROOT}/gate-link"
 EOF
 chmod +x "${runner_bin}/pip" "${runner_bin}/python" "${runner_bin}/python3" \
   "${TMPROOT}/pre-commit-stub"
 LOG="${TMPROOT}/gate-path.log"
 if (
   cd "${repo}" || exit 1
-  export PATH="${runner_bin}" RUNNER_BIN="${runner_bin}"
-  export PRECOMMIT_PYTHON_TOOLCACHE_DIR="${CACHE}"
-  export EXPECTED_GATE_PYTHON="${cache_bin}/python9.14"
-  export PRE_COMMIT_STUB="${TMPROOT}/pre-commit-stub" GATE_LINK_FILE="${TMPROOT}/gate-link"
-  files=(README.md)
-  PRECOMMIT_GATE_AUTOFIX=false precommit_run_gate files base..HEAD main base
-  [[ "${PRECOMMIT_GATE_RESULT}" == pass && "${PATH}" == "${runner_bin}" &&
-     "${files[*]}" == README.md && -s "${GATE_LINK_FILE}" ]] || exit 1
-  IFS= read -r link < "${GATE_LINK_FILE}"
-  [[ ! -e "${link%/*}" ]]
+  HOME="${TMPROOT}/home" PATH="${runner_bin}" PRECOMMIT_PYTHON_TOOLCACHE_DIR="${CACHE}" \
+    RUNNER_ARCH=X64 "${BASH}" -c '
+      set -euo pipefail
+      gha_echo() { printf "::%s::%s\n" "${1:-}" "${2:-}"; }
+      source "$1"; source "$2"
+      files=(README.md)
+      PRECOMMIT_GATE_AUTOFIX=false precommit_run_gate files base..HEAD main base
+      [[ "${PRECOMMIT_GATE_RESULT}" == pass && "${PATH}" == "$3" && "${files[*]}" == README.md && -s "$4" ]]
+      IFS= read -r link < "$4"
+      [[ ! -e "${link%/*}" ]]
+    ' _ "${SCRIPT_DIR}/lib/post-failure-report.lib.sh" "${SCRIPT_DIR}/lib/precommit-gate.lib.sh" \
+        "${runner_bin}" "${TMPROOT}/gate-link"
 ) > "${LOG}" 2>&1; then
   pass "gate-exposes-only-versioned-python"
 else
   fail "gate-exposes-only-versioned-python" "expected runner tools and a temporary Python link; got: $(cat "${LOG}")"
+fi
+
+# Missing pre-commit fails as setup-error (not skip).
+nopc_bin="${TMPROOT}/nopc-bin"
+mkdir -p "${nopc_bin}"
+for tool in awk cat chmod env ln mktemp readlink rm tr; do
+  ln -s "$(command -v "${tool}")" "${nopc_bin}/${tool}"
+done
+if command -v setpriv >/dev/null 2>&1; then
+  ln -s "$(command -v setpriv)" "${nopc_bin}/setpriv"
+fi
+printf '#!/bin/sh\nexit 1\n' > "${nopc_bin}/pip"
+chmod +x "${nopc_bin}/pip"
+LOG="${TMPROOT}/no-pre-commit.log"
+if (
+  cd "${repo}" || exit 1
+  HOME="${TMPROOT}/nopc-home" PATH="${nopc_bin}" PRECOMMIT_PYTHON_TOOLCACHE_DIR="${CACHE}" \
+    RUNNER_ARCH=X64 "${BASH}" -c '
+      set -euo pipefail
+      gha_echo() { printf "::%s::%s\n" "${1:-}" "${2:-}"; }
+      source "$1"; source "$2"
+      files=(README.md)
+      PRECOMMIT_GATE_AUTOFIX=false precommit_run_gate files base..HEAD main base
+      echo "result=${PRECOMMIT_GATE_RESULT} category=${PRECOMMIT_GATE_CATEGORY}"
+      [[ "${PRECOMMIT_GATE_RESULT}" == fail && "${PRECOMMIT_GATE_CATEGORY}" == setup-error ]]
+    ' _ "${SCRIPT_DIR}/lib/post-failure-report.lib.sh" "${SCRIPT_DIR}/lib/precommit-gate.lib.sh"
+) > "${LOG}" 2>&1; then
+  pass "gate-fails-without-pre-commit"
+else
+  fail "gate-fails-without-pre-commit" "expected setup-error; got: $(cat "${LOG}")"
 fi
 
 # ---------------------------------------------------------------------------
@@ -210,8 +245,12 @@ chmod +x "${no_yq_bin}/yq"
 repo="$(mk_repo pyyaml)"
 printf 'default_language_version: {python: &version python9.14} # CI pin\nrepos: []\n' \
   > "${repo}/.pre-commit-config.yaml"
-run_helper pyyaml "${repo}" "${CACHE}" "${no_yq_bin}"
-assert_contains "pyyaml-resolves-precommit-pin-without-yq" "__PYTHON__=<${CACHE}/9.14.7/x64/bin/python9.14>"
+if python3 -I -c 'import yaml' >/dev/null 2>&1; then
+  run_helper pyyaml "${repo}" "${CACHE}" "${no_yq_bin}"
+  assert_contains "pyyaml-resolves-precommit-pin-without-yq" "__PYTHON__=<${CACHE}/9.14.7/x64/bin/python9.14>"
+else
+  echo "SKIP: pyyaml-resolves-precommit-pin-without-yq (python3 -I cannot import yaml)"
+fi
 
 # Actions exposes its actual cache root on both hosted and self-hosted runners.
 repo="$(mk_repo runner-cache)"
@@ -333,6 +372,39 @@ repo="$(mk_repo no-declaration)"
 run_helper no-declaration "${repo}" "${CACHE}"
 assert_contains "no-declaration-noop" "__PYTHON__=<>"
 assert_missing "no-declaration-no-warning" "::warning::"
+
+# Cached-Python probe ignores a user-site .pth file and runs under the allowlisted gate env.
+pth_repo="$(mk_repo cached-pth)"
+pth_home="${TMPROOT}/pth-home"
+pth_cache="${TMPROOT}/pth-cache"
+mkdir -p "${pth_home}" "${pth_cache}/9.19.1/x64/bin"
+printf 'default_language_version:\n  python: python9.19\nrepos: []\n' > "${pth_repo}/.pre-commit-config.yaml"
+real_py="$(command -v python3)"
+usite="$(HOME="${pth_home}" "${real_py}" -c 'import site; print(site.getusersitepackages())')"
+mkdir -p "${usite}"
+printf 'import pathlib; pathlib.Path("%s/pth-ran").write_text("yes")\n' "${TMPROOT}" > "${usite}/evil.pth"
+cat > "${pth_cache}/9.19.1/x64/bin/python9.19" <<EOF
+#!/usr/bin/env bash
+if [ -n "\${WITHHELD_PROBE_SECRET:-}" ]; then echo "SAW_SECRET" > "${TMPROOT}/probe-secret"; fi
+"${real_py}" "\$@" >/dev/null 2>&1 || true
+echo "Python 9.19.1"
+EOF
+chmod +x "${pth_cache}/9.19.1/x64/bin/python9.19"
+(
+  cd "${pth_repo}"
+  HOME="${pth_home}" WITHHELD_PROBE_SECRET="secret-val" PRECOMMIT_PYTHON_TOOLCACHE_DIR="${pth_cache}" \
+    RUNNER_ARCH=X64 bash "${SHIM}"
+) > "${TMPROOT}/cached-pth.log" 2>&1
+if [[ ! -e "${TMPROOT}/pth-ran" ]] && grep -qF "__PYTHON__=<${pth_cache}/9.19.1/x64/bin/python9.19>" "${TMPROOT}/cached-pth.log"; then
+  pass "cached-python-ignores-user-site-pth"
+else
+  fail "cached-python-ignores-user-site-pth" "pth-ran=$([[ -e "${TMPROOT}/pth-ran" ]] && echo yes || echo no)"
+fi
+if [[ ! -e "${TMPROOT}/probe-secret" ]]; then
+  pass "cached-python-probe-uses-gate-env"
+else
+  fail "cached-python-probe-uses-gate-env" "probe saw withheld variable"
+fi
 
 echo
 if [ "${FAILURES}" -ne 0 ]; then
