@@ -91,6 +91,8 @@ source "${SCRIPT_DIR_POST}/lib/post-failure-report.lib.sh"
 source "${SCRIPT_DIR_POST}/lib/gitleaks-install.lib.sh"
 # shellcheck source=lib/recovery-patch.lib.sh
 source "${SCRIPT_DIR_POST}/lib/recovery-patch.lib.sh"
+# shellcheck source=lib/gitleaks-scan.lib.sh
+source "${SCRIPT_DIR_POST}/lib/gitleaks-scan.lib.sh"
 # shellcheck source=lib/precommit-gate.lib.sh
 source "${SCRIPT_DIR_POST}/lib/precommit-gate.lib.sh"
 # shellcheck source=lib/branch-guard.lib.sh
@@ -434,7 +436,9 @@ if [ "${NO_PUSH}" = "false" ]; then
   # Always walk all parent paths — the only way to see commits on merged side
   # branches, including a secret added then deleted before the merge. Exclude
   # trusted target ancestry: target-branch secrets are not this PR's content.
-  if ! GITLEAKS_OUTPUT="$(gitleaks_range_scan "${SCAN_RANGE} ^${TRUSTED_TARGET_SHA}" 2>&1)"; then
+  # Rules and ignore list come from the trusted target tip, never from the
+  # working tree or from commits inside the range.
+  if ! GITLEAKS_OUTPUT="$(gitleaks_scan_history "${TRUSTED_TARGET_SHA}" "${SCAN_RANGE} ^${TRUSTED_TARGET_SHA}" 2>&1)"; then
     print_sanitized_gha_log "${GITLEAKS_OUTPUT}" stderr
     post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
   fi
@@ -478,10 +482,15 @@ if [ "${NO_PUSH}" = "false" ]; then
   # `gitleaks detect --pipe` scans its input as plain text, so each patch is
   # first reduced to its added lines (patch_added_lines): unchanged context
   # and deleted lines — e.g. a resolution that removes a credential — must
-  # not fail the scan (issue #1801). --no-color/--no-ext-diff keep the patch
-  # format independent of repository git config so the filter sees every
-  # added line.
+  # not fail the scan (issue #1801). GITLEAKS_SCAN_GIT_DIFF_OPTS fix the
+  # patch format, and gitleaks_scan_git reads each patch through a scratch
+  # repository, so the patch does not depend on repository git config or
+  # attributes and the filter sees every added line. Signature verification
+  # is not needed for scanning.
   if [ -n "${MERGE_COMMITS_IN_RANGE}" ]; then
+    if ! _PF_SCAN_HEAD="$(git rev-parse --verify -q "HEAD^{commit}")"; then
+      post_fail_to_pr setup-error "Could not resolve HEAD for the authoritative secret scan"
+    fi
     MERGE_DIFF_TMP="$(mktemp)"
     MERGE_ADDED_TMP="$(mktemp)"
     _any_merge_used_cc=false
@@ -503,7 +512,7 @@ if [ "${NO_PUSH}" = "false" ]; then
         MERGE_SHOW_ARGS=(--cc)
         _any_merge_used_cc=true
       fi
-      if ! git show --text --no-color --no-ext-diff "${MERGE_SHOW_ARGS[@]}" "${_merge_sha}" > "${MERGE_DIFF_TMP}" 2>&1; then
+      if ! gitleaks_scan_git show "${GITLEAKS_SCAN_GIT_DIFF_OPTS[@]}" --no-show-signature "${MERGE_SHOW_ARGS[@]}" "${_merge_sha}" > "${MERGE_DIFF_TMP}" 2>&1; then
         MERGE_SHOW_OUTPUT="$(cat "${MERGE_DIFF_TMP}")"
         rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
         print_sanitized_gha_log "${MERGE_SHOW_OUTPUT}" stderr
@@ -513,7 +522,7 @@ if [ "${NO_PUSH}" = "false" ]; then
         rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
         post_fail_to_pr setup-error "Could not extract added lines of merge commit ${_merge_sha} for the authoritative secret scan"
       fi
-      if ! MERGE_GITLEAKS_OUTPUT="$(gitleaks_code_scan detect --pipe --redact < "${MERGE_ADDED_TMP}" 2>&1)"; then
+      if ! MERGE_GITLEAKS_OUTPUT="$(gitleaks_scan_stdin "${TRUSTED_TARGET_SHA}" < "${MERGE_ADDED_TMP}" 2>&1)"; then
         rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
         print_sanitized_gha_log "${MERGE_GITLEAKS_OUTPUT}" stderr
         post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
@@ -521,7 +530,7 @@ if [ "${NO_PUSH}" = "false" ]; then
     done <<< "${MERGE_COMMITS_IN_RANGE}"
     if [ "${_any_merge_used_cc}" = true ]; then
       echo "Combined-diff (--cc) used for at least one merge — additionally scanning content in HEAD not on the current target tip"
-      if ! git diff --text --no-color --no-ext-diff "${TRUSTED_TARGET_SHA}" HEAD > "${MERGE_DIFF_TMP}" 2>&1; then
+      if ! gitleaks_scan_git diff "${GITLEAKS_SCAN_GIT_DIFF_OPTS[@]}" "${TRUSTED_TARGET_SHA}" "${_PF_SCAN_HEAD}" > "${MERGE_DIFF_TMP}" 2>&1; then
         MERGE_SHOW_OUTPUT="$(cat "${MERGE_DIFF_TMP}")"
         rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
         print_sanitized_gha_log "${MERGE_SHOW_OUTPUT}" stderr
@@ -531,7 +540,7 @@ if [ "${NO_PUSH}" = "false" ]; then
         rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
         post_fail_to_pr setup-error "Could not extract added lines of HEAD against the trusted target for the authoritative secret scan"
       fi
-      if ! MERGE_GITLEAKS_OUTPUT="$(gitleaks_code_scan detect --pipe --redact < "${MERGE_ADDED_TMP}" 2>&1)"; then
+      if ! MERGE_GITLEAKS_OUTPUT="$(gitleaks_scan_stdin "${TRUSTED_TARGET_SHA}" < "${MERGE_ADDED_TMP}" 2>&1)"; then
         rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
         print_sanitized_gha_log "${MERGE_GITLEAKS_OUTPUT}" stderr
         post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
@@ -548,14 +557,15 @@ if [ "${NO_PUSH}" = "false" ]; then
   # other check sees them, and %B alone omits them (issue #1845).
   # Materialize to a file for the same SIGPIPE reason as above.
   COMMIT_MSG_TMP="$(mktemp)"
-  if ! git log --no-color --format='%an <%ae>%n%cn <%ce>%n%B' \
+  if ! git log --no-color --no-show-signature --encoding=UTF-8 --format='%an <%ae>%n%cn <%ce>%n%B' \
     "${SCAN_RANGE}" "^${TRUSTED_TARGET_SHA}" > "${COMMIT_MSG_TMP}" 2>&1; then
     COMMIT_MSG_OUTPUT="$(cat "${COMMIT_MSG_TMP}")"
     rm -f "${COMMIT_MSG_TMP}"
     print_sanitized_gha_log "${COMMIT_MSG_OUTPUT}" stderr
     post_fail_to_pr setup-error "Could not read commit messages in ${SCAN_RANGE} for the authoritative secret scan"
   fi
-  if ! COMMIT_MSG_GITLEAKS_OUTPUT="$(gitleaks detect --pipe --redact < "${COMMIT_MSG_TMP}" 2>&1)"; then
+  # Text, not patch content: the built-in rules apply, as for other text scans.
+  if ! COMMIT_MSG_GITLEAKS_OUTPUT="$(gitleaks_scan_stdin "" < "${COMMIT_MSG_TMP}" 2>&1)"; then
     rm -f "${COMMIT_MSG_TMP}"
     print_sanitized_gha_log "${COMMIT_MSG_GITLEAKS_OUTPUT}" stderr
     post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
@@ -1343,7 +1353,7 @@ else
     jq -r '(.pr_body // "") | strings' "${_pfr_result}" > "${SCAN_DIR}/pr_body.txt" 2>/dev/null || true
     jq -r '.actions[]? | (.description // ""), (.reason // "") | strings' "${_pfr_result}" \
       > "${SCAN_DIR}/actions.txt" 2>/dev/null || true
-    if ! gitleaks detect --source "${SCAN_DIR}" --no-git --redact 2>/dev/null; then
+    if ! gitleaks_scan_files "${SCAN_DIR}" >/dev/null 2>&1; then
       rm -rf "${SCAN_DIR}"
       post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
     fi

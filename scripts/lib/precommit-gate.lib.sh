@@ -28,9 +28,14 @@ PRECOMMIT_GATE_SH_LOADED=1
 source "${BASH_SOURCE[0]%/*}/gate-run.lib.sh"
 # shellcheck source=gitleaks-install.lib.sh
 source "${BASH_SOURCE[0]%/*}/gitleaks-install.lib.sh"
+# shellcheck source=gitleaks-scan.lib.sh
+source "${BASH_SOURCE[0]%/*}/gitleaks-scan.lib.sh"
 
 # ---------------------------------------------------------------------------
 # Signed-off-by trailer helpers
+#
+# Signature verification is not needed to read commit metadata, so every
+# `git log` here passes --no-show-signature.
 #
 # The post-scripts strip an agent's trailer instead of discarding the run.
 # SCAN_RANGE can cover human commits (post-fix widens it to merge-base after a
@@ -53,9 +58,9 @@ signoff_bot_email() {
 # carries exactly one; anything else is read from the git author fields.
 commit_author_identity() {
   local sha="$1" name email trailers
-  IFS=$'\t' read -r name email <<< "$(git log -1 --format='%an%x09%ae' "${sha}" 2>/dev/null)"
+  IFS=$'\t' read -r name email <<< "$(git log -1 --no-show-signature --format='%an%x09%ae' "${sha}" 2>/dev/null)"
   if [[ "${name}" == *"[bot]" && "${email}" == "$(signoff_bot_email)" ]]; then
-    trailers="$(git log -1 --format='%(trailers:key=Authored-by,valueonly)' "${sha}" 2>/dev/null | sed '/^$/d')"
+    trailers="$(git log -1 --no-show-signature --format='%(trailers:key=Authored-by,valueonly)' "${sha}" 2>/dev/null | sed '/^$/d')"
     if [ "$(printf '%s\n' "${trailers}" | grep -c .)" = "1" ]; then
       case "${trailers}" in
         *" <"*">")
@@ -88,7 +93,7 @@ signoff_count_range() {
   local _sc_n=0 _sc_sha
   for _sc_sha in $(git rev-list --first-parent "$1" 2>/dev/null); do
     if signoff_is_bot_commit "${_sc_sha}" \
-       && git log -1 --format='%B' "${_sc_sha}" | grep -q '^Signed-off-by:'; then
+       && git log -1 --no-show-signature --format='%B' "${_sc_sha}" | grep -q '^Signed-off-by:'; then
       _sc_n=$((_sc_n + 1))
     fi
   done
@@ -132,7 +137,7 @@ signoff_strip_range() {
     else
       _ss_in_tip=0
       if signoff_is_bot_commit "${_ss_sha}" \
-         && git log -1 --format='%B' "${_ss_sha}" | grep -q '^Signed-off-by:'; then
+         && git log -1 --no-show-signature --format='%B' "${_ss_sha}" | grep -q '^Signed-off-by:'; then
         _ss_below=1
       fi
     fi
@@ -153,7 +158,7 @@ signoff_strip_range() {
 
   if [ "${_ss_tip_n}" -eq 1 ]; then
     _ss_tmp="$(mktemp)"
-    if ! git log -1 --format='%B' HEAD | sed "${_ss_sed}" > "${_ss_tmp}"; then
+    if ! git log -1 --no-show-signature --format='%B' HEAD | sed "${_ss_sed}" > "${_ss_tmp}"; then
       rm -f "${_ss_tmp}"
       echo "signoff-strip: could not read the commit message" >&2
       return 1
@@ -161,9 +166,9 @@ signoff_strip_range() {
     # --amend re-stamps the committer, so carry the original across.
     # --only keeps it to the message; a bare --amend would sweep staged
     # files in past the secret scan.
-    if ! GIT_COMMITTER_NAME="$(git log -1 --format='%cn' HEAD)" \
-         GIT_COMMITTER_EMAIL="$(git log -1 --format='%ce' HEAD)" \
-         GIT_COMMITTER_DATE="$(git log -1 --format='%cD' HEAD)" \
+    if ! GIT_COMMITTER_NAME="$(git log -1 --no-show-signature --format='%cn' HEAD)" \
+         GIT_COMMITTER_EMAIL="$(git log -1 --no-show-signature --format='%ce' HEAD)" \
+         GIT_COMMITTER_DATE="$(git log -1 --no-show-signature --format='%cD' HEAD)" \
          git commit --amend --only --no-verify -F "${_ss_tmp}" >/dev/null; then
       rm -f "${_ss_tmp}"
       echo "signoff-strip: git commit --amend failed" >&2
@@ -492,9 +497,12 @@ _precommit_run_with_python() {
 #        stripped before use — they add --first-parent internally instead.
 #   $3 — target branch name (for fallback diff derivation)
 #   $4 — merge-base commit (for diff derivation after auto-fix)
-#   $5 — optional target revision for the fallback diff when $4 is empty
-#        (default: origin/<target_branch>); publishing callers pass the SHA
-#        they pinned from a fresh fetch of the target
+#   $5 — optional target revision. Publishing callers pass the SHA they
+#        pinned from a fresh fetch of the target. It is the fallback diff
+#        base when $4 is empty (default: origin/<target_branch>), and the
+#        re-scan reads .gitleaks.toml and .gitleaksignore from it. Without
+#        it, or when it is not a full object id, the re-scan uses gitleaks'
+#        default rules.
 #
 # The function always returns 0.  Callers inspect the output variables to
 # decide what to do (post_fail_to_issue, exit 1, etc.).
@@ -515,6 +523,10 @@ precommit_run_gate() {
   # themselves; strip any "--first-parent " prefix a caller folded into $2
   # for the gitleaks --log-opts use below, so the two don't fight over quoting.
   local _pg_plain_range="${_pg_scan_range#--first-parent }"
+  # Scan policy only from a pinned object id; a ref name passed as the diff
+  # base would resolve through the downloaded repository.
+  local _pg_trusted_ref=""
+  if [[ "${5:-}" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then _pg_trusted_ref="$5"; fi
 
   # Output contract — callers read these after the function returns.
   # shellcheck disable=SC2034
@@ -658,7 +670,8 @@ precommit_run_gate() {
     # Re-run secret scan on the amended commit.
     echo "Re-running secret scan on amended commit..."
     local _pg_gl_output=""
-    if ! _pg_gl_output="$(gitleaks_range_scan "${_pg_scan_range}" 2>&1)"; then
+    if ! _pg_gl_output="$(gitleaks_scan_history "${_pg_trusted_ref}" \
+           "${_pg_scan_range}" 2>&1)"; then
       print_sanitized_gha_log "${_pg_gl_output}" stderr
       # shellcheck disable=SC2034
       PRECOMMIT_GATE_SECRET_FAIL="true"

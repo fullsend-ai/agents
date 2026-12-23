@@ -10,6 +10,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# gitleaks stubs report the commit count the real gitleaks would print.
+export GITLEAKS_STUB_COUNT="${SCRIPT_DIR}/test-fixtures/gitleaks-stub-count.sh"
 # shellcheck source=test-lib.sh
 source "${SCRIPT_DIR}/test-lib.sh"
 # Maps the target pin's out-of-repository ls-remote onto fixture remotes.
@@ -17,6 +19,13 @@ export PIN_LS_REMOTE_SHIM="${SCRIPT_DIR}/test-fixtures/pin-ls-remote-shim.sh"
 parse_script_test_args "$@"
 
 FAILURES=0
+
+# The fixed-scan-config tests run the real gitleaks when it is installed;
+# find it before HOME is replaced below.
+REAL_GITLEAKS_PATH="$(command -v gitleaks 2>/dev/null || true)"
+if [ -z "${REAL_GITLEAKS_PATH}" ] && [ -x "${HOME}/.local/bin/gitleaks" ]; then
+  REAL_GITLEAKS_PATH="${HOME}/.local/bin/gitleaks"
+fi
 
 # post-fix prepends ${HOME}/.local/bin to PATH, so a host-installed
 # gitleaks/pre-commit would shadow the mocks; isolate HOME for the suite.
@@ -930,6 +939,7 @@ chmod +x "${REBASE_MOCK_BIN}/gh"
 # Mock gitleaks: always pass (the test targets DIFF_BASE logic, not gitleaks)
 cat > "${REBASE_MOCK_BIN}/gitleaks" <<'MOCKEOF'
 #!/usr/bin/env bash
+bash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2  # history scans check this count
 if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
 exit 0
 MOCKEOF
@@ -1852,6 +1862,7 @@ chmod +x "${PUSH_REBASE_MOCK_BIN}/sleep"
 
 cat > "${PUSH_REBASE_MOCK_BIN}/gitleaks" <<'MOCKEOF'
 #!/usr/bin/env bash
+bash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2  # history scans check this count
 if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
 exit 0
 MOCKEOF
@@ -5050,6 +5061,7 @@ run_fix_recovery_test() {
 
   cat > "${mock_bin}/gitleaks" <<'MOCKEOF'
 #!/usr/bin/env bash
+bash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2  # history scans check this count
 if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
 if [[ " $* " == *" --no-git "* ]] && [ -n "${MOCK_GITLEAKS_TEXT_FINDING:-}" ]; then
   _src="" _prev=""
@@ -6688,6 +6700,7 @@ run_push_forge_conflict_precommit_gate_first_parent_test() {
   # tree delta rather than just the conflict resolution.
   cat > "${gate_mock}/gitleaks" <<EOF
 #!/usr/bin/env bash
+bash "\${GITLEAKS_STUB_COUNT}" "\$@" </dev/null >&2  # history scans check this count
 if [ "\$1" = version ]; then echo 8.30.1; exit 0; fi
 log_opts=""
 pipe_mode=false
@@ -6831,6 +6844,7 @@ run_push_forge_conflict_untrusted_merge_secret_test() {
   # not confirmed trusted-target history.
   cat > "${gate_mock}/gitleaks" <<'EOF'
 #!/usr/bin/env bash
+bash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2  # history scans check this count
 if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
 pipe_mode=false
 for arg in "$@"; do
@@ -6956,6 +6970,7 @@ run_push_forge_conflict_untrusted_octopus_merge_secret_test() {
   # merge with an unconfirmed extra parent.
   cat > "${gate_mock}/gitleaks" <<'EOF'
 #!/usr/bin/env bash
+bash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2  # history scans check this count
 if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
 pipe_mode=false
 for arg in "$@"; do
@@ -7108,6 +7123,7 @@ run_push_side_branch_transient_secret_test() {
 
   cat > "${gate_mock}/gitleaks" <<EOF
 #!/usr/bin/env bash
+bash "\${GITLEAKS_STUB_COUNT}" "\$@" </dev/null >&2  # history scans check this count
 if [ "\$1" = version ]; then echo 8.30.1; exit 0; fi
 args=("\$@")
 printf '%s\n' "\${args[*]}" >> "${base}/gitleaks-argv.log"
@@ -7175,9 +7191,17 @@ EOF
   trusted_sha="$(git --git-dir="${base}/remote.git" rev-parse refs/heads/main)"
   # Exactly one history scan either way: the all-parent scan, trusted history
   # excluded. Comparing every recorded --log-opts line checks count and flags.
-  expected_scan="--log-opts=--text ${pr_a_sha}..HEAD ^${trusted_sha} --redact"
-  if [ "$(grep -c -- '--log-opts' "${base}/gitleaks-argv.log")" -ne 1 ] \
-     || ! grep -qF -- "${expected_scan}" "${base}/gitleaks-argv.log"; then
+  # The scan helper prepends its fixed git options and passes HEAD by object
+  # id; the value must be exactly those options and this range.
+  # HEAD may be rewritten after the scan (trailer strip), so its id is
+  # matched by shape; the fixed options and the range start are exact.
+  local scan_lines
+  expected_scan="--log-opts=$(bash -c 'source "$1"; printf "%s" "${GITLEAKS_SCAN_GIT_LOG_OPTS}"' _ \
+    "${SCRIPT_DIR}/lib/gitleaks-scan.lib.sh") ${pr_a_sha}..<HEAD id> ^${trusted_sha} --redact"
+  scan_lines="$(grep -- '--log-opts' "${base}/gitleaks-argv.log" || true)"
+  if [ "$(printf '%s\n' "${scan_lines}" | grep -c .)" -ne 1 ] \
+    || [[ "${scan_lines}" != *" ${expected_scan%%<HEAD id>*}"* ]] \
+    || ! grep -qE "\.\.[0-9a-f]{40} \^${trusted_sha} --redact\$" <<< "${scan_lines}"; then
     echo "FAIL: ${test_name} — expected exactly one history scan: ${expected_scan}"
     cat "${base}/gitleaks-argv.log"
     FAILURES=$((FAILURES + 1))
@@ -7304,6 +7328,7 @@ run_push_nested_merge_resolution_secret_test() {
   # the merge scan fails.
   cat > "${gate_mock}/gitleaks" <<EOF
 #!/usr/bin/env bash
+bash "\${GITLEAKS_STUB_COUNT}" "\$@" </dev/null >&2  # history scans check this count
 if [ "\${1:-}" = version ]; then echo 8.30.1; exit 0; fi
 args=("\$@")
 printf '%s\n' "\${args[*]}" >> "${base}/gitleaks-argv.log"
@@ -7349,9 +7374,17 @@ EOF
   # A merge is in range, so the single all-parent history scan must run clean
   # before the per-merge --pipe scan fails.
   trusted_sha="$(git --git-dir="${base}/remote.git" rev-parse refs/heads/main)"
-  expected_scan="--log-opts=--text ${pr_a_sha}..HEAD ^${trusted_sha} --redact"
-  if [ "$(grep -c -- '--log-opts' "${base}/gitleaks-argv.log")" -ne 1 ] \
-     || ! grep -qF -- "${expected_scan}" "${base}/gitleaks-argv.log"; then
+  # The scan helper prepends its fixed git options and passes HEAD by object
+  # id; the value must be exactly those options and this range.
+  # HEAD may be rewritten after the scan (trailer strip), so its id is
+  # matched by shape; the fixed options and the range start are exact.
+  local scan_lines
+  expected_scan="--log-opts=$(bash -c 'source "$1"; printf "%s" "${GITLEAKS_SCAN_GIT_LOG_OPTS}"' _ \
+    "${SCRIPT_DIR}/lib/gitleaks-scan.lib.sh") ${pr_a_sha}..<HEAD id> ^${trusted_sha} --redact"
+  scan_lines="$(grep -- '--log-opts' "${base}/gitleaks-argv.log" || true)"
+  if [ "$(printf '%s\n' "${scan_lines}" | grep -c .)" -ne 1 ] \
+    || [[ "${scan_lines}" != *" ${expected_scan%%<HEAD id>*}"* ]] \
+    || ! grep -qE "\.\.[0-9a-f]{40} \^${trusted_sha} --redact\$" <<< "${scan_lines}"; then
     echo "FAIL: ${test_name} — expected exactly one history scan: ${expected_scan}"
     cat "${base}/gitleaks-argv.log"
     FAILURES=$((FAILURES + 1))
@@ -7404,6 +7437,7 @@ run_push_nested_merge_metadata_secret_test() {
   cp "${PUSH_REBASE_MOCK_BIN}/git" "${gate_mock}/git"
   cat > "${gate_mock}/gitleaks" <<'EOF'
 #!/usr/bin/env bash
+bash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2  # history scans check this count
 if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
 pipe_mode=false
 for arg in "$@"; do
@@ -7478,6 +7512,7 @@ run_push_trusted_target_metadata_does_not_block_test() {
   cp "${PUSH_REBASE_MOCK_BIN}/git" "${gate_mock}/git"
   cat > "${gate_mock}/gitleaks" <<'EOF'
 #!/usr/bin/env bash
+bash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2  # history scans check this count
 if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
 pipe_mode=false
 for arg in "$@"; do
@@ -7527,9 +7562,8 @@ run_patch_added_lines_test() {
   local actual
   # shellcheck disable=SC2030,SC2031
   actual="$(
-    FULLSEND_FORGE=github
-    # shellcheck source=lib/fix-ops.lib.sh
-    source "${SCRIPT_DIR}/lib/fix-ops.lib.sh"
+    # shellcheck source=lib/gitleaks-scan.lib.sh
+    source "${SCRIPT_DIR}/lib/gitleaks-scan.lib.sh"
     printf '%s\n' "${patch}" | patch_added_lines
   )"
   if [ "${actual}" != "${expected}" ]; then
@@ -7667,6 +7701,7 @@ run_push_forge_conflict_merge_secret_lines_test() {
   # Fails any --pipe scan whose input contains the secret string.
   cat > "${gate_mock}/gitleaks" <<'EOF'
 #!/usr/bin/env bash
+bash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2  # history scans check this count
 if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
 pipe_mode=false
 for arg in "$@"; do
@@ -7816,6 +7851,127 @@ run_push_trusted_target_metadata_does_not_block_test
 run_push_blocked_mergeability_does_not_skip_test
 
 # ---------------------------------------------------------------------------
+# Repository git config, attributes and gitleaks files do not change the
+# authoritative secret scan. Runs the real gitleaks (skipped when it is not
+# installed): the agent commits a key and deletes it again, and each test
+# then makes one change to the repository's git settings, attributes, files
+# or history. The push must still fail.
+# ---------------------------------------------------------------------------
+_fixed_scan_key() {
+  local chars=ABCDEFGHIJKLMNOPQRSTUVWXYZ234567 key=AKIA
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+    key="${key}${chars:$((RANDOM % 32)):1}"
+  done
+  printf '%s' "${key}"
+}
+
+# Fixture commits carry a synthetic key; host git config and hooks must not
+# block them.
+_fixed_scan_git() {
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+    git -c core.hooksPath=/dev/null "$@"
+}
+
+# run_fixed_scan_config_test <name> <setup> [base-secret: yes|no]
+run_fixed_scan_config_test() {
+  local name="$1" setup="$2" base_secret="${3:-yes}"
+  local test_name="fixed-scan-config-${name}"
+  local base="${PUSH_REBASE_TMPDIR}/${test_name}"
+  local stdout_log="${PUSH_REBASE_TMPDIR}/stdout-${test_name}.log"
+  local mock_bin="${base}/mock-bin" pr_a_sha remote_tip exit_code=0
+  mkdir -p "${mock_bin}"
+
+  git init -q --bare -b main "${base}/remote.git"
+  git init -q -b main "${base}/seed"
+  push_rebase_ident "${base}/seed"
+  echo "base" > "${base}/seed/file.txt"
+  git -C "${base}/seed" add file.txt
+  git -C "${base}/seed" commit -q -m "init"
+  git -C "${base}/seed" remote add origin "${base}/remote.git"
+  git -C "${base}/seed" push -q -u origin main
+  git -C "${base}/seed" checkout -q -b agent/99-test-fix
+  echo "pr-a" > "${base}/seed/file.txt"
+  git -C "${base}/seed" add file.txt
+  git -C "${base}/seed" commit -q -m "pr A"
+  git -C "${base}/seed" push -q -u origin agent/99-test-fix
+
+  git clone -q "${base}/remote.git" "${base}/repo"
+  push_rebase_ident "${base}/repo"
+  git -C "${base}/repo" checkout -q agent/99-test-fix
+  pr_a_sha="$(git -C "${base}/repo" rev-parse HEAD)"
+  echo "fixed" > "${base}/repo/file.txt"
+  git -C "${base}/repo" add file.txt
+  git -C "${base}/repo" commit -q -m "fix: agent change"
+  if [ "${base_secret}" = yes ]; then
+    printf 'id=%s\n' "$(_fixed_scan_key)" > "${base}/repo/cfg.txt"
+    _fixed_scan_git -C "${base}/repo" add cfg.txt
+    _fixed_scan_git -C "${base}/repo" commit -q -m "fix: add config"
+    _fixed_scan_git -C "${base}/repo" rm -q cfg.txt
+    _fixed_scan_git -C "${base}/repo" commit -q -m "fix: drop config"
+  fi
+  (
+    cd "${base}/repo" || exit 1
+    export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null FIXED_SCAN_KEY
+    FIXED_SCAN_KEY="$(_fixed_scan_key)"
+    eval "${setup}"
+  ) >/dev/null 2>&1
+
+  # The shared mock git maps the target pin's credentialed URL to the fixture.
+  cp "${PUSH_REBASE_MOCK_BIN}/gh" "${PUSH_REBASE_MOCK_BIN}/sleep" \
+    "${PUSH_REBASE_MOCK_BIN}/git" "${mock_bin}/"
+  ln -sf "${REAL_GITLEAKS_PATH}" "${mock_bin}/gitleaks"
+
+  # shellcheck disable=SC2030,SC2031
+  (
+    export GITHUB_SIGNED_COMMITS=false
+    export PRE_AGENT_HEAD="${pr_a_sha}"
+    run_push_rebase_postfix "${base}" "${stdout_log}" "${mock_bin}"
+  ) || exit_code=$?
+
+  remote_tip="$(git --git-dir="${base}/remote.git" rev-parse refs/heads/agent/99-test-fix)"
+  if [ "${exit_code}" -eq 0 ] || [ "${remote_tip}" != "${pr_a_sha}" ]; then
+    echo "FAIL: ${test_name} — secret published (exit ${exit_code}, remote tip ${remote_tip})"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+  elif ! grep -q 'leaks found: [1-9]' "${stdout_log}"; then
+    echo "FAIL: ${test_name} — rejected but not by the secret scan"
+    cat "${stdout_log}"
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "PASS: ${test_name}"
+  fi
+}
+
+if [ -z "${REAL_GITLEAKS_PATH}" ]; then
+  echo "SKIP: fixed-scan-config-* — real gitleaks is not installed"
+else
+  run_fixed_scan_config_test color-ui-always 'git config color.ui always'
+  run_fixed_scan_config_test textconv-attribute \
+    'printf "* diff=conv\n" > .git/info/attributes; git config diff.conv.textconv "sed s/AKIA/XXXX/"'
+  run_fixed_scan_config_test untracked-gitleaks-files \
+    'printf ".gitleaks.toml\n.gitleaksignore\n" >> .git/info/exclude
+     printf "[extend]\nuseDefault = true\n[allowlist]\npaths = [%s]\n" "'"'''.*'''"'" > .gitleaks.toml
+     for c in $(git rev-list HEAD~2..HEAD); do echo "$c:cfg.txt:aws-access-token:1"; done > .gitleaksignore'
+  run_fixed_scan_config_test show-root-off-orphan-root \
+    'git config log.showRoot false
+     git checkout -q --orphan side; git rm -rqf .
+     printf "id=%s\n" "${FIXED_SCAN_KEY}" > root.txt; git add root.txt
+     git commit -q -m "fix: root"
+     git rm -q root.txt; git commit -q -m "fix: drop root"
+     git checkout -q agent/99-test-fix
+     git merge -q --allow-unrelated-histories -m "fix: merge" side' no
+  # A merge of trusted target history (scanned with --cc) adds a key while a
+  # committed `* -diff` attribute is in place, and a later commit deletes it
+  # again. The merge content is still scanned.
+  run_fixed_scan_config_test merge-content-scanned-with-binary-attribute \
+    'printf "* -diff\n" > .gitattributes; git add .gitattributes; git commit -q -m "fix: attrs"
+     printf "id=%s\n" "${FIXED_SCAN_KEY}" > evil.txt; git add evil.txt
+     m="$(git commit-tree -p HEAD -p origin/main -m "fix: merge" "$(git write-tree)")"
+     git reset -q --hard "${m}"
+     git rm -q evil.txt; git commit -q -m "fix: drop"' no
+fi
+
+# ---------------------------------------------------------------------------
 # A sandbox-written object-graph rewrite must not decide
 # whether a concurrent human commit is kept. The runner works on the checkout
 # the agent's sandbox produced, so .git can carry refs/replace/*, info/grafts
@@ -7847,6 +8003,7 @@ export GRAPH_SECRET_MARKER="ghp_${_GRAPH_TOKEN_DIGITS}${_GRAPH_TOKEN_DIGITS}${_G
 # complete, so this is also the child-process check for the exported policy.
 cat > "${GRAPH_BIN}/gitleaks" <<MOCKEOF
 #!/usr/bin/env bash
+bash "${GITLEAKS_STUB_COUNT}" "\$@" </dev/null >&2  # history scans check this count
 if [ "\${1:-}" = version ]; then echo 8.30.1; exit 0; fi
 range="" src="." pipe_mode=false
 while [ \$# -gt 0 ]; do
@@ -8822,6 +8979,7 @@ run_prm_test() {
     # file, as a real signature would.
     cat > "${mock_bin}/gitleaks" <<'MOCKEOF'
 #!/usr/bin/env bash
+bash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2  # history scans check this count
 if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
 while [ $# -gt 0 ]; do
   if [ "$1" = "--source" ]; then src="$2"; fi
@@ -8831,7 +8989,7 @@ if grep -rqF 'PRMSECRET-1234' "${src}"; then exit 1; fi
 exit 0
 MOCKEOF
   else
-    printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit %s\n' "${gitleaks_rc}" > "${mock_bin}/gitleaks"
+    printf '#!/usr/bin/env bash\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit %s\n' "${gitleaks_rc}" > "${mock_bin}/gitleaks"
   fi
   cat > "${mock_bin}/gh" <<MOCKEOF
 #!/usr/bin/env bash
@@ -9214,6 +9372,7 @@ esac
 EOF
   cat > "${d}/bin/gitleaks" <<'EOF'
 #!/usr/bin/env bash
+bash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2  # history scans check this count
 if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
 exit 0
 EOF
@@ -9403,7 +9562,7 @@ sp="\$(cat "${_pfes}/surv.pid" 2>/dev/null || true)"
 if [ -n "\${sp}" ] && kill -0 "\${sp}" 2>/dev/null; then echo "ALIVE" >> "${_pfes}/forge-check.log"; fi
 case "\$1 \$2" in "pr view") case "\$*" in *headRefName*) echo "agent/99-surv" ;; *mergeable*) echo "MERGEABLE" ;; esac ;; "pr comment"|"pr edit") cat >/dev/null 2>&1 || true ;; *) echo '[]' ;; esac
 EOF
-  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${_pfes}/bin/gitleaks"
+  printf '#!/usr/bin/env bash\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${_pfes}/bin/gitleaks"
   chmod +x "${_pfes}/bin/"*
   ( ulimit -x $((1048576 + $$)); ulimit -m $((1048576 + 4194304 - $$)); setsid sleep 300 </dev/null >/dev/null 2>&1 & echo $! > "${_pfes}/surv.pid" )
   _pfes_rc=0
@@ -9439,7 +9598,7 @@ EOF
 #!/usr/bin/env bash
 case "$1 $2" in "pr view") case "$*" in *headRefName*) echo "agent/99-ab" ;; *mergeable*) echo "MERGEABLE" ;; esac ;; *) echo '[]' ;; esac
 EOF
-  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${_pfab}/bin/gitleaks"
+  printf '#!/usr/bin/env bash\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${_pfab}/bin/gitleaks"
   printf '#!/usr/bin/env bash\nsetsid sleep 300 </dev/null >/dev/null 2>&1 &\necho $! > "%s/ab.pid"\nsleep 60\n' "${_pfab}" > "${_pfab}/bin/pre-commit"
   chmod +x "${_pfab}/bin/"*
   # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
@@ -9513,6 +9672,7 @@ esac
 EOF
   cat > "${d}/bin/gitleaks" <<'EOF'
 #!/usr/bin/env bash
+bash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2  # history scans check this count
 if [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi
 exit 0
 EOF
@@ -9599,7 +9759,7 @@ case "\$1 \$2" in
   *) echo '[]' ;;
 esac
 EOF
-  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  printf '#!/usr/bin/env bash\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
   printf '#!/usr/bin/env bash\necho RAN > "%s/hook.log"\nexit 0\n' "${d}" > "${d}/bin/pre-commit"
   chmod +x "${d}/bin/git" "${d}/bin/gh" "${d}/bin/gitleaks" "${d}/bin/pre-commit"
   ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin" PUSH_TOKEN=tok REPO_FULL_NAME=test-org/test-repo \
@@ -9678,7 +9838,7 @@ case "\$1 \$2" in
   *) echo '[]' ;;
 esac
 EOF
-    printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+    printf '#!/usr/bin/env bash\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
     if [[ "${kind}" == "tamper-link" || "${kind}" == "tamper-target" ]]; then
       mkdir -p "${d}/cache"
       cp "${SCRIPT_DIR}/../schemas/fix-result.schema.json" "${d}/cache/content"
@@ -9771,7 +9931,7 @@ case "\$1 \$2" in
   *) echo '[]' ;;
 esac
 EOF
-  printf '#!/usr/bin/env bash\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
+  printf '#!/usr/bin/env bash\nbash "${GITLEAKS_STUB_COUNT}" "$@" </dev/null >&2\nif [ "${1:-}" = version ]; then echo 8.30.1; exit 0; fi\nexit 0\n' > "${d}/bin/gitleaks"
   chmod +x "${d}/bin/"*
   # shellcheck disable=SC2031 # PATH is modified only in test subshells on purpose
   ( cd "${d}" && HOME="${d}/home" PATH="${d}/bin:${PATH}" GH_HOST="ghemu.localhost" \

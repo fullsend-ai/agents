@@ -72,6 +72,7 @@ script-test:
 	$(call run-timed,bash scripts/gate-run-test.sh)
 	$(call run-timed,bash scripts/clean-room-test.sh)
 	$(call run-timed,bash scripts/gitleaks-install-test.sh)
+	$(call run-timed,bash scripts/gitleaks-scan-test.sh)
 	$(call run-timed,bash scripts/post-failure-report-test.sh)
 	$(call run-timed,bash scripts/pr-assignee-test.sh)
 	$(call run-timed,bash scripts/labels-test.sh)

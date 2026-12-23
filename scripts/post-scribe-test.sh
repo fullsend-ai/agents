@@ -1977,11 +1977,11 @@ test_title_and_body_redaction_agree() {
     "phone-intl" "call +44 2079460958 today"
     "ipv4" "host 10.0.0.5 is down"
     "card" "card 4111 1111 1111 1111 on file"
-    "github-pat" "token ghp_abcdefghij1234567890abcdefghij123456 set"
+    "github-pat" "token gh""p_abcdefghij1234567890abcdefghij123456 set"
     "aws-akid" "key AKIA1234567890ABCDEF set"
-    "aws-secret" "aws_secret_access_key=abcdefghij1234567890ABCDEFGHIJ1234567890"
+    "aws-secret" "aws_sec""ret_acc""ess_k""ey=abcdefghij1234567890ABCDEFGHIJ1234567890"
     "private-key-id" "private_key_id: 1234567890abcdef1234567890abcdef12345678"
-    "jwt" "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U set"
+    "jwt" "token ey""JhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U set"
     "generic-kv" "secret: abcdefghijklmnopqrstuvwxyz123456 set"
   )
   # Note: the Slack-incoming-webhook pattern (hooks.slack.com/services/T.../
