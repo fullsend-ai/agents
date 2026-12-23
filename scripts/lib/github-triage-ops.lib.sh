@@ -58,5 +58,8 @@ tracker_parse_issue_url() {
 # completed reason still needs gh.
 tracker_close_issue() {
   local reason="$1"
+  if [[ "${reason}" == "split" ]]; then
+    reason="completed"
+  fi
   gh issue close "${ISSUE_NUMBER}" --repo "${REPO}" --reason "${reason}"
 }
