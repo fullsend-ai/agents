@@ -187,9 +187,10 @@ drop-in is shadowed by the built-in skill and does not replace it.
 
 To **override** the built-in skill, use `base:` composition (ADR 0045) —
 inherit the upstream harness and replace the forge-specific skill entry under
-`forge.<platform>.skills` with your own path whose basename matches the built-in
-(`github`, `gitlab`, or `jira`), so `mergeSkills` dedupes by basename
-(fullsend-ai/fullsend #5409) and yours wins.
+`forge.<platform>.skills` with your own path whose `SKILL.md` declares the same
+`name:` as the built-in (`issue-labels`), so `mergeSkills` dedupes by skill
+identity (the declared `name:`, falling back to the basename only when the
+directory is not on disk; fullsend-ai/fullsend #5409) and yours wins.
 The older `customized/skills/issue-labels/SKILL.md` overlay in the org
 `.fullsend` config repo is deprecated by ADR 0064.
 
