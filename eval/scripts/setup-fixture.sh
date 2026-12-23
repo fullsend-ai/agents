@@ -47,6 +47,17 @@ if [[ ! -f "$INPUT" ]]; then
   exit 1
 fi
 
+# A case's repo/ is optional: without one the fixture starts from a stub
+# README. One that is present but is not a directory is a broken fixture: a
+# symlink whose target is missing, or the plain file a checkout without symlink
+# support writes in the link's place. Stop before anything is created, so the
+# case does not run against the stub and score as if it had its baseline.
+CASE_REPO="${CASE_SOURCE_DIR}/repo"
+if [[ ( -e "$CASE_REPO" || -L "$CASE_REPO" ) && ! -d "$CASE_REPO" ]]; then
+  echo "ERROR: ${CASE_REPO} exists but is not a directory (a broken symlink, or a checkout without symlinks)" >&2
+  exit 1
+fi
+
 FORGE=$(yq -r '.forge // "github"' "$INPUT")
 FIXTURE_TYPE=$(yq -r '.fixture.type // "issue"' "$INPUT")
 FIXTURE_TITLE=$(yq -r '.fixture.title' "$INPUT")
@@ -126,8 +137,8 @@ git -c "credential.helper=${GH_CRED_HELPER}" \
   clone "https://github.com/${EPHEMERAL_REPO}.git" "$TARGET_DIR"
 git -C "$TARGET_DIR" config credential.helper "${GH_CRED_HELPER}"
 
-if [[ -d "${CASE_SOURCE_DIR}/repo" ]]; then
-  cp -a "${CASE_SOURCE_DIR}/repo/." "$TARGET_DIR/"
+if [[ -d "$CASE_REPO" ]]; then
+  cp -a "${CASE_REPO}/." "$TARGET_DIR/"
 else
   echo "# Eval test repo" > "$TARGET_DIR/README.md"
 fi
