@@ -1080,9 +1080,16 @@ bare_repo_code="$(grep -nE '^[[:space:]]*(pre-commit|pip|pip3|pipx|bash[[:space:
 assert_eq "static-repo-code-only-via-gate-run" "" "${bare_repo_code}"
 
 # git show passes --text: every scanned/compared git show/diff in post-fix & gitleaks-install & precommit-gate passes --text.
+# A call may pass --text through GITLEAKS_SCAN_GIT_DIFF_OPTS, which must contain it.
 missing_text="$(grep -nE 'git[[:space:]]+show[[:space:]]' "${SCRIPT_DIR}/post-fix.src.sh" "${SCRIPT_DIR}/lib/precommit-gate.lib.sh" "${SCRIPT_DIR}/lib/gitleaks-install.lib.sh" \
-  | grep -vE ':[0-9]+:[[:space:]]*#|--text' || true)"
+  | grep -vE ':[0-9]+:[[:space:]]*#|--text|"\$\{GITLEAKS_SCAN_GIT_DIFF_OPTS\[@\]\}"' || true)"
 assert_eq "static-git-show-has-text" "" "${missing_text}"
+if grep -qE '^GITLEAKS_SCAN_GIT_DIFF_OPTS=\(.*[[:space:]]--text[[:space:])]' "${SCRIPT_DIR}/lib/gitleaks-scan.lib.sh"; then
+  diff_opts_text=yes
+else
+  diff_opts_text=no
+fi
+assert_eq "static-scan-diff-opts-have-text" "yes" "${diff_opts_text}"
 
 # clean_room_enter placement: comes directly after set -euo pipefail and the two builtin source lines (sources & bundles).
 enter_placement_bad=""

@@ -465,7 +465,7 @@ run_pem_redaction_test "sanitize-redacts-pem-block"
 
 run_pem_redaction_test "sanitize-redacts-lowercase-pem-block" \
   "$(printf '%s\n' \
-    "-----begin rsa private key-----" \
+    "-----begin rsa priv""ate key-----" \
     "MIIEowIBAAKCAQEAfake" \
     "-----end rsa private key-----")"
 

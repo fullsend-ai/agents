@@ -99,6 +99,8 @@ source "${SCRIPT_DIR_POST}/lib/post-failure-report.lib.sh"
 source "${SCRIPT_DIR_POST}/lib/gitleaks-install.lib.sh"
 # shellcheck source=lib/recovery-patch.lib.sh
 source "${SCRIPT_DIR_POST}/lib/recovery-patch.lib.sh"
+# shellcheck source=lib/gitleaks-scan.lib.sh
+source "${SCRIPT_DIR_POST}/lib/gitleaks-scan.lib.sh"
 # shellcheck source=lib/precommit-gate.lib.sh
 source "${SCRIPT_DIR_POST}/lib/precommit-gate.lib.sh"
 # shellcheck source=lib/pr-assignee.lib.sh
@@ -1041,7 +1043,16 @@ fi
 
 SCAN_RANGE="${MERGE_BASE}..HEAD"
 
-if ! GITLEAKS_OUTPUT="$(gitleaks_range_scan "${SCAN_RANGE}" 2>&1)"; then
+# Rules and ignore list come from the trusted target revision when one was
+# fetched; otherwise the default rules apply. Never from the working tree,
+# the range base or commits inside the range.
+if ! GITLEAKS_OUTPUT="$(gitleaks_scan_history "${TRUSTED_TARGET_SHA:-}" "${SCAN_RANGE}" 2>&1)"; then
+  print_sanitized_gha_log "${GITLEAKS_OUTPUT}" stderr
+  post_fail_to_issue secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
+fi
+# `git log -p` prints no patch for a merge commit, so scan what merges in
+# the range introduce separately.
+if ! GITLEAKS_OUTPUT="$(gitleaks_scan_merges "${TRUSTED_TARGET_SHA:-}" "${SCAN_RANGE%%..*}" "${SCAN_RANGE}" 2>&1)"; then
   print_sanitized_gha_log "${GITLEAKS_OUTPUT}" stderr
   post_fail_to_issue secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
 fi
