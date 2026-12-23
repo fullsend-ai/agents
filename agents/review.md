@@ -252,7 +252,7 @@ based on the diff's area and domain.
 - If no labels clearly apply, omit `label_actions` entirely. Silence is
   better than noise.
 - The label step never ends the run. With or without `label_actions`,
-  continue to write `agent-result.json` and run `fullsend-check-output`
+  continue to write `agent-result.json` with `write-review-result.sh`
   (see "Pipeline mode output").
 
 ## Zero-trust principle
@@ -392,9 +392,10 @@ jq -n --argjson pr_number <number> --arg repo "<owner/repo>" \
 A session that ends early (crash, kill, or stopping after synthesis or
 the label step) then still leaves a schema-valid file, and the
 post-script posts a "not reviewed" notice instead of nothing. This file
-is a fallback, not the review: overwrite it with the final result and
-run `fullsend-check-output` as the last actions of the run. Do not end
-the run before both have happened.
+is a fallback, not the review: overwrite it with the final result by
+running `write-review-result.sh` (below), which also runs
+`fullsend-check-output`, as the last action of the run. Do not end the
+run before it has run.
 
 **Top-level object** (`additionalProperties: false`):
 
@@ -435,86 +436,36 @@ the run before both have happened.
 | `id`          | string  | no       | Stable id copied from the prior projection (`f_` plus letters and digits). Omit on a new finding. |
 | `dimension`   | string  | no       | Name of the `pr-review` persona that produced the finding. Orchestrator-only findings omit it. |
 
-Schema validation failures trigger a harness retry iteration. The jq
-examples below show the exact JSON shape for each action.
+Schema validation failures trigger a harness retry iteration.
 
 The body, findings, and label actions quote PR content (file names,
-titles, code), so they never go into the command itself. Write them
-first with your runtime's file-writing tool, not a shell heredoc,
+titles, code), so they never go into a command. Write each input you
+have with your runtime's file-writing tool, not a shell heredoc,
 `echo`, or `printf`: the Markdown body to `/tmp/review-body.md`, the
-findings array to `/tmp/review-findings.json`, the `label_actions`
-object to `/tmp/review-labels.json`. Add `dispositions` or
-`risk_assessment` the same way (a JSON file and `--slurpfile`).
-
-For `approve` with no actionable findings, or for `comment`:
-
-```bash
-jq -n \
-  --arg action "<action>" \
-  --argjson pr_number <number> \
-  --arg repo "<owner/repo>" \
-  --arg head_sha "<sha>" \
-  --rawfile body /tmp/review-body.md \
-  '{action: $action, pr_number: $pr_number, repo: $repo,
-    head_sha: $head_sha, body: ($body | sub("\n+$"; ""))}' \
-  > "$FULLSEND_OUTPUT_DIR/agent-result.json"
-```
-
-For `request-changes` (including actionable low/info findings) or `reject`:
+findings array to `/tmp/review-findings.json`, and the `dispositions`,
+`label_actions`, or `risk_assessment` JSON to files of their own. Then
+run the result writer with the action and only those inputs
+(substitute the config directory as in `pr-review` step 4 item 2).
+For example, `request-changes` with labels:
 
 ```bash
-jq -n \
-  --arg action "<request-changes|reject>" \
-  --argjson pr_number <number> \
-  --arg repo "<owner/repo>" \
-  --arg head_sha "<sha>" \
-  --rawfile body /tmp/review-body.md \
-  --slurpfile findings /tmp/review-findings.json \
-  '{action: $action, pr_number: $pr_number, repo: $repo,
-    head_sha: $head_sha, body: ($body | sub("\n+$"; "")), findings: $findings[0]}' \
-  > "$FULLSEND_OUTPUT_DIR/agent-result.json"
+bash "${CLAUDE_CONFIG_DIR}/skills/pr-review/scripts/write-review-result.sh" \
+  --action request-changes --pr-number <number> --repo "<owner/repo>" \
+  --head-sha "<sha>" --body /tmp/review-body.md \
+  --findings /tmp/review-findings.json --label-actions /tmp/review-labels.json
 ```
 
-For `failure`:
-
-```bash
-jq -n \
-  --arg action "failure" \
-  --argjson pr_number <number> \
-  --arg repo "<owner/repo>" \
-  --arg reason "<tool-failure|missing-context|ambiguous-findings|token-limit|time-budget>" \
-  '{action: $action, pr_number: $pr_number, repo: $repo,
-    reason: $reason}' \
-  > "$FULLSEND_OUTPUT_DIR/agent-result.json"
-```
-
-For any action with contextual labels, add `label_actions`:
-
-```bash
-jq -n \
-  --arg action "approve" \
-  --argjson pr_number <number> \
-  --arg repo "<owner/repo>" \
-  --arg head_sha "<sha>" \
-  --rawfile body /tmp/review-body.md \
-  --slurpfile label_actions /tmp/review-labels.json \
-  '{action: $action, pr_number: $pr_number, repo: $repo,
-    head_sha: $head_sha, body: ($body | sub("\n+$"; "")), label_actions: $label_actions[0]}' \
-  > "$FULLSEND_OUTPUT_DIR/agent-result.json"
-```
-
-where `/tmp/review-labels.json` holds, for example,
-`{"reason":"PR modifies API surface","actions":[{"action":"add","label":"area/api"}]}`.
-
-After writing the file, validate it before exiting:
-
-```bash
-fullsend-check-output "$FULLSEND_OUTPUT_DIR/agent-result.json"
-```
-
-If validation fails, read the error output, fix the JSON file, and
-re-run the check. If it still fails after 3 attempts, write the best
-JSON you have and exit.
+`failure` takes `--reason` instead of `--head-sha` and `--body`. The
+script's header comment is the authoritative contract (required inputs
+per action, flags, retries, exit codes). It writes
+`$FULLSEND_OUTPUT_DIR/agent-result.json`, runs `fullsend-check-output`,
+and retries structural fixes itself (at most 3 attempts; it never edits
+a finding, label, or the body). It exits with the action's exit code
+below, so 1, 2, and 4 are outcomes, not errors; when validation still
+fails it leaves its best-effort JSON and exits 3. Then end the run. Exit
+64 alone is a usage error that writes nothing: correct the arguments or
+input files and run it again. Do not assemble or edit
+`agent-result.json` yourself or re-run validation.
 
 Do NOT post reviews directly in pipeline mode — the post-script
 handles all forge mutations.

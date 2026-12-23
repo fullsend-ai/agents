@@ -42,6 +42,8 @@ script-build: $(BUNDLE_OUTS)
 scripts/%.sh: scripts/%.src.sh scripts/bundle-sh.sh $(LIB_DEPS)
 	scripts/bundle-sh.sh -o $@ $<
 
+scripts/post-fix.sh: scripts/process-fix-result.py
+
 check-bundle:
 	@tmp=$$(mktemp -d); \
 	trap 'rm -rf "$$tmp"' EXIT; \
@@ -67,7 +69,10 @@ BEHAVIOUR_CAPABILITIES ?= applier-branch-namespace,review-skill-overrides
 
 script-test:
 	$(call run-timed,bash scripts/bundle-sh-test.sh)
+	$(call run-timed,bash scripts/gate-run-test.sh)
+	$(call run-timed,bash scripts/clean-room-test.sh)
 	$(call run-timed,bash scripts/gitleaks-install-test.sh)
+	$(call run-timed,bash scripts/gitleaks-scan-test.sh)
 	$(call run-timed,bash scripts/post-failure-report-test.sh)
 	$(call run-timed,bash scripts/pr-assignee-test.sh)
 	$(call run-timed,bash scripts/labels-test.sh)
@@ -110,6 +115,7 @@ script-test:
 	$(call run-timed,bash scripts/pr-review-prompt-pointer-test.sh)
 	$(call run-timed,bash scripts/merge-findings-test.sh)
 	$(call run-timed,bash scripts/validate-challenger-test.sh)
+	$(call run-timed,bash scripts/write-review-result-test.sh)
 	$(call run-timed,bash scripts/post-review-test.sh)
 	$(call run-timed,bash scripts/risk-tier1-test.sh)
 	$(call run-timed,bash scripts/risk-score-test.sh)

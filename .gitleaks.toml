@@ -1,0 +1,9 @@
+# gitleaks configuration: the default rules, plus the made-up credential
+# that the script tests use. Each regex matches the whole value.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Made-up credential in script tests"
+targetRules = ["generic-api-key"]
+regexes = ['''^xtrace-secret-Q7Zk9wPv$''']

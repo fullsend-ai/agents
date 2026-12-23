@@ -24,8 +24,18 @@
 [[ -n "${PRECOMMIT_GATE_SH_LOADED:-}" ]] && return 0
 PRECOMMIT_GATE_SH_LOADED=1
 
+# shellcheck source=gate-run.lib.sh
+source "${BASH_SOURCE[0]%/*}/gate-run.lib.sh"
+# shellcheck source=gitleaks-install.lib.sh
+source "${BASH_SOURCE[0]%/*}/gitleaks-install.lib.sh"
+# shellcheck source=gitleaks-scan.lib.sh
+source "${BASH_SOURCE[0]%/*}/gitleaks-scan.lib.sh"
+
 # ---------------------------------------------------------------------------
 # Signed-off-by trailer helpers
+#
+# Signature verification is not needed to read commit metadata, so every
+# `git log` here passes --no-show-signature.
 #
 # The post-scripts strip an agent's trailer instead of discarding the run.
 # SCAN_RANGE can cover human commits (post-fix widens it to merge-base after a
@@ -48,9 +58,9 @@ signoff_bot_email() {
 # carries exactly one; anything else is read from the git author fields.
 commit_author_identity() {
   local sha="$1" name email trailers
-  IFS=$'\t' read -r name email <<< "$(git log -1 --format='%an%x09%ae' "${sha}" 2>/dev/null)"
+  IFS=$'\t' read -r name email <<< "$(git log -1 --no-show-signature --format='%an%x09%ae' "${sha}" 2>/dev/null)"
   if [[ "${name}" == *"[bot]" && "${email}" == "$(signoff_bot_email)" ]]; then
-    trailers="$(git log -1 --format='%(trailers:key=Authored-by,valueonly)' "${sha}" 2>/dev/null | sed '/^$/d')"
+    trailers="$(git log -1 --no-show-signature --format='%(trailers:key=Authored-by,valueonly)' "${sha}" 2>/dev/null | sed '/^$/d')"
     if [ "$(printf '%s\n' "${trailers}" | grep -c .)" = "1" ]; then
       case "${trailers}" in
         *" <"*">")
@@ -83,7 +93,7 @@ signoff_count_range() {
   local _sc_n=0 _sc_sha
   for _sc_sha in $(git rev-list --first-parent "$1" 2>/dev/null); do
     if signoff_is_bot_commit "${_sc_sha}" \
-       && git log -1 --format='%B' "${_sc_sha}" | grep -q '^Signed-off-by:'; then
+       && git log -1 --no-show-signature --format='%B' "${_sc_sha}" | grep -q '^Signed-off-by:'; then
       _sc_n=$((_sc_n + 1))
     fi
   done
@@ -127,7 +137,7 @@ signoff_strip_range() {
     else
       _ss_in_tip=0
       if signoff_is_bot_commit "${_ss_sha}" \
-         && git log -1 --format='%B' "${_ss_sha}" | grep -q '^Signed-off-by:'; then
+         && git log -1 --no-show-signature --format='%B' "${_ss_sha}" | grep -q '^Signed-off-by:'; then
         _ss_below=1
       fi
     fi
@@ -148,7 +158,7 @@ signoff_strip_range() {
 
   if [ "${_ss_tip_n}" -eq 1 ]; then
     _ss_tmp="$(mktemp)"
-    if ! git log -1 --format='%B' HEAD | sed "${_ss_sed}" > "${_ss_tmp}"; then
+    if ! git log -1 --no-show-signature --format='%B' HEAD | sed "${_ss_sed}" > "${_ss_tmp}"; then
       rm -f "${_ss_tmp}"
       echo "signoff-strip: could not read the commit message" >&2
       return 1
@@ -156,9 +166,9 @@ signoff_strip_range() {
     # --amend re-stamps the committer, so carry the original across.
     # --only keeps it to the message; a bare --amend would sweep staged
     # files in past the secret scan.
-    if ! GIT_COMMITTER_NAME="$(git log -1 --format='%cn' HEAD)" \
-         GIT_COMMITTER_EMAIL="$(git log -1 --format='%ce' HEAD)" \
-         GIT_COMMITTER_DATE="$(git log -1 --format='%cD' HEAD)" \
+    if ! GIT_COMMITTER_NAME="$(git log -1 --no-show-signature --format='%cn' HEAD)" \
+         GIT_COMMITTER_EMAIL="$(git log -1 --no-show-signature --format='%ce' HEAD)" \
+         GIT_COMMITTER_DATE="$(git log -1 --no-show-signature --format='%cD' HEAD)" \
          git commit --amend --only --no-verify -F "${_ss_tmp}" >/dev/null; then
       rm -f "${_ss_tmp}"
       echo "signoff-strip: git commit --amend failed" >&2
@@ -250,23 +260,54 @@ precommit_install_deps() {
     return 0
   fi
 
-  local _pid_manifest _pid_local_reg
-  _pid_manifest="$(mktemp)"
-  _pid_local_reg="$(mktemp)"
+  if gate_setpriv_missing; then
+    gha_echo warning "Pre-commit tool auto-install skipped: setpriv is not available"
+    return 0
+  fi
+
+  if [[ -z "${GATE_TMP:-}" || ! -d "${GATE_TMP}" || -L "${GATE_TMP}" ]]; then
+    local _pid_base="${_CLEAN_ROOM_TMPBASE:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}"
+    GATE_TMP="$(mktemp -d "${_pid_base%/}/gate.XXXXXX")" || return 1
+    chmod 700 "${GATE_TMP}" 2>/dev/null || true
+  fi
+  local _pid_manifest="${GATE_TMP}/precommit-manifest.json"
+  local _pid_local_reg="${GATE_TMP}/precommit-tools.yaml"
+  rm -rf -- "${_pid_manifest}" "${_pid_local_reg}"
   local _pid_args=(".")
-  if git show "${_pid_target_rev}:.pre-commit-tools.yaml" \
+  if git show --text "${_pid_target_rev}:.pre-commit-tools.yaml" \
        > "${_pid_local_reg}" 2>/dev/null; then
     _pid_args+=("--local-registry" "${_pid_local_reg}")
   fi
-  if python3 "${_pid_resolve}" "${_pid_args[@]}" > "${_pid_manifest}"; then
-    if [ -s "${_pid_manifest}" ] \
-       && jq -e '.tools | length > 0' "${_pid_manifest}" >/dev/null 2>&1; then
-      bash "${_pid_install}" "${_pid_manifest}"
+  local _pid_rc=0 _pid_jq_rc=0 _pid_inst_rc=0
+  gate_run sh -c 'out="$1"; shift; exec python3 "$@" > "$out"' _ \
+    "${_pid_manifest}" "${_pid_resolve}" "${_pid_args[@]}" || _pid_rc=$?
+  if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then
+    rm -rf -- "${_pid_manifest}" "${_pid_local_reg}"
+    return 1
+  fi
+  if [ "${_pid_rc}" -eq 0 ]; then
+    gate_run sh -c 'test -s "$1" && jq -e ".tools | length > 0" "$1" >/dev/null 2>&1' _ "${_pid_manifest}" || _pid_jq_rc=$?
+    if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then
+      rm -rf -- "${_pid_manifest}" "${_pid_local_reg}"
+      return 1
+    fi
+    if [ "${_pid_jq_rc}" -eq 0 ]; then
+      gate_run bash "${_pid_install}" "${_pid_manifest}" || _pid_inst_rc=$?
+      if [ -n "${GATE_OUTPUT:-}" ]; then print_sanitized_gha_log "${GATE_OUTPUT}"; fi
+      if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then
+        rm -rf -- "${_pid_manifest}" "${_pid_local_reg}"
+        return 1
+      fi
+      if [ "${_pid_inst_rc}" -ne 0 ]; then
+        rm -rf -- "${_pid_manifest}" "${_pid_local_reg}"
+        return "${_pid_inst_rc}"
+      fi
     fi
   else
+    if [ -n "${GATE_OUTPUT:-}" ]; then print_sanitized_gha_log "${GATE_OUTPUT}" stderr; fi
     gha_echo warning "Pre-commit tool resolution failed — continuing without auto-install"
   fi
-  rm -f "${_pid_manifest}" "${_pid_local_reg}"
+  rm -rf -- "${_pid_manifest}" "${_pid_local_reg}"
 }
 
 # ---------------------------------------------------------------------------
@@ -297,16 +338,23 @@ precommit_install_deps() {
 # PRECOMMIT_PYTHON_TOOLCACHE_DIR overrides the tool-cache root (tests).
 # ---------------------------------------------------------------------------
 _precommit_cached_python() {
-  local raw="" spec minor arch candidate version version_dir
+  PRECOMMIT_CACHED_PYTHON=""
+  local raw="" spec minor arch candidate version version_dir probe_rc=0
   local -a version_dirs
   local cache_dir="${PRECOMMIT_PYTHON_TOOLCACHE_DIR:-${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}/Python}"
 
   if [ -f .pre-commit-config.yaml ]; then
+    local yq_bin=""
+    if declare -F trusted_tool_path >/dev/null 2>&1 && [[ -n "${TRUSTED_TOOLS_PATH:-}" ]]; then
+      yq_bin="$(trusted_tool_path yq 2>/dev/null || true)"
+    else
+      yq_bin="$(command -v yq 2>/dev/null || true)"
+    fi
     if ! raw="$(
-      if [[ "$(yq --version 2>/dev/null)" == *mikefarah/yq*" version v4."* ]]; then
-        yq -r '.default_language_version.python | select(tag == "!!str")' .pre-commit-config.yaml 2>/dev/null
-      elif python3 -P -c 'import yaml' >/dev/null 2>&1; then
-        python3 -P - 2>/dev/null <<'PY'
+      if [[ -n "${yq_bin}" && "$("${yq_bin}" --version 2>/dev/null)" == *mikefarah/yq*" version v4."* ]]; then
+        "${yq_bin}" -r '.default_language_version.python | select(tag == "!!str")' .pre-commit-config.yaml 2>/dev/null
+      elif python3 -I -c 'import yaml' >/dev/null 2>&1; then
+        python3 -I - 2>/dev/null <<'PY'
 import yaml
 
 with open(".pre-commit-config.yaml", encoding="utf-8") as config_file:
@@ -364,14 +412,17 @@ PY
 
   [[ "${cache_dir}" == /* ]] || cache_dir="${PWD}/${cache_dir}"
   if [ "${spec}" = "${minor}" ]; then
-    if command -v "python${minor}" >/dev/null 2>&1; then
+    if gate_has "python${minor}"; then
       return 0
     fi
     version_dirs=("${cache_dir}/${minor}".*)
   else
     for candidate in "python${spec}" "python${minor}"; do
-      if version="$(command "${candidate}" --version 2>/dev/null)" &&
-           [ "${version}" = "Python ${spec}" ]; then
+      gate_has "${candidate}" || continue
+      probe_rc=0
+      gate_run "${candidate}" -I --version || probe_rc=$?
+      if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then return 1; fi
+      if [ "${probe_rc}" -eq 0 ] && [ "${GATE_OUTPUT}" = "Python ${spec}" ]; then
         return 0
       fi
     done
@@ -390,10 +441,14 @@ PY
   for version_dir in "${version_dirs[@]}"; do
     candidate="${version_dir}/${arch}/bin/python${minor}"
     [ -x "${candidate}" ] || continue
-    version="$("${candidate}" --version 2>/dev/null)" || continue
+    probe_rc=0
+    gate_run "${candidate}" -I --version || probe_rc=$?
+    if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then return 1; fi
+    [ "${probe_rc}" -eq 0 ] || continue
+    version="${GATE_OUTPUT}"
     if [[ "${version}" == "Python ${spec}" ||
           ( "${spec}" == "${minor}" && "${version}" == "Python ${minor}."* ) ]]; then
-      printf '%s\n' "${candidate}"
+      PRECOMMIT_CACHED_PYTHON="${candidate}"
       return 0
     fi
   done
@@ -403,23 +458,30 @@ PY
 }
 
 # Give virtualenv the versioned executable without shadowing the runner's
-# python or pip. The subshell owns both PATH and the temporary directory.
-_precommit_run_with_python() (
-  local interpreter="$1" link_dir="" hook_path="${PATH}"
+# python or pip. Runs in the current shell and leaves output in GATE_OUTPUT.
+_precommit_run_with_python() {
+  local interpreter="$1" link_dir="" rc=0
   shift
   if [ -n "${interpreter}" ]; then
-    if link_dir="$(mktemp -d)"; then
-      trap 'rm -rf -- "${link_dir}"' EXIT
+    if [[ -z "${GATE_TMP:-}" || ! -d "${GATE_TMP}" || -L "${GATE_TMP}" ]]; then
+      local _base="${_CLEAN_ROOM_TMPBASE:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}"
+      GATE_TMP="$(mktemp -d "${_base%/}/gate.XXXXXX")" || return 1
+      chmod 700 "${GATE_TMP}" 2>/dev/null || true
     fi
+    link_dir="$(mktemp -d "${GATE_TMP}/pylink.XXXXXX" 2>/dev/null || true)"
     if [ -n "${link_dir}" ] && ln -s "${interpreter}" "${link_dir}/${interpreter##*/}"; then
       echo "Pre-commit interpreter: using ${interpreter}"
-      hook_path="${link_dir}:${PATH}"
+      GATE_PATH_PREFIX="${link_dir}" gate_run pre-commit run --files "$@" || rc=$?
+      rm -rf -- "${link_dir}"
+      return "${rc}"
     else
+      if [ -n "${link_dir}" ]; then rm -rf -- "${link_dir}"; fi
       gha_echo warning "Could not expose ${interpreter} to pre-commit"
     fi
   fi
-  PATH="${hook_path}" pre-commit run --files "$@"
-)
+  gate_run pre-commit run --files "$@" || rc=$?
+  return "${rc}"
+}
 
 # ---------------------------------------------------------------------------
 # precommit_run_gate <changed_files_var> <scan_range> <target_branch> <merge_base> [<target_rev>]
@@ -435,9 +497,12 @@ _precommit_run_with_python() (
 #        stripped before use — they add --first-parent internally instead.
 #   $3 — target branch name (for fallback diff derivation)
 #   $4 — merge-base commit (for diff derivation after auto-fix)
-#   $5 — optional target revision for the fallback diff when $4 is empty
-#        (default: origin/<target_branch>); publishing callers pass the SHA
-#        they pinned from a fresh fetch of the target
+#   $5 — optional target revision. Publishing callers pass the SHA they
+#        pinned from a fresh fetch of the target. It is the fallback diff
+#        base when $4 is empty (default: origin/<target_branch>), and the
+#        re-scan reads .gitleaks.toml and .gitleaksignore from it. Without
+#        it, or when it is not a full object id, the re-scan uses gitleaks'
+#        default rules.
 #
 # The function always returns 0.  Callers inspect the output variables to
 # decide what to do (post_fail_to_issue, exit 1, etc.).
@@ -458,6 +523,10 @@ precommit_run_gate() {
   # themselves; strip any "--first-parent " prefix a caller folded into $2
   # for the gitleaks --log-opts use below, so the two don't fight over quoting.
   local _pg_plain_range="${_pg_scan_range#--first-parent }"
+  # Scan policy only from a pinned object id; a ref name passed as the diff
+  # base would resolve through the downloaded repository.
+  local _pg_trusted_ref=""
+  if [[ "${5:-}" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then _pg_trusted_ref="$5"; fi
 
   # Output contract — callers read these after the function returns.
   # shellcheck disable=SC2034
@@ -476,23 +545,59 @@ precommit_run_gate() {
     return 0
   fi
 
-  if ! command -v pre-commit >/dev/null 2>&1; then
-    echo "Installing pre-commit..."
-    pip install "pre-commit==4.5.1" 2>/dev/null \
-      || pip3 install "pre-commit==4.5.1" 2>/dev/null \
-      || pipx install "pre-commit==4.5.1" 2>/dev/null \
-      || gha_echo warning "Failed to install pre-commit"
+  if gate_setpriv_missing; then
+    # shellcheck disable=SC2034 # output contract read by callers
+    PRECOMMIT_GATE_RESULT="fail"
+    # shellcheck disable=SC2034 # output contract read by callers
+    PRECOMMIT_GATE_CATEGORY="setup-error"
+    # shellcheck disable=SC2034 # output contract read by callers
+    PRECOMMIT_GATE_DETAIL="setpriv is not available. On non-root Linux jobs the pre-commit hooks need it (package util-linux)."
+    return 0
   fi
 
-  if ! command -v pre-commit >/dev/null 2>&1; then
-    gha_echo warning "pre-commit not available — skipping authoritative check"
+  _pg_set_tamper() {
+    # shellcheck disable=SC2034
+    PRECOMMIT_GATE_RESULT="fail" PRECOMMIT_GATE_CATEGORY="gate-tamper"
+    # shellcheck disable=SC2034
+    PRECOMMIT_GATE_DETAIL="${1:-${GATE_TAMPER:-repository state changed during pre-commit gate}}"
+  }
+
+  if ! gate_has pre-commit; then
+    echo "Installing pre-commit..."
+    local _pg_installer="" _pg_irc=0
+    for _pg_installer in pip pip3 pipx; do
+      gate_has "${_pg_installer}" || continue
+      _pg_irc=0
+      gate_run "${_pg_installer}" install "pre-commit==4.5.1" || _pg_irc=$?
+      if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then
+        _pg_set_tamper; return 0
+      fi
+      if [ "${_pg_irc}" -eq 0 ] && gate_has pre-commit; then break; fi
+    done
+  fi
+
+  if ! gate_has pre-commit; then
+    # shellcheck disable=SC2034
+    PRECOMMIT_GATE_RESULT="fail" PRECOMMIT_GATE_CATEGORY="setup-error"
+    # shellcheck disable=SC2034
+    PRECOMMIT_GATE_DETAIL="pre-commit is not available and could not be installed."
     return 0
   fi
 
   echo "Running pre-commit on changed files..."
-  local _pg_output="" _pg_python
-  _pg_python="$(_precommit_cached_python)"
-  if _pg_output="$(_precommit_run_with_python "${_pg_python}" "${_pg_files[@]}" 2>&1)"; then
+  local _pg_output="" _pg_python="" _pg_run_rc=0
+  _precommit_cached_python || true
+  if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then
+    _pg_set_tamper; return 0
+  fi
+  _pg_python="${PRECOMMIT_CACHED_PYTHON:-}"
+  _precommit_run_with_python "${_pg_python}" "${_pg_files[@]}" || _pg_run_rc=$?
+  _pg_output="${GATE_OUTPUT}"
+  if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then
+    print_sanitized_gha_log "${_pg_output}"
+    _pg_set_tamper; return 0
+  fi
+  if [ "${_pg_run_rc}" -eq 0 ]; then
     print_sanitized_gha_log "${_pg_output}"
     echo "Pre-commit passed — all hooks clean"
     # shellcheck disable=SC2034
@@ -503,32 +608,70 @@ precommit_run_gate() {
   print_sanitized_gha_log "${_pg_output}"
 
   # --- Auto-fix retry (only when PRECOMMIT_GATE_AUTOFIX is not "false") ---
-  if [ "${PRECOMMIT_GATE_AUTOFIX:-true}" != "false" ] \
-     && git diff --name-only -- "${_pg_files[@]}" | grep -q .; then
+  local -a _pg_dirty=()
+  local _pg_p=""
+  if [ "${PRECOMMIT_GATE_AUTOFIX:-true}" != "false" ]; then
+    while IFS= read -r -d '' _pg_p; do
+      if [ -n "${_pg_p}" ]; then _pg_dirty+=("${_pg_p}"); fi
+    done < <(git --literal-pathspecs diff --ignore-submodules=all HEAD --name-only -z -- "${_pg_files[@]}")
+  fi
+  if [ "${PRECOMMIT_GATE_AUTOFIX:-true}" != "false" ] && [ "${#_pg_dirty[@]}" -gt 0 ]; then
     gha_echo warning "Pre-commit hooks auto-fixed files — re-staging and retrying"
     echo "Auto-fixed files:"
-    git diff --name-only -- "${_pg_files[@]}" | sed 's/^/  /'
-    git diff --name-only -z -- "${_pg_files[@]}" | xargs -0 -r git add --
-    # HEAD can be a forge-conflict resolution merge (issue #1518). Amending
-    # it would change the merge's tree, but the per-merge `--pipe` secret
-    # scan that covers merge-introduced content (post-fix.src.sh section 1)
-    # only runs once, before this gate — the `--log-opts` re-scan just below
-    # emits no patch at all for a "Merge:" commit, so an amended merge tree
-    # would never be scanned by anything. Create a new non-merge commit for
-    # the autofix instead: the merge commit's already-scanned tree stays
-    # untouched, and the new commit is an ordinary first-parent commit the
-    # `--log-opts` re-scan below can see.
-    if git rev-parse -q --verify HEAD^2 >/dev/null 2>&1; then
-      git commit -m "pre-commit: autofix forge-conflict resolution"
+    printf '  %s\n' "${_pg_dirty[@]}"
+    local _pg_old_head="" _pg_old_parents="" _pg_is_merge=0 _pg_expected_parents="" _pg_new_parents=""
+    _pg_old_head="$(git rev-parse HEAD)"
+    _pg_old_parents="$(git rev-parse 'HEAD^@' 2>/dev/null || true)"
+    if git rev-parse -q --verify HEAD^2 >/dev/null 2>&1; then _pg_is_merge=1; fi
+
+    if ! git read-tree HEAD; then
+      _pg_set_tamper "auto-fix could not reset index to HEAD"; return 0
+    fi
+    if ! git --literal-pathspecs add -- "${_pg_dirty[@]}"; then
+      git read-tree HEAD >/dev/null 2>&1 || true
+      _pg_set_tamper "auto-fix could not stage hook-modified files"; return 0
+    fi
+
+    local _pg_di_tmp=""
+    _pg_di_tmp="$(mktemp "${TMPDIR:-/tmp}/pg-di.XXXXXX")" || { _pg_set_tamper "auto-fix could not create diff-index temp file"; return 0; }
+    if ! git diff-index --cached --raw -z HEAD > "${_pg_di_tmp}"; then
+      rm -f "${_pg_di_tmp}"
+      git read-tree HEAD >/dev/null 2>&1 || true
+      _pg_set_tamper "auto-fix git diff-index failed"; return 0
+    fi
+    declare -A _pg_allowed=()
+    for _pg_p in "${_pg_dirty[@]}"; do _pg_allowed["k:${_pg_p}"]=1; done
+    local _pg_meta="" _pg_path="" _pg_sm="" _pg_dm=""
+    # shellcheck disable=SC2094 # file is removed only on the way out of the loop
+    while IFS= read -r -d '' _pg_meta && IFS= read -r -d '' _pg_path; do
+      read -r _pg_sm _pg_dm _ <<< "${_pg_meta#:}"
+      if [[ -z "${_pg_allowed["k:${_pg_path}"]+x}" ]] \
+         || ! { [[ "${_pg_dm}" == "100644" || "${_pg_dm}" == "100755" ]] \
+                || [[ "${_pg_dm}" == "000000" && ( "${_pg_sm}" == "100644" || "${_pg_sm}" == "100755" ) ]]; }; then
+        rm -f "${_pg_di_tmp}"
+        git read-tree HEAD >/dev/null 2>&1 || true
+        _pg_set_tamper "auto-fix staged unexpected path or mode (${_pg_dm} ${_pg_path})"; return 0
+      fi
+    done < "${_pg_di_tmp}"
+    rm -f "${_pg_di_tmp}"
+
+    if (( _pg_is_merge )); then
+      git commit -m "pre-commit: autofix forge-conflict resolution" || { _pg_set_tamper "auto-fix commit failed"; return 0; }
+      _pg_expected_parents="${_pg_old_head}"
     else
-      git commit --amend --no-edit
+      git commit --amend --no-edit --allow-empty || { _pg_set_tamper "auto-fix amend failed"; return 0; }
+      _pg_expected_parents="${_pg_old_parents}"
+    fi
+    _pg_new_parents="$(git rev-parse 'HEAD^@' 2>/dev/null || true)"
+    if [[ "${_pg_new_parents}" != "${_pg_expected_parents}" ]]; then
+      _pg_set_tamper "auto-fix commit parent mismatch"; return 0
     fi
 
     # Re-run secret scan on the amended commit.
     echo "Re-running secret scan on amended commit..."
     local _pg_gl_output=""
-    if ! _pg_gl_output="$(gitleaks detect --source . \
-           --log-opts="${_pg_scan_range}" --redact 2>&1)"; then
+    if ! _pg_gl_output="$(gitleaks_scan_history "${_pg_trusted_ref}" \
+           "${_pg_scan_range}" 2>&1)"; then
       print_sanitized_gha_log "${_pg_gl_output}" stderr
       # shellcheck disable=SC2034
       PRECOMMIT_GATE_SECRET_FAIL="true"
@@ -542,8 +685,6 @@ precommit_run_gate() {
     fi
 
     # Re-check signed-off-by trailers — strip if present (defense-in-depth).
-    # The auto-fix amend above can only have re-added a trailer to HEAD (a repo
-    # commit-msg hook); section 3b already cleaned the rest of the range.
     if signoff_present_in_range "${_pg_plain_range}"; then
       gha_echo warning "Signed-off-by trailer found after auto-fix amend — stripping"
       if ! signoff_strip_range "${_pg_plain_range}"; then
@@ -557,7 +698,6 @@ precommit_run_gate() {
         PRECOMMIT_GATE_DETAIL="Could not strip the Signed-off-by trailer added after pre-commit auto-fix."
         return 0
       fi
-      # Re-scan: fail only if a trailer survives a rewrite that reported success
       if signoff_present_in_range "${_pg_plain_range}"; then
         # shellcheck disable=SC2034
         PRECOMMIT_GATE_SIGNOFF_FAIL="true"
@@ -578,7 +718,6 @@ precommit_run_gate() {
       _pg_new_changed="$(git -c core.quotePath=false diff --name-only "${_pg_merge_base}..HEAD")"
     else
       if [ "${_pg_target_pinned}" = "true" ]; then
-        # A pinned target leaves no reason to guess a narrower range.
         _pg_new_changed="$(git -c core.quotePath=false diff --name-only "${_pg_target_rev}..HEAD" 2>/dev/null || true)"
       else
         _pg_new_changed="$(git -c core.quotePath=false diff --name-only \
@@ -597,17 +736,22 @@ precommit_run_gate() {
       return 0
     fi
 
-    # Rebuild the caller's array with the updated file list.
     _pg_files=()
     while IFS= read -r _pg_line; do
       _pg_files+=("${_pg_line}")
     done <<< "${_pg_new_changed}"
 
     # Single retry.
-    local _pg_retry_output=""
-    if _pg_retry_output="$(_precommit_run_with_python "${_pg_python}" "${_pg_files[@]}" 2>&1)"; then
+    local _pg_retry_output="" _pg_retry_rc=0
+    _precommit_run_with_python "${_pg_python}" "${_pg_files[@]}" || _pg_retry_rc=$?
+    _pg_retry_output="${GATE_OUTPUT}"
+    if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then
       print_sanitized_gha_log "${_pg_retry_output}"
-      if git diff --name-only -- "${_pg_files[@]}" | grep -q .; then
+      _pg_set_tamper; return 0
+    fi
+    if [ "${_pg_retry_rc}" -eq 0 ]; then
+      print_sanitized_gha_log "${_pg_retry_output}"
+      if git --literal-pathspecs diff --ignore-submodules=all HEAD --name-only -- "${_pg_files[@]}" | grep -q .; then
         # shellcheck disable=SC2034
         PRECOMMIT_GATE_RESULT="fail"
         # shellcheck disable=SC2034

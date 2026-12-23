@@ -240,29 +240,35 @@ forge_get_default_branch() {
   GH_TOKEN="${token}" gh api "repos/${REPO_FULL_NAME}" --jq '.default_branch' 2>/dev/null || echo 'main'
 }
 
-# forge_push_remote_url TOKEN — print the credentialed push URL.
+# forge_push_remote_url — print the push URL without userinfo.
 forge_push_remote_url() {
-  local token="$1" server
+  local server
   server=$(_github_server_url) || return 1
-  _forge_push_url_build x-access-token "${server#https://}" "${token}"
+  printf '%s\n' "${server}/${REPO_FULL_NAME}.git"
+}
+
+forge_set_push_auth() {
+  local server
+  server=$(_github_server_url) || return 1
+  _forge_set_push_auth x-access-token "${server}" "$1"
 }
 
 forge_set_push_remote() {
-  local url
-  url="$(forge_push_remote_url "$1")" || return 1
+  local server url
+  server=$(_github_server_url) || return 1
+  url="$(_forge_push_url_build x-access-token "${server#https://}" "$1")" || return 1
   git remote set-url origin "${url}"
 }
 
 forge_check_remote_branch() {
   local branch="$1"
-  git ls-remote origin "refs/heads/${branch}" 2>/dev/null | head -1 || true
+  git_net ls-remote origin "refs/heads/${branch}" 2>/dev/null | head -1 || true
 }
 
 forge_delete_remote_branch() {
   local branch="$1"
   local _del_output
-  _del_output="$(git push origin --delete "${branch}" 2>&1)" || {
-    # Sanitize before logging — git may echo the x-access-token:<token>@ remote URL.
+  _del_output="$(git_net push origin --delete "${branch}" 2>&1)" || {
     if declare -F print_sanitized_gha_log >/dev/null 2>&1; then
       print_sanitized_gha_log "${_del_output}"
     fi

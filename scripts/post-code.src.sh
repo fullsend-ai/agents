@@ -1,4 +1,5 @@
-#!/usr/bin/env bash
+#!/bin/bash
+# bundle-sh: parse-whole-file
 # Post-script: push the agent's commit and create a PR/MR.
 #
 # Runs on the CI runner AFTER the sandbox is destroyed.
@@ -68,78 +69,24 @@
 #        (the PR/MR already exists on the code host)
 set -euo pipefail
 
-# ---------------------------------------------------------------------------
-# Jira credential isolation — must run before any git command.
-#
-# Repo-controlled code (git hooks, including the reference-transaction hook
-# that `git branch -M` triggers, pre-commit tool installs and hooks) runs as
-# child processes of this one. Unsetting the credentials part-way through the
-# script is not enough: the environment this process started with stays
-# readable through /proc/<pid>/environ (for a hook, /proc/$PPID/environ and
-# up the parent chain), and an earlier git command would have inherited them.
-#
-# So on first entry, move the credentials out of the environment: write them
-# to an unlinked private file, then re-exec this script with them removed
-# from the environment. The re-exec'd process reads them into shell variables
-# and closes the file at once, before any repo-controlled code can run. They
-# then live only in this process's memory, and reach the trusted CLI for
-# Jira comments and optional transitions after all hooks finish. The
-# FULLSEND_JIRA_* names are what the harness maps from and what the CLI
-# reads, so inherited copies are withheld as well.
-#
-# This still is not a boundary against a same-user process that can ptrace
-# this one; it removes the credentials from every environment and file a
-# hook could read without that.
-# ---------------------------------------------------------------------------
-_jira_token_saved=""
-_jira_email_saved=""
-_jira_client_id_saved=""
-_jira_client_secret_saved=""
-# Keep credentials off the trace: xtrace off for the stash, restored after.
-_jira_xtrace_was_on=0; [[ $- == *x* ]] && _jira_xtrace_was_on=1; set +x
-if [[ -n "${_POST_CODE_JIRA_FD:-}" ]]; then
-  _jira_stash_fd="${_POST_CODE_JIRA_FD}"
-  unset _POST_CODE_JIRA_FD
-  { IFS= read -r -d '' _jira_token_saved || true; IFS= read -r -d '' _jira_email_saved || true
-    IFS= read -r -d '' _jira_client_id_saved || true; IFS= read -r -d '' _jira_client_secret_saved || true; } \
-    <&"${_jira_stash_fd}"
-  exec {_jira_stash_fd}<&-
-  unset _jira_stash_fd
-elif [[ -n "${JIRA_TOKEN:-}${JIRA_USER_EMAIL:-}${FULLSEND_JIRA_TOKEN:-}${FULLSEND_JIRA_EMAIL:-}${FULLSEND_JIRA_CLIENT_ID:-}${FULLSEND_JIRA_CLIENT_SECRET:-}" ]]; then
-  _jira_stash_file="$(mktemp)"
-  printf '%s\0%s\0%s\0%s\0' "${JIRA_TOKEN-}" "${JIRA_USER_EMAIL-}" \
-    "${FULLSEND_JIRA_CLIENT_ID-}" "${FULLSEND_JIRA_CLIENT_SECRET-}" >"${_jira_stash_file}"
-  # Open a fresh reader at offset zero before unlinking. Direct descriptor
-  # redirection works on both Linux and macOS without /proc/self/fd.
-  exec {_jira_stash_fd}<"${_jira_stash_file}"
-  rm -f "${_jira_stash_file}"
-  # The child runs traced when the caller is traced: SHELLOPTS is not
-  # exported by bash, so -x must be re-applied explicitly across the re-exec.
-  # That makes every credential expansion after this point a trace hazard,
-  # so each one is guarded — the ::add-mask:: pair below, and
-  # the shared Jira writer, which suspends xtrace for every comment call.
-  _jira_bash_flags=()
-  (( _jira_xtrace_was_on )) && _jira_bash_flags+=(-x)
-  exec env -u JIRA_TOKEN -u JIRA_USER_EMAIL -u FULLSEND_JIRA_TOKEN -u FULLSEND_JIRA_EMAIL \
-    -u FULLSEND_JIRA_CLIENT_ID -u FULLSEND_JIRA_CLIENT_SECRET \
-    _POST_CODE_JIRA_FD="${_jira_stash_fd}" "${BASH}" "${_jira_bash_flags[@]}" "${BASH_SOURCE[0]}" "$@"
-fi
-(( _jira_xtrace_was_on )) && set -x
-unset _jira_xtrace_was_on
+# shellcheck source=lib/gate-run.lib.sh
+source "${BASH_SOURCE[0]%"${BASH_SOURCE[0]##*/}"}lib/gate-run.lib.sh"
+# shellcheck source=lib/clean-room.lib.sh
+source "${BASH_SOURCE[0]%"${BASH_SOURCE[0]##*/}"}lib/clean-room.lib.sh"
+CLEAN_ROOM_TOOLS="git jq curl python3" CLEAN_ROOM_FORGE=1 clean_room_enter "$@"
+
+_jira_token_saved="${JIRA_TOKEN:-}"
+_jira_email_saved="${JIRA_USER_EMAIL:-}"
+_jira_client_id_saved="${FULLSEND_JIRA_CLIENT_ID:-}"
+_jira_client_secret_saved="${FULLSEND_JIRA_CLIENT_SECRET:-}"
 
 # Register the push tokens with the runner's log masker before anything can
-# expand them. A traced run echoes expanded arguments, so the mask has to
-# exist first, and the echo of the value itself must not be traced either.
-# ::add-mask:: is GHA-only; on other runners the echo would print the token.
+# expand them. ::add-mask:: is GHA-only.
 if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
   _tok_mask_xtrace=0; [[ $- == *x* ]] && _tok_mask_xtrace=1; set +x
-  if [ -n "${PUSH_TOKEN:-}" ]; then
-    echo "::add-mask::${PUSH_TOKEN}"
-  fi
-  if [ -n "${GITLAB_TOKEN:-}" ]; then
-    echo "::add-mask::${GITLAB_TOKEN}"
-  fi
-  (( _tok_mask_xtrace )) && set -x
+  if [ -n "${PUSH_TOKEN:-}" ]; then echo "::add-mask::${PUSH_TOKEN}"; fi
+  if [ -n "${GITLAB_TOKEN:-}" ]; then echo "::add-mask::${GITLAB_TOKEN}"; fi
+  if (( _tok_mask_xtrace && ! ${_CLEAN_ROOM_NO_XTRACE:-0} )); then set -x; fi
   unset _tok_mask_xtrace
 fi
 
@@ -152,6 +99,8 @@ source "${SCRIPT_DIR_POST}/lib/post-failure-report.lib.sh"
 source "${SCRIPT_DIR_POST}/lib/gitleaks-install.lib.sh"
 # shellcheck source=lib/recovery-patch.lib.sh
 source "${SCRIPT_DIR_POST}/lib/recovery-patch.lib.sh"
+# shellcheck source=lib/gitleaks-scan.lib.sh
+source "${SCRIPT_DIR_POST}/lib/gitleaks-scan.lib.sh"
 # shellcheck source=lib/precommit-gate.lib.sh
 source "${SCRIPT_DIR_POST}/lib/precommit-gate.lib.sh"
 # shellcheck source=lib/pr-assignee.lib.sh
@@ -172,14 +121,69 @@ source "${SCRIPT_DIR_POST}/lib/code-ops.lib.sh"
 # shellcheck source=lib/labels.lib.sh
 source "${SCRIPT_DIR_POST}/lib/labels.lib.sh"
 
-# The Jira credentials were taken out of the environment at the top of this
-# script and are passed only to post_jira_code_comment. Resolve the trusted
-# tracker CLI now, before the failure trap or a no-op exit can write to Jira
-# and before repo-controlled installs can put a binary of the same name
-# earlier on PATH.
-_jira_fullsend_bin="$(command -v fullsend 2>/dev/null || true)"
-# A relative PATH entry would resolve inside the repo after the cd below.
-[[ "${_jira_fullsend_bin}" == /* ]] || _jira_fullsend_bin=""
+# Pin the trusted fullsend CLI and Jira config layers at entry.
+_jira_fullsend_pinned=0
+_jira_fullsend_reason=""
+if [[ -r "/proc/${PPID}/exe" && -r "/proc/${PPID}/comm" ]] \
+   && [[ "$(cat "/proc/${PPID}/comm" 2>/dev/null || true)" == "fullsend" ]]; then
+  if pin_file fullsend-cli "/proc/${PPID}/exe"; then _jira_fullsend_pinned=1; fi
+fi
+if (( ! _jira_fullsend_pinned )); then
+  _fs_cand="$(trusted_tool_path fullsend 2>/dev/null || true)"
+  if [[ -n "${_fs_cand}" ]]; then
+    _fs_real="$(command -p readlink -f -- "${_fs_cand}" 2>/dev/null || printf '%s' "${_fs_cand}")"
+    if pin_file fullsend-cli "${_fs_real}"; then _jira_fullsend_pinned=1; fi
+  else
+    _fs_orig=""
+    if [[ -n "${TRUSTED_TOOLS_START_PATH:-}" ]]; then
+      _fs_orig="$(PATH="${TRUSTED_TOOLS_START_PATH}" command -v fullsend 2>/dev/null || true)"
+    fi
+    if [[ "${_fs_orig}" == /* ]]; then
+      _jira_fullsend_reason="fullsend CLI in ${_fs_orig%/*} is excluded from the trusted PATH"
+    else
+      _jira_fullsend_reason="fullsend CLI not found on trusted PATH"
+    fi
+  fi
+  unset _fs_cand _fs_real _fs_orig
+fi
+
+_jira_config_pinned=0
+_jira_config_reason=""
+if [[ -n "${FULLSEND_DIR:-}" ]]; then
+  if [[ "${FULLSEND_DIR}" != /* ]]; then
+    _jira_config_reason="Jira update skipped: FULLSEND_DIR ('${FULLSEND_DIR}') is a relative path. Set FULLSEND_DIR to the absolute path of the .fullsend directory, as the stock code harness does (env.runner: FULLSEND_DIR: \"\${FULLSEND_DIR}\")."
+  elif [[ ! -e "${FULLSEND_DIR}/config.yaml" && ! -L "${FULLSEND_DIR}/config.yaml" \
+       && ! -e "${FULLSEND_DIR}/config.base.yaml" && ! -L "${FULLSEND_DIR}/config.base.yaml" ]]; then
+    _jira_config_reason="Jira update skipped: '${FULLSEND_DIR}' has neither config.yaml nor config.base.yaml. Set FULLSEND_DIR to the absolute path of the .fullsend directory."
+  elif pin_file fullsend-config "${FULLSEND_DIR}/config.yaml" \
+       && pin_file fullsend-config-base "${FULLSEND_DIR}/config.base.yaml"; then
+    _jira_config_pinned=1
+  fi
+fi
+
+_jira_run_fullsend() {
+  if (( ! _jira_fullsend_pinned )); then
+    gha_echo error "${_jira_fullsend_reason:-fullsend CLI not found}; cannot write to Jira"
+    return 1
+  fi
+  if (( ! _jira_config_pinned )); then
+    gha_echo error "${_jira_config_reason:-FULLSEND_DIR config could not be pinned (missing or non-regular file); cannot write to Jira}"
+    return 1
+  fi
+  local cli_copy="" cfg_dir="" cfg_copy="" base_copy="" rc=0
+  cli_copy="$(pinned_path fullsend-cli)" || { gha_echo error "fullsend CLI pin verification failed"; return 1; }
+  chmod +x "${cli_copy}" 2>/dev/null || true
+  cfg_dir="$(mktemp -d "${TMPDIR}/fs-cfg.XXXXXX")" || { rm -f "${cli_copy}"; return 1; }
+  cfg_copy="$(pinned_path fullsend-config)" || { rm -rf "${cfg_dir}" "${cli_copy}"; gha_echo error "FULLSEND_DIR config.yaml pin verification failed"; return 1; }
+  if [[ -n "${cfg_copy}" ]]; then mv -- "${cfg_copy}" "${cfg_dir}/config.yaml"; fi
+  base_copy="$(pinned_path fullsend-config-base)" || { rm -rf "${cfg_dir}" "${cli_copy}"; gha_echo error "FULLSEND_DIR config.base.yaml pin verification failed"; return 1; }
+  if [[ -n "${base_copy}" ]]; then mv -- "${base_copy}" "${cfg_dir}/config.base.yaml"; fi
+  local subcmd="$1"; shift
+  jira_auth_fullsend "${cli_copy}" "${_jira_token_saved}" "${_jira_email_saved:-}" \
+    issues "${subcmd}" --tracker jira --fullsend-dir "${cfg_dir}" "$@" || rc=$?
+  rm -rf "${cfg_dir}" "${cli_copy}"
+  return "${rc}"
+}
 
 # ---------------------------------------------------------------------------
 # enable_auto_merge — arm auto-merge on a PR/MR (best-effort).
@@ -370,15 +374,11 @@ _post_jira_code_comment_inner() {
     gha_echo error "FULLSEND_DIR is required to write to Jira (the fullsend CLI reads tracker.jira from its config.yaml)"
     return 1
   fi
-  if [ -z "${_jira_fullsend_bin:-}" ]; then
-    gha_echo error "fullsend CLI not found; cannot write to Jira"
+  if (( ! _jira_fullsend_pinned )); then
+    gha_echo error "${_jira_fullsend_reason:-fullsend CLI not found}; cannot write to Jira"
     return 1
   fi
 
-  # Raw and normalized values the CLI may use; redacted from the body
-  # (defense in depth: it may carry agent-written context) and from the
-  # CLI output.
-  # Whitespace-only values are skipped: they would redact every space.
   local credential credentials=()
   for credential in \
     "${_jira_token_saved}" "${_jira_email_saved:-}" \
@@ -391,18 +391,8 @@ _post_jira_code_comment_inner() {
     body="$(_redact_literal_token "${body}" "${credential}")"
   done
 
-  # The credentials reach the CLI through FULLSEND_JIRA_TOKEN and, for a
-  # bot user only, FULLSEND_JIRA_EMAIL, or through FULLSEND_JIRA_CLIENT_ID
-  # and FULLSEND_JIRA_CLIENT_SECRET, never through command-line flags,
-  # keeping them out of the process list. The Jira site and API gateway
-  # come from tracker.jira in FULLSEND_DIR's config.yaml.
-  # One CLI invocation: the Jira client owns HTTP retries, including for
-  # no-op and failure comments. A rerun after an ambiguous POST 5xx relies
-  # on the CLI's sticky-marker property lookup to find a created comment.
   local output="" write_rc=0
-  output="$(printf '%s' "${body}" | jira_auth_fullsend "${_jira_fullsend_bin}" \
-    "${_jira_token_saved}" "${_jira_email_saved:-}" \
-    issues post-comment --tracker jira --fullsend-dir "${FULLSEND_DIR}" \
+  output="$(printf '%s' "${body}" | _jira_run_fullsend post-comment \
     --project "${project}" --number "${number}" \
     --marker "${marker}" --result - 2>&1)" || write_rc=$?
   # Redact successful output and error diagnostics inside Bash before logging.
@@ -430,7 +420,8 @@ post_external_failure_comment() {
 # Setup
 # ---------------------------------------------------------------------------
 REPO_DIR="${REPO_DIR:-repo}"
-RUN_DIR="$(pwd)"
+RUN_DIR="$(pwd -P)"
+recovery_init_run_dir
 
 : "${PUSH_TOKEN:?PUSH_TOKEN is required}"
 : "${REPO_FULL_NAME:?REPO_FULL_NAME is required}"
@@ -476,29 +467,9 @@ fi
 
 trap 'report_post_failure_to_issue' ERR
 
-if [ "${REPO_DIR}" != "." ]; then
-  if [ ! -d "${REPO_DIR}" ]; then
-    gha_echo error "Extracted repo not found at ${REPO_DIR}" >&2
-    post_fail_to_issue setup-error "Extracted repo not found at ${REPO_DIR}"
-  fi
-  cd "${REPO_DIR}"
-fi
-
-# The checkout came from the agent's sandbox and can rewrite ancestry
-# (refs/replace, grafts, commit-graph); pin Git to the stored graph first.
-# Separate from trust_cfg in uncommitted_work_status: that one blocks code
-# execution through repo-local config (fsmonitor, hooks, filters) for its
-# own commands; this one is exported for every Git read. Keep both.
-git_graph_policy_init
-
-# GitLab needs REPO_ENCODED and GITLAB_HOST for API calls.
-# Always derive GITLAB_HOST from the validated ISSUE_URL (CI_SERVER_HOST for
-# external work items). If GITLAB_HOST is pre-set in the environment, verify
-# it matches that host to prevent token exfiltration to an unintended host.
+# GitLab needs REPO_ENCODED and GITLAB_HOST for API calls (no forge calls yet).
 if [ "${FULLSEND_FORGE}" = "gitlab" ]; then
   if [ "${EXTERNAL_WORK_ITEM}" = "true" ]; then
-    # The source issue lives on another tracker, so ISSUE_URL is not a GitLab
-    # URL. The MR goes to the GitLab instance running this job.
     if ! _validate_gitlab_host "${CI_SERVER_HOST:-}"; then
       gha_echo error "Cannot determine the GitLab host for an external work item"
       exit 1
@@ -509,9 +480,6 @@ if [ "${FULLSEND_FORGE}" = "gitlab" ]; then
       gha_echo error "ISSUE_URL format invalid for GitLab: '${ISSUE_URL:-}'"
       exit 1
     fi
-    # Derive GITLAB_HOST from ISSUE_URL first, then compare against any pre-set
-    # value. Using exit 1 (not post_fail_to_issue) avoids sending PRIVATE-TOKEN
-    # to the mismatched host.
     _url_host="$(echo "${ISSUE_URL}" | sed -E 's|^https://([^/:]+)/.*|\1|')"
   fi
   # shellcheck disable=SC2034
@@ -523,10 +491,12 @@ if [ "${FULLSEND_FORGE}" = "gitlab" ]; then
   GITLAB_HOST="${_url_host}"
 fi
 
-# A partial clone fetches missing objects on demand through the transport
-# its config names. Refuse one before the first repository Git read, on
-# every path, and turn lazy fetch off for the rest of the run. Placed after
-# the GitLab block so the failure comment has its API host.
+if [ "${REPO_DIR}" != "." ] && [ ! -d "${REPO_DIR}" ]; then
+  gha_echo error "Extracted repo not found at ${REPO_DIR}" >&2
+  post_fail_to_issue setup-error "Extracted repo not found at ${REPO_DIR}"
+fi
+clean_room_repo "${REPO_DIR}"
+
 trusted_target_require_full_object_store post_fail_to_issue
 RECOVERY_REPO_READY=true
 MERGE_BASE=""
@@ -566,9 +536,9 @@ post_noop_comment() {
   # Note: RESULT_FILE is set at the top of the script and may point to a
   # prior iteration's output when the current run exits before producing one.
   # This is acceptable — context is sanitized and the comment is best-effort.
-  local agent_context=""
-  if [ -n "${RESULT_FILE:-}" ] && [ -f "${RESULT_FILE}" ]; then
-    agent_context="$(jq -r '.no_pr_reason // .pr_body // empty' "${RESULT_FILE}" 2>/dev/null || true)"
+  local agent_context="" _noop_res=""
+  if [ -n "${RESULT_FILE:-}" ] && _noop_res="$(pinned_path result 2>/dev/null)" && [ -n "${_noop_res}" ]; then
+    agent_context="$(jq -r '.no_pr_reason // .pr_body // empty' "${_noop_res}" 2>/dev/null || true)"
   fi
 
   local detail_block=""
@@ -698,9 +668,7 @@ maybe_transition_jira_pr_ready() {
   set +x
   # Do not retry: a Jira transition can have side effects even if it leaves
   # the issue in the same status. Credentials reach only the trusted CLI.
-  if ! output="$(jira_auth_fullsend "${_jira_fullsend_bin}" \
-    "${_jira_token_saved}" "${_jira_email_saved:-}" \
-    issues transition --tracker jira --fullsend-dir "${FULLSEND_DIR}" \
+  if ! output="$(_jira_run_fullsend transition \
     --project "${project}" --number "${number}" \
     --transition "${transition}" 2>&1)"; then
     # Repository hooks can shadow PATH utilities. Redact in-process before
@@ -808,10 +776,11 @@ ${dirty}"
 #
 # Until the branch reaches the remote, the agent's work exists only in the
 # extracted repo, which is discarded with the runner. On failure, snapshot
-# it (commits, staged, modified and untracked files, minus agent working
-# directories) as a binary-safe patch against the starting commit, written
-# to ${RUN_DIR}/recovery/. RUN_DIR is inside the run output directory, which
-# the workflow uploads as an artifact only when artifacts.content is all
+# it — commits, staged, modified and untracked files (minus agent working
+# directories) before any pre-commit hook runs, or committed HEAD only once
+# a hook has run — as a binary-safe patch against the starting commit,
+# written to ${RUN_DIR}/recovery/. RUN_DIR is inside the run output directory,
+# which the workflow uploads as an artifact only when artifacts.content is all
 # (metadata and none exclude it). The patch is secret-scanned first;
 # when the scan does not pass, or the failure itself was a secret-scan
 # block, the patch is withheld and only the changed paths are reported.
@@ -839,7 +808,14 @@ post_failure_capture_recovery() {
   POST_FAILURE_RECOVERY_NOTE=""
   # shellcheck disable=SC2034  # read by build_post_failure_comment
   POST_FAILURE_RECOVERY_PATCH=""
+  if [ "${CLEAN_ROOM_FATAL:-0}" = "1" ] || [ "${GATE_OPEN:-0}" = "1" ]; then
+    return 0
+  fi
   if [ "${RECOVERY_REPO_READY}" != "true" ] || [ "${BRANCH_PUSHED}" = "true" ]; then
+    return 0
+  fi
+  if [ "${category}" = "gate-tamper" ] || gate_tampered; then
+    recovery_unavailable "the repository state changed during the pre-commit checks"
     return 0
   fi
 
@@ -903,12 +879,12 @@ fi
 CLOSES_ISSUE="true"
 INJECT_ISSUE_SCOPE="true"
 if [ -n "${RESULT_FILE}" ]; then
-  AGENT_TARGET="$(jq -r '.target_branch // empty' "${RESULT_FILE}" 2>/dev/null || true)"
-  # Do not use jq `//` for the boolean opt-outs: it treats JSON false as
-  # missing, so `closes_issue: false` / `inject_issue_scope: false` would
-  # silently read as the default. Only the literal string "false" opts out.
-  AGENT_CLOSES="$(jq -r '.closes_issue' "${RESULT_FILE}" 2>/dev/null || true)"
-  AGENT_INJECT="$(jq -r '.inject_issue_scope' "${RESULT_FILE}" 2>/dev/null || true)"
+  pin_file result "${RESULT_FILE}" || post_fail_to_issue setup-error "Cannot pin result file '${RESULT_FILE}'"
+  clean_room_validate_result_schema post_fail_to_issue
+  _pinned_res="$(pinned_path result)"
+  AGENT_TARGET="$(jq -r '.target_branch // empty' "${_pinned_res}" 2>/dev/null || true)"
+  AGENT_CLOSES="$(jq -r '.closes_issue' "${_pinned_res}" 2>/dev/null || true)"
+  AGENT_INJECT="$(jq -r '.inject_issue_scope' "${_pinned_res}" 2>/dev/null || true)"
   if [ "${AGENT_CLOSES}" = "false" ]; then
     CLOSES_ISSUE="false"
   fi
@@ -1067,7 +1043,16 @@ fi
 
 SCAN_RANGE="${MERGE_BASE}..HEAD"
 
-if ! GITLEAKS_OUTPUT="$(gitleaks detect --source . --log-opts="${SCAN_RANGE}" --redact 2>&1)"; then
+# Rules and ignore list come from the trusted target revision when one was
+# fetched; otherwise the default rules apply. Never from the working tree,
+# the range base or commits inside the range.
+if ! GITLEAKS_OUTPUT="$(gitleaks_scan_history "${TRUSTED_TARGET_SHA:-}" "${SCAN_RANGE}" 2>&1)"; then
+  print_sanitized_gha_log "${GITLEAKS_OUTPUT}" stderr
+  post_fail_to_issue secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
+fi
+# `git log -p` prints no patch for a merge commit, so scan what merges in
+# the range introduce separately.
+if ! GITLEAKS_OUTPUT="$(gitleaks_scan_merges "${TRUSTED_TARGET_SHA:-}" "${SCAN_RANGE%%..*}" "${SCAN_RANGE}" 2>&1)"; then
   print_sanitized_gha_log "${GITLEAKS_OUTPUT}" stderr
   post_fail_to_issue secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
 fi
@@ -1107,8 +1092,14 @@ fi
 # ---------------------------------------------------------------------------
 # 4. Auto-install pre-commit tool dependencies
 # ---------------------------------------------------------------------------
-precommit_install_deps "${TARGET_BRANCH}" "${TRUSTED_TARGET_SHA}"
-export PATH="${HOME}/.local/bin:${PATH}"
+_inst_rc=0
+precommit_install_deps "${TARGET_BRANCH}" "${TRUSTED_TARGET_SHA}" || _inst_rc=$?
+if gate_tampered; then
+  post_fail_to_issue gate-tamper "${GATE_TAMPER}"
+fi
+if [ "${_inst_rc}" -ne 0 ]; then
+  post_fail_to_issue setup-error "Pre-commit tool installer failed (exit ${_inst_rc})"
+fi
 
 # ---------------------------------------------------------------------------
 # 5. Authoritative pre-commit check
@@ -1122,6 +1113,9 @@ done <<< "${CHANGED_FILES}"
 
 precommit_run_gate changed_array "${SCAN_RANGE}" "${TARGET_BRANCH}" "${MERGE_BASE}" "${TRUSTED_TARGET_SHA}"
 
+if gate_tampered; then
+  post_fail_to_issue gate-tamper "${GATE_TAMPER}"
+fi
 if [ "${PRECOMMIT_GATE_SECRET_FAIL}" = "true" ]; then
   post_fail_to_issue secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
 fi
@@ -1135,13 +1129,12 @@ fi
 # ---------------------------------------------------------------------------
 # 6. Push branch
 # ---------------------------------------------------------------------------
-forge_set_push_remote "${PUSH_TOKEN}"
+forge_set_push_auth "${PUSH_TOKEN}"
 
-# Set token for forge CLI (GitHub uses GH_TOKEN, GitLab uses GITLAB_TOKEN)
 if [ "${FULLSEND_FORGE}" = "github" ]; then
-  export GH_TOKEN="${PUSH_TOKEN}"
+  cred_set GH_TOKEN "${PUSH_TOKEN}"
 else
-  export GITLAB_TOKEN="${PUSH_TOKEN}"
+  cred_set GITLAB_TOKEN "${PUSH_TOKEN}"
 fi
 
 # ---------------------------------------------------------------------------
@@ -1243,7 +1236,7 @@ if [ "${PUSH_RC}" -ne 0 ]; then
       SHALLOW_EXCLUDE_ARG="--shallow-exclude=refs/heads/${TARGET_BRANCH}"
     fi
     echo "Fetching remote branch ${BRANCH} before the forced retry..."
-    BRANCH_FETCH_OUTPUT="$(git fetch ${SHALLOW_EXCLUDE_ARG:+"${SHALLOW_EXCLUDE_ARG}"} origin \
+    BRANCH_FETCH_OUTPUT="$(git_net fetch ${SHALLOW_EXCLUDE_ARG:+"${SHALLOW_EXCLUDE_ARG}"} origin \
       "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" 2>&1)" && BRANCH_FETCH_RC=0 || BRANCH_FETCH_RC=$?
     # The push remote URL carries PUSH_TOKEN.
     BRANCH_FETCH_OUTPUT="$(_redact_literal_token "${BRANCH_FETCH_OUTPUT}" "${PUSH_TOKEN}")"
@@ -1317,7 +1310,8 @@ fi
 # Read pr_body from agent output. Fall back to commit body if absent.
 PR_BODY_FROM_RESULT=""
 if [ -n "${RESULT_FILE}" ]; then
-  if ! PR_BODY_FROM_RESULT="$(jq -r '.pr_body // empty' "${RESULT_FILE}" 2>/dev/null)"; then
+  _pinned_res="$(pinned_path result)" || post_fail_to_issue gate-tamper "result file pin verification failed"
+  if ! PR_BODY_FROM_RESULT="$(jq -r '.pr_body // empty' "${_pinned_res}" 2>/dev/null)"; then
     gha_echo notice "Failed to parse pr_body from result file; using commit body"
     PR_BODY_FROM_RESULT=""
   fi

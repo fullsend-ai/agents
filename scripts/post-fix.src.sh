@@ -1,4 +1,5 @@
-#!/usr/bin/env bash
+#!/bin/bash
+# bundle-sh: parse-whole-file
 # Post-script: push the fix agent's commit and process structured output.
 #
 # Runs on the GitHub Actions / GitLab CI runner AFTER the sandbox is destroyed.
@@ -67,6 +68,15 @@
 #   1  — validation failure or error (nothing pushed)
 set -euo pipefail
 
+# shellcheck source=lib/gate-run.lib.sh
+source "${BASH_SOURCE[0]%"${BASH_SOURCE[0]##*/}"}lib/gate-run.lib.sh"
+# shellcheck source=lib/clean-room.lib.sh
+source "${BASH_SOURCE[0]%"${BASH_SOURCE[0]##*/}"}lib/clean-room.lib.sh"
+CLEAN_ROOM_TOOLS="git jq curl python3" CLEAN_ROOM_FORGE=1 clean_room_enter "$@"
+
+# bundle-sh: sha256 PROCESS_FIX_RESULT_SHA256 process-fix-result.py
+# bundle-sh: embed process_fix_result_py process-fix-result.py
+
 SCRIPT_DIR_POST="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC2034
 SCRIPT_DIR="${SCRIPT_DIR_POST}"
@@ -81,6 +91,8 @@ source "${SCRIPT_DIR_POST}/lib/post-failure-report.lib.sh"
 source "${SCRIPT_DIR_POST}/lib/gitleaks-install.lib.sh"
 # shellcheck source=lib/recovery-patch.lib.sh
 source "${SCRIPT_DIR_POST}/lib/recovery-patch.lib.sh"
+# shellcheck source=lib/gitleaks-scan.lib.sh
+source "${SCRIPT_DIR_POST}/lib/gitleaks-scan.lib.sh"
 # shellcheck source=lib/precommit-gate.lib.sh
 source "${SCRIPT_DIR_POST}/lib/precommit-gate.lib.sh"
 # shellcheck source=lib/branch-guard.lib.sh
@@ -93,7 +105,8 @@ source "${SCRIPT_DIR_POST}/lib/trusted-target.lib.sh"
 # Setup
 # ---------------------------------------------------------------------------
 REPO_DIR="${REPO_DIR:-repo}"
-RUN_DIR="$(pwd)"
+RUN_DIR="$(pwd -P)"
+recovery_init_run_dir
 
 : "${PUSH_TOKEN:?PUSH_TOKEN is required}"
 : "${REPO_FULL_NAME:?REPO_FULL_NAME is required}"
@@ -114,18 +127,6 @@ fi
 [[ ! "${REPO_FULL_NAME}" =~ (^|/)\.\.?(/|$) ]] || \
   post_fail_to_pr setup-error "REPO_FULL_NAME must not contain '.' or '..' path segments, got '${REPO_FULL_NAME}'"
 
-if [ "${REPO_DIR}" != "." ]; then
-  if [ ! -d "${REPO_DIR}" ]; then
-    gha_echo error "Extracted repo not found at ${REPO_DIR}" >&2
-    post_fail_to_pr setup-error "Extracted repo not found at ${REPO_DIR}"
-  fi
-  cd "${REPO_DIR}"
-fi
-
-# The checkout came from the agent's sandbox and can rewrite ancestry
-# (refs/replace, grafts, commit-graph); pin Git to the stored graph first.
-git_graph_policy_init
-
 TARGET_BRANCH="${TARGET_BRANCH:-main}"
 
 forge_mask_token "${PUSH_TOKEN}"
@@ -133,10 +134,7 @@ if [ -n "${GITLAB_TOKEN:-}" ]; then
   forge_mask_token "${GITLAB_TOKEN}"
 fi
 
-# GitLab needs REPO_ENCODED and GITLAB_HOST for API calls.
-# Always derive GITLAB_HOST from the validated PR_URL. If GITLAB_HOST is
-# already set (e.g. by the harness), verify it matches the URL to prevent
-# token exfiltration to a mismatched host.
+# GitLab host validation before any forge call or repository work.
 if [ "${FULLSEND_FORGE:-}" = "gitlab" ]; then
   if [[ -z "${PR_URL:-}" ]]; then
     gha_echo error "PR_URL is required for GitLab forge"
@@ -166,10 +164,47 @@ if [ "${FULLSEND_FORGE:-}" = "gitlab" ]; then
   export GITLAB_HOST REPO_ENCODED
 fi
 
-# A partial clone fetches missing objects on demand through the transport
-# its config names. Refuse one before the first repository Git read, on
-# every path, and turn lazy fetch off for the rest of the run. Placed after
-# the GitLab block so the failure comment has its API host.
+if [ "${REPO_DIR}" != "." ] && [ ! -d "${REPO_DIR}" ]; then
+  gha_echo error "Extracted repo not found at ${REPO_DIR}" >&2
+  post_fail_to_pr setup-error "Extracted repo not found at ${REPO_DIR}"
+fi
+clean_room_repo "${REPO_DIR}"
+
+# In bundled runs, process_fix_result_py is embedded in post-fix.sh and no
+# companion file beside the script is read; in source mode, pin it at entry.
+if ! declare -F process_fix_result_py >/dev/null 2>&1; then
+  PROCESS_SCRIPT="${SCRIPT_DIR_POST}/process-fix-result.py"
+  if [[ ! -f "${PROCESS_SCRIPT}" || -L "${PROCESS_SCRIPT}" ]] \
+     || ! pin_file companion "${PROCESS_SCRIPT}" "${PROCESS_FIX_RESULT_SHA256:-}"; then
+    post_fail_to_pr setup-error "process-fix-result.py is missing, non-regular, or failed SHA-256 verification"
+  fi
+fi
+
+_manifest_src=""
+if [ "${FULLSEND_FORGE}" = "github" ] && _manifest_src="$(finding_threads_manifest_path 2>/dev/null)" && [ -n "${_manifest_src}" ]; then
+  pin_file manifest "${_manifest_src}" || post_fail_to_pr setup-error "Cannot pin finding-thread manifest"
+fi
+
+if [ -n "${FULLSEND_VALIDATED_ITERATION_DIR:-}" ]; then
+  if [ -f "${FULLSEND_VALIDATED_ITERATION_DIR}/agent-result.json" ]; then
+    RESULT_FILE="${FULLSEND_VALIDATED_ITERATION_DIR}/agent-result.json"
+  else
+    gha_echo error "FULLSEND_VALIDATED_ITERATION_DIR is set but does not contain agent-result.json"
+    exit 1
+  fi
+else
+  RESULT_FILE=""
+  for dir in "${RUN_DIR}"/iteration-*/output; do
+    if [ -f "${dir}/agent-result.json" ]; then
+      RESULT_FILE="${dir}/agent-result.json"
+    fi
+  done
+fi
+if [ -n "${RESULT_FILE}" ]; then
+  pin_file result "${RESULT_FILE}" || post_fail_to_pr setup-error "Cannot pin result file '${RESULT_FILE}'"
+fi
+clean_room_validate_result_schema post_fail_to_pr
+
 trusted_target_require_full_object_store post_fail_to_pr
 
 # Prefer the change request's actual base branch over a hardcoded default,
@@ -401,7 +436,9 @@ if [ "${NO_PUSH}" = "false" ]; then
   # Always walk all parent paths — the only way to see commits on merged side
   # branches, including a secret added then deleted before the merge. Exclude
   # trusted target ancestry: target-branch secrets are not this PR's content.
-  if ! GITLEAKS_OUTPUT="$(gitleaks detect --source . --log-opts="${SCAN_RANGE} ^${TRUSTED_TARGET_SHA}" --redact 2>&1)"; then
+  # Rules and ignore list come from the trusted target tip, never from the
+  # working tree or from commits inside the range.
+  if ! GITLEAKS_OUTPUT="$(gitleaks_scan_history "${TRUSTED_TARGET_SHA}" "${SCAN_RANGE} ^${TRUSTED_TARGET_SHA}" 2>&1)"; then
     print_sanitized_gha_log "${GITLEAKS_OUTPUT}" stderr
     post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
   fi
@@ -445,10 +482,15 @@ if [ "${NO_PUSH}" = "false" ]; then
   # `gitleaks detect --pipe` scans its input as plain text, so each patch is
   # first reduced to its added lines (patch_added_lines): unchanged context
   # and deleted lines — e.g. a resolution that removes a credential — must
-  # not fail the scan (issue #1801). --no-color/--no-ext-diff keep the patch
-  # format independent of repository git config so the filter sees every
-  # added line.
+  # not fail the scan (issue #1801). GITLEAKS_SCAN_GIT_DIFF_OPTS fix the
+  # patch format, and gitleaks_scan_git reads each patch through a scratch
+  # repository, so the patch does not depend on repository git config or
+  # attributes and the filter sees every added line. Signature verification
+  # is not needed for scanning.
   if [ -n "${MERGE_COMMITS_IN_RANGE}" ]; then
+    if ! _PF_SCAN_HEAD="$(git rev-parse --verify -q "HEAD^{commit}")"; then
+      post_fail_to_pr setup-error "Could not resolve HEAD for the authoritative secret scan"
+    fi
     MERGE_DIFF_TMP="$(mktemp)"
     MERGE_ADDED_TMP="$(mktemp)"
     _any_merge_used_cc=false
@@ -470,7 +512,7 @@ if [ "${NO_PUSH}" = "false" ]; then
         MERGE_SHOW_ARGS=(--cc)
         _any_merge_used_cc=true
       fi
-      if ! git show --no-color --no-ext-diff "${MERGE_SHOW_ARGS[@]}" "${_merge_sha}" > "${MERGE_DIFF_TMP}" 2>&1; then
+      if ! gitleaks_scan_git show "${GITLEAKS_SCAN_GIT_DIFF_OPTS[@]}" --no-show-signature "${MERGE_SHOW_ARGS[@]}" "${_merge_sha}" > "${MERGE_DIFF_TMP}" 2>&1; then
         MERGE_SHOW_OUTPUT="$(cat "${MERGE_DIFF_TMP}")"
         rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
         print_sanitized_gha_log "${MERGE_SHOW_OUTPUT}" stderr
@@ -480,24 +522,15 @@ if [ "${NO_PUSH}" = "false" ]; then
         rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
         post_fail_to_pr setup-error "Could not extract added lines of merge commit ${_merge_sha} for the authoritative secret scan"
       fi
-      if ! MERGE_GITLEAKS_OUTPUT="$(gitleaks detect --pipe --redact < "${MERGE_ADDED_TMP}" 2>&1)"; then
+      if ! MERGE_GITLEAKS_OUTPUT="$(gitleaks_scan_stdin "${TRUSTED_TARGET_SHA}" < "${MERGE_ADDED_TMP}" 2>&1)"; then
         rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
         print_sanitized_gha_log "${MERGE_GITLEAKS_OUTPUT}" stderr
         post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
       fi
     done <<< "${MERGE_COMMITS_IN_RANGE}"
-    # `--cc` omits any path whose merge-result blob matches *any* parent —
-    # including an older-but-still-trusted target commit whose tree already
-    # differs from the current TRUSTED_TARGET_SHA tip (e.g. a secret since
-    # deleted from the tip). The ancestor check above only proves each extra
-    # parent is *somewhere* in the target's history, not that its content
-    # matches the current tip, so a resurrected blob can hide behind `--cc`.
-    # Close that gap with a direct diff of the current tip against HEAD:
-    # anything HEAD carries that the tip does not (including a resurrected
-    # blob) shows up here regardless of which parent's content it matches.
     if [ "${_any_merge_used_cc}" = true ]; then
       echo "Combined-diff (--cc) used for at least one merge — additionally scanning content in HEAD not on the current target tip"
-      if ! git diff --no-color --no-ext-diff "${TRUSTED_TARGET_SHA}" HEAD > "${MERGE_DIFF_TMP}" 2>&1; then
+      if ! gitleaks_scan_git diff "${GITLEAKS_SCAN_GIT_DIFF_OPTS[@]}" "${TRUSTED_TARGET_SHA}" "${_PF_SCAN_HEAD}" > "${MERGE_DIFF_TMP}" 2>&1; then
         MERGE_SHOW_OUTPUT="$(cat "${MERGE_DIFF_TMP}")"
         rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
         print_sanitized_gha_log "${MERGE_SHOW_OUTPUT}" stderr
@@ -507,7 +540,7 @@ if [ "${NO_PUSH}" = "false" ]; then
         rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
         post_fail_to_pr setup-error "Could not extract added lines of HEAD against the trusted target for the authoritative secret scan"
       fi
-      if ! MERGE_GITLEAKS_OUTPUT="$(gitleaks detect --pipe --redact < "${MERGE_ADDED_TMP}" 2>&1)"; then
+      if ! MERGE_GITLEAKS_OUTPUT="$(gitleaks_scan_stdin "${TRUSTED_TARGET_SHA}" < "${MERGE_ADDED_TMP}" 2>&1)"; then
         rm -f "${MERGE_DIFF_TMP}" "${MERGE_ADDED_TMP}"
         print_sanitized_gha_log "${MERGE_GITLEAKS_OUTPUT}" stderr
         post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
@@ -524,14 +557,15 @@ if [ "${NO_PUSH}" = "false" ]; then
   # other check sees them, and %B alone omits them (issue #1845).
   # Materialize to a file for the same SIGPIPE reason as above.
   COMMIT_MSG_TMP="$(mktemp)"
-  if ! git log --no-color --format='%an <%ae>%n%cn <%ce>%n%B' \
+  if ! git log --no-color --no-show-signature --encoding=UTF-8 --format='%an <%ae>%n%cn <%ce>%n%B' \
     "${SCAN_RANGE}" "^${TRUSTED_TARGET_SHA}" > "${COMMIT_MSG_TMP}" 2>&1; then
     COMMIT_MSG_OUTPUT="$(cat "${COMMIT_MSG_TMP}")"
     rm -f "${COMMIT_MSG_TMP}"
     print_sanitized_gha_log "${COMMIT_MSG_OUTPUT}" stderr
     post_fail_to_pr setup-error "Could not read commit messages in ${SCAN_RANGE} for the authoritative secret scan"
   fi
-  if ! COMMIT_MSG_GITLEAKS_OUTPUT="$(gitleaks detect --pipe --redact < "${COMMIT_MSG_TMP}" 2>&1)"; then
+  # Text, not patch content: the built-in rules apply, as for other text scans.
+  if ! COMMIT_MSG_GITLEAKS_OUTPUT="$(gitleaks_scan_stdin "" < "${COMMIT_MSG_TMP}" 2>&1)"; then
     rm -f "${COMMIT_MSG_TMP}"
     print_sanitized_gha_log "${COMMIT_MSG_GITLEAKS_OUTPUT}" stderr
     post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
@@ -572,10 +606,16 @@ if [ "${NO_PUSH}" = "false" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 2. Auto-install pre-commit tool dependencies
+# 2. Auto-install pre-commit tool dependencies (push and no-push paths)
 # ---------------------------------------------------------------------------
-precommit_install_deps "${TARGET_BRANCH}" "${TRUSTED_TARGET_SHA:-origin/${TARGET_BRANCH}}"
-export PATH="${HOME}/.local/bin:${PATH}"
+_inst_rc=0
+precommit_install_deps "${TARGET_BRANCH}" "${TRUSTED_TARGET_SHA:-origin/${TARGET_BRANCH}}" || _inst_rc=$?
+if gate_tampered; then
+  post_fail_to_pr gate-tamper "${GATE_TAMPER}"
+fi
+if [ "${_inst_rc}" -ne 0 ]; then
+  post_fail_to_pr setup-error "Pre-commit tool installer failed (exit ${_inst_rc})"
+fi
 
 # ---------------------------------------------------------------------------
 # 3. Authoritative pre-commit check (only if pushing)
@@ -590,16 +630,15 @@ if [ "${NO_PUSH}" = "false" ]; then
 
   SCAN_RANGE="${DIFF_BASE}..HEAD"
 
-  # Use a first-parent range for the autofix re-scan: a forge-conflict merge
-  # (issue #1518) keeps DIFF_BASE an ancestor of HEAD, so the re-scan would
-  # otherwise walk the merge's second parent and can fail on historical
-  # target-branch secrets unrelated to this PR.
   PRECOMMIT_SCAN_RANGE="${SCAN_RANGE}"
   if [ -n "${MERGE_COMMITS_IN_RANGE}" ]; then
     PRECOMMIT_SCAN_RANGE="--first-parent ${SCAN_RANGE}"
   fi
   precommit_run_gate changed_array "${PRECOMMIT_SCAN_RANGE}" "${TARGET_BRANCH}" "${MERGE_BASE}" "${TRUSTED_TARGET_SHA}"
 
+  if gate_tampered; then
+    post_fail_to_pr gate-tamper "${GATE_TAMPER}"
+  fi
   if [ "${PRECOMMIT_GATE_SECRET_FAIL}" = "true" ]; then
     post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
   fi
@@ -611,55 +650,17 @@ if [ "${NO_PUSH}" = "false" ]; then
   fi
 fi
 
-# Find agent-result.json — prefer the validated iteration when set.
-# RUN_DIR is the original cwd (runDir = <outputBase>/<sandboxName>), saved
-# before we cd'd into REPO_DIR. The agent writes its structured output to
-# iteration-<N>/output/agent-result.json within runDir.
-#
-# Trust boundary: FULLSEND_VALIDATED_ITERATION_DIR is set by the fullsend CLI
-# on the runner — not by the sandbox or the agent. No containment check
-# (realpath / prefix guard) is applied here; the value is trusted from the
-# external harness. If the trust model changes, add a realpath prefix check.
-#
-# Located here (before the push section) rather than down in "5. Process
-# structured output" because the rebase-skip check below needs
-# rebased_onto_target from this same file — see issue #565.
-if [ -n "${FULLSEND_VALIDATED_ITERATION_DIR:-}" ]; then
-  if [ -f "${FULLSEND_VALIDATED_ITERATION_DIR}/agent-result.json" ]; then
-    RESULT_FILE="${FULLSEND_VALIDATED_ITERATION_DIR}/agent-result.json"
-  else
-    gha_echo error "FULLSEND_VALIDATED_ITERATION_DIR is set but does not contain agent-result.json"
-    exit 1
-  fi
-else
-  # Backward compatibility: scan iteration-N/ subdirectories for the last
-  # iteration's output (glob order = naturally ascending iteration numbers).
-  RESULT_FILE=""
-  for dir in "${RUN_DIR}"/iteration-*/output; do
-    if [ -f "${dir}/agent-result.json" ]; then
-      RESULT_FILE="${dir}/agent-result.json"
-    fi
-  done
-fi
-
-# Did this run's fix agent actually execute `git rebase origin/<target>` to
-# completion (agents/fix.md's "How to rebase" step 4/5, human-requested only)?
-# Read straight from agent-result.json rather than inferring from branch
-# topology: a GitLab MR reconstruction produces the exact same ancestry
-# (target branch reachable from HEAD, HEAD diverged from the real remote PR
-# tip) whenever the target has moved past the commit the remote branch was
-# built from — the ordinary "stale PR" case — with no rebase ever requested.
-# jq failures (missing file, invalid JSON, field absent) all fall through to
-# "false", the fail-closed default — see issue #565.
+# Read rebase/rewrite flags from the pinned copy of agent-result.json.
 AGENT_REBASED_ONTO_TARGET=false
 AGENT_HISTORY_REWRITTEN=false
 AGENT_MERGED_TARGET=false
-if [ -n "${RESULT_FILE}" ] && [ -f "${RESULT_FILE}" ]; then
-  AGENT_REBASED_ONTO_TARGET="$(jq -r 'if .rebased_onto_target == true then "true" else "false" end' "${RESULT_FILE}" 2>/dev/null || echo false)"
+if [ -n "${RESULT_FILE}" ]; then
+  _pinned_res="$(pinned_path result)" || post_fail_to_pr gate-tamper "result file pin verification failed"
+  AGENT_REBASED_ONTO_TARGET="$(jq -r 'if .rebased_onto_target == true then "true" else "false" end' "${_pinned_res}" 2>/dev/null || echo false)"
   [ "${AGENT_REBASED_ONTO_TARGET}" = "true" ] || AGENT_REBASED_ONTO_TARGET=false
-  AGENT_HISTORY_REWRITTEN="$(jq -r 'if .history_rewritten == true then "true" else "false" end' "${RESULT_FILE}" 2>/dev/null || echo false)"
+  AGENT_HISTORY_REWRITTEN="$(jq -r 'if .history_rewritten == true then "true" else "false" end' "${_pinned_res}" 2>/dev/null || echo false)"
   [ "${AGENT_HISTORY_REWRITTEN}" = "true" ] || AGENT_HISTORY_REWRITTEN=false
-  AGENT_MERGED_TARGET="$(jq -r 'if .merged_target == true then "true" else "false" end' "${RESULT_FILE}" 2>/dev/null || echo false)"
+  AGENT_MERGED_TARGET="$(jq -r 'if .merged_target == true then "true" else "false" end' "${_pinned_res}" 2>/dev/null || echo false)"
   [ "${AGENT_MERGED_TARGET}" = "true" ] || AGENT_MERGED_TARGET=false
 fi
 
@@ -797,7 +798,7 @@ history_rewrite_preserves_remote_human_commits() {
           continue 2
         done < <(git log --format='%H%x09%T' "${target_ref}..HEAD" 2>/dev/null)
       fi
-      patch_id="$(git show "${sha}" 2>/dev/null | git patch-id --stable 2>/dev/null | awk '{print $1}')"
+      patch_id="$(git show --text "${sha}" 2>/dev/null | git patch-id --stable 2>/dev/null | awk '{print $1}')"
       if [ -n "${patch_id}" ]; then
         # Candidates are restricted to the range being published
         # (target_ref..HEAD), not all of HEAD's ancestry: HEAD also
@@ -813,7 +814,7 @@ history_rewrite_preserves_remote_human_commits() {
           IFS=$'\t' read -r candidate_name candidate_email <<< "$(commit_author_identity "${candidate}")"
           [ "${candidate_name}" = "${author_name}" ] || continue
           [ "${candidate_email}" = "${author_email}" ] || continue
-          candidate_patch_id="$(git show "${candidate}" 2>/dev/null | git patch-id --stable 2>/dev/null | awk '{print $1}')"
+          candidate_patch_id="$(git show --text "${candidate}" 2>/dev/null | git patch-id --stable 2>/dev/null | awk '{print $1}')"
           if [ -n "${candidate_patch_id}" ] && [ "${candidate_patch_id}" = "${patch_id}" ]; then
             HISTORY_REWRITE_PATCH_ID_ONLY_MATCH=true
             continue 2
@@ -854,7 +855,14 @@ post_failure_capture_recovery() {
   POST_FAILURE_RECOVERY_NOTE=""
   # shellcheck disable=SC2034  # read by build_post_failure_comment
   POST_FAILURE_RECOVERY_PATCH=""
+  if [ "${CLEAN_ROOM_FATAL:-0}" = "1" ] || [ "${GATE_OPEN:-0}" = "1" ]; then
+    return 0
+  fi
   if [ "${FIX_RECOVERY_PUSH_FAILED}" != "true" ]; then
+    return 0
+  fi
+  if [ "${category}" = "gate-tamper" ] || gate_tampered; then
+    recovery_unavailable "the repository state changed during the pre-commit checks"
     return 0
   fi
 
@@ -895,21 +903,10 @@ post_failure_capture_recovery() {
 # 4. Push branch (only if we have commits)
 # ---------------------------------------------------------------------------
 if [ "${NO_PUSH}" = "false" ]; then
-  forge_set_push_remote "${PUSH_TOKEN}"
+  forge_set_push_auth "${PUSH_TOKEN}"
 
-  # Ensure local branch is up-to-date with the remote. On GitLab, the
-  # sandbox cannot git-fetch the source branch, so the agent reconstructs
-  # it from API content — the resulting commit history diverges from the
-  # remote. Fetching and rebasing here makes the push a fast-forward.
-  # Fetching also gives --force-with-lease a valid remote-tracking baseline
-  # (without it the lease has stale/empty info and is rejected).
-  # On GitHub this is a no-op when history already matches.
-  #
-  # The + refspec force-updates the tracking ref: a reconstructed local
-  # origin/<branch> is not an ancestor of the real remote tip, so a
-  # non-forced fetch of the tracking ref would fail.
   echo "Fetching remote branch ${BRANCH} before push..."
-  FETCH_OUTPUT="$(git fetch origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" 2>&1)" && FETCH_RC=0 || FETCH_RC=$?
+  FETCH_OUTPUT="$(git_net fetch origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" 2>&1)" && FETCH_RC=0 || FETCH_RC=$?
   if [ "${FETCH_RC}" -eq 0 ]; then
     print_sanitized_gha_log "${FETCH_OUTPUT}"
     # If the agent already rebased onto the PR target (issue #565), replaying
@@ -1304,27 +1301,6 @@ fi
 # ---------------------------------------------------------------------------
 forge_setup_push_token "${PUSH_TOKEN}"
 
-# Locate process-fix-result.py relative to this script, with workspace fallback
-# (see the "Auto-install pre-commit tool dependencies" comment above — this
-# companion script was never migrated into this repo either).
-PROCESS_SCRIPT="${SCRIPT_DIR_POST}/process-fix-result.py"
-
-if [ ! -f "${PROCESS_SCRIPT}" ]; then
-  if [ -n "${WORKSPACE_DIR:-}" ]; then
-    for _ws_candidate in "${WORKSPACE_DIR}/scripts" "${WORKSPACE_DIR}/.fullsend/scripts"; do
-      if [ -f "${_ws_candidate}/process-fix-result.py" ]; then
-        PROCESS_SCRIPT="${_ws_candidate}/process-fix-result.py"
-        break
-      fi
-    done
-  fi
-fi
-
-# RESULT_FILE was already located above (before section 4) so the rebase-skip
-# check could consult rebased_onto_target — see issue #565.
-
-# The summary comment normally carries the strip note; when it is skipped, post
-# the note on its own so the rewrite still leaves a trace on the PR.
 signoff_note_fallback() {
   if [ "${SIGNOFF_STRIPPED}" = "true" ] && declare -F forge_post_pr_comment >/dev/null; then
     forge_retry_transient forge_post_pr_comment "${PR_NUMBER}" \
@@ -1333,55 +1309,61 @@ signoff_note_fallback() {
   fi
 }
 
-if [ -z "${RESULT_FILE}" ] || [ ! -f "${RESULT_FILE}" ]; then
+if [ -z "${RESULT_FILE}" ]; then
   gha_echo warning "No agent-result.json found — skipping summary comment"
   signoff_note_fallback
-elif [ ! -f "${PROCESS_SCRIPT}" ]; then
-  gha_echo warning "process-fix-result.py not found at ${PROCESS_SCRIPT} — skipping"
-  signoff_note_fallback
 else
-  # Scan agent-result.json for secrets before posting content as a PR comment.
-  # The agent could have been tricked into embedding sensitive data in the
-  # structured output via prompt injection in the review body.
-  #
-  # A proposed pr_title / pr_body is only applied when this scan actually ran
-  # and passed (FIX_RESULT_SECRET_SCAN=passed). gitleaks is only installed on
-  # push runs, so install it for a metadata-only (no-push) run that proposes
-  # metadata; if that fails the summary is still posted without the update.
-  # Finding-thread replies (issue #2187) carry agent text too, so a run that
-  # recorded finding dispositions needs the scan as well.
-  if ! command -v gitleaks >/dev/null 2>&1 \
-    && jq -e '(.pr_title // "") != "" or (.pr_body // "") != "" or any(.actions[]?; (.disposition // "") != "")' "${RESULT_FILE}" >/dev/null 2>&1; then
+  if declare -F process_fix_result_py >/dev/null 2>&1; then
+    _pfr_companion="$(mktemp "${HOME}/pin-companion.XXXXXX")" \
+      || post_fail_to_pr setup-error "embedded process-fix-result.py: mktemp failed"
+    process_fix_result_py > "${_pfr_companion}" \
+      || post_fail_to_pr setup-error "embedded process-fix-result.py: write failed"
+    _pfr_actual_sha="$(trusted_sha256 "${_pfr_companion}" 2>/dev/null || true)"
+    if [[ -z "${PROCESS_FIX_RESULT_SHA256:-}" || "${_pfr_actual_sha}" != "${PROCESS_FIX_RESULT_SHA256}" ]]; then
+      rm -f "${_pfr_companion}"
+      post_fail_to_pr setup-error "embedded process-fix-result.py: SHA-256 verification failed"
+    fi
+  else
+    _pfr_companion="$(pinned_path companion)" || post_fail_to_pr gate-tamper "companion pin verification failed"
+  fi
+  _pfr_result="$(pinned_path result)" || post_fail_to_pr gate-tamper "result pin verification failed"
+  _pfr_schema=""
+  if [ -n "${FULLSEND_OUTPUT_SCHEMA:-}" ]; then
+    _pfr_schema="$(pinned_path schema)" || post_fail_to_pr gate-tamper "schema pin verification failed"
+  fi
+  _pfr_manifest=""
+  if [ -n "${_manifest_src}" ]; then
+    _pfr_manifest="$(pinned_path manifest)" || post_fail_to_pr gate-tamper "manifest pin verification failed"
+  fi
+
+  if [ "${NO_PUSH}" = "false" ]; then
+    gitleaks_bin >/dev/null 2>&1 || install_gitleaks || post_fail_to_pr setup-error "gitleaks unavailable for result-file secret scan"
+  elif jq -e '(.pr_title // "") != "" or (.pr_body // "") != "" or any(.actions[]?; (.disposition // "") != "")' "${_pfr_result}" >/dev/null 2>&1 \
+    && ! gitleaks_bin >/dev/null 2>&1; then
     install_gitleaks || gha_echo warning "Could not install gitleaks — proposed PR metadata and finding-thread replies will not be applied"
   fi
+
   FIX_RESULT_SECRET_SCAN=skipped
-  if command -v gitleaks >/dev/null 2>&1; then
+  _pfr_gl_bin=""
+  if _pfr_gl_bin="$(gitleaks_bin 2>/dev/null)" && [ -n "${_pfr_gl_bin}" ]; then
     echo "Scanning agent-result.json for secrets before posting..."
     SCAN_DIR="$(mktemp -d)"
-    cp "${RESULT_FILE}" "${SCAN_DIR}/agent-result.json"
-    # The publisher applies the JSON-decoded pr_title / pr_body, so scan those
-    # too: a secret written with \uXXXX escapes does not match in the raw file.
-    jq -r '(.pr_title // "") | strings' "${RESULT_FILE}" > "${SCAN_DIR}/pr_title.txt" 2>/dev/null || true
-    jq -r '(.pr_body // "") | strings' "${RESULT_FILE}" > "${SCAN_DIR}/pr_body.txt" 2>/dev/null || true
-    # Finding-thread replies post the decoded action text the same way.
-    jq -r '.actions[]? | (.description // ""), (.reason // "") | strings' "${RESULT_FILE}" \
+    cp "${_pfr_result}" "${SCAN_DIR}/agent-result.json"
+    jq -r '(.pr_title // "") | strings' "${_pfr_result}" > "${SCAN_DIR}/pr_title.txt" 2>/dev/null || true
+    jq -r '(.pr_body // "") | strings' "${_pfr_result}" > "${SCAN_DIR}/pr_body.txt" 2>/dev/null || true
+    jq -r '.actions[]? | (.description // ""), (.reason // "") | strings' "${_pfr_result}" \
       > "${SCAN_DIR}/actions.txt" 2>/dev/null || true
-    if ! gitleaks detect --source "${SCAN_DIR}" --no-git --redact 2>/dev/null; then
+    if ! gitleaks_scan_files "${SCAN_DIR}" >/dev/null 2>&1; then
       rm -rf "${SCAN_DIR}"
       post_fail_to_pr secret-scan "${POST_FAILURE_SECRET_SCAN_MESSAGE}"
     fi
     rm -rf "${SCAN_DIR}"
     FIX_RESULT_SECRET_SCAN=passed
+  elif [ "${NO_PUSH}" = "false" ]; then
+    post_fail_to_pr setup-error "gitleaks unavailable for result-file secret scan"
   fi
 
-  # Finding threads (GitHub, issue #2187): the processor replies to and
-  # resolves review-bot finding threads only while the live PR head is the
-  # commit this run left behind, and compares thread replies with the
-  # manifest pre-fix gave the agent. After a push that is the commit the push
-  # published (issue #2195), not HEAD: a signed push can leave the local
-  # branch on the unsigned commits.
   FIX_PUBLISHED_HEAD_SHA=""
-  FIX_FINDING_THREADS_MANIFEST=""
   if [ "${FULLSEND_FORGE}" = "github" ]; then
     if [ "${NO_PUSH}" = "true" ]; then
       FIX_PUBLISHED_HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
@@ -1391,17 +1373,36 @@ else
       [ -n "${FIX_PUBLISHED_HEAD_SHA}" ] \
         || gha_echo warning "Could not tell which commit the push published — finding threads are not reconciled"
     fi
-    FIX_FINDING_THREADS_MANIFEST="$(finding_threads_manifest_path || true)"
   fi
 
   echo "Processing agent-result.json: ${RESULT_FILE}"
   PROCESS_EXIT=0
-  SIGNOFF_STRIPPED_COUNT="${SIGNOFF_STRIPPED_COUNT}" \
-  FIX_RESULT_SECRET_SCAN="${FIX_RESULT_SECRET_SCAN}" \
-  FIX_PUBLISHED_HEAD_SHA="${FIX_PUBLISHED_HEAD_SHA}" \
-  FIX_PRE_PUSH_HEAD_SHA="${FIX_PRE_PUSH_HEAD_SHA:-}" \
-  FIX_FINDING_THREADS_MANIFEST="${FIX_FINDING_THREADS_MANIFEST}" \
-    python3 "${PROCESS_SCRIPT}" "${RESULT_FILE}" "${REPO_FULL_NAME}" "${PR_NUMBER}" || PROCESS_EXIT=$?
+  (
+    set +x
+    if [ "${FULLSEND_FORGE}" = "github" ]; then
+      if [ -n "${GH_TOKEN:-}" ]; then
+        export GH_TOKEN
+        if [ -n "${GH_HOST:-}" ]; then
+          # shellcheck disable=SC2030,SC2031 # enterprise token vars are scoped to process-fix-result.py on purpose
+          export GH_ENTERPRISE_TOKEN="${GH_TOKEN}"
+          # shellcheck disable=SC2030,SC2031 # enterprise token vars are scoped to process-fix-result.py on purpose
+          export GITHUB_ENTERPRISE_TOKEN="${GH_TOKEN}"
+        else
+          unset GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+        fi
+      else
+        unset GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+      fi
+    else
+      export GITLAB_TOKEN
+    fi
+    export SIGNOFF_STRIPPED_COUNT FIX_RESULT_SECRET_SCAN FIX_PUBLISHED_HEAD_SHA
+    export FIX_PRE_PUSH_HEAD_SHA="${FIX_PRE_PUSH_HEAD_SHA:-}"
+    export FIX_FINDING_THREADS_MANIFEST="${_pfr_manifest}"
+    export GITLEAKS_BIN="${_pfr_gl_bin}"
+    if [ -n "${_pfr_schema}" ]; then export FULLSEND_OUTPUT_SCHEMA="${_pfr_schema}"; fi
+    exec python3 -I "${_pfr_companion}" "${_pfr_result}" "${REPO_FULL_NAME}" "${PR_NUMBER}"
+  ) || PROCESS_EXIT=$?
   if [ "${PROCESS_EXIT}" -eq 1 ]; then
     post_fail_to_pr process-output-failed \
       "process-fix-result.py failed with exit code 1 (bad input) for PR #${PR_NUMBER} in ${REPO_FULL_NAME}"

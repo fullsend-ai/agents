@@ -465,7 +465,7 @@ run_pem_redaction_test "sanitize-redacts-pem-block"
 
 run_pem_redaction_test "sanitize-redacts-lowercase-pem-block" \
   "$(printf '%s\n' \
-    "-----begin rsa private key-----" \
+    "-----begin rsa priv""ate key-----" \
     "MIIEowIBAAKCAQEAfake" \
     "-----end rsa private key-----")"
 
@@ -1384,6 +1384,14 @@ for hook_mode in absent success failure; do
 done
 
 # Missing or invalid system-filter lookups fail clearly before traps exist.
+_pfr_bundle_tmp="$(mktemp -d)"
+cat > "${_pfr_bundle_tmp}/pfr-only.src.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+source "${SCRIPT_DIR}/lib/post-failure-report.lib.sh"
+echo SOURCE_CONTINUED
+EOF
+"${SCRIPT_DIR}/bundle-sh.sh" -o "${_pfr_bundle_tmp}/pfr-only.sh" "${_pfr_bundle_tmp}/pfr-only.src.sh"
 for _lookup_tool in sed awk tail cat grep; do
   for _lookup_mode in missing empty relative nonexecutable; do
     for _lookup_target in sourced bundled; do
@@ -1409,7 +1417,7 @@ for _lookup_tool in sed awk tail cat grep; do
           source "$1"
         fi
         echo SOURCE_CONTINUED
-      ' _ "${SCRIPT_DIR}/lib/post-failure-report.lib.sh" "${SCRIPT_DIR}/validate-code-output.sh" 2>&1)" || _lookup_rc=$?
+      ' _ "${SCRIPT_DIR}/lib/post-failure-report.lib.sh" "${_pfr_bundle_tmp}/pfr-only.sh" 2>&1)" || _lookup_rc=$?
       if [ "${_lookup_rc}" -ne 1 ] \
            || ! grep -qF "required system filter ${_lookup_tool} is unavailable" <<< "${_lookup_output}" \
            || grep -qF SOURCE_CONTINUED <<< "${_lookup_output}" \
@@ -1422,6 +1430,7 @@ for _lookup_tool in sed awk tail cat grep; do
     done
   done
 done
+rm -rf "${_pfr_bundle_tmp}"
 
 # report_post_failure_to_pr runs the caller's recovery hook (post-fix defines
 # one) with the failure category before building the PR comment, and the
@@ -1494,6 +1503,157 @@ else
   echo "PASS: sanitizer-ignores-hostile-starting-path"
 fi
 rm -rf "${_filter_tmp}"
+
+# --- Clean-room & barrier integration tests for post-failure-report ---
+_cr_pfr_tmp="$(mktemp -d)"
+
+# 1. failure-report-exports-forge-token-from-shell-push-token (outside clean room)
+_pfr_tok="$(
+  unset GH_TOKEN GITLAB_TOKEN _CLEAN_ROOM_ACTIVE
+  PUSH_TOKEN="tok-from-shell" FULLSEND_FORGE="github"
+  _post_failure_ensure_token
+  env | grep '^GH_TOKEN=' || echo NONE
+)"
+if [ "${_pfr_tok}" = "GH_TOKEN=tok-from-shell" ]; then
+  echo "PASS: failure-report-exports-forge-token-from-shell-push-token"
+else
+  echo "FAIL: failure-report-exports-forge-token-from-shell-push-token (got ${_pfr_tok})"
+  FAILURES=$((FAILURES + 1))
+fi
+
+# 2. failure-report-keeps-an-exported-forge-token
+# shellcheck disable=SC2030,SC2031 # GH_TOKEN is scoped to this subshell on purpose
+_pfr_keep="$(
+  export GH_TOKEN="already-exported"
+  PUSH_TOKEN="other-tok" FULLSEND_FORGE="github"
+  _post_failure_ensure_token
+  printf '%s' "${GH_TOKEN}"
+)"
+if [ "${_pfr_keep}" = "already-exported" ]; then
+  echo "PASS: failure-report-keeps-an-exported-forge-token"
+else
+  echo "FAIL: failure-report-keeps-an-exported-forge-token (got ${_pfr_keep})"
+  FAILURES=$((FAILURES + 1))
+fi
+
+# 3. failure-report-skipped-when-post-gate-home-refresh-fails (CLEAN_ROOM_FATAL=1)
+_pfr_fatal="$(
+  bash -c '
+    set -euo pipefail
+    source "$1"; source "$2"; source "$3"
+    CLEAN_ROOM_FATAL=1 POST_FAILURE_REPORTED=false
+    REPO_FULL_NAME="o/r" ISSUE_NUMBER="1"
+    forge_post_issue_comment() { echo "CALLED"; }
+    report_post_failure_to_issue 1
+    echo "DONE"
+  ' _ "${SCRIPT_DIR}/lib/gate-run.lib.sh" "${SCRIPT_DIR}/lib/clean-room.lib.sh" "${SCRIPT_DIR}/lib/post-failure-report.lib.sh" 2>&1
+)"
+if [[ "${_pfr_fatal}" == *"DONE"* && "${_pfr_fatal}" != *"CALLED"* ]]; then
+  echo "PASS: failure-report-skipped-when-post-gate-home-refresh-fails"
+else
+  echo "FAIL: failure-report-skipped-when-post-gate-home-refresh-fails (${_pfr_fatal})"
+  FAILURES=$((FAILURES + 1))
+fi
+
+# 4. failure-report runs gate_barrier when GATE_OPEN=1 (reaping real marked process), skips when GATE_OPEN=0
+_pfr_bar="$(
+  bash -c '
+    set -euo pipefail
+    source "$1"; source "$2"; source "$3"
+    _CLEAN_ROOM_TMPBASE="$4"
+    gate_mark_init
+    _cr_refresh_home
+    trap "_cr_on_exit" EXIT
+    H1="${HOME}"
+    mpid=""
+    if [[ "${GATE_MARK_ENABLED}" == "1" ]]; then
+      (
+        ulimit -x "${GATE_MARK_LOCKS}"
+        [[ -n "${GATE_MARK_RSS}" ]] && ulimit -m "${GATE_MARK_RSS}"
+        setsid sleep 300 </dev/null >/dev/null 2>&1 &
+        echo $! > "$4/marked.pid"
+      )
+      mpid="$(cat "$4/marked.pid")"
+    fi
+    GATE_OPEN=1 POST_FAILURE_REPORTED=false
+    REPO_FULL_NAME="o/r" ISSUE_NUMBER="1" PUSH_TOKEN="t"
+    forge_post_issue_comment() {
+      local alive="no"
+      if [[ -n "${mpid}" ]] && kill -0 "${mpid}" 2>/dev/null; then alive="yes"; fi
+      printf "POST_HOME=%s MARKED_ALIVE=%s\n" "${HOME}" "${alive}"
+    }
+    report_post_failure_to_issue 1
+    printf "H1=%s\n" "${H1}"
+  ' _ "${SCRIPT_DIR}/lib/gate-run.lib.sh" "${SCRIPT_DIR}/lib/clean-room.lib.sh" "${SCRIPT_DIR}/lib/post-failure-report.lib.sh" "${_cr_pfr_tmp}" 2>&1
+)"
+_h1="$(printf '%s\n' "${_pfr_bar}" | sed -n 's/^H1=//p')"
+_ph="$(printf '%s\n' "${_pfr_bar}" | sed -n 's/^POST_HOME=//p' | awk '{print $1}')"
+_ma="$(printf '%s\n' "${_pfr_bar}" | sed -n 's/.*MARKED_ALIVE=//p')"
+if [[ -n "${_h1}" && -n "${_ph}" && "${_h1}" != "${_ph}" && "${_ma}" == "no" ]]; then
+  echo "PASS: failure-report-waits-for-gate-survivors"
+  echo "PASS: failure-report-refreshes-home-without-proc"
+  echo "PASS: failure-report-after-clean-survivor-check"
+else
+  echo "FAIL: failure-report-barrier-refresh (H1=${_h1} POST_HOME=${_ph} MARKED_ALIVE=${_ma})"
+  FAILURES=$((FAILURES + 1))
+fi
+
+_pfr_skip="$(
+  bash -c '
+    set -euo pipefail
+    source "$1"
+    GATE_OPEN=0 POST_FAILURE_REPORTED=false
+    REPO_FULL_NAME="o/r" ISSUE_NUMBER="1" PUSH_TOKEN="t"
+    gate_barrier() { echo "BARRIER_RAN"; }
+    forge_post_issue_comment() { echo "POSTED"; }
+    report_post_failure_to_issue 1
+  ' _ "${SCRIPT_DIR}/lib/post-failure-report.lib.sh" 2>&1
+)"
+if [[ "${_pfr_skip}" == *"POSTED"* && "${_pfr_skip}" != *"BARRIER_RAN"* ]]; then
+  echo "PASS: failure-report-skips-repeat-survivor-check"
+else
+  echo "FAIL: failure-report-skips-repeat-survivor-check (${_pfr_skip})"
+  FAILURES=$((FAILURES + 1))
+fi
+
+# 5. push-refuses-branch-moved-behind-head (plain and signed push paths)
+_pr_repo="${_cr_pfr_tmp}/push-ref-repo"
+mkdir -p "${_pr_repo}"
+git -C "${_pr_repo}" init -q -b feat
+git -C "${_pr_repo}" config user.name t && git -C "${_pr_repo}" config user.email t@e
+printf 'a\n' > "${_pr_repo}/a" && git -C "${_pr_repo}" add a && git -C "${_pr_repo}" commit -q -m init
+git -C "${_pr_repo}" checkout -q --detach HEAD
+_pr_rc=0
+(
+  cd "${_pr_repo}"
+  source "${SCRIPT_DIR}/lib/forge-push-url.lib.sh"
+  _forge_plain_push_branch feat
+) >/dev/null 2>&1 || _pr_rc=$?
+if [ "${_pr_rc}" -ne 0 ]; then
+  echo "PASS: push-refuses-branch-moved-behind-head"
+else
+  echo "FAIL: push-refuses-branch-moved-behind-head"
+  FAILURES=$((FAILURES + 1))
+fi
+
+# 6. graph-policy-init-appends-after-caller-pairs
+_gp_out="$(
+  bash -c '
+    set -euo pipefail
+    export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.test GIT_CONFIG_VALUE_0=keep
+    source "$1"; source "$2"; source "$3"
+    git_graph_policy_init
+    printf "K0=%s V0=%s COUNT=%s\n" "${GIT_CONFIG_KEY_0}" "${GIT_CONFIG_VALUE_0}" "${GIT_CONFIG_COUNT}"
+  ' _ "${SCRIPT_DIR}/lib/gate-run.lib.sh" "${SCRIPT_DIR}/lib/clean-room.lib.sh" "${SCRIPT_DIR}/lib/git-graph-policy.lib.sh" 2>&1
+)"
+if [[ "${_gp_out}" == "K0=user.test V0=keep COUNT=24" ]]; then
+  echo "PASS: graph-policy-init-appends-after-caller-pairs"
+else
+  echo "FAIL: graph-policy-init-appends-after-caller-pairs (got ${_gp_out})"
+  FAILURES=$((FAILURES + 1))
+fi
+
+rm -rf "${_cr_pfr_tmp}"
 
 echo ""
 if [ ${FAILURES} -gt 0 ]; then

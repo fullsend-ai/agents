@@ -105,22 +105,28 @@ forge_get_pr_labels() {
 
 # --- Push operations ---
 
-# forge_push_remote_url TOKEN — print the credentialed push URL.
+# forge_push_remote_url — print the push URL without userinfo.
 forge_push_remote_url() {
-  local token="$1" server
+  local server
   server=$(_github_server_url) || return 1
-  _forge_push_url_build x-access-token "${server#https://}" "${token}"
+  printf '%s\n' "${server}/${REPO_FULL_NAME}.git"
+}
+
+forge_set_push_auth() {
+  local server
+  server=$(_github_server_url) || return 1
+  _forge_set_push_auth x-access-token "${server}" "$1"
 }
 
 forge_set_push_remote() {
-  local url
-  url="$(forge_push_remote_url "$1")" || return 1
+  local server url
+  server=$(_github_server_url) || return 1
+  url="$(_forge_push_url_build x-access-token "${server#https://}" "$1")" || return 1
   git remote set-url origin "${url}"
 }
 
 forge_setup_push_token() {
-  local token="$1"
-  export GH_TOKEN="${token}"
+  cred_set GH_TOKEN "$1"
 }
 
 forge_mask_token() {

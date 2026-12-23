@@ -37,6 +37,9 @@
 [[ -n "${GITHUB_SIGNED_PUSH_SH_LOADED:-}" ]] && return 0
 GITHUB_SIGNED_PUSH_SH_LOADED=1
 
+# shellcheck source=forge-push-url.lib.sh
+source "${BASH_SOURCE[0]%/*}/forge-push-url.lib.sh"
+
 _SIGNED_PUSH_ZERO="0000000000000000000000000000000000000000"
 
 # _signed_push_api METHOD PATH PAYLOAD_FILE — prints the response body. PATH
@@ -237,7 +240,7 @@ _signed_push_update_ref() {
   if _signed_push_api POST graphql "${payload}" > /dev/null; then
     return 0
   fi
-  current="$(git ls-remote --heads origin "refs/heads/${branch}")" || return 1
+  current="$(git_net ls-remote --heads origin "refs/heads/${branch}")" || return 1
   current="${current%%[[:space:]]*}"
   current="${current:-${_SIGNED_PUSH_ZERO}}"
   if [ "${current}" = "${after}" ]; then
@@ -260,21 +263,8 @@ _signed_push_update_ref() {
 forge_push_branch() {
   local rc=0 _SIGNED_PUSH_DIR _SIGNED_PUSH_MAP _SIGNED_PUSH_BLOBS
   if [ "${GITHUB_SIGNED_COMMITS:-false}" != "true" ]; then
-    local branch="$1" lease
-    shift
-    if [ "${1:-}" = "--force-with-lease" ]; then
-      # Lease on the tracking ref explicitly: a single-branch clone has no
-      # fetch refspec for BRANCH, so a bare --force-with-lease reports stale info.
-      lease="$(git rev-parse -q --verify "refs/remotes/origin/${branch}")" || {
-        echo "error: no remote-tracking ref origin/${branch} to lease on; refusing the non-fast-forward update" >&2
-        return 1
-      }
-      git push --force-with-lease="refs/heads/${branch}:${lease}" -u origin -- "${branch}" || return
-      _forge_record_pushed "$(git rev-parse "refs/heads/${branch}")"
-      return
-    fi
-    git push "$@" -u origin -- "${branch}" || return
-    _forge_record_pushed "$(git rev-parse "refs/heads/${branch}")"
+    _forge_plain_push_branch "$@" || return
+    _forge_record_pushed "$(git rev-parse HEAD)"
     return
   fi
   _SIGNED_PUSH_DIR="$(mktemp -d)"
@@ -289,7 +279,8 @@ forge_push_branch() {
 _forge_push_branch() {
   local branch="$1" mode="${2:-}"
   local remote_sha lease tip commit commits fetched
-  remote_sha="$(git ls-remote --heads origin "refs/heads/${branch}")" || {
+  _forge_require_head_branch "${branch}" || return 1
+  remote_sha="$(git_net ls-remote --heads origin "refs/heads/${branch}")" || {
     echo "error: could not read origin/${branch}" >&2
     return 1
   }
@@ -327,7 +318,7 @@ _forge_push_branch() {
 
   # The push is complete once the ref moved; failing to move the local
   # branch is a warning, not a failed push.
-  git fetch -q origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" || {
+  git_net fetch -q origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" || {
     echo "warning: origin/${branch} is at ${tip} but could not be fetched; the local branch was not moved" >&2
     return 0
   }
