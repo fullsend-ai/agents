@@ -56,8 +56,18 @@ test -s /sandbox/workspace/pr-diff.txt || echo "EMPTY DIFF — produce a failure
 ```bash
 # From the files API — the checkout is the base branch, so never `git diff` it.
 # Generated files are dropped here.
-jq -r '.[] | select(.filename | test("(^|/)(vendor|node_modules)/|(package-lock\\.json|go\\.sum|yarn\\.lock|\\.pb\\.go)$") | not)
-  | "### File: \(.filename)\n\(.patch // "(no patch from the API: binary or oversized)")"' \
+# `q` keeps a `### File:` heading on one line: a path holding a control or
+# format character, U+2028, U+2029, `"` or `\` is written as a JSON string
+# with each of them escaped, as the sub-agent prompts escape them (past
+# 16 bits as a surrogate pair). Any other path is written as it is.
+jq -r 'def hex4: [(. / 4096 | floor) % 16, (. / 256 | floor) % 16, (. / 16 | floor) % 16, . % 16]
+    | map(if . < 10 then . + 48 else . + 87 end) | implode;
+  def ucode: if . > 65535 then (. - 65536) as $v | "\\u" + ((55296 + ($v / 1024 | floor)) | hex4)
+    + "\\u" + ((56320 + ($v % 1024)) | hex4) else "\\u" + hex4 end;
+  def q: if test("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}\"\\\\]")
+    then @json | gsub("(?<c>[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}])"; .c | explode[0] | ucode) else . end;
+  .[] | select(.filename | test("(^|/)(vendor|node_modules)/|(package-lock\\.json|go\\.sum|yarn\\.lock|\\.pb\\.go)$") | not)
+  | "### File: \(.filename | q)\n\(.patch // "(no patch from the API: binary or oversized)")"' \
   /sandbox/workspace/pr-files.json > /sandbox/workspace/pr-diff.txt
 test -s /sandbox/workspace/pr-diff.txt || echo "EMPTY DIFF — produce a failure result (reason tool-failure)"
 ```

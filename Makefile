@@ -109,6 +109,7 @@ script-test:
 	$(call run-timed,bash scripts/pr-review-provisional-result-test.sh)
 	$(call run-timed,bash scripts/sandbox-denial-contract-test.sh)
 	$(call run-timed,bash scripts/pr-review-remediation-test.sh)
+	$(call run-timed,bash scripts/pr-review-diff-heading-test.sh)
 	$(call run-timed,bash scripts/pr-review-dependency-scope-test.sh)
 	$(call run-timed,bash scripts/compose-subagent-prompt-test.sh)
 	$(call run-timed,bash scripts/pr-review-prompt-pointer-test.sh)

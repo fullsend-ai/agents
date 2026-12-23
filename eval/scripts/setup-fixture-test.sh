@@ -254,6 +254,50 @@ else
 fi
 rm -rf "$ROOT"
 
+# --- fixture.body_fragments is joined verbatim when fixture.body is absent,
+# ${REPO_URL} expands in the joined text, and fixture.body wins when both
+# are set ---
+ROOT="$(mktemp -d)"; setup_fixture "$ROOT"
+cat > "${ROOT}/case/input.yaml" <<'YAML'
+fixture:
+  type: issue
+  title: Test issue
+  body_fragments:
+    - "Frag"
+    - "ment one, see ${REPO"
+    - "_URL}/x"
+YAML
+RC=0
+OUT=$(run_sf "$ROOT" 2>&1) || RC=$?
+if [[ $RC -eq 0 ]] \
+  && gh_calls "$ROOT" | grep -qF -- "--body Fragment one, see https://github.com/testorg/eval-case-deadbeef/x"; then
+  pass "body_fragments are joined verbatim into the body when fixture.body is absent"
+else
+  fail "body_fragments are joined verbatim into the body when fixture.body is absent (rc=$RC, output: $OUT, gh: $(gh_calls "$ROOT"))"
+fi
+rm -rf "$ROOT"
+
+ROOT="$(mktemp -d)"; setup_fixture "$ROOT"
+cat > "${ROOT}/case/input.yaml" <<'YAML'
+fixture:
+  type: issue
+  title: Test issue
+  body: Whole body
+  body_fragments:
+    - "Frag"
+    - "ments"
+YAML
+RC=0
+OUT=$(run_sf "$ROOT" 2>&1) || RC=$?
+if [[ $RC -eq 0 ]] \
+  && gh_calls "$ROOT" | grep -qF -- "--body Whole body" \
+  && ! gh_calls "$ROOT" | grep -qF "Fragments"; then
+  pass "fixture.body wins over body_fragments when both are set"
+else
+  fail "fixture.body wins over body_fragments when both are set (rc=$RC, output: $OUT, gh: $(gh_calls "$ROOT"))"
+fi
+rm -rf "$ROOT"
+
 # --- The public path survives a bash whose set -u treats an empty array as
 # unbound (before 4.4). Run it under the system bash when that is one; a PR
 # fixture, since the issue path needs mapfile, which bash 3.2 lacks. ---
