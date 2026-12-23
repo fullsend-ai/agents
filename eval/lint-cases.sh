@@ -11,6 +11,9 @@
 #     declares max_cost_usd
 #   - If eval.yaml declares a max_turns judge, every annotations.yaml
 #     declares max_turns (review has none: its num_turns does not track work)
+#   - A case's repo, when it is a symlink, resolves to a directory:
+#     setup-fixture.sh copies repo/ only when it is one, so a dangling link
+#     would leave the case running against a stub README
 set -euo pipefail
 
 AGENT="${1:?agent name required}"
@@ -43,6 +46,10 @@ fi
 # Check that every case has annotations with thresholds
 for case_dir in "$CASES_DIR"/*/; do
   case_name=$(basename "$case_dir")
+  if [[ -L "${case_dir}repo" && ! -d "${case_dir}repo" ]]; then
+    echo "FAIL: ${case_name}: repo is a symlink that does not resolve to a directory"
+    ERRORS=$((ERRORS + 1))
+  fi
   annotations="$case_dir/annotations.yaml"
   if [[ ! -f "$annotations" ]]; then
     echo "FAIL: ${case_name}: annotations.yaml not found"

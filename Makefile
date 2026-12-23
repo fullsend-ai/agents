@@ -138,6 +138,7 @@ script-test:
 	$(call run-timed,bash hack/lint-agent-docs-test.sh)
 	$(call run-timed,bash eval/lint-measurements-test.sh)
 	$(call run-timed,bash eval/lint-release-cases-test.sh)
+	$(call run-timed,bash eval/lint-cases-test.sh)
 	$(call run-timed,bash .github/scripts/check-e2e-authorization-test.sh)
 	$(call run-timed,bash .github/scripts/select-eval-agents-test.sh)
 	$(call run-timed,python3 scripts/process-fix-result-test.py)
@@ -156,6 +157,7 @@ script-test:
 	$(call run-timed,bash .github/scripts/workflow-triggers-test.sh)
 	$(call run-timed,test "$(SCRIPT_TEST_TARGET)" = bundled || (cd harness/triggertest && GOWORK=off GOFLAGS= go test -count=1 ./...))
 	$(call run-timed,bash .github/scripts/check-dco-signoff-test.sh)
+	$(call run-timed,python3 eval/scripts/removed-symbols-judge-test.py)
 
 test: script-test
 
