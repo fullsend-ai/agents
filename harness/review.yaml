@@ -75,6 +75,23 @@ host_files:
   - src: ${RUNNER_TEMP}/fullsend-review-protected-paths.json
     dest: /sandbox/workspace/protected-paths.json
     optional: true
+  # Prior risk assessment the pre-script verified host-side (scripts/
+  # pre-review.sh, #2050). The pre-script writes the file under
+  # ${RUNNER_TEMP}/fullsend-review-prior-risk, in a directory named for
+  # this CI job (no runner exports PRIOR_RISK_FILE); GitLab defaults
+  # RUNNER_TEMP to /tmp, which concurrent jobs can share, so the job
+  # identifiers keep one job from replacing or erasing another's file
+  # (the harness/code.yaml convention). Keep this path in step with the
+  # PRIOR_RISK_FILE default in scripts/pre-review.src.sh. The src is
+  # ${VAR}-expanded because fullsend refuses a literal absolute path in a
+  # harness loaded from a URL or used as a `base:`. Without RUNNER_TEMP or
+  # a job identifier no file exists and the slot is skipped, so the skill's
+  # step 3 snippet fails closed on a missing file. Kept apart from
+  # /sandbox/workspace/prior-risk.json, which the skill's step 4 writes
+  # itself ({score, level, rationale}).
+  - src: ${RUNNER_TEMP}/fullsend-review-prior-risk/run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}-${CI_JOB_ID}/prior-risk.json
+    dest: /sandbox/workspace/prior-risk-comment.json
+    optional: true
 
 pre_script: scripts/pre-review.sh
 post_script: scripts/post-review.sh
@@ -113,6 +130,11 @@ env:
     REPO_FULL_NAME: "${REPO_FULL_NAME}"
     PRIOR_REVIEW_SHA: "${PRIOR_REVIEW_SHA}"
     PRIOR_REVIEW_PROVENANCE: "${PRIOR_REVIEW_PROVENANCE}"
+    # Where the host_files entry above lands the pre-script's verified
+    # prior risk assessment; the skill's step 3 snippet reads this path.
+    # A literal, not passthrough: the host-side path never exists in the
+    # sandbox.
+    PRIOR_RISK_FILE: "/sandbox/workspace/prior-risk-comment.json"
     # Mirror of timeout_minutes (the code/fix convention); the pr-review
     # skill budgets its tail from it. Keep the two in sync.
     TIMEOUT_SECONDS: "2700"
