@@ -128,20 +128,26 @@ every agent).
 
 The upstream skill has per-forge variants (`skills/issue-labels/github/SKILL.md`,
 `skills/issue-labels/gitlab/SKILL.md`, and
-`skills/issue-labels/jira/SKILL.md`), registered under
-`forge.<platform>.skills` in the harness. To overload the built-in skill,
-create your own skill in `.agents/skills/issue-labels/github/SKILL.md` and
+`skills/issue-labels/jira/SKILL.md`), registered under the harness `overlays`
+entries selected by `runtime.forge`.
+
+To **extend** the agent, add a uniquely named skill in `.agents/skills/` and
 symlink `.claude/skills` to `.agents/skills` so it's discoverable by both
-fullsend and local agent tooling. At the org level, override via `base:`
-composition (ADR 0045) — inherit the upstream harness and replace the
-forge-specific skill entry under `forge.<platform>.skills` with your own path
-whose basename matches the built-in (`github`, `gitlab`, or `jira`), so `mergeSkills`
-dedupes by basename (fullsend-ai/fullsend #5409) and yours wins.
+fullsend and local agent tooling. A same-named `.agents/skills/issue-labels`
+drop-in is shadowed by the built-in skill and does not replace it.
+
+To **override** the built-in skill, use `base:` composition (ADR 0045) —
+inherit the upstream harness and add your own skill path under top-level
+`skills:`. Its `SKILL.md` must declare the same `name:` as the built-in
+(`issue-labels`), so `mergeSkills` dedupes by skill identity (the declared
+`name:`, falling back to the basename only when the directory is not on disk;
+fullsend-ai/fullsend #5409) and yours wins.
 The older `customized/skills/issue-labels/SKILL.md` overlay in the org
 `.fullsend` config repo (and the per-repo `.fullsend/customized/skills/...`
 equivalent) is deprecated by ADR 0064.
 
-Here's an example that encodes domain-specific labeling rules:
+Here's an example replacement skill for the override path that encodes
+domain-specific labeling rules:
 
 ```markdown
 ---
@@ -570,7 +576,8 @@ If you use `base:` composition to override `harness/triage.yaml`:
   downstream harness using `base:` composition can set top-level `policy:`,
   `skills:`, or `host_files:` and they will work: policy (scalar) is
   overridden by the overlay-level value, skills (list) are concatenated with
-  overlay-level skills and deduped by basename, host_files (list) are
+  overlay-level skills and deduped by skill identity (the declared `name:` in
+  `SKILL.md`, falling back to the basename), host_files (list) are
   concatenated with last-writer-wins dedup by `dest`. `providers` and
   `openshell` follow the same merge rules and are also overlay-overridable
   (fullsend-ai/fullsend#5970).
