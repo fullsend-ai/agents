@@ -29,21 +29,33 @@ jobs:
       # scripts/lint-harnesses.sh lints the repo-root config and also every
       # published harness/*.yaml, including ones config.yaml does not
       # register (such as scribe).
+      # A pseudo-version pin has no release to download, so the CLI is built
+      # from that commit (#2353).
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Resolve pinned fullsend
+        id: fullsend
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/pinned-fullsend.sh resolve >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout pinned fullsend source
+        if: steps.fullsend.outputs.sha != ''
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: fullsend-ai/fullsend
+          ref: ${{ steps.fullsend.outputs.sha }}
+          path: .pinned-fullsend
+          persist-credentials: false
+
       - name: Install pinned fullsend
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          version="$(awk '$1 == "require" && $2 == "github.com/fullsend-ai/fullsend" {print $3}' go.mod)"
-          test -n "${version}"
-          asset="fullsend_${version#v}_linux_amd64.tar.gz"
-          dir="${RUNNER_TEMP}/fullsend"
-          mkdir -p "${dir}"
-          gh release download "${version}" -R fullsend-ai/fullsend -D "${dir}" -p "${asset}" -p checksums.txt
-          (cd "${dir}" && sha256sum -c --ignore-missing checksums.txt)
-          tar xzf "${dir}/${asset}" -C "${dir}" fullsend
-          echo "${dir}" >> "${GITHUB_PATH}"
-          "${dir}/fullsend" --version
+          FULLSEND_VERSION: ${{ steps.fullsend.outputs.version }}
+        run: bash .github/scripts/pinned-fullsend.sh install "${FULLSEND_VERSION}" .pinned-fullsend
 
       - name: Lint harnesses
         run: bash scripts/lint-harnesses.sh --offline
