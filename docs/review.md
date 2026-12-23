@@ -144,21 +144,32 @@ request-changes verdict does. Eligibility differs by forge:
 - On GitHub, the automatic trigger requires a bot-authored PR or the
   `fs:fix:opt-in` label, and respects `fs:fix:no-fix`.
 - On GitLab, a bot-posted changes-requested note on a same-repo MR
-  triggers fix with only `fs:fix:no-fix` as the gate — the
-  `fs:fix:opt-in` opt-in half is not yet implemented there (see the
-  [GitLab scope note](https://github.com/fullsend-ai/fullsend/blob/main/docs/agents/fix.md)
-  in the fullsend repo) — so a rejected human-authored MR can also
-  start a fix run.
+  starts the fix agent only when the MR is authored by the registered
+  coder identity — the GitLab counterpart of the GitHub bullet's
+  bot-authored PR — or carries the `fs:fix:opt-in` label (the legacy
+  `fullsend-fix` spelling is also accepted; when GitLab has resolved
+  the author's project role, a non-coder author must also have at
+  least Developer (write) access), and `fs:fix:no-fix` (legacy
+  `fullsend-no-fix` also accepted) still blocks the run. The
+  eligibility gate needs a fullsend release carrying
+  [fullsend#10329](https://github.com/fullsend-ai/fullsend/pull/10329);
+  on builds without it — the pinned build and stable v0.59.0
+  included — only the legacy `fullsend-no-fix` label is enforced
+  (the `fs:fix:no-fix` spelling is not recognized there), so a
+  rejected human-authored MR can still start a fix run there.
 
 With the close enabled the loop does not continue: the review
 pre-script skips closed PRs, so a fix push cannot start another review
 round. With the PR left open, the fix agent can iterate on the
-rejected approach until the iteration cap. Add the `fs:fix:no-fix`
-label to prevent fix runs on a rejected-but-open PR; on GitHub,
-`/fs-fix-stop` applies it for you. On GitLab — where every rejected
-same-repo MR is fix-eligible by default — applying the label
-proactively is recommended when running with `false`. On GitHub the
-routing event is `pull_request_review`; on GitLab, the review posts as
+rejected approach until the iteration cap. Add the no-fix label to
+prevent fix runs on a rejected-but-open PR — `fs:fix:no-fix`, or
+`fullsend-no-fix` on builds without the gate above, the only
+spelling those builds enforce; `/fs-fix-stop` applies the right
+one for you on both forges. On GitLab, applying the label
+proactively is recommended when running with `false` — for every
+rejected same-repo MR until the fullsend build enforces the gate
+above, and for an MR that passes that gate once it does. On GitHub
+the routing event is `pull_request_review`; on GitLab, the review posts as
 a note on the MR and the MR-note event routes instead. The close
 toggle itself applies to both forges.
 

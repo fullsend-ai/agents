@@ -5555,6 +5555,64 @@ run_close_on_reject_invalid_test "reject-invalid-close-value-fails-closed" "bana
 # override must not silently enable closing).
 run_close_on_reject_invalid_test "reject-empty-close-value-fails-closed" "EMPTY"
 
+# --- Request-changes disposition: fix-eligibility log line (#2440) ---
+# Runs the full post-review.sh with a request-changes result that is not
+# downgraded and gets no outcome label, and asserts the disposition log
+# says the PR/MR is only eligible for the fix agent, subject to the forge's
+# fix gate — not that the fix agent triggers on the event. Mirrors the
+# request-changes disposition branch in post-review.sh — keep in sync.
+REQUEST_CHANGES_ELIGIBILITY_RESULT='{"version":2,"action":"request-changes","findings":[{"severity":"medium","category":"logic-error","file":"main.go","line":1,"id":"f_request_changes_1","actionable":true}]}'
+REQUEST_CHANGES_ELIGIBILITY_LOG="Request-changes disposition — no outcome label (PR/MR is eligible for the fix agent, subject to the forge's fix gate)"
+
+run_request_changes_eligibility_test() {
+  local test_name="request-changes-eligibility-log-qualified"
+
+  local run_dir="${TMPDIR}/run-${test_name}"
+  mkdir -p "${run_dir}/iteration-1/output"
+  echo "${REQUEST_CHANGES_ELIGIBILITY_RESULT}" > "${run_dir}/iteration-1/output/agent-result.json"
+  : > "${GH_LOG}"
+
+  local exit_code=0
+  (
+    # shellcheck disable=SC2030,SC2031
+    cd "${run_dir}"
+    export PATH="${MOCK_BIN}:${PATH}"
+    export REVIEW_TOKEN="fake-token"
+    export PR_NUMBER="99"
+    export REPO_FULL_NAME="test-org/test-repo"
+    export PR_URL="https://github.com/test-org/test-repo/pull/99"
+    export FULLSEND_FORGE="github"
+    export REVIEW_FINDING_SEVERITY_THRESHOLD="low"
+    export REVIEW_RISK_ASSESSMENT_ENABLED="false"
+    export MOCK_PR_FILES="README.md"
+    bash "${POST_SCRIPT}"
+  ) > "${TMPDIR}/stdout-${test_name}.log" 2>&1 || exit_code=$?
+
+  if [[ ${exit_code} -ne 0 ]]; then
+    echo "FAIL: ${test_name} — exit code ${exit_code}"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  if ! grep -qF -- "${REQUEST_CHANGES_ELIGIBILITY_LOG}" "${TMPDIR}/stdout-${test_name}.log"; then
+    echo "FAIL: ${test_name} — expected qualified fix-eligibility log line not found"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  if grep -qF "fix agent triggers on event" "${TMPDIR}/stdout-${test_name}.log"; then
+    echo "FAIL: ${test_name} — unqualified 'fix agent triggers on event' claim still present"
+    cat "${TMPDIR}/stdout-${test_name}.log"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+
+  echo "PASS: ${test_name}"
+}
+run_request_changes_eligibility_test
+
 # --- Injection-vuln: sanitization strips workflow delimiters ---
 run_risk_sanitization_test() {
   local test_name="$1"
