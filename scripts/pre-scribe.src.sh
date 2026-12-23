@@ -80,6 +80,11 @@ mkdir -p "${NOTES_DIR}"
 # titles file would likewise show the previous run's meeting names.
 rm -f "${META_FILE}" "${TITLES_FILE}"
 
+ACTIVITY_TYPES='[]'
+if [[ "${FULLSEND_TRACKER}" == "jira" && -n "${SCRIBE_JIRA_ACTIVITY_TYPE_FIELD}" ]]; then
+  ACTIVITY_TYPES=$(tracker_discover_activity_labels) || exit 1
+fi
+
 LOOKBACK="${SCRIBE_LOOKBACK_HOURS:-3}"
 # RFC3339 with Z suffix — matches the Go code's time.RFC3339 format
 CUTOFF_DATE=$(date -u -d "${LOOKBACK} hours ago" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null \
@@ -296,7 +301,8 @@ if [[ "${DOC_COUNT}" -eq 0 ]]; then
     --argjson pr_count "${PR_COUNT}" \
     --argjson doc_path_count "${DOC_PATH_COUNT}" \
     --arg tracker "${FULLSEND_TRACKER}" \
-    '{cutoff_date: $cutoff, notes_url: "", repo: $repo, tracker: $tracker, docs_downloaded: $doc_count, backlog_issues: $issue_count, open_issue_total: $open_total, backlog_truncated: $truncated, closed_issues: $closed_count, open_prs: $pr_count, repo_docs: $doc_path_count}' \
+    --argjson activity_types "${ACTIVITY_TYPES}" \
+    '{cutoff_date: $cutoff, notes_url: "", repo: $repo, tracker: $tracker, activity_types: $activity_types, docs_downloaded: $doc_count, backlog_issues: $issue_count, open_issue_total: $open_total, backlog_truncated: $truncated, closed_issues: $closed_count, open_prs: $pr_count, repo_docs: $doc_path_count}' \
     > "${META_FILE}"
   echo '{"doc_names": []}' > "${TITLES_FILE}"
   echo "Workspace: ${WORK_DIR}"
@@ -444,11 +450,13 @@ jq -n \
   --argjson pr_count "${PR_COUNT}" \
   --argjson doc_path_count "${DOC_PATH_COUNT}" \
   --arg tracker "${FULLSEND_TRACKER}" \
+  --argjson activity_types "${ACTIVITY_TYPES}" \
   '{
     cutoff_date: $cutoff,
     notes_url: $notes_url,
     repo: $repo,
     tracker: $tracker,
+    activity_types: $activity_types,
     docs_downloaded: $doc_count,
     backlog_issues: $issue_count,
     open_issue_total: $open_total,
