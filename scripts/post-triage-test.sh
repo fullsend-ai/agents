@@ -4173,6 +4173,286 @@ done
 
 FAILURES=$((FAILURES + $(wc -l < "${COMPONENT_MODES_FAILURES}")))
 
+# --- Action matrix per tracker (#2315) ---
+# Each terminal action runs for GitHub, GitLab and Jira against the stubbed
+# fullsend CLI. Label changes, comments, issue creation and dispatch labels
+# must be the same CLI calls on every tracker, apart from the --tracker,
+# --project, --number and --fullsend-dir values, the run-scoped comment
+# marker, and Jira's --type on create. Closing is the one step that is still
+# tracker-specific: `gh issue close --reason` on GitHub, `fullsend issues
+# transition` on GitLab and a REST transition on Jira. No other gh, glab or
+# curl call is made.
+
+# Jira transitions are listed and applied over REST; everything else the
+# mock accepts silently. Calls go to the log label_modes_case collects.
+cat > "${MOCK_BIN}/curl" <<CURLMOCK
+#!/usr/bin/env bash
+echo "curl \$*" >> "${LABEL_MODES_CURL_LOG}"
+METHOD="GET" URL="" PREV=""
+for arg in "\$@"; do
+  [[ "\${PREV}" == "--request" ]] && METHOD="\${arg}"
+  [[ "\${arg}" =~ ^https:// ]] && URL="\${arg}"
+  PREV="\${arg}"
+done
+if [[ "\${URL}" == */transitions && "\${METHOD}" == "GET" ]]; then
+  echo '{"transitions":[{"id":"31","name":"Duplicate"},{"id":"41","name":"Not Planned"},{"id":"51","name":"Done"}]}'
+fi
+exit 0
+CURLMOCK
+chmod +x "${MOCK_BIN}/curl"
+cat > "${MOCK_BIN}/glab" <<GLABMOCK
+#!/usr/bin/env bash
+echo "glab \$*" >> "${GH_LOG}"
+GLABMOCK
+chmod +x "${MOCK_BIN}/glab"
+
+ACTION_MATRIX_FAILURES="${TMPDIR}/action-matrix-failures"
+: > "${ACTION_MATRIX_FAILURES}"
+ACTION_MATRIX_SIGS="${TMPDIR}/action-matrix-signatures"
+mkdir -p "${ACTION_MATRIX_SIGS}"
+
+action_matrix_fail() {
+  echo "FAIL: action-matrix-${LM_NAME} — $1"
+  echo "stdout:"; cat "${TMPDIR}/stdout.log"
+  echo "calls:"; printf '%s\n' "${LM_CALLS}"
+  echo "${LM_NAME}" >> "${ACTION_MATRIX_FAILURES}"
+}
+
+# am_signature — the run's fullsend CLI calls in order, with per-tracker
+# values replaced by placeholders and the close step (`issues transition`)
+# left out.
+am_signature() {
+  grep '^fullsend issues ' <<<"${LM_CALLS}" \
+    | sed -E 's/ <<BODY:.*//; s/ --tracker [a-z]+/ --tracker T/; s/ --project [^ ]+/ --project P/; s/ --number [^ ]+/ --number N/; s/ --fullsend-dir [^ ]+/ --fullsend-dir D/; s/<!-- fullsend:triage-[0-9]+ -->/<!-- fullsend:triage-RUN -->/; s/ --type Task//' \
+    | grep -v '^fullsend issues transition ' || true
+}
+
+# am_close_patterns REASON — the extended regexes, one per line, for the
+# tracker's close step with REASON ("duplicate", "not planned" or
+# "completed"). Each must match exactly one call in a closing run: GitHub's
+# `gh issue close --reason`, GitLab's `fullsend issues transition --state
+# closed`, or Jira's REST call listing transitions and its call applying the
+# configured transition ID.
+am_close_patterns() {
+  local reason="$1" transition_id jira_url
+  case "${FULLSEND_TRACKER}" in
+    github)
+      printf '%s\n' "^gh issue close 42 --repo ${LM_PROJECT} --reason ${reason}\$"
+      ;;
+    gitlab)
+      printf '%s\n' "^fullsend issues transition --tracker gitlab --project ${LM_PROJECT} --number 42 --state closed --fullsend-dir [^ ]+\$"
+      ;;
+    jira)
+      case "${reason}" in
+        duplicate) transition_id=31 ;;
+        "not planned") transition_id=41 ;;
+        *) transition_id=51 ;;
+      esac
+      jira_url="https://test[.]atlassian[.]net/rest/api/3/issue/TESTPROJ-42/transitions"
+      printf '%s\n' "^curl .* --request GET ${jira_url}\$"
+      printf '%s\n' "^curl .* --request POST ${jira_url} --data [{]\"transition\":[{]\"id\":\"${transition_id}\"[}][}]\$"
+      ;;
+  esac
+}
+
+# am_closed REASON — check the issue was closed with REASON the tracker's
+# way: each expected close call was made exactly once.
+am_closed() {
+  local pattern
+  while IFS= read -r pattern; do
+    [[ "$(grep -cE -- "${pattern}" <<<"${LM_CALLS}" || true)" -eq 1 ]] || return 1
+  done < <(am_close_patterns "$1")
+}
+
+# am_not_closed — check no close was attempted.
+am_not_closed() {
+  ! grep -qE '^gh issue close|^fullsend issues transition|^curl .*/transitions' <<<"${LM_CALLS}"
+}
+
+# am_cli_only [REASON] — fails when a gh, glab or curl call was made for
+# anything but the exact close calls for REASON (no such call is allowed
+# when REASON is empty).
+am_cli_only() {
+  local extra
+  extra=$(grep -E '^(gh|glab|curl) ' <<<"${LM_CALLS}" || true)
+  if [[ -n "${1:-}" && -n "${extra}" ]]; then
+    extra=$(grep -vE -f <(am_close_patterns "$1") <<<"${extra}" || true)
+  fi
+  if [[ -n "${extra}" ]]; then
+    action_matrix_fail "gh, glab or curl call for an operation the fullsend CLI supports"
+    return 1
+  fi
+}
+
+# am_record ACTION — save the run's CLI signature for the cross-tracker check.
+am_record() {
+  am_signature > "${ACTION_MATRIX_SIGS}/$1.${FULLSEND_TRACKER}"
+}
+
+am_json() {
+  printf '{"action":"%s","reasoning":"r","comment":"%s"%s}' "$1" "$2" "${3:-}"
+}
+AM_COMMENT_ONLY_JSON=$(am_json insufficient "Could you share the steps?" ',"clarity_scores":{"symptom":0.6,"cause":0.3,"reproduction":0.1,"impact":0.5,"overall":0.39}')
+AM_DUPLICATE_JSON=$(am_json duplicate "Duplicate of an earlier report." ',"duplicate_of":10')
+AM_NOT_PLANNED_JSON=$(am_json not-planned "This is out of scope.")
+AM_COMPLETED_JSON=$(am_json completed "This already works.")
+AM_SPLIT_JSON=$(am_json split "Splitting this issue." ',"sub_issues":[{"title":"Part one","body":"First part."},{"title":"Part two","body":"Second part."}]')
+
+# shellcheck disable=SC2030,SC2031
+for am_tracker in github gitlab jira; do
+  (
+    export JIRA_DUPLICATE_TRANSITION="Duplicate" JIRA_NOT_PLANNED_TRANSITION="Not Planned" JIRA_SPLIT_TRANSITION="Done"
+    unset JIRA_API_URL
+    : > "${MOCK_CLI_DENY_LABELS}"
+
+    # Comment only: a comment and a label, the issue stays open.
+    label_modes_case "${am_tracker}" "comment-only" "${AM_COMMENT_ONLY_JSON}"
+    am_record comment-only
+    if [[ ${LM_RC} -ne 0 ]]; then
+      action_matrix_fail "exit code ${LM_RC}"
+    elif ! grep -qF -- "fullsend-label-add ${LM_PROJECT}#42 [fs:triage:needs-info]" <<<"${LM_CALLS}"; then
+      action_matrix_fail "fs:triage:needs-info not added through the CLI"
+    elif ! grep -qF -- "Could you share the steps?" <<<"${LM_CALLS}"; then
+      action_matrix_fail "comment not posted through the CLI"
+    elif ! am_not_closed; then
+      action_matrix_fail "issue closed on a comment-only action"
+    elif am_cli_only; then
+      echo "PASS: action-matrix-${LM_NAME}"
+    fi
+
+    # Closing actions: label, comment, then close with the action's reason.
+    for am_case in "duplicate|${AM_DUPLICATE_JSON}|fs:triage:duplicate|duplicate" \
+        "not-planned|${AM_NOT_PLANNED_JSON}|fs:triage:not-planned|not planned" \
+        "completed|${AM_COMPLETED_JSON}|fs:triage:completed|completed"; do
+      IFS='|' read -r am_action am_result am_label am_reason <<<"${am_case}"
+      label_modes_case "${am_tracker}" "${am_action}" "${am_result}"
+      am_record "${am_action}"
+      if [[ ${LM_RC} -ne 0 ]]; then
+        action_matrix_fail "exit code ${LM_RC}"
+      elif ! grep -qF -- "fullsend-label-add ${LM_PROJECT}#42 [${am_label}]" <<<"${LM_CALLS}"; then
+        action_matrix_fail "${am_label} not added through the CLI"
+      elif ! grep -qF -- "fullsend issues post-comment --tracker ${am_tracker} --project ${LM_PROJECT} --number 42" <<<"${LM_CALLS}"; then
+        action_matrix_fail "comment not posted through the CLI"
+      elif ! am_closed "${am_reason}"; then
+        action_matrix_fail "issue not closed with reason '${am_reason}'"
+      elif am_cli_only "${am_reason}"; then
+        echo "PASS: action-matrix-${LM_NAME}"
+      fi
+    done
+
+    # Split: each sub-issue is created, then gets the fs:triage:ready
+    # dispatch label (with its description and color) before the next
+    # create; the original is closed as completed.
+    label_modes_case "${am_tracker}" "split" "${AM_SPLIT_JSON}"
+    am_record split
+    am_order=$(am_signature | grep -E '^fullsend issues create |--label fs:triage:ready ' | awk '{print $3}' | tr '\n' ' ')
+    if [[ ${LM_RC} -ne 0 ]]; then
+      action_matrix_fail "exit code ${LM_RC}"
+    elif [[ "$(grep -cF -- "fullsend-create ${LM_PROJECT} --title Part " <<<"${LM_CALLS}")" -ne 2 ]]; then
+      action_matrix_fail "sub-issues not created through the CLI"
+    elif [[ "$(grep -cF -- "fullsend-label-add ${LM_PROJECT}#999 [fs:triage:ready]" <<<"${LM_CALLS}")" -ne 2 ]]; then
+      action_matrix_fail "fs:triage:ready not added to each created sub-issue"
+    elif ! grep -qF -- "--label fs:triage:ready --description Triggers triage agent dispatch --color 0E8A16" <<<"${LM_CALLS}"; then
+      action_matrix_fail "dispatch label added without its description and color"
+    elif [[ "${am_order}" != "create add-label create add-label " ]]; then
+      action_matrix_fail "dispatch labels not added after each create (order: ${am_order})"
+    elif ! grep -qF -- "**Split into:**" <<<"${LM_CALLS}"; then
+      action_matrix_fail "created sub-issues not listed in the comment"
+    elif [[ "${am_tracker}" == "jira" ]] && ! grep -qF -- "--type Task" <<<"${LM_CALLS}"; then
+      action_matrix_fail "Jira sub-issue created without an issue type"
+    elif [[ "${am_tracker}" != "jira" ]] && grep -qF -- "--type " <<<"${LM_CALLS}"; then
+      action_matrix_fail "forge sub-issue created with a Jira issue type"
+    elif [[ "${am_tracker}" == "jira" ]] && ! grep -qF -- "These issues are not triaged on their own" <<<"${LM_CALLS}"; then
+      action_matrix_fail "Jira comment missing the manual triage hint"
+    elif [[ "${am_tracker}" != "jira" ]] && grep -qF -- "These issues are not triaged on their own" <<<"${LM_CALLS}"; then
+      action_matrix_fail "forge comment gained the Jira-only triage hint"
+    elif ! am_closed "completed"; then
+      action_matrix_fail "original issue not closed as completed"
+    elif am_cli_only "completed"; then
+      echo "PASS: action-matrix-${LM_NAME}"
+    fi
+
+    # Refused dispatch label: the sub-issues are still created, the failure
+    # is listed with the tracker's retry hint, and the original is closed.
+    printf 'fs:triage:ready\n' > "${MOCK_CLI_DENY_LABELS}"
+    label_modes_case "${am_tracker}" "split-dispatch-denied" "${AM_SPLIT_JSON}"
+    : > "${MOCK_CLI_DENY_LABELS}"
+    am_record split-dispatch-denied
+    if [[ "${am_tracker}" == "jira" ]]; then
+      am_hint='add the `fs:triage:ready` label to these issues'
+    else
+      am_hint='run `/fs-triage` manually on these issues'
+    fi
+    if [[ ${LM_RC} -ne 0 ]]; then
+      action_matrix_fail "exit code ${LM_RC}"
+    elif [[ "$(grep -cF -- "fullsend-create ${LM_PROJECT} --title Part " <<<"${LM_CALLS}")" -ne 2 ]]; then
+      action_matrix_fail "sub-issues not created"
+    elif ! grep -qF -- "**Triage dispatch failed** (${am_hint}" <<<"${LM_CALLS}"; then
+      action_matrix_fail "refused dispatch not reported with the tracker's retry hint"
+    elif ! am_closed "completed"; then
+      action_matrix_fail "original issue not closed as completed"
+    elif am_cli_only "completed"; then
+      echo "PASS: action-matrix-${LM_NAME}"
+    fi
+
+    # Refused control label: reported in the comment, and the issue is still
+    # closed.
+    printf 'fs:triage:not-planned\n' > "${MOCK_CLI_DENY_LABELS}"
+    label_modes_case "${am_tracker}" "label-denied" "${AM_NOT_PLANNED_JSON}"
+    : > "${MOCK_CLI_DENY_LABELS}"
+    am_record label-denied
+    if [[ ${LM_RC} -ne 0 ]]; then
+      action_matrix_fail "exit code ${LM_RC}"
+    elif ! grep -qF -- "Label changes not made" <<<"${LM_CALLS}" || ! grep -qF -- '`fs:triage:not-planned` (add)' <<<"${LM_CALLS}"; then
+      action_matrix_fail "refused label not reported in the comment"
+    elif ! am_closed "not planned"; then
+      action_matrix_fail "issue not closed after a refused label"
+    elif am_cli_only "not planned"; then
+      echo "PASS: action-matrix-${LM_NAME}"
+    fi
+
+    # Failed comment: the comment is attempted through the CLI, the run
+    # fails, and the issue is not closed.
+    MOCK_FULLSEND_FAIL=1 label_modes_case "${am_tracker}" "comment-failure" "${AM_NOT_PLANNED_JSON}"
+    if [[ ${LM_RC} -eq 0 ]]; then
+      action_matrix_fail "expected failure but got success"
+    elif ! grep -qF -- "fullsend issues post-comment --tracker ${am_tracker} --project ${LM_PROJECT} --number 42" <<<"${LM_CALLS}"; then
+      action_matrix_fail "comment not attempted through the CLI"
+    elif ! am_not_closed; then
+      action_matrix_fail "issue closed although the comment failed"
+    elif grep -qF -- "Post-triage complete." "${TMPDIR}/stdout.log"; then
+      action_matrix_fail "failed comment reported as complete"
+    elif am_cli_only; then
+      echo "PASS: action-matrix-${LM_NAME} (expected failure, got exit code ${LM_RC})"
+    fi
+  )
+done
+
+# The tracker-neutral part of every action is the same sequence of CLI calls
+# on every tracker.
+for am_action in comment-only duplicate not-planned completed split split-dispatch-denied label-denied; do
+  am_github="${ACTION_MATRIX_SIGS}/${am_action}.github"
+  if [[ ! -s "${am_github}" ]] || ! grep -q '^fullsend issues post-comment ' "${am_github}"; then
+    echo "FAIL: action-matrix-same-cli-calls-${am_action} — no CLI comment recorded for github"
+    echo "${am_action}" >> "${ACTION_MATRIX_FAILURES}"
+    continue
+  fi
+  am_same=true
+  for am_tracker in gitlab jira; do
+    if ! diff -u "${am_github}" "${ACTION_MATRIX_SIGS}/${am_action}.${am_tracker}" \
+        > "${TMPDIR}/action-matrix-diff" 2>&1; then
+      echo "FAIL: action-matrix-same-cli-calls-${am_action} — ${am_tracker} CLI calls differ from github"
+      cat "${TMPDIR}/action-matrix-diff"
+      echo "${am_action}" >> "${ACTION_MATRIX_FAILURES}"
+      am_same=false
+    fi
+  done
+  [[ "${am_same}" == "true" ]] && echo "PASS: action-matrix-same-cli-calls-${am_action}"
+done
+
+rm -f "${MOCK_BIN}/glab"
+FAILURES=$((FAILURES + $(wc -l < "${ACTION_MATRIX_FAILURES}")))
+
 # Restore GitHub tracker for any subsequent tests.
 # shellcheck disable=SC2031
 export FULLSEND_TRACKER="github"
