@@ -137,9 +137,17 @@ def same_origin(left, right):
     return origin_key(left) == origin_key(right)
 
 
-def same_resource_url(left, right):
+def gitlab_issue_path(path):
+    # GitLab serves the same issue at /-/issues/<iid> and /-/work_items/<iid>.
+    return re.sub(r"/-/work_items/([1-9][0-9]*)$", r"/-/issues/\1", path)
+
+
+def same_resource_url(left, right, gitlab_issue=False):
     a, b = urlsplit(left), urlsplit(right)
-    return same_origin(left, right) and a.path == b.path and a.query == b.query
+    left_path, right_path = a.path, b.path
+    if gitlab_issue:
+        left_path, right_path = gitlab_issue_path(left_path), gitlab_issue_path(right_path)
+    return same_origin(left, right) and left_path == right_path and a.query == b.query
 
 
 def repo_relative_path(url, trusted_origin, repo):
@@ -164,8 +172,10 @@ def check_link(link, finding):
     prefix = "" if forge == "github" else "-/"
     pr_path = "pull" if forge == "github" else "merge_requests"
     resource = "issues" if kind == "issue" else pr_path
+    gitlab_issue = forge != "github" and kind == "issue"
+    url_resource = "(?:issues|work_items)" if gitlab_issue else re.escape(resource)
     if kind in ("open_pr", "merged_pr", "issue"):
-        match = re.fullmatch(re.escape(prefix + resource) + r"/([1-9][0-9]*)", path)
+        match = re.fullmatch(re.escape(prefix) + url_resource + r"/([1-9][0-9]*)", path)
         if not match:
             raise ValueError("governing link kind does not match URL")
         number = match[1]
@@ -175,7 +185,7 @@ def check_link(link, finding):
             endpoint = f"projects/{quote(repo, safe='')}/{resource}/{number}"
         data = api(endpoint)
         returned = data.get("html_url" if forge == "github" else "web_url")
-        if not isinstance(returned, str) or not same_resource_url(returned, url):
+        if not isinstance(returned, str) or not same_resource_url(returned, url, gitlab_issue):
             raise ValueError("forge response identity does not match governing link")
         if kind == "issue" and "pull_request" in data:
             raise ValueError("issue link resolves to a pull request")

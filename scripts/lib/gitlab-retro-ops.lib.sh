@@ -42,7 +42,7 @@ _gitlab_api() {
 # --- URL handling ---
 
 _forge_validate_originating_url() {
-  if [[ ! "${ORIGINATING_URL}" =~ ^https://[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+){2,}/-/(issues|merge_requests)/[0-9]+$ ]]; then
+  if [[ ! "${ORIGINATING_URL}" =~ ^https://[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+){2,}/-/(issues|work_items|merge_requests)/[0-9]+$ ]]; then
     echo "ERROR: ORIGINATING_URL does not match expected GitLab pattern: $(_gha_sanitize "${ORIGINATING_URL}")" >&2
     return 1
   fi
@@ -57,14 +57,16 @@ forge_validate_originating_url() {
 _forge_parse_originating_url() {
   # Extract host, project path, resource type, and number from URL.
   # e.g., https://gitlab.com/group/subgroup/project/-/issues/42
+  # e.g., https://gitlab.com/group/subgroup/project/-/work_items/42
   # e.g., https://gitlab.com/group/project/-/merge_requests/10
   # shellcheck disable=SC2034 # GITLAB_HOST consumed by _gitlab_api and callers
   GITLAB_HOST=$(echo "${ORIGINATING_URL}" | sed -E 's#^https://([^/:]+)/.*#\1#')
   # shellcheck disable=SC2034 # ORIGINATING_REPO consumed by callers after function returns
-  ORIGINATING_REPO=$(echo "${ORIGINATING_URL}" | sed -E 's#^https://[^/]+/(.+)/-/(issues|merge_requests)/[0-9]+$#\1#')
+  ORIGINATING_REPO=$(echo "${ORIGINATING_URL}" | sed -E 's#^https://[^/]+/(.+)/-/(issues|work_items|merge_requests)/[0-9]+$#\1#')
   # shellcheck disable=SC2034 # ORIGINATING_NUMBER consumed by callers after function returns
   ORIGINATING_NUMBER=$(basename "${ORIGINATING_URL}")
-  # Detect resource type: issues or merge_requests
+  # Detect resource type: issues or merge_requests. Work item URLs are
+  # issues and use the issues notes endpoint.
   if [[ "${ORIGINATING_URL}" == *"/-/merge_requests/"* ]]; then
     # shellcheck disable=SC2034 # ORIGINATING_RESOURCE consumed by forge_post_comment
     ORIGINATING_RESOURCE="merge_requests"
