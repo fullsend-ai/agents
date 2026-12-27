@@ -118,6 +118,14 @@ def text_field(item, name, limit):
     return value.strip()
 
 
+def gitlab_issue_url(value):
+    # The issues API may use either route for the same issue. Keep the
+    # repository, origin and query intact for the identity check.
+    parsed = urlsplit(value)
+    path = re.sub(r"/-/work_items/([1-9][0-9]*)\Z", r"/-/issues/\1", parsed.path)
+    return parsed._replace(path=path).geturl()
+
+
 def default_port(scheme):
     scheme = (scheme or "").lower()
     if scheme == "https":
@@ -137,17 +145,9 @@ def same_origin(left, right):
     return origin_key(left) == origin_key(right)
 
 
-def gitlab_issue_path(path):
-    # GitLab serves the same issue at /-/issues/<iid> and /-/work_items/<iid>.
-    return re.sub(r"/-/work_items/([1-9][0-9]*)$", r"/-/issues/\1", path)
-
-
-def same_resource_url(left, right, gitlab_issue=False):
+def same_resource_url(left, right):
     a, b = urlsplit(left), urlsplit(right)
-    left_path, right_path = a.path, b.path
-    if gitlab_issue:
-        left_path, right_path = gitlab_issue_path(left_path), gitlab_issue_path(right_path)
-    return same_origin(left, right) and left_path == right_path and a.query == b.query
+    return same_origin(left, right) and a.path == b.path and a.query == b.query
 
 
 def repo_relative_path(url, trusted_origin, repo):
@@ -168,14 +168,15 @@ def check_link(link, finding):
         raise ValueError("governing URL exceeds the report link budget")
     kind = link.get("kind")
     repo = finding["target_repo"]
+    gitlab_issue = forge == "gitlab" and kind == "issue"
+    if gitlab_issue:
+        url = gitlab_issue_url(url)
     path = repo_relative_path(url, origin, repo)
     prefix = "" if forge == "github" else "-/"
     pr_path = "pull" if forge == "github" else "merge_requests"
     resource = "issues" if kind == "issue" else pr_path
-    gitlab_issue = forge != "github" and kind == "issue"
-    url_resource = "(?:issues|work_items)" if gitlab_issue else re.escape(resource)
     if kind in ("open_pr", "merged_pr", "issue"):
-        match = re.fullmatch(re.escape(prefix) + url_resource + r"/([1-9][0-9]*)", path)
+        match = re.fullmatch(re.escape(prefix + resource) + r"/([1-9][0-9]*)", path)
         if not match:
             raise ValueError("governing link kind does not match URL")
         number = match[1]
@@ -184,8 +185,10 @@ def check_link(link, finding):
         else:
             endpoint = f"projects/{quote(repo, safe='')}/{resource}/{number}"
         data = api(endpoint)
+        if gitlab_issue and isinstance(data.get("web_url"), str):
+            data = {**data, "web_url": gitlab_issue_url(data["web_url"])}
         returned = data.get("html_url" if forge == "github" else "web_url")
-        if not isinstance(returned, str) or not same_resource_url(returned, url, gitlab_issue):
+        if not isinstance(returned, str) or not same_resource_url(returned, url):
             raise ValueError("forge response identity does not match governing link")
         if kind == "issue" and "pull_request" in data:
             raise ValueError("issue link resolves to a pull request")

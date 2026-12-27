@@ -266,23 +266,6 @@ gitlab["suppressed_findings"][0]["governing_links"][0]["url"] = gitlab_url
 gitlab_api = {"projects/group%2Fsubgroup%2Frepo/merge_requests/42":
               {"web_url": gitlab_url, "state": "opened", "updated_at": stamp(1)}}
 case("gitlab-nested-project", gitlab, gitlab_api, covered=1, requests=1, forge="gitlab")
-gitlab_host = copy.deepcopy(gitlab)
-gitlab_host["suppressed_findings"][0]["governing_links"][0]["url"] = (
-    "https://GitLab.com/group/subgroup/repo/-/merge_requests/42")
-case("gitlab-host-case", gitlab_host, gitlab_api, covered=1, requests=1, forge="gitlab")
-gitlab_api["projects/group%2Fsubgroup%2Frepo/merge_requests/42"]["updated_at"] = stamp(40)
-case("gitlab-stale", gitlab, gitlab_api, unverified=1, requests=1, forge="gitlab", reason="stale")
-gitlab_arch = copy.deepcopy(gitlab)
-gitlab_arch["suppressed_findings"][0]["disposition"] = "supporting_evidence"
-gitlab_arch["suppressed_findings"][0]["governing_links"] = [
-    {"url": f"https://gitlab.com/group/subgroup/repo/-/blob/{sha}/docs/ADRs/0098.md", "kind": "adr"},
-    {"url": "https://gitlab.com/group/subgroup/repo/-/issues/12", "kind": "issue"}]
-gitlab_arch_api = {f"projects/group%2Fsubgroup%2Frepo/repository/files/docs%2FADRs%2F0098.md?ref={sha}":
-                   {"file_path": "docs/ADRs/0098.md"},
-                   "projects/group%2Fsubgroup%2Frepo/issues/12":
-                   {"web_url": "https://gitlab.com/group/subgroup/repo/-/issues/12",
-                    "state": "opened", "updated_at": stamp(1)}}
-case("gitlab-supporting-adr", gitlab_arch, gitlab_arch_api, supporting=1, requests=2, forge="gitlab")
 # GitLab serves an issue at both /-/issues/<iid> and /-/work_items/<iid>; the
 # API keeps the issues endpoint and may return either form as web_url.
 gitlab_issue_endpoint = "projects/group%2Fsubgroup%2Frepo/issues/12"
@@ -301,6 +284,7 @@ work_item["suppressed_findings"][0]["governing_links"] = [
     {"url": "https://gitlab.com/group/subgroup/repo/-/work_items/12", "kind": "issue"}]
 for name, web_url in (("gitlab-work-item-other-project", "https://gitlab.com/group/other/-/issues/12"),
                       ("gitlab-work-item-other-origin", "https://gitlab.example.com/group/subgroup/repo/-/issues/12"),
+                      ("gitlab-work-item-other-query", "https://gitlab.com/group/subgroup/repo/-/issues/12?foo=1"),
                       ("gitlab-work-item-other-iid", "https://gitlab.com/group/subgroup/repo/-/issues/13")):
     case(name, work_item, {gitlab_issue_endpoint: {"web_url": web_url, "state": "opened",
                                                     "updated_at": stamp(1)}},
@@ -314,6 +298,27 @@ mr_identity = {"projects/group%2Fsubgroup%2Frepo/merge_requests/42": {
     "updated_at": stamp(1)}}
 case("gitlab-merge-request-no-work-item-equivalence", gitlab, mr_identity, unverified=1, requests=1,
      forge="gitlab", reason="identity")
+github_work_item = copy.deepcopy(base)
+github_work_item["suppressed_findings"][0]["governing_links"] = [
+    {"url": "https://github.com/org/repo/-/work_items/12", "kind": "issue"}]
+case("github-rejects-gitlab-work-item", github_work_item, unverified=1, reason="kind")
+gitlab_host = copy.deepcopy(gitlab)
+gitlab_host["suppressed_findings"][0]["governing_links"][0]["url"] = (
+    "https://GitLab.com/group/subgroup/repo/-/merge_requests/42")
+case("gitlab-host-case", gitlab_host, gitlab_api, covered=1, requests=1, forge="gitlab")
+gitlab_api["projects/group%2Fsubgroup%2Frepo/merge_requests/42"]["updated_at"] = stamp(40)
+case("gitlab-stale", gitlab, gitlab_api, unverified=1, requests=1, forge="gitlab", reason="stale")
+gitlab_arch = copy.deepcopy(gitlab)
+gitlab_arch["suppressed_findings"][0]["disposition"] = "supporting_evidence"
+gitlab_arch["suppressed_findings"][0]["governing_links"] = [
+    {"url": f"https://gitlab.com/group/subgroup/repo/-/blob/{sha}/docs/ADRs/0098.md", "kind": "adr"},
+    {"url": "https://gitlab.com/group/subgroup/repo/-/issues/12", "kind": "issue"}]
+gitlab_arch_api = {f"projects/group%2Fsubgroup%2Frepo/repository/files/docs%2FADRs%2F0098.md?ref={sha}":
+                   {"file_path": "docs/ADRs/0098.md"},
+                   "projects/group%2Fsubgroup%2Frepo/issues/12":
+                   {"web_url": "https://gitlab.com/group/subgroup/repo/-/issues/12",
+                    "state": "opened", "updated_at": stamp(1)}}
+case("gitlab-supporting-adr", gitlab_arch, gitlab_arch_api, supporting=1, requests=2, forge="gitlab")
 PY
 
 _github_server_url() { printf '%s\n' https://github.com; }
