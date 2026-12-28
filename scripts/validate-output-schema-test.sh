@@ -94,6 +94,10 @@ run_test "valid-prerequisites-existing" \
   '{"action":"prerequisites","reasoning":"upstream dependency","prerequisites":{"existing":[{"url":"https://github.com/org/repo/issues/99"}],"create":[]},"comment":"Blocked on upstream."}' \
   "true"
 
+run_test "valid-prerequisites-existing-gitlab-work-item" \
+  '{"action":"prerequisites","reasoning":"upstream dependency","prerequisites":{"existing":[{"url":"https://gitlab.com/group/subgroup/project/-/work_items/99"}],"create":[]},"comment":"Blocked on upstream."}' \
+  "true"
+
 run_test "valid-prerequisites-create" \
   '{"action":"prerequisites","reasoning":"needs upstream issue","prerequisites":{"existing":[],"create":[{"repo":"org/upstream","title":"Add X","body":"Need X."}]},"comment":"Blocked on upstream."}' \
   "true"

@@ -68,7 +68,7 @@
                 "type": "string",
                 "anyOf": [
                   { "pattern": "^https://github\\.com/[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+/(issues|pull)/[0-9]+$" },
-                  { "pattern": "^https://(gitlab\\.com|gitlab\\.cee\\.redhat\\.com)(/[a-zA-Z0-9._-]+)+/-/(issues|merge_requests)/[0-9]+$" },
+                  { "pattern": "^https://(gitlab\\.com|gitlab\\.cee\\.redhat\\.com)(/[a-zA-Z0-9._-]+)+/-/(issues|work_items|merge_requests)/[0-9]+$" },
                   { "pattern": "^https://[a-zA-Z0-9-]+\\.atlassian\\.net/browse/[A-Z][A-Z0-9_]*-[0-9]+$" }
                 ]
               }
