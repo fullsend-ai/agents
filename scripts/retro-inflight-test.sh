@@ -283,6 +283,49 @@ gitlab_arch_api = {f"projects/group%2Fsubgroup%2Frepo/repository/files/docs%2FAD
                    {"web_url": "https://gitlab.com/group/subgroup/repo/-/issues/12",
                     "state": "opened", "updated_at": stamp(1)}}
 case("gitlab-supporting-adr", gitlab_arch, gitlab_arch_api, supporting=1, requests=2, forge="gitlab")
+
+# Forges match owner, group and repository names without regard to case.
+# Git file paths and resource numbers after the repository stay exact.
+mixed = copy.deepcopy(base)
+mixed["suppressed_findings"][0]["target_repo"] = "MyOrg/MyRepo"
+mixed["suppressed_findings"][0]["governing_links"][0]["url"] = "https://github.com/MyOrg/MyRepo/pull/42"
+case("repo-case-target-mixed", mixed, {"repos/MyOrg/MyRepo/pulls/42":
+                                        {**pr, "html_url": "https://github.com/myorg/myrepo/pull/42"}},
+     covered=1, requests=1)
+lower = copy.deepcopy(base)
+case("repo-case-target-lower", lower, {"repos/org/repo/pulls/42":
+                                       {**pr, "html_url": "https://github.com/Org/Repo/pull/42"}},
+     covered=1, requests=1)
+mixed_arch = copy.deepcopy(architecture)
+mixed_arch["suppressed_findings"][0]["target_repo"] = "MyOrg/MyRepo"
+mixed_arch["suppressed_findings"][0]["governing_links"] = [
+    {"url": f"https://github.com/myorg/myrepo/blob/{sha}/docs/ADRs/0098.md", "kind": "adr"},
+    {"url": "https://github.com/myorg/myrepo/issues/12", "kind": "issue"}]
+mixed_arch_api = {f"repos/MyOrg/MyRepo/contents/docs/ADRs/0098.md?ref={sha}":
+                  {"type": "file", "path": "docs/ADRs/0098.md"},
+                  "repos/MyOrg/MyRepo/issues/12": {"html_url": "https://github.com/MyOrg/MyRepo/issues/12",
+                                                   "state": "open", "updated_at": stamp(2)}}
+case("repo-case-supporting-adr", mixed_arch, mixed_arch_api, supporting=1, requests=2)
+doc_case = copy.deepcopy(mixed_arch)
+doc_case["suppressed_findings"][0]["governing_links"][0]["url"] = (
+    f"https://github.com/myorg/myrepo/blob/{sha}/docs/ADRs/0098.MD")
+doc_case_api = {**mixed_arch_api, f"repos/MyOrg/MyRepo/contents/docs/ADRs/0098.MD?ref={sha}":
+                {"type": "file", "path": "docs/ADRs/0098.md"}}
+case("repo-case-doc-path-exact", doc_case, doc_case_api, unverified=1, requests=1,
+     reason="does not resolve to a file")
+case("repo-case-number-exact", mixed, {"repos/MyOrg/MyRepo/pulls/42":
+                                       {**pr, "html_url": "https://github.com/myorg/myrepo/pull/43"}},
+     unverified=1, requests=1, reason="identity")
+gitlab_mixed = copy.deepcopy(gitlab)
+gitlab_mixed["suppressed_findings"][0]["target_repo"] = "Group/SubGroup/Repo"
+gitlab_mixed_api = {"projects/Group%2FSubGroup%2FRepo/merge_requests/42":
+                    {"web_url": gitlab_url, "state": "opened", "updated_at": stamp(1)}}
+case("gitlab-repo-case", gitlab_mixed, gitlab_mixed_api, covered=1, requests=1, forge="gitlab")
+gitlab_canonical = copy.deepcopy(gitlab)
+gitlab_canonical_api = {"projects/group%2Fsubgroup%2Frepo/merge_requests/42":
+                        {"web_url": "https://gitlab.com/Group/SubGroup/Repo/-/merge_requests/42",
+                         "state": "opened", "updated_at": stamp(1)}}
+case("gitlab-canonical-case", gitlab_canonical, gitlab_canonical_api, covered=1, requests=1, forge="gitlab")
 PY
 
 _github_server_url() { printf '%s\n' https://github.com; }

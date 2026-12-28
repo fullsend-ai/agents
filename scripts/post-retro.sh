@@ -1719,19 +1719,32 @@ def same_origin(left, right):
     return origin_key(left) == origin_key(right)
 
 
-def same_resource_url(left, right):
+def strip_repo_prefix(path, repo):
+    # GitHub and GitLab match owner, group and repository segments without
+    # regard to case. The rest (numbers, git file paths) must match exactly.
+    # Only ASCII is case-folded, so a Unicode look-alike cannot match.
+    prefix = "/" + repo + "/"
+    head = path[:len(prefix)]
+    if not head.isascii() or head.lower() != prefix.lower():
+        return None
+    return path[len(prefix):]
+
+
+def same_resource_url(left, right, repo):
     a, b = urlsplit(left), urlsplit(right)
-    return same_origin(left, right) and a.path == b.path and a.query == b.query
+    rest = strip_repo_prefix(a.path, repo)
+    return (same_origin(left, right) and rest is not None and
+            rest == strip_repo_prefix(b.path, repo) and a.query == b.query)
 
 
 def repo_relative_path(url, trusted_origin, repo):
     parsed = urlsplit(url)
     if not same_origin(url, trusted_origin):
         raise ValueError("governing link host or repository does not match target_repo")
-    prefix = "/" + repo + "/"
-    if not parsed.path.startswith(prefix):
+    rest = strip_repo_prefix(parsed.path, repo)
+    if rest is None:
         raise ValueError("governing link host or repository does not match target_repo")
-    return parsed.path[len(prefix):]
+    return rest
 
 
 def check_link(link, finding):
@@ -1757,7 +1770,7 @@ def check_link(link, finding):
             endpoint = f"projects/{quote(repo, safe='')}/{resource}/{number}"
         data = api(endpoint)
         returned = data.get("html_url" if forge == "github" else "web_url")
-        if not isinstance(returned, str) or not same_resource_url(returned, url):
+        if not isinstance(returned, str) or not same_resource_url(returned, url, repo):
             raise ValueError("forge response identity does not match governing link")
         if kind == "issue" and "pull_request" in data:
             raise ValueError("issue link resolves to a pull request")
