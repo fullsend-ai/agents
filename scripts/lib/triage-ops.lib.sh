@@ -13,6 +13,12 @@ _gha_sanitize() { printf '%s' "$1" | tr -d '\n\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]
 
 FULLSEND_TRACKER="${FULLSEND_TRACKER:-${FULLSEND_FORGE:-}}"
 
+# Load issues_cli unconditionally before tracker dispatch so bundle-sh.sh
+# inlines it at top level for every tracker even though jira-triage-ops.lib.sh
+# also sources it for standalone callers.
+# shellcheck source=issues-cli.lib.sh
+source "${SCRIPT_DIR}/lib/issues-cli.lib.sh"
+
 case "${FULLSEND_TRACKER:-}" in
   github)
     source "${SCRIPT_DIR}/lib/github-triage-ops.lib.sh"
@@ -28,9 +34,6 @@ case "${FULLSEND_TRACKER:-}" in
     exit 1
     ;;
 esac
-
-# shellcheck source=issues-cli.lib.sh
-source "${SCRIPT_DIR}/lib/issues-cli.lib.sh"
 
 # --- Issue creation and label changes (fullsend CLI) ---
 #
