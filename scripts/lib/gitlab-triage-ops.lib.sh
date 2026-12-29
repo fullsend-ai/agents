@@ -38,7 +38,7 @@ source "${BASH_SOURCE[0]%/*}/gitlab-host-validation.lib.sh"
 # --- URL handling ---
 
 tracker_validate_issue_url() {
-  if [[ ! "${ISSUE_URL}" =~ ^(https://[a-zA-Z0-9._-]+(:[0-9]+)?)(/[a-zA-Z0-9._-]+)+/-/issues/[0-9]+$ ]]; then
+  if [[ ! "${ISSUE_URL}" =~ ^(https://[a-zA-Z0-9._-]+(:[0-9]+)?)(/[a-zA-Z0-9._-]+)+/-/(issues|work_items)/[0-9]+$ ]]; then
     echo "ERROR: ISSUE_URL does not match expected GitLab pattern: $(_gha_sanitize "${ISSUE_URL}")" >&2
     return 1
   fi
@@ -49,8 +49,9 @@ tracker_validate_issue_url() {
 tracker_parse_issue_url() {
   # Extract project path and issue IID from URL.
   # e.g., https://gitlab.com/group/subgroup/project/-/issues/42
+  # e.g., https://gitlab.com/group/subgroup/project/-/work_items/42
   # The origin, including any port, is checked by tracker_validate_issue_url.
-  REPO=$(echo "${ISSUE_URL}" | sed -E 's|^https://[^/]+/(.+)/-/issues/[0-9]+$|\1|')
+  REPO=$(echo "${ISSUE_URL}" | sed -E 's#^https://[^/]+/(.+)/-/(issues|work_items)/[0-9]+$#\1#')
   ISSUE_NUMBER=$(basename "${ISSUE_URL}")
 }
 

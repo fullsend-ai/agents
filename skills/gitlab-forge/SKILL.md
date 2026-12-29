@@ -19,7 +19,7 @@ prints them:
 
 ```bash
 GITLAB_HOST=$(printf '%s\n' "$ISSUE_URL" | sed -nE 's|^https://([^/]+)/.*|\1|p')
-REPO=$(printf '%s\n' "$ISSUE_URL" | cut -d/ -f4- | sed -E 's|/-/issues/[0-9]+$||')
+REPO=$(printf '%s\n' "$ISSUE_URL" | cut -d/ -f4- | sed -E 's#/-/(issues|work_items)/[0-9]+$##')
 REPO_ENCODED=$(printf '%s' "$REPO" | jq -sRr @uri)
 ISSUE_NUMBER="${ISSUE_URL##*/}"
 test -n "${GITLAB_HOST}" || echo "GITLAB_HOST is empty: ISSUE_URL is unset or not an https URL" >&2
@@ -115,7 +115,7 @@ project and as a group, so it also works for an epic.
 
 Replace `<namespace-path>` and `<IID>` with literal values. For the issue
 being triaged, use its unencoded project path (the part of `ISSUE_URL` between
-the host and `/-/issues/`) and `<ISSUE_NUMBER>`. For the next ancestor, use the
+the host and `/-/issues/` or `/-/work_items/`) and `<ISSUE_NUMBER>`. For the next ancestor, use the
 parent's `namespace` and `iid` from the previous result.
 
 `pipefail` makes a failed request exit non-zero instead of leaving the final

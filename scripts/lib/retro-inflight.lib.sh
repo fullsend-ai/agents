@@ -118,6 +118,14 @@ def text_field(item, name, limit):
     return value.strip()
 
 
+def gitlab_issue_url(value):
+    # The issues API may use either route for the same issue. Keep the
+    # repository, origin and query intact for the identity check.
+    parsed = urlsplit(value)
+    path = re.sub(r"/-/work_items/([1-9][0-9]*)\Z", r"/-/issues/\1", parsed.path)
+    return parsed._replace(path=path).geturl()
+
+
 def default_port(scheme):
     scheme = (scheme or "").lower()
     if scheme == "https":
@@ -173,6 +181,9 @@ def check_link(link, finding):
         raise ValueError("governing URL exceeds the report link budget")
     kind = link.get("kind")
     repo = finding["target_repo"]
+    gitlab_issue = forge == "gitlab" and kind == "issue"
+    if gitlab_issue:
+        url = gitlab_issue_url(url)
     path = repo_relative_path(url, origin, repo)
     prefix = "" if forge == "github" else "-/"
     pr_path = "pull" if forge == "github" else "merge_requests"
@@ -187,6 +198,8 @@ def check_link(link, finding):
         else:
             endpoint = f"projects/{quote(repo, safe='')}/{resource}/{number}"
         data = api(endpoint)
+        if gitlab_issue and isinstance(data.get("web_url"), str):
+            data = {**data, "web_url": gitlab_issue_url(data["web_url"])}
         returned = data.get("html_url" if forge == "github" else "web_url")
         if not isinstance(returned, str) or not same_resource_url(returned, url, repo):
             raise ValueError("forge response identity does not match governing link")

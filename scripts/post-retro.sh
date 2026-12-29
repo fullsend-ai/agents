@@ -305,7 +305,7 @@ _gitlab_api() {
 # --- URL handling ---
 
 _forge_validate_originating_url() {
-  if [[ ! "${ORIGINATING_URL}" =~ ^https://[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+){2,}/-/(issues|merge_requests)/[0-9]+$ ]]; then
+  if [[ ! "${ORIGINATING_URL}" =~ ^https://[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+){2,}/-/(issues|work_items|merge_requests)/[0-9]+$ ]]; then
     echo "ERROR: ORIGINATING_URL does not match expected GitLab pattern: $(_gha_sanitize "${ORIGINATING_URL}")" >&2
     return 1
   fi
@@ -320,14 +320,16 @@ forge_validate_originating_url() {
 _forge_parse_originating_url() {
   # Extract host, project path, resource type, and number from URL.
   # e.g., https://gitlab.com/group/subgroup/project/-/issues/42
+  # e.g., https://gitlab.com/group/subgroup/project/-/work_items/42
   # e.g., https://gitlab.com/group/project/-/merge_requests/10
   # shellcheck disable=SC2034 # GITLAB_HOST consumed by _gitlab_api and callers
   GITLAB_HOST=$(echo "${ORIGINATING_URL}" | sed -E 's#^https://([^/:]+)/.*#\1#')
   # shellcheck disable=SC2034 # ORIGINATING_REPO consumed by callers after function returns
-  ORIGINATING_REPO=$(echo "${ORIGINATING_URL}" | sed -E 's#^https://[^/]+/(.+)/-/(issues|merge_requests)/[0-9]+$#\1#')
+  ORIGINATING_REPO=$(echo "${ORIGINATING_URL}" | sed -E 's#^https://[^/]+/(.+)/-/(issues|work_items|merge_requests)/[0-9]+$#\1#')
   # shellcheck disable=SC2034 # ORIGINATING_NUMBER consumed by callers after function returns
   ORIGINATING_NUMBER=$(basename "${ORIGINATING_URL}")
-  # Detect resource type: issues or merge_requests
+  # Detect resource type: issues or merge_requests. Work item URLs are
+  # issues and use the issues notes endpoint.
   if [[ "${ORIGINATING_URL}" == *"/-/merge_requests/"* ]]; then
     # shellcheck disable=SC2034 # ORIGINATING_RESOURCE consumed by forge_post_comment
     ORIGINATING_RESOURCE="merge_requests"
@@ -1700,6 +1702,14 @@ def text_field(item, name, limit):
     return value.strip()
 
 
+def gitlab_issue_url(value):
+    # The issues API may use either route for the same issue. Keep the
+    # repository, origin and query intact for the identity check.
+    parsed = urlsplit(value)
+    path = re.sub(r"/-/work_items/([1-9][0-9]*)\Z", r"/-/issues/\1", parsed.path)
+    return parsed._replace(path=path).geturl()
+
+
 def default_port(scheme):
     scheme = (scheme or "").lower()
     if scheme == "https":
@@ -1755,6 +1765,9 @@ def check_link(link, finding):
         raise ValueError("governing URL exceeds the report link budget")
     kind = link.get("kind")
     repo = finding["target_repo"]
+    gitlab_issue = forge == "gitlab" and kind == "issue"
+    if gitlab_issue:
+        url = gitlab_issue_url(url)
     path = repo_relative_path(url, origin, repo)
     prefix = "" if forge == "github" else "-/"
     pr_path = "pull" if forge == "github" else "merge_requests"
@@ -1769,6 +1782,8 @@ def check_link(link, finding):
         else:
             endpoint = f"projects/{quote(repo, safe='')}/{resource}/{number}"
         data = api(endpoint)
+        if gitlab_issue and isinstance(data.get("web_url"), str):
+            data = {**data, "web_url": gitlab_issue_url(data["web_url"])}
         returned = data.get("html_url" if forge == "github" else "web_url")
         if not isinstance(returned, str) or not same_resource_url(returned, url, repo):
             raise ValueError("forge response identity does not match governing link")

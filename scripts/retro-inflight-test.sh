@@ -266,6 +266,42 @@ gitlab["suppressed_findings"][0]["governing_links"][0]["url"] = gitlab_url
 gitlab_api = {"projects/group%2Fsubgroup%2Frepo/merge_requests/42":
               {"web_url": gitlab_url, "state": "opened", "updated_at": stamp(1)}}
 case("gitlab-nested-project", gitlab, gitlab_api, covered=1, requests=1, forge="gitlab")
+# GitLab serves an issue at both /-/issues/<iid> and /-/work_items/<iid>; the
+# API keeps the issues endpoint and may return either form as web_url.
+gitlab_issue_endpoint = "projects/group%2Fsubgroup%2Frepo/issues/12"
+for name, link_kind, web_kind in (("gitlab-work-item-link", "work_items", "issues"),
+                                  ("gitlab-work-item-web-url", "issues", "work_items"),
+                                  ("gitlab-work-item-both", "work_items", "work_items")):
+    item = copy.deepcopy(gitlab)
+    item["suppressed_findings"][0]["governing_links"] = [
+        {"url": f"https://gitlab.com/group/subgroup/repo/-/{link_kind}/12", "kind": "issue"}]
+    item_api = {gitlab_issue_endpoint: {
+        "web_url": f"https://gitlab.com/group/subgroup/repo/-/{web_kind}/12",
+        "state": "opened", "updated_at": stamp(1)}}
+    case(name, item, item_api, covered=1, requests=1, forge="gitlab")
+work_item = copy.deepcopy(gitlab)
+work_item["suppressed_findings"][0]["governing_links"] = [
+    {"url": "https://gitlab.com/group/subgroup/repo/-/work_items/12", "kind": "issue"}]
+for name, web_url in (("gitlab-work-item-other-project", "https://gitlab.com/group/other/-/issues/12"),
+                      ("gitlab-work-item-other-origin", "https://gitlab.example.com/group/subgroup/repo/-/issues/12"),
+                      ("gitlab-work-item-other-query", "https://gitlab.com/group/subgroup/repo/-/issues/12?foo=1"),
+                      ("gitlab-work-item-other-iid", "https://gitlab.com/group/subgroup/repo/-/issues/13")):
+    case(name, work_item, {gitlab_issue_endpoint: {"web_url": web_url, "state": "opened",
+                                                    "updated_at": stamp(1)}},
+         unverified=1, requests=1, forge="gitlab", reason="identity")
+mr_work_item = copy.deepcopy(gitlab)
+mr_work_item["suppressed_findings"][0]["governing_links"][0]["url"] = (
+    "https://gitlab.com/group/subgroup/repo/-/work_items/42")
+case("gitlab-work-item-not-merge-request", mr_work_item, gitlab_api, unverified=1, forge="gitlab", reason="kind")
+mr_identity = {"projects/group%2Fsubgroup%2Frepo/merge_requests/42": {
+    "web_url": "https://gitlab.com/group/subgroup/repo/-/work_items/42", "state": "opened",
+    "updated_at": stamp(1)}}
+case("gitlab-merge-request-no-work-item-equivalence", gitlab, mr_identity, unverified=1, requests=1,
+     forge="gitlab", reason="identity")
+github_work_item = copy.deepcopy(base)
+github_work_item["suppressed_findings"][0]["governing_links"] = [
+    {"url": "https://github.com/org/repo/-/work_items/12", "kind": "issue"}]
+case("github-rejects-gitlab-work-item", github_work_item, unverified=1, reason="kind")
 gitlab_host = copy.deepcopy(gitlab)
 gitlab_host["suppressed_findings"][0]["governing_links"][0]["url"] = (
     "https://GitLab.com/group/subgroup/repo/-/merge_requests/42")
