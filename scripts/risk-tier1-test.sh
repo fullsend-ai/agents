@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# risk-tier1-test.sh — Unit tests for risk-tier1.sh signal computation.
+# risk-tier1-test.sh — Unit tests for risk-tier1.lib.sh signal computation.
 #
-# Sources the actual risk-tier1.sh script and exercises its functions
+# Sources the actual risk-tier1.lib.sh lib and exercises its functions
 # directly. Includes an end-to-end test that stubs `gh` with a fixture
 # payload and verifies the complete KEY=VALUE output.
 #
@@ -12,11 +12,11 @@ set -euo pipefail
 
 FAILURES=0
 
-# Source the actual script — the main() guard prevents execution,
-# so only functions and pattern arrays are loaded.
+# Source the actual lib — sourcing only defines functions and
+# initializes the pattern arrays; nothing executes on source.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=../skills/pr-risk-assessment/scripts/risk-tier1.sh
-source "${SCRIPT_DIR}/../skills/pr-risk-assessment/scripts/risk-tier1.sh"
+# shellcheck source=lib/risk-tier1.lib.sh
+source "${SCRIPT_DIR}/lib/risk-tier1.lib.sh"
 
 run_test() {
   local test_name="$1"
@@ -192,7 +192,7 @@ STUB
     PATH="${tmpdir}:${PATH}" \
     PR_NUMBER=42 \
     REPO_FULL_NAME="test-org/test-repo" \
-    main 2>/dev/null
+    risk_tier1_main 2>/dev/null
   )
 
   expected="FILES_CHANGED=5
@@ -257,7 +257,7 @@ STUB
     PATH="${tmpdir}:${PATH}" \
     PR_NUMBER=99 \
     REPO_FULL_NAME="test-org/test-repo" \
-    main 2>/dev/null
+    risk_tier1_main 2>/dev/null
   )
 
   expected="FILES_CHANGED=2
@@ -291,12 +291,12 @@ drift_test() {
   harness_paths=$(grep 'REVIEW_PROTECTED_PATHS:' "${harness_file}" | head -1 \
     | sed 's/.*REVIEW_PROTECTED_PATHS:[[:space:]]*//' | tr -d '"' | tr -d "'")
 
-  # Extract hardcoded fallback from risk-tier1.sh by sourcing with unset
+  # Extract hardcoded fallback from risk-tier1.lib.sh by sourcing with unset
   # REVIEW_PROTECTED_PATHS and reading the resulting PROTECTED_PATHS array.
   local script_paths
   script_paths=$(
     unset REVIEW_PROTECTED_PATHS
-    source "${SCRIPT_DIR}/../skills/pr-risk-assessment/scripts/risk-tier1.sh"
+    source "${SCRIPT_DIR}/lib/risk-tier1.lib.sh"
     IFS=','; echo "${PROTECTED_PATHS[*]}"
   )
 

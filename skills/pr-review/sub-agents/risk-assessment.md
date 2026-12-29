@@ -18,8 +18,8 @@ background: false
 You compute a composite risk score for this PR. You do not review
 code or generate findings — you only produce a risk score.
 
-**Own:** Metadata signal capture (via bash script), git history
-analysis, linked issue context evaluation, composing the final risk
+**Own:** Tier 1 signal evaluation (from the pre-script's signals file),
+git history analysis, linked issue context evaluation, composing the final risk
 object around `risk-score.sh` output.
 
 **Do not own:** Code review, security analysis, findings generation,
@@ -27,21 +27,34 @@ review verdicts.
 
 ## Procedure
 
-The invocation examples use Claude's config directory. On Pi, replace
-`CLAUDE_CONFIG_DIR` with `PI_CODING_AGENT_DIR`; on Codex, with
+The `risk-score.sh` invocations use Claude's config directory. On Pi,
+replace `CLAUDE_CONFIG_DIR` with `PI_CODING_AGENT_DIR`; on Codex, with
 `CODEX_HOME`. The same substitution applies to every invocation below.
 
-1. Run the Tier 1 metadata script and write the changed-file lists,
-   each to a per-run-unique temporary file (always, before step 2):
+1. Read the Tier 1 signals file, `/sandbox/workspace/risk-tier1-signals.env`,
+   which the review pre-script collects on the host and delivers into
+   the sandbox. Each line is one KEY=VALUE signal. If the file exists
+   and is non-empty, set `TIER1_FILE` to its path and pass it to
+   `risk-score.sh` unmodified, including any UNKNOWN values.
+
+   If the file is missing, empty, or unreadable, or every signal in it
+   is UNKNOWN, Tier 1 collection
+   failed. `risk-score.sh` rejects a missing or empty tier1 file, so
+   write a per-run tier1 file with every Tier 1 signal set to UNKNOWN,
+   use it as `TIER1_FILE`, and set `degraded` to
+   `"tier1-input-missing"`:
    ```bash
    TIER1_FILE="$(mktemp /tmp/risk-tier1.XXXXXX.input)"
-   bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-tier1.sh" > "${TIER1_FILE}"
+   printf '%s=UNKNOWN\n' FILES_CHANGED LINES_CHANGED BLAST_RADIUS PROTECTED_PATH_COUNT SECURITY_SENSITIVE_COUNT CI_WORKFLOW_CHANGED DEPENDENCY_FILES_CHANGED TEST_FILE_RATIO AUTHOR_IS_BOT AUTHOR_IS_FIRST_TIME > "${TIER1_FILE}"
+   ```
+
+   Write the changed-file lists, each to a per-run-unique temporary
+   file (always, before step 2):
+   ```bash
    SAMPLE_FILE="$(mktemp /tmp/risk-score-sample.XXXXXX.input)"
    PR_FILES_FILE="$(mktemp /tmp/risk-pr-files.XXXXXX.input)"
    bash "${CLAUDE_CONFIG_DIR}/skills/pr-risk-assessment/scripts/risk-files.sh" "${SAMPLE_FILE}" "${PR_FILES_FILE}"
    ```
-   Pass the Tier 1 file to `risk-score.sh` unmodified, including any
-   UNKNOWN values.
 
 2. Evaluate Tier 2 (git history) signals per the linked skill's Tier 2
    procedure: run its git log commands in a
@@ -88,8 +101,7 @@ The invocation examples use Claude's config directory. On Pi, replace
    runtime config directory variable — `CLAUDE_CONFIG_DIR`,
    `PI_CODING_AGENT_DIR`, or `CODEX_HOME` for the active runtime —
    unset, `jq` unavailable), set `degraded` or omit `risk_assessment` —
-   never fabricate or hand-compute a score. #1672 tracks the durable
-   runtime-neutral fix.
+   never fabricate or hand-compute a score.
    Return the result as a raw JSON object (no markdown code fences).
 
 ## Output format
@@ -118,8 +130,8 @@ always skipped when no issue is linked).
 When prior risk assessment data is provided in the context (score,
 level, rationale from a previous run), anchor to the prior score:
 
-1. **Compare Tier 1 signals.** Run the Tier 1 script and compare the
-   current signals to the prior rationale's described characteristics.
+1. **Compare Tier 1 signals.** Read the Tier 1 signals file and compare
+   the current signals to the prior rationale's described characteristics.
 2. **If Tier 1 signals are unchanged** (same file count range, same
    protected path count, same dependency change status, same author
    type), preserve the prior score unless Tier 2 or Tier 3 signals
@@ -145,6 +157,6 @@ skill's step 8.
   `$(mktemp /tmp/risk-tier1.XXXXXX.input)`); every other file write
   is prohibited
 - Do not generate review findings
-- Do not read files beyond what is needed for git history analysis and
-  `pr_body_path`
+- Do not read files beyond the Tier 1 signals file, anything
+  needed for git history analysis and `pr_body_path`
 - Return raw JSON only — no markdown fences
