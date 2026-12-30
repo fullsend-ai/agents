@@ -95,7 +95,7 @@ _gitlab_code_api_with_status() {
 
 forge_validate_issue_url() {
   local url="${1:-${ISSUE_URL:-}}"
-  if [[ ! "${url}" =~ ^https://[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)+/-/issues/[0-9]+$ ]]; then
+  if [[ ! "${url}" =~ ^https://[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)+/-/(issues|work_items)/[0-9]+$ ]]; then
     echo "ERROR: ISSUE_URL does not match expected GitLab pattern: $(_gha_sanitize "${url}")" >&2
     return 1
   fi
@@ -107,19 +107,19 @@ forge_validate_issue_url() {
 forge_parse_issue_url() {
   local url="${1:-${ISSUE_URL:-}}"
   GITLAB_HOST=$(echo "${url}" | sed -E 's|^https://([^/:]+)/.*|\1|')
-  REPO_FULL_NAME=$(echo "${url}" | sed -E 's|^https://[^/]+/(.+)/-/issues/[0-9]+$|\1|')
+  REPO_FULL_NAME=$(echo "${url}" | sed -E 's#^https://[^/]+/(.+)/-/(issues|work_items)/[0-9]+$#\1#')
   REPO_ENCODED=$(printf '%s' "${REPO_FULL_NAME}" | jq -sRr @uri)
   ISSUE_NUMBER=$(basename "${url}")
 }
 
 forge_extract_repo_from_url() {
   local url="$1"
-  echo "${url}" | sed -E 's|^https://[^/]+/(.+)/-/issues/[0-9]+$|\1|'
+  echo "${url}" | sed -E 's#^https://[^/]+/(.+)/-/(issues|work_items)/[0-9]+$#\1#'
 }
 
 forge_extract_issue_from_url() {
   local url="$1"
-  echo "${url}" | sed -E 's|.*/issues/([0-9]+)$|\1|'
+  echo "${url}" | sed -E 's#.*/(issues|work_items)/([0-9]+)$#\2#'
 }
 
 # --- Label operations ---

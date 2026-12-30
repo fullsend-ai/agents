@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 86835)
-Total output lines: 8361
-
 #!/bin/bash
 # GENERATED from post-code.src.sh — DO NOT EDIT. Run: make script-build
 { # bundle-sh: parse-whole-file — the closing brace is the last line
@@ -1806,7 +1803,4629 @@ _post_failure_create_label() {
     --description "${description}" --color "B60205" --force >/dev/null
 }
 
-# Apply the last-resort label directly against the forg…46835 tokens truncated…could not be resolved for source '${head}' into target '${base}'" >&2
+# Apply the last-resort label directly against the forge API and report the
+# real exit status. Deliberately does not call forge_add_label or
+# forge_add_pr_label: those helpers are the best-effort production paths
+# (github-code-ops.lib.sh / gitlab-code-ops.lib.sh / github-fix-ops.lib.sh /
+# gitlab-fix-ops.lib.sh) and unconditionally swallow forge errors
+# (`2>/dev/null || true`), so a failure during the same outage that already
+# failed the retried comment would go unnoticed no matter how it's wrapped.
+# Always go straight to the direct API calls below, wrapped in
+# forge_retry_transient, so a persistent failure is actually surfaced.
+_post_failure_add_label() {
+  local label="$1"
+  local target="$2"
+  local number="$3"
+
+  if [ "${FULLSEND_FORGE:-}" = "gitlab" ]; then
+    if [ -z "${REPO_ENCODED:-}" ]; then
+      return 1
+    fi
+    local endpoint
+    if [ "${target}" = "pr" ]; then
+      endpoint="/projects/${REPO_ENCODED}/merge_requests/${number}"
+    else
+      endpoint="/projects/${REPO_ENCODED}/issues/${number}"
+    fi
+    if declare -F _gitlab_code_api >/dev/null 2>&1; then
+      forge_retry_transient _gitlab_code_api PUT "${endpoint}" \
+        --data-urlencode "add_labels=${label}" >/dev/null
+      return $?
+    fi
+    if declare -F _gitlab_api >/dev/null 2>&1; then
+      forge_retry_transient _gitlab_api PUT "${endpoint}" \
+        --data-urlencode "add_labels=${label}" >/dev/null
+      return $?
+    fi
+    return 1
+  fi
+
+  if [ "${target}" = "pr" ]; then
+    forge_retry_transient gh pr edit "${number}" --repo "${REPO_FULL_NAME}" \
+      --add-label "${label}" >/dev/null
+    return $?
+  fi
+  forge_retry_transient gh api "repos/${REPO_FULL_NAME}/issues/${number}/labels" \
+    -f "labels[]=${label}" --silent
+}
+
+# Last-resort discoverability when even the retried failure comment fails.
+# A label survives when every comment attempt is swallowed by a forge outage.
+_post_failure_apply_failed_label() {
+  local label="$1"
+  local target="${2:-issue}"
+  local number description
+
+  if [ "${target}" = "pr" ]; then
+    number="${PR_NUMBER:-}"
+    description="Fix agent post-script failed"
+  else
+    number="${ISSUE_NUMBER:-}"
+    description="Code agent post-script failed"
+  fi
+
+  if [ -z "${number}" ] || [ -z "${REPO_FULL_NAME:-}" ]; then
+    gha_echo warning "Cannot apply last-resort ${label} label (missing issue/PR number or repo)"
+    return 1
+  fi
+
+  gha_echo warning "Applying last-resort ${label} label so the failure is discoverable"
+
+  if ! _post_failure_create_label "${label}" "${description}"; then
+    gha_echo warning "Failed to create last-resort ${label} label (may already exist)"
+  fi
+
+  if _post_failure_add_label "${label}" "${target}" "${number}"; then
+    return 0
+  fi
+
+  # `number` may be the unvalidated raw env value on this path; escape it
+  # order-safely (not delete-based) before it reaches a workflow-command line.
+  local log_number
+  log_number="$(_forge_retry_sanitize "${number}")"
+  gha_echo warning "Failed to apply last-resort ${label} label to ${target} #${log_number}"
+  return 1
+}
+
+report_post_failure_to_issue() {
+  local exit_code="${1:-$?}"
+  local safe_issue_number
+
+  if [ "${CLEAN_ROOM_FATAL:-0}" = "1" ] || [ "${POST_FAILURE_REPORTED}" = "true" ]; then
+    return 0
+  fi
+  if [ "${GATE_OPEN:-0}" = "1" ] && declare -F gate_barrier >/dev/null 2>&1; then
+    gate_barrier
+  fi
+  POST_FAILURE_REPORTED=true
+
+  local category="${POST_FAILURE_CATEGORY:-post-script-error}"
+
+  # Preserve the agent's work before reporting. Called under `||` so a
+  # failing step inside the hook cannot abort the report under set -e.
+  if declare -F post_failure_capture_recovery >/dev/null 2>&1; then
+    post_failure_capture_recovery "${category}" || true
+  fi
+
+  local detail="${POST_FAILURE_DETAIL:-Post-code script failed before push or PR creation completed.}"
+  local body retry_label=""
+  # An external work item's comment can only reach Jira (see below), where
+  # a label is how to ask for the code agent (fullsend ADR 0096).
+  if [ "${EXTERNAL_WORK_ITEM:-false}" = "true" ]; then
+    retry_label="fs:code:ready"
+  fi
+  # REPO_FULL_NAME is required by post-code.src.sh setup.
+  # Reporting must not replace the original failure, even if rendering fails.
+  # shellcheck disable=SC2153
+  if ! body="$(build_post_failure_comment \
+    "code" "${exit_code}" "${category}" "${detail}" \
+    "${REPO_FULL_NAME}" "/fs-code" "${retry_label}")"; then
+    gha_echo warning "Could not build the post-code failure comment; see workflow logs"
+    return 0
+  fi
+
+  # An external tracker may have no corresponding target-forge issue. The
+  # workflow status notification remains the source-of-truth; do not guess a
+  # target issue number and risk commenting on unrelated work. A caller that
+  # can write to the tracker defines post_external_failure_comment
+  # (post-code does, for Jira); its result never changes this exit path.
+  if [ "${EXTERNAL_WORK_ITEM:-false}" = "true" ]; then
+    if declare -F post_external_failure_comment >/dev/null 2>&1 \
+       && post_external_failure_comment "${body}"; then
+      return 0
+    fi
+    gha_echo warning "Post-code failure for ${WORK_ITEM_KEY:-external work item}; see workflow logs"
+    return 0
+  fi
+
+  _post_failure_ensure_token
+
+  # ISSUE_NUMBER is required by post-code.src.sh for forge work items.
+  # shellcheck disable=SC2153
+  safe_issue_number="$(_sanitize_workflow_value "${ISSUE_NUMBER}")"
+
+  gha_echo warning "Posting failure comment to issue #${safe_issue_number}..."
+  if declare -F forge_post_issue_comment >/dev/null 2>&1; then
+    if ! forge_retry_transient forge_post_issue_comment "${body}"; then
+      gha_echo warning "Failed to post error comment to issue #${safe_issue_number}"
+      _post_failure_apply_failed_label "fs:code:failed" "issue" || true
+    fi
+  else
+    if ! forge_retry_transient gh issue comment "${ISSUE_NUMBER}" \
+      --repo "${REPO_FULL_NAME}" \
+      --body "${body}"; then
+      gha_echo warning "Failed to post error comment to issue #${safe_issue_number}"
+      _post_failure_apply_failed_label "fs:code:failed" "issue" || true
+    fi
+  fi
+}
+
+report_post_failure_to_pr() {
+  local exit_code="${1:-$?}"
+  local safe_pr_number
+
+  if [ "${CLEAN_ROOM_FATAL:-0}" = "1" ] || [ "${POST_FAILURE_REPORTED}" = "true" ]; then
+    return 0
+  fi
+  if [ "${GATE_OPEN:-0}" = "1" ] && declare -F gate_barrier >/dev/null 2>&1; then
+    gate_barrier
+  fi
+  POST_FAILURE_REPORTED=true
+
+  _post_failure_ensure_token
+
+  local category="${POST_FAILURE_CATEGORY:-post-script-error}"
+
+  # Preserve the agent's work before reporting. Called under `||` so a
+  # failing step inside the hook cannot abort the report under set -e.
+  if declare -F post_failure_capture_recovery >/dev/null 2>&1; then
+    post_failure_capture_recovery "${category}" || true
+  fi
+
+  local detail="${POST_FAILURE_DETAIL:-Post-fix script failed before push or PR update completed.}"
+  local body
+  safe_pr_number="$(_sanitize_workflow_value "${PR_NUMBER}")"
+  # PR_NUMBER and REPO_FULL_NAME are required by post-fix.src.sh before sourcing.
+  # shellcheck disable=SC2153
+  body="$(build_post_failure_comment \
+    "fix" "${exit_code}" "${category}" "${detail}" \
+    "${REPO_FULL_NAME}" "/fs-fix")"
+
+  gha_echo warning "Posting failure comment to PR #${safe_pr_number}..."
+  if declare -F forge_post_pr_comment >/dev/null 2>&1; then
+    if ! forge_retry_transient forge_post_pr_comment "${PR_NUMBER}" "${body}"; then
+      gha_echo warning "Failed to post error comment to PR #${safe_pr_number}"
+      _post_failure_apply_failed_label "fs:fix:failed" "pr" || true
+    fi
+  else
+    if ! forge_retry_transient gh pr comment "${PR_NUMBER}" \
+      --repo "${REPO_FULL_NAME}" \
+      --body "${body}"; then
+      gha_echo warning "Failed to post error comment to PR #${safe_pr_number}"
+      _post_failure_apply_failed_label "fs:fix:failed" "pr" || true
+    fi
+  fi
+}
+
+post_fail_to_issue() {
+  local category="$1"
+  local detail="${2:-}"
+  set_post_failure "${category}" "${detail}"
+  report_post_failure_to_issue 1
+  exit 1
+}
+
+post_fail_to_pr() {
+  local category="$1"
+  local detail="${2:-}"
+  set_post_failure "${category}" "${detail}"
+  report_post_failure_to_pr 1
+  exit 1
+}
+# END bundled: lib/post-failure-report.lib.sh
+# shellcheck source=lib/gitleaks-install.lib.sh
+# BEGIN bundled: lib/gitleaks-install.lib.sh
+# gitleaks-install.lib.sh — Verified gitleaks install and scan helpers.
+# shellcheck shell=bash
+
+[[ -n "${GITLEAKS_INSTALL_SH_LOADED:-}" ]] && return 0
+GITLEAKS_INSTALL_SH_LOADED=1
+
+GITLEAKS_VERSION="8.30.1"
+_GITLEAKS_TRUSTED_BIN=""
+_GITLEAKS_WORKDIR=""
+
+gitleaks_sha256() {
+  case "$1" in
+    linux_x64)    echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb" ;;
+    linux_arm64)  echo "e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080" ;;
+    darwin_x64)   echo "dfe101a4db2255fc85120ac7f3d25e4342c3c20cf749f2c20a18081af1952709" ;;
+    darwin_arm64) echo "b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5" ;;
+    *) return 1 ;;
+  esac
+}
+
+resolve_platform() {
+  local os="" arch=""
+  os="$(uname -s)"; arch="$(uname -m)"
+  case "${os}" in Linux) os="linux" ;; Darwin) os="darwin" ;; *) echo "::error::Unsupported OS for gitleaks: ${os}" >&2; return 1 ;; esac
+  case "${arch}" in x86_64|amd64) arch="x64" ;; aarch64|arm64) arch="arm64" ;; *) echo "::error::Unsupported architecture for gitleaks: ${arch}" >&2; return 1 ;; esac
+  echo "${os}_${arch}"
+}
+
+verify_checksum() {
+  local file="$1" expected="$2" hash="" tool=""
+  [[ -f "${file}" && ! -L "${file}" ]] || return 1
+  if tool="$(command -p -v sha256sum 2>/dev/null)" && [[ "${tool}" == /* ]]; then
+    read -r hash _ < <("${tool}" -- "${file}" 2>/dev/null) || return 1
+  elif tool="$(command -p -v shasum 2>/dev/null)" && [[ "${tool}" == /* ]]; then
+    read -r hash _ < <("${tool}" -a 256 -- "${file}" 2>/dev/null) || return 1
+  else
+    echo "::error::Neither sha256sum nor shasum found — cannot verify gitleaks checksum" >&2
+    return 1
+  fi
+  [[ "${hash}" == "${expected}" ]]
+}
+
+_gitleaks_trusted_path_bin() {
+  local bin=""
+  if declare -F trusted_tool_path >/dev/null 2>&1; then
+    bin="$(trusted_tool_path gitleaks 2>/dev/null || true)"
+  else
+    bin="$(type -P gitleaks 2>/dev/null || true)"
+    case "${bin}" in /*) ;; *) return 1 ;; esac
+    if (( EUID != 0 )) && [[ -O "${bin}" || -w "${bin}" || -w "${bin%/*}" ]]; then return 1; fi
+  fi
+  [[ -n "${bin}" && -x "${bin}" ]] || return 1
+  printf '%s\n' "${bin}"
+}
+
+_gitleaks_download_tarball() {
+  local platform="$1" checksum="$2" dest="$3" tmp=""
+  tmp="$(mktemp "${TMPDIR:-/tmp}/gitleaks-dl.XXXXXX")" || return 1
+  if ! curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_${platform}.tar.gz" -o "${tmp}" \
+     || ! verify_checksum "${tmp}" "${checksum}"; then
+    rm -f "${tmp}"
+    echo "::error::Failed to download and verify gitleaks v${GITLEAKS_VERSION} (${platform})" >&2
+    return 1
+  fi
+  mv -f -- "${tmp}" "${dest}" || { rm -f "${tmp}"; return 1; }
+}
+
+gitleaks_bin() {
+  if [[ -n "${_GITLEAKS_TRUSTED_BIN}" && -x "${_GITLEAKS_TRUSTED_BIN}" ]]; then
+    printf '%s\n' "${_GITLEAKS_TRUSTED_BIN}"; return 0
+  fi
+  local path_bin="" ver=""
+  path_bin="$(_gitleaks_trusted_path_bin || true)"
+  if [[ -n "${path_bin}" ]] && ver="$("${path_bin}" version 2>/dev/null)" && [[ "${ver}" == "${GITLEAKS_VERSION}" ]]; then
+    _GITLEAKS_TRUSTED_BIN="${path_bin}"; printf '%s\n' "${path_bin}"; return 0
+  fi
+  local out_dir="${HOME}/.gitleaks-bin" out="${HOME}/.gitleaks-bin/gitleaks"
+  if [[ -f "${out}" && ! -L "${out}" && -x "${out}" ]]; then
+    printf '%s\n' "${out}"; return 0
+  fi
+  local platform="" checksum="" cache_dir="" cached="" dl_tmp="" tar_src="" ver=""
+  platform="$(resolve_platform)" || return 1
+  checksum="$(gitleaks_sha256 "${platform}" || true)"
+  [[ -n "${checksum}" ]] || { echo "::error::No gitleaks checksum for platform: ${platform}" >&2; return 1; }
+
+  local cache_root="${_CLEAN_ROOM_HOME:-${HOME}}/.cache"
+  cache_dir="${cache_root}/fullsend"
+  cached="${cache_dir}/gitleaks_${GITLEAKS_VERSION}_${platform}.tar.gz"
+  dl_tmp="$(mktemp "${TMPDIR:-/tmp}/gitleaks-tb.XXXXXX")" || return 1
+  if [[ -f "${cached}" && ! -L "${cached}" ]] && cp -- "${cached}" "${dl_tmp}" 2>/dev/null && verify_checksum "${dl_tmp}" "${checksum}"; then
+    tar_src="${dl_tmp}"
+  else
+    _gitleaks_download_tarball "${platform}" "${checksum}" "${dl_tmp}" || { rm -f "${dl_tmp}"; return 1; }
+    tar_src="${dl_tmp}"
+    if [[ ! -L "${cache_root}" && ! -L "${cache_dir}" ]] && mkdir -p "${cache_dir}" 2>/dev/null && [[ -d "${cache_dir}" && ! -L "${cache_dir}" ]]; then
+      local _ctmp=""
+      if _ctmp="$(mktemp "${cache_dir}/gitleaks.XXXXXX" 2>/dev/null)"; then
+        { cp -- "${dl_tmp}" "${_ctmp}" 2>/dev/null && mv -f -- "${_ctmp}" "${cached}" 2>/dev/null; } || rm -f "${_ctmp}"
+      fi
+    fi
+  fi
+
+  { mkdir -p "${out_dir}" && chmod 700 "${out_dir}" 2>/dev/null; } || true
+  if ! tar xzf "${tar_src}" -C "${out_dir}" gitleaks || [[ ! -f "${out}" || -L "${out}" || ! -x "${out}" ]]; then
+    if [[ -n "${dl_tmp}" ]]; then rm -f "${dl_tmp}"; fi
+    rm -f "${out}"
+    echo "::error::Failed to extract gitleaks v${GITLEAKS_VERSION}" >&2
+    return 1
+  fi
+  if [[ -n "${dl_tmp}" ]]; then rm -f "${dl_tmp}"; fi
+  ver="$("${out}" version 2>/dev/null || true)"
+  if [[ "${ver}" != "${GITLEAKS_VERSION}" ]]; then
+    rm -f "${out}"
+    echo "::error::Extracted gitleaks reports '${ver}', expected ${GITLEAKS_VERSION}" >&2
+    return 1
+  fi
+  printf '%s\n' "${out}"
+}
+
+install_gitleaks() {
+  local path_bin="" ver="" bin=""
+  _GITLEAKS_TRUSTED_BIN=""
+  path_bin="$(_gitleaks_trusted_path_bin || true)"
+  if [[ -n "${path_bin}" ]] && ver="$("${path_bin}" version 2>/dev/null)" && [[ "${ver}" == "${GITLEAKS_VERSION}" ]]; then
+    _GITLEAKS_TRUSTED_BIN="${path_bin}"
+    GITLEAKS_BIN="${path_bin}"
+    return 0
+  fi
+  echo "Installing gitleaks v${GITLEAKS_VERSION}..."
+  bin="$(gitleaks_bin)" || return 1
+  # shellcheck disable=SC2034
+  GITLEAKS_BIN="${bin}"
+}
+
+_gitleaks_abs_source() {
+  local s="$1" d=""
+  if [[ "${s}" == /* ]]; then printf '%s' "${s}"; return 0; fi
+  if [[ -d "${s}" ]]; then cd -- "${s}" 2>/dev/null && pwd -P; return; fi
+  case "${s}" in */*) d="${s%/*}" ;; *) d="." ;; esac
+  d="$(cd -- "${d}" 2>/dev/null && pwd -P)" || return 1
+  printf '%s/%s' "${d%/}" "${s##*/}"
+}
+
+_gitleaks_has_ctrl() {
+  if declare -F _cr_has_ctrl >/dev/null 2>&1; then _cr_has_ctrl "$1"; return; fi
+  [[ "$1" == *[[:cntrl:]]* ]]
+}
+
+# Look up a path in a git commit tree from the repository root. Prints the blob
+# OID and returns 0 when the entry exists and is a regular blob (100644 or
+# 100755); returns 2 when the entry is absent; returns 1 when the entry exists
+# with any non-regular mode (symlink, tree, gitlink); returns 3 when git ls-tree
+# itself fails.
+_gitleaks_target_blob() {
+  local repo="$1" sha="$2" path="$3" rec="" extra="" mode="" type="" oid="" found=""
+  local _ls_tmp=""
+  _ls_tmp="$(mktemp "${TMPDIR:-/tmp}/gl-ls.XXXXXX")" || return 3
+  if ! git -C "${repo}" --literal-pathspecs ls-tree --full-tree -z "${sha}" -- "${path}" > "${_ls_tmp}" 2>/dev/null; then
+    rm -f "${_ls_tmp}"; return 3
+  fi
+  if ! IFS= read -r -d '' rec < "${_ls_tmp}"; then
+    rm -f "${_ls_tmp}"; return 2
+  fi
+  if IFS= read -r -d '' _ && IFS= read -r -d '' extra; then
+    :
+  fi < "${_ls_tmp}"
+  rm -f "${_ls_tmp}"
+  [[ -z "${extra}" ]] || return 1
+  found="${rec#*$'\t'}"
+  [[ "${found}" == "${path}" ]] || return 1
+  read -r mode type oid <<< "${rec%%$'\t'*}"
+  [[ "${type}" == "blob" && ( "${mode}" == "100644" || "${mode}" == "100755" ) ]] || return 1
+  printf '%s\n' "${oid}"
+}
+
+_gitleaks_extract_extend_paths() {
+  local cfg="$1" line="" val=""
+  local dq_re='^[[:space:]]*path[[:space:]]*=[[:space:]]*"([^"]*)"'
+  local sq_re="^[[:space:]]*path[[:space:]]*=[[:space:]]*'([^']*)'"
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    if [[ "${line}" =~ ${dq_re} ]]; then
+      val="${BASH_REMATCH[1]}"
+      [[ -n "${val}" ]] && printf '%s\n' "${val}"
+    elif [[ "${line}" =~ ${sq_re} ]]; then
+      val="${BASH_REMATCH[1]}"
+      [[ -n "${val}" ]] && printf '%s\n' "${val}"
+    fi
+  done < "${cfg}"
+}
+
+_gitleaks_valid_extend_path() {
+  local p="$1"
+  [[ -n "${p}" && "${p}" != /* ]] || return 1
+  _gitleaks_has_ctrl "${p}" && return 1
+  case "/${p}/" in */../*) return 1 ;; esac
+  return 0
+}
+
+_gitleaks_stage_extend_blob() {
+  local repo="$1" sha="$2" rel="$3" ext_dir="$4" oid=""
+  while [[ "${rel}" == ./* ]]; do rel="${rel#./}"; done
+  _gitleaks_valid_extend_path "${rel}" || return 1
+  oid="$(_gitleaks_target_blob "${repo}" "${sha}" "${rel}")" || return 1
+  if [[ "${rel}" == */* ]]; then
+    mkdir -p -- "${ext_dir}/${rel%/*}" || return 1
+  fi
+  git -C "${repo}" cat-file blob "${oid}" > "${ext_dir}/${rel}" || return 1
+}
+
+gitleaks() {
+  local bin="" wd="" run_wd="" has_cfg=0 has_ign=0 i=0 rc=0 src=""
+  bin="$(gitleaks_bin)" || return 1
+  if [[ "${1:-}" == "version" ]]; then "${bin}" "$@"; return; fi
+  local -a args=("$@")
+  for (( i = 0; i < ${#args[@]}; i++ )); do
+    case "${args[i]}" in
+      --config|-c|--config=*) has_cfg=1 ;;
+      --gitleaks-ignore-path|--gitleaks-ignore-path=*) has_ign=1 ;;
+      --source)
+        if (( i + 1 < ${#args[@]} )) && src="$(_gitleaks_abs_source "${args[i+1]}")"; then args[i+1]="${src}"; fi ;;
+      --source=*)
+        if src="$(_gitleaks_abs_source "${args[i]#--source=}")"; then args[i]="--source=${src}"; fi ;;
+    esac
+  done
+  wd="$(mktemp -d "${TMPDIR:-/tmp}/gl-wd.XXXXXX")" || return 1
+  if (( ! has_cfg )); then printf '[extend]\nuseDefault = true\n' > "${wd}/default.toml"; args+=(--config "${wd}/default.toml"); fi
+  if (( ! has_ign )); then : > "${wd}/empty.ignore"; args+=(--gitleaks-ignore-path "${wd}/empty.ignore"); fi
+  run_wd="${_GITLEAKS_WORKDIR:-${wd}}"
+  ( cd "${run_wd}" && "${bin}" "${args[@]}" ) || rc=$?
+  rm -rf "${wd}"
+  return "${rc}"
+}
+
+gitleaks_code_scan() {
+  local cd_tmp="" ext_dir="" repo="${_GITLEAKS_POLICY_REPO:-.}" i=0 rc=0
+  local cfg_oid="" cfg_rc=0 ign_oid="" ign_rc=0 rel="" l1=""
+  local -a args=("$@") extra=() l1_files=()
+  if [[ -z "${_GITLEAKS_POLICY_REPO:-}" ]]; then
+    for (( i = 0; i < ${#args[@]}; i++ )); do
+      case "${args[i]}" in
+        --source) if (( i + 1 < ${#args[@]} )); then repo="${args[i+1]}"; fi ;;
+        --source=*) repo="${args[i]#--source=}" ;;
+      esac
+    done
+  fi
+  if [[ "${TRUSTED_TARGET_SHA:-}" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+    cd_tmp="$(mktemp -d "${TMPDIR:-/tmp}/gl-cfg.XXXXXX")" || return 1
+    ext_dir="${cd_tmp}/wd"
+    mkdir -p "${ext_dir}" || { rm -rf "${cd_tmp}"; return 1; }
+    cfg_oid="$(_gitleaks_target_blob "${repo}" "${TRUSTED_TARGET_SHA}" ".gitleaks.toml")" || cfg_rc=$?
+    if (( cfg_rc == 0 )); then
+      if ! git -C "${repo}" cat-file blob "${cfg_oid}" > "${cd_tmp}/repo.toml"; then
+        rm -rf "${cd_tmp}"; return 1
+      fi
+      extra+=(--config "${cd_tmp}/repo.toml")
+      while IFS= read -r rel; do
+        while [[ "${rel}" == ./* ]]; do rel="${rel#./}"; done
+        if _gitleaks_stage_extend_blob "${repo}" "${TRUSTED_TARGET_SHA}" "${rel}" "${ext_dir}"; then
+          l1_files+=("${rel}")
+        fi
+      done < <(_gitleaks_extract_extend_paths "${cd_tmp}/repo.toml")
+      for l1 in ${l1_files[@]+"${l1_files[@]}"}; do
+        while IFS= read -r rel; do
+          while [[ "${rel}" == ./* ]]; do rel="${rel#./}"; done
+          if [[ ! -e "${ext_dir}/${rel}" ]]; then
+            _gitleaks_stage_extend_blob "${repo}" "${TRUSTED_TARGET_SHA}" "${rel}" "${ext_dir}" || true
+          fi
+        done < <(_gitleaks_extract_extend_paths "${ext_dir}/${l1}")
+      done
+    elif (( cfg_rc == 3 )); then
+      printf 'could not read .gitleaks.toml from the target branch commit\n' >&2
+      rm -rf "${cd_tmp}"; return 1
+    elif (( cfg_rc != 2 )); then
+      printf '.gitleaks.toml must be a regular file on the target branch; replace a symlink with the file itself\n' >&2
+      rm -rf "${cd_tmp}"; return 1
+    fi
+    ign_oid="$(_gitleaks_target_blob "${repo}" "${TRUSTED_TARGET_SHA}" ".gitleaksignore")" || ign_rc=$?
+    if (( ign_rc == 0 )); then
+      if ! git -C "${repo}" cat-file blob "${ign_oid}" > "${cd_tmp}/repo.ignore"; then
+        rm -rf "${cd_tmp}"; return 1
+      fi
+      extra+=(--gitleaks-ignore-path "${cd_tmp}/repo.ignore")
+    elif (( ign_rc == 3 )); then
+      printf 'could not read .gitleaksignore from the target branch commit\n' >&2
+      rm -rf "${cd_tmp}"; return 1
+    elif (( ign_rc != 2 )); then
+      printf '.gitleaksignore must be a regular file on the target branch; replace a symlink with the file itself\n' >&2
+      rm -rf "${cd_tmp}"; return 1
+    fi
+  fi
+  _GITLEAKS_WORKDIR="${ext_dir}" gitleaks "$@" ${extra[@]+"${extra[@]}"} || rc=$?
+  if [[ -n "${cd_tmp}" ]]; then rm -rf "${cd_tmp}"; fi
+  return "${rc}"
+}
+
+gitleaks_range_scan() {
+  local log_opts="$1" repo="${2:-.}" repo_abs="" scan_src="" out="" rc=0
+  local -a opt_arr=()
+  repo_abs="$(cd -- "${repo}" 2>/dev/null && pwd -P)" || return 1
+  read -r -a opt_arr <<< "${log_opts}"
+  if ! git -C "${repo_abs}" log -p --text ${opt_arr[@]+"${opt_arr[@]}"} >/dev/null 2>&1; then
+    echo "::error::gitleaks_range_scan: git log failed for ${log_opts}" >&2
+    return 1
+  fi
+  scan_src="$(mktemp -d "${TMPDIR:-/tmp}/gl-src.XXXXXX")" || return 1
+  printf 'gitdir: %s/.git\n' "${repo_abs}" > "${scan_src}/.git"
+  out="$(
+    c="${GIT_CONFIG_COUNT:-0}"; [[ "${c}" =~ ^[0-9]+$ ]] || c=0
+    export "GIT_CONFIG_KEY_${c}=safe.directory" "GIT_CONFIG_VALUE_${c}=${scan_src}"
+    export "GIT_CONFIG_KEY_$((c + 1))=safe.directory" "GIT_CONFIG_VALUE_$((c + 1))=${repo_abs}/.git"
+    export "GIT_CONFIG_COUNT=$((c + 2))"
+    _GITLEAKS_POLICY_REPO="${repo_abs}" \
+      gitleaks_code_scan detect --source "${scan_src}" --log-opts="--text ${log_opts}" --redact 2>&1
+  )" || rc=$?
+  rm -rf "${scan_src}"
+  if [[ -n "${out}" ]]; then printf '%s\n' "${out}"; fi
+  if (( rc != 0 )) || [[ "${out}" == *"stderr is not empty"* ]]; then return 1; fi
+  return 0
+}
+
+# Scan optional public text with built-in rules, not repository policy.
+# Uses gitleaks() (private working directory, explicit default config and
+# empty ignore path) and discards both streams so errors never echo input.
+# Return 0 for clean text, 2 for findings, other nonzero for scan/setup errors.
+scan_public_text() {
+  local scan_dir="" rc=0
+  scan_dir="$(mktemp -d "${TMPDIR:-/tmp}/pub-scan.XXXXXX")" || return 1
+  printf '%s\n' "$1" > "${scan_dir}/text" || { rm -rf "${scan_dir}"; return 1; }
+  gitleaks detect --source "${scan_dir}/text" --no-git --redact --exit-code 2 \
+    --ignore-gitleaks-allow >/dev/null 2>&1 || rc=$?
+  rm -rf "${scan_dir}"
+  return "${rc}"
+}
+# END bundled: lib/gitleaks-install.lib.sh
+# shellcheck source=lib/recovery-patch.lib.sh
+# BEGIN bundled: lib/recovery-patch.lib.sh
+# recovery-patch.lib.sh — Preserve agent work as a recovery patch when a
+# post-script fails before the branch reaches the remote.
+#
+# Source from post-code.src.sh / post-fix.src.sh:
+#   source "${SCRIPT_DIR_POST}/lib/recovery-patch.lib.sh"
+#
+# Provides the snapshot, secret scan, safe write and README logic shared by
+# both post-scripts, plus the helpers it needs (trusted_git,
+# is_agent_artifact_path, scan_public_text). Each caller keeps its own
+# post_failure_capture_recovery hook: it decides when recovery applies and
+# which commit is the trusted baseline, then calls recovery_capture.
+#
+# Requires RUN_DIR (the run output directory) and a cwd inside the
+# extracted repo, with git_graph_policy_init already applied.
+
+# shellcheck shell=bash
+
+[[ -n "${RECOVERY_PATCH_SH_LOADED:-}" ]] && return 0
+RECOVERY_PATCH_SH_LOADED=1
+
+# shellcheck source=post-failure-report.lib.sh
+# (already bundled: lib/post-failure-report.lib.sh)
+# shellcheck source=gitleaks-install.lib.sh
+# (already bundled: lib/gitleaks-install.lib.sh)
+
+# Agent working directories are never agent work.
+# .fullsend-cache/ is fullsend's own fetch cache (e.g.
+# .fullsend/.fullsend-cache/), written by `fullsend run`, not agent work.
+AGENT_ARTIFACT_PATTERNS=".agentready/ .fullsend-workspace/ .fullsend-cache/"
+
+is_agent_artifact_path() {
+  local file="$1"
+  local pattern dir
+  for pattern in ${AGENT_ARTIFACT_PATTERNS}; do
+    dir="${pattern%/}"
+    case "${file}" in
+      "${dir}"/*|"${dir}") return 0 ;;
+      */"${dir}"/*|*/"${dir}") return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# Run pinned git for recovery snapshots: git_sanitize already stripped repo
+# filter drivers and the exported pins disable hooks and fsmonitor. Empty the
+# LFS filter only when no trusted git-lfs is available; with a trusted git-lfs
+# the exported pins already route LFS through it.
+trusted_git() {
+  local -a cfg=(-c status.showUntrackedFiles=all)
+  if ! { declare -F trusted_tool_path >/dev/null 2>&1 && trusted_tool_path git-lfs >/dev/null 2>&1; }; then
+    cfg+=(-c filter.lfs.clean= -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false)
+  fi
+  git "${cfg[@]}" "$@"
+}
+
+_REC_INIT_RUN_DIR="" _REC_PRE_DIR=0 _REC_PRE_DIR_LINK=0 _REC_PRE_PATCH=0 _REC_PRE_README=0 _REC_WRITTEN=0
+
+recovery_init_run_dir() {
+  _REC_INIT_RUN_DIR="${RUN_DIR:-}"
+  _REC_PRE_DIR=0 _REC_PRE_DIR_LINK=0 _REC_PRE_PATCH=0 _REC_PRE_README=0 _REC_WRITTEN=0
+  [[ -n "${_REC_INIT_RUN_DIR}" ]] || return 0
+  local rec_dir="${_REC_INIT_RUN_DIR%/}/recovery"
+  if [[ -L "${rec_dir}" ]]; then
+    _REC_PRE_DIR=1 _REC_PRE_DIR_LINK=1
+    return 0
+  fi
+  if [[ -e "${rec_dir}" ]]; then _REC_PRE_DIR=1; fi
+  if [[ -e "${rec_dir}/agent-work.patch" || -L "${rec_dir}/agent-work.patch" ]]; then
+    _REC_PRE_PATCH=1
+  fi
+  if [[ -e "${rec_dir}/README.md" || -L "${rec_dir}/README.md" ]]; then
+    _REC_PRE_README=1
+  fi
+}
+
+recovery_cleanup_unwritten() {
+  [[ -n "${_REC_INIT_RUN_DIR}" && "${_REC_WRITTEN}" -eq 0 ]] || return 0
+  [[ ! -L "${_REC_INIT_RUN_DIR}" ]] || return 0
+  local real_run="" rec_dir="${_REC_INIT_RUN_DIR%/}/recovery" real_rec=""
+  real_run="$(cd -P -- "${_REC_INIT_RUN_DIR}" 2>/dev/null && pwd -P)" || return 0
+  [[ "${real_run}" == "${_REC_INIT_RUN_DIR}" ]] || return 0
+  if [[ -L "${rec_dir}" ]]; then
+    if (( ! _REC_PRE_DIR_LINK )); then rm -f -- "${rec_dir}" 2>/dev/null || true; fi
+    return 0
+  fi
+  [[ -d "${rec_dir}" ]] || return 0
+  real_rec="$(cd -P -- "${rec_dir}" 2>/dev/null && pwd -P)" || return 0
+  [[ "${real_rec}" == "${real_run%/}/recovery" ]] || return 0
+  local rm_patch=0 rm_readme=0
+  if (( ! _REC_PRE_PATCH )) && [[ -e "${rec_dir}/agent-work.patch" || -L "${rec_dir}/agent-work.patch" ]]; then
+    rm_patch=1
+  fi
+  if (( ! _REC_PRE_README )) && [[ -e "${rec_dir}/README.md" || -L "${rec_dir}/README.md" ]]; then
+    rm_readme=1
+  fi
+  (( rm_patch || rm_readme )) || return 0
+  chmod u+rwx -- "${rec_dir}" 2>/dev/null || true
+  if (( rm_patch )); then
+    if [[ -d "${rec_dir}/agent-work.patch" && ! -L "${rec_dir}/agent-work.patch" ]]; then
+      find "${rec_dir}/agent-work.patch" -type d -exec chmod u+rwx -- {} + 2>/dev/null || true
+    fi
+    rm -rf -- "${rec_dir}/agent-work.patch" 2>/dev/null || true
+  fi
+  if (( rm_readme )); then
+    if [[ -d "${rec_dir}/README.md" && ! -L "${rec_dir}/README.md" ]]; then
+      find "${rec_dir}/README.md" -type d -exec chmod u+rwx -- {} + 2>/dev/null || true
+    fi
+    rm -rf -- "${rec_dir}/README.md" 2>/dev/null || true
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Recovery patch (failure path)
+#
+# Until the branch reaches the remote, the agent's work exists only in the
+# extracted repo, which is discarded with the runner. On failure, snapshot
+# it — commits, staged, modified and untracked files (minus agent working
+# directories) before any pre-commit hook runs, or committed HEAD only once
+# a hook has run — as a binary-safe patch against the caller's baseline,
+# written to ${RUN_DIR}/recovery/. RUN_DIR is inside the run output
+# directory, which the workflow uploads as an artifact only when
+# artifacts.content is all (metadata and none exclude it). The patch is
+# secret-scanned first; when the scan does not pass, or the failure itself
+# was a secret-scan block, the patch is withheld and only the changed paths
+# are reported.
+#
+# Callers' post_failure_capture_recovery hooks run under `|| true`, so set -e
+# is not in effect here and every step checks its own status. These helpers
+# set POST_FAILURE_RECOVERY_NOTE and, when the patch was written,
+# POST_FAILURE_RECOVERY_PATCH.
+# ---------------------------------------------------------------------------
+recovery_unavailable() {
+  gha_echo warning "Recovery patch not saved: $1"
+  POST_FAILURE_RECOVERY_NOTE="**Recovered work:** not saved — $1. The extracted repo is discarded with the runner."
+}
+
+# Indent a path list as a Markdown code block, capped at
+# POST_FAILURE_DETAIL_MAX_LINES entries.
+recovery_path_block() {
+  local paths max total
+  paths="$(sanitize_failure_detail "$1" 0)"
+  total="$(printf '%s\n' "${paths}" | wc -l | tr -d ' ')"
+  max="${POST_FAILURE_DETAIL_MAX_LINES}"
+  if [ "${max}" -le 0 ]; then
+    max="${total}"
+  fi
+  printf '%s\n' "${paths}" | head -n "${max}" | sed 's/^/    /'
+  if [ "${total}" -gt "${max}" ]; then
+    printf '    ... %s more not shown\n' "$((total - max))"
+  fi
+}
+
+# Copy the patch and README into <out_dir> (${RUN_DIR}/recovery) without
+# following repository-controlled symlinks. RUN_DIR can sit inside the
+# extracted repo (REPO_DIR=. or ..), so the agent's tree may carry a
+# `recovery` symlink, or symlinked agent-work.patch / README.md entries
+# inside a real recovery directory, that would redirect these writes outside
+# the run output. Refuse a symlinked or escaping directory, and unlink any
+# existing destination (rm removes a symlink itself, never its target)
+# before copying to a path that is confirmed to be free.
+recovery_install_files() {
+  local out_dir="$1" patch="$2" readme="$3"
+  local real_run real_out name
+  [ ! -L "${RUN_DIR}" ] || return 1
+  real_run="$(cd -P -- "${RUN_DIR}" 2>/dev/null && pwd -P)" || return 1
+  [ "${real_run}" = "${RUN_DIR}" ] || return 1
+  [ ! -L "${out_dir}" ] || return 1
+  mkdir -p -- "${out_dir}" || return 1
+  [ ! -L "${out_dir}" ] || return 1
+  real_out="$(cd -P -- "${out_dir}" 2>/dev/null && pwd -P)" || return 1
+  [ "${real_out}" = "${real_run%/}/recovery" ] || return 1
+  for name in agent-work.patch README.md; do
+    rm -f -- "${out_dir}/${name}" 2>/dev/null || true
+    if [ -e "${out_dir}/${name}" ] || [ -L "${out_dir}/${name}" ]; then
+      return 1
+    fi
+  done
+  cp -- "${patch}" "${out_dir}/agent-work.patch" || return 1
+  cp -- "${readme}" "${out_dir}/README.md" || return 1
+  _REC_WRITTEN=1
+}
+
+# Usage: recovery_snapshot <category> <base> <work_dir> <kind> <ref>
+#   kind — code | fix (which post-script failed)
+#   ref  — the work item key (code) or pull request number (fix)
+recovery_snapshot() {
+  local category="$1" base="$2" work_dir="$3" kind="$4" ref="$5"
+  local index="${work_dir}/index" patch="${work_dir}/agent-work.patch"
+  local path tree rc artifacts=()
+
+  local subject recover_branch finish manual_publish
+  if [ "${kind}" = "fix" ]; then
+    subject="pull request #${ref}"
+    recover_branch="recover-fix-${ref}"
+    finish="Then push the commit to the pull request's branch."
+    manual_publish="Apply the patch and push it to the pull request manually"
+  else
+    subject="work item ${ref}"
+    recover_branch="recover-${ref}"
+    finish="Then push the branch and open a pull request."
+    manual_publish="Apply the patch and open the pull request manually"
+  fi
+
+  # After a gate has run (GATE_RAN=1), snapshot HEAD only so the patch holds
+  # solely what the push would have sent (never hook worktree or index edits).
+  # Before any gate ran (GATE_RAN=0), keep uncommitted and untracked work.
+  if [ "${GATE_RAN:-0}" = "1" ]; then
+    if ! GIT_INDEX_FILE="${index}" trusted_git read-tree HEAD >/dev/null 2>&1; then
+      recovery_unavailable "git could not snapshot the working tree"
+      return 0
+    fi
+  else
+    local real_index
+    real_index="$(trusted_git rev-parse --git-path index 2>/dev/null)" || real_index=""
+    if [ -z "${real_index}" ] || [ ! -f "${real_index}" ] || [ -L "${real_index}" ] || ! cp "${real_index}" "${index}" 2>/dev/null; then
+      rm -f "${index}"
+      if ! GIT_INDEX_FILE="${index}" trusted_git read-tree HEAD >/dev/null 2>&1; then
+        recovery_unavailable "git could not snapshot the working tree"
+        return 0
+      fi
+    fi
+    if ! GIT_INDEX_FILE="${index}" trusted_git add -A -- . >/dev/null 2>&1; then
+      recovery_unavailable "git could not snapshot the working tree"
+      return 0
+    fi
+  fi
+  while IFS= read -r -d '' path; do
+    if is_agent_artifact_path "${path}"; then
+      artifacts+=("${path}")
+    fi
+  done < <(GIT_INDEX_FILE="${index}" trusted_git diff-index --cached --name-only -z "${base}" 2>/dev/null)
+  if [ "${#artifacts[@]}" -gt 0 ] \
+     && ! GIT_INDEX_FILE="${index}" GIT_LITERAL_PATHSPECS=1 trusted_git rm --cached -r -q \
+       --ignore-unmatch -- "${artifacts[@]}" >/dev/null 2>&1; then
+    recovery_unavailable "git could not exclude agent working directories"
+    return 0
+  fi
+  if ! tree="$(GIT_INDEX_FILE="${index}" trusted_git write-tree 2>/dev/null)"; then
+    recovery_unavailable "git could not snapshot the working tree"
+    return 0
+  fi
+
+  rc=0
+  git diff-tree --quiet "${base}" "${tree}" >/dev/null 2>&1 || rc=$?
+  if [ "${rc}" -eq 0 ]; then
+    echo "No agent changes relative to ${base} — no recovery patch needed"
+    return 0
+  fi
+  if [ "${rc}" -ne 1 ] \
+     || ! git diff-tree -r -p --binary --full-index --src-prefix=a/ --dst-prefix=b/ \
+       "${base}" "${tree}" > "${patch}" 2>/dev/null; then
+    recovery_unavailable "git could not write the patch"
+    return 0
+  fi
+
+  local changed untracked="" line
+  changed="$(git diff-tree -r --name-status "${base}" "${tree}")"
+  if [ "${GATE_RAN:-0}" != "1" ]; then
+    while IFS= read -r line; do
+      [ -z "${line}" ] && continue
+      path="${line#\"}"
+      path="${path%\"}"
+      is_agent_artifact_path "${path}" && continue
+      untracked="${untracked}${untracked:+$'\n'}${line}"
+    done < <(trusted_git ls-files --others --exclude-standard 2>/dev/null)
+  fi
+
+  # Paths reach the public comment, log and README even when the patch is
+  # withheld, and sanitize_failure_detail only redacts forge tokens. Scan the
+  # joined path text with the same built-in rules and fall back to counts
+  # only when it has a finding or the scan cannot run.
+  local paths_listed=true paths_scan_rc=0
+  if ! install_gitleaks; then
+    paths_listed=false
+  else
+    scan_public_text "${changed}${untracked:+$'\n'}${untracked}" || paths_scan_rc=$?
+    [ "${paths_scan_rc}" -eq 0 ] || paths_listed=false
+  fi
+
+  local paths_block untracked_block="" changed_list untracked_list=""
+  if [ "${paths_listed}" = "true" ]; then
+    changed_list="$(recovery_path_block "${changed}")"
+    [ -z "${untracked}" ] || untracked_list="$(recovery_path_block "${untracked}")"
+  else
+    changed_list="    (path list omitted: it could not be confirmed free of secrets)"
+    untracked_list="${changed_list}"
+  fi
+  paths_block="**Starting commit:** \`${base}\`
+
+**Changed paths ($(printf '%s\n' "${changed}" | wc -l | tr -d ' ')):**
+
+${changed_list}"
+  if [ -n "${untracked}" ]; then
+    untracked_block="
+
+**Untracked files included ($(printf '%s\n' "${untracked}" | wc -l | tr -d ' ')):**
+
+${untracked_list}"
+  fi
+
+  # The patch encodes binary payloads (NUL-containing files, or files the
+  # tree's attributes mark -diff) as compressed base85, which the text scan
+  # cannot see through. Withhold the patch rather than risk shipping an
+  # unscanned credential in the uploaded artifact. numstat reports "-" for
+  # both counts on binary files. A binary deletion also encodes the old blob.
+  local withheld="" scan_rc=0 patch_text="" numstat_out numstat_added numstat_deleted has_binary=false
+  if ! numstat_out="$(git diff-tree -r --numstat "${base}" "${tree}" 2>/dev/null)"; then
+    withheld="the patch could not be checked for binary content"
+  else
+    while IFS=$'\t' read -r numstat_added numstat_deleted _; do
+      if [ "${numstat_added}" = "-" ] && [ "${numstat_deleted}" = "-" ]; then
+        has_binary=true
+      fi
+    done <<< "${numstat_out}"
+  fi
+  if [ -n "${withheld}" ]; then
+    :
+  elif [ "${category}" = "secret-scan" ]; then
+    withheld="the secret scan blocked the push"
+  elif [ "${has_binary}" = "true" ]; then
+    withheld="they include binary files that the secret scan cannot inspect"
+  elif ! install_gitleaks; then
+    withheld="the secret scan could not run"
+  else
+    # Read the patch explicitly: a failed read must not hand the scanner
+    # empty or partial text while the original patch is still saved.
+    if ! patch_text="$(cat -- "${patch}")"; then
+      withheld="the patch could not be read for the secret scan"
+    else
+      scan_public_text "${patch_text}" || scan_rc=$?
+      if [ "${scan_rc}" -eq 2 ]; then
+        withheld="the secret scan found a possible secret in them"
+      elif [ "${scan_rc}" -ne 0 ]; then
+        withheld="the secret scan could not complete"
+      fi
+    fi
+    patch_text=""
+  fi
+  local committed_only_note=""
+  if [ "${GATE_RAN:-0}" = "1" ]; then
+    committed_only_note="
+
+Only committed work is included: the pre-commit hooks had already run."
+  fi
+
+  if [ -n "${withheld}" ]; then
+    gha_echo warning "Recovery patch withheld: ${withheld}"
+    POST_FAILURE_RECOVERY_NOTE="**Recovered work withheld:** the branch was not pushed, and the agent's changes were not saved as a patch because ${withheld}.${committed_only_note}
+
+${paths_block}${untracked_block}"
+    return 0
+  fi
+
+  local out_dir="${RUN_DIR}/recovery"
+  local apply_steps="    git checkout -b ${recover_branch} ${base}
+    git apply --index agent-work.patch
+    git commit"
+  if ! cat > "${work_dir}/README.md" <<EOF
+# Recovered agent work
+
+The post-${kind} step failed before the branch was pushed
+($(post_failure_category_label "${category}"), category \`${category}\`).
+This patch holds the agent's changes for ${subject}.${committed_only_note}
+
+${paths_block}${untracked_block}
+
+To apply the patch from a clone of the repository:
+
+${apply_steps}
+
+${finish}
+EOF
+  then
+    recovery_unavailable "the recovery files could not be written"
+    return 0
+  fi
+  if ! recovery_install_files "${out_dir}" "${patch}" "${work_dir}/README.md"; then
+    recovery_unavailable "the recovery files could not be written safely"
+    return 0
+  fi
+
+  local workflow_note=""
+  if [ "${category}" = "push-workflow-permission" ]; then
+    workflow_note="
+
+**Workflow files:** the agent's app cannot push changes to \`.github/workflows/\`. ${manual_publish}, or remove the workflow changes before retrying."
+  fi
+
+  POST_FAILURE_RECOVERY_PATCH="${out_dir}/agent-work.patch"
+  POST_FAILURE_RECOVERY_NOTE="**Recovered work:** the branch was not pushed, so the agent's changes were saved as \`${RUN_DIR##*/}/recovery/agent-work.patch\` in the run output directory.${committed_only_note}
+
+**Availability:** the patch can be downloaded from the workflow run's artifacts only when the artifact policy uploads the full run output (\`artifacts.content: all\`). With \`artifacts.content: metadata\` or \`none\` the patch is saved on the runner but not uploaded, and it is discarded with the runner.
+
+${paths_block}${untracked_block}
+
+To apply the patch from a clone of this repository:
+
+${apply_steps}
+
+${finish}${workflow_note}"
+  gha_echo notice "Recovery patch saved to ${POST_FAILURE_RECOVERY_PATCH}"
+}
+
+# Snapshot the agent's work against a baseline the caller has verified.
+# Usage: recovery_capture <category> <base> <kind> <ref>
+recovery_capture() {
+  local category="$1" base="$2" kind="$3" ref="$4" work_dir
+  if ! work_dir="$(mktemp -d)"; then
+    recovery_unavailable "a temporary directory could not be created"
+    return 0
+  fi
+  # The snapshot handles unscanned patch contents and paths. Keep
+  # them out of the shell trace even when the scanner rejects the patch.
+  local restore_trace=false
+  [[ $- == *x* ]] && restore_trace=true
+  set +x
+  recovery_snapshot "${category}" "${base}" "${work_dir}" "${kind}" "${ref}"
+  if [ "${restore_trace}" = true ] && (( ! ${_CLEAN_ROOM_NO_XTRACE:-0} )); then set -x; fi
+  rm -rf "${work_dir}"
+  if [ -n "${POST_FAILURE_RECOVERY_NOTE}" ]; then
+    print_sanitized_gha_log "${POST_FAILURE_RECOVERY_NOTE}"
+  fi
+}
+# END bundled: lib/recovery-patch.lib.sh
+# shellcheck source=lib/gitleaks-scan.lib.sh
+# BEGIN bundled: lib/gitleaks-scan.lib.sh
+# shellcheck shell=bash
+# gitleaks-scan.lib.sh — secret scans of commits, patches and text with a
+# fixed git and gitleaks configuration.
+#
+# What a scan does:
+#   - Resolves every revision to an object id in the downloaded repository,
+#     with the object-graph policy of git-graph-policy.lib.sh, before the
+#     scan starts.
+#   - Runs git in a runner-owned scratch repository that reads the
+#     downloaded repository's objects. The scratch repository has its own
+#     minimal config and no hooks, refs, attributes or replace refs.
+#   - Reads the scan configuration (.gitleaks.toml, .gitleaksignore and the
+#     files they load with `[extend] path`) only from the trusted target
+#     commit. The commit, each tree on the path and each blob are re-hashed
+#     after reading. Without a trusted commit the default rules apply.
+#   - Runs the verified gitleaks binary (gitleaks_bin) from a runner-owned
+#     directory, with explicit --config and --gitleaks-ignore-path, an empty
+#     runner-owned --source, and --ignore-gitleaks-allow, so inline
+#     `gitleaks:allow` comments are ignored.
+#   - Fails closed. The scan fails when gitleaks' scanned-commit count
+#     differs from the number of commits it should have read, when git
+#     writes anything to stderr other than the allowed notices, or when a
+#     changed path ends in a backslash.
+#   - Scans the content merge commits introduce separately
+#     (gitleaks_scan_merges), since `git log -p` prints no patch for a merge.
+#
+# Rules for maintainers:
+#   - Every git command a scan runs goes through the scratch repository
+#     (_gls_git inside this file, gitleaks_scan_git for callers). Do not run
+#     git in the checkout for a scan.
+#   - Resolve revisions to object ids before the scan, and pass them by id.
+#   - Read scan configuration only from the trusted target commit, and
+#     re-hash each object on its path.
+#   - Always pass explicit --config and --gitleaks-ignore-path, and run
+#     gitleaks from the runner-owned directory with the empty --source.
+#   - Keep the fixed git options in GITLEAKS_SCAN_GIT_LOG_OPTS (history
+#     scans) and GITLEAKS_SCAN_GIT_DIFF_OPTS (patches for
+#     gitleaks_scan_stdin). Command-line options take precedence over every
+#     git config level.
+#   - Keep the fail-closed checks. gitleaks can exit 0 after an incomplete
+#     read, so its exit code alone does not show that every commit was read.
+#
+# Requires: gitleaks-install.lib.sh sourced first (gitleaks_bin and the
+# `[extend] path` helpers). Every caller already sources it.
+#
+# Provides:
+#   gitleaks_scan_history <trusted_ref> <log_opts>
+#       History scan of the repository in the current directory. log_opts is
+#       the revision range as given to `gitleaks --log-opts` (words separated
+#       by single spaces, e.g. "BASE..HEAD ^SHA"). Fails when a path in the
+#       range ends in a backslash, or when gitleaks' scanned-commit count
+#       differs from the number of commits it should have read.
+#   gitleaks_scan_merges <trusted_ref> <diff_base> <log_opts>
+#       Scans what the merge commits in the range introduce (their combined
+#       diffs) and, when the range has a merge, everything HEAD adds over
+#       diff_base. Only added lines are scanned.
+#   gitleaks_scan_stdin <trusted_ref>
+#       `gitleaks detect --pipe` of stdin with the same rules.
+#   gitleaks_scan_git <git args...>
+#       A read-only git command (show, diff) through a scratch repository,
+#       for patches a caller filters before gitleaks_scan_stdin.
+#   gitleaks_scan_files <dir>
+#       `gitleaks detect --no-git` of a runner-owned directory with the
+#       default rules and no ignore list.
+#   patch_added_lines
+#       Filter: a git patch on stdin to the content of its added lines.
+# Each scan prints gitleaks' output (stdout and stderr) and returns non-zero
+# on findings, an incomplete scan or a setup error. trusted_ref may be empty
+# to use the default rules.
+
+[[ -n "${GITLEAKS_SCAN_SH_LOADED:-}" ]] && return 0
+GITLEAKS_SCAN_SH_LOADED=1
+
+# Prepended to every history scan's --log-opts (gitleaks itself adds
+# `log -p -U0`). Values must not contain spaces: gitleaks splits on them.
+# Signature verification is not needed for scanning.
+# shellcheck disable=SC2034
+GITLEAKS_SCAN_GIT_LOG_OPTS="--no-color --no-ext-diff --no-textconv --text --root --pretty=medium --date=default --no-show-signature --encoding=UTF-8"
+
+# Fixed options for the `git show` / `git diff` patches fed to
+# gitleaks_scan_stdin.
+# shellcheck disable=SC2034
+GITLEAKS_SCAN_GIT_DIFF_OPTS=(--no-color --no-ext-diff --no-textconv --text)
+
+# patch_added_lines — reads a git patch on stdin and prints only the content
+# of its added lines, with the diff prefix stripped (issue #1801).
+# `gitleaks detect --pipe` scans its input as plain text, so feeding it a
+# raw patch also flags unchanged context and deleted lines. Handles plain
+# diffs (`@@`, one prefix column) and combined `--cc` diffs (`@@@...`, one
+# prefix column per parent): a line is added when any column is '+'.
+# Everything outside a hunk (commit header, `diff`/`index`/`---`/`+++`
+# lines) is dropped. `\ No newline at end of file` markers and empty lines
+# (an empty context line under `diff.suppressBlankEmpty`) stay in the hunk,
+# so a later added line in the same hunk is still printed. Callers must
+# generate the patch with GITLEAKS_SCAN_GIT_DIFF_OPTS so its format does not
+# depend on repository git config.
+# shellcheck disable=SC2317  # not every bundle calls it (cleanup runs from a trap)
+patch_added_lines() {
+  awk '
+    /^@@+ / {
+      match($0, /^@+/)
+      cols = RLENGTH - 1
+      in_hunk = 1
+      next
+    }
+    in_hunk && ($0 == "" || /^\\/) { next }
+    in_hunk {
+      prefix = substr($0, 1, cols)
+      if (length($0) >= cols && prefix ~ /^[ +-]+$/) {
+        if (index(prefix, "+") > 0) print substr($0, cols + 1)
+        next
+      }
+      in_hunk = 0
+    }
+  '
+}
+
+# Every git command below runs against a runner-owned scratch repository:
+# a bare GIT_DIR under the scan's temporary directory whose only link to the
+# downloaded repository is objects/info/alternates (its object directory).
+# The scratch repository has its own minimal config, no hooks, refs,
+# info/attributes or replace refs, so `git log -p`, gitleaks' git child and
+# the policy reads use only that config. Revisions
+# are first resolved to object ids in the downloaded repository, with the
+# object-graph policy of git-graph-policy.lib.sh applied, and passed by id.
+# The downloaded repository's own objects/info/alternates is followed as
+# well (git reads alternates transitively); those are object sources only.
+# A shallow checkout keeps the boundary it already had: the scratch
+# repository gets a shallow file rebuilt from the original's commit ids,
+# keeping only commits whose parents are all absent, so the scan covers all
+# history the downloaded repository holds.
+# Revisions are resolved with the caller's environment and working
+# directory: callers run in the downloaded repository's top level and pass
+# no GIT_DIR of their own, so resolution reads that repository.
+#
+# Any git command here that writes to stderr, other than the allowed notices
+# below, fails the scan: gitleaks 8.30.1 logs its git child's stderr and
+# continues, so its result alone does not show that the read was complete.
+
+# _gitleaks_scan_cleanup — EXIT trap of each scan subshell.
+# shellcheck disable=SC2317  # not every bundle calls it (cleanup runs from a trap)
+_gitleaks_scan_cleanup() {
+  [ -n "${_GLS_WORK:-}" ] && rm -rf "${_GLS_WORK}"
+  return 0
+}
+
+# _gitleaks_scan_begin — create the scan's temporary directory in _GLS_WORK
+# and install the cleanup traps. Call first in each scan subshell.
+_gitleaks_scan_begin() {
+  _GLS_WORK="$(mktemp -d)" || return 1
+  trap _gitleaks_scan_cleanup EXIT
+  trap 'exit 1' INT TERM HUP
+}
+
+# Whole stderr lines git may print during a successful log or diff (C
+# locale): the rename-detection limit warnings of diff.c and the automatic
+# housekeeping notices of builtin/gc.c.
+_GLS_GIT_NOTICES='warning: exhaustive rename detection was skipped due to too many files\.'
+_GLS_GIT_NOTICES+='|warning: inexact rename detection was skipped due to too many files\.'
+_GLS_GIT_NOTICES+='|warning: only found copies from modified paths due to too many files\.'
+_GLS_GIT_NOTICES+='|warning: you may want to set your diff\.renameLimit variable to at least [0-9]+ and retry the command\.'
+_GLS_GIT_NOTICES+='|Auto packing the repository in background for optimum performance\.'
+_GLS_GIT_NOTICES+='|Auto packing the repository for optimum performance\.'
+_GLS_GIT_NOTICES+='|See "git help gc" for manual housekeeping\.'
+
+# _gls_git <args...> — git in the scratch repository; fails when git exits
+# non-zero or writes anything to stderr. Stderr is kept in
+# ${_GLS_WORK}/git.err for the caller's message.
+_gls_git() {
+  local rc=0 xtrace=0
+  # Only git's own stderr counts: keep shell tracing (ours, or a traced
+  # wrapper's through SHELLOPTS) out of the captured file.
+  [[ $- == *x* ]] && xtrace=1
+  set +x
+  env -u SHELLOPTS -u LANGUAGE LC_ALL=C git "$@" 2> "${_GLS_WORK}/git.raw" || rc=$?
+  (( xtrace )) && set -x
+  # Allow only git's own complete notice lines (rename-detection limits and
+  # automatic housekeeping), matched as whole lines: error lines can contain
+  # path names.
+  grep -vxE "${_GLS_GIT_NOTICES}" "${_GLS_WORK}/git.raw" > "${_GLS_WORK}/git.err" || true
+  [ "${rc}" -eq 0 ] && [ ! -s "${_GLS_WORK}/git.err" ]
+}
+
+# _gitleaks_scan_git_error <message> — print a setup failure with git's
+# stderr (first lines).
+_gitleaks_scan_git_error() {
+  printf 'Secret scan setup failed: %s\n' "$1"
+  if [ -s "${_GLS_WORK}/git.err" ]; then
+    head -n 5 "${_GLS_WORK}/git.err" | sed 's/^/  git: /'
+  fi
+}
+
+# _gitleaks_scan_check_shallow <shallow file> <object format> <output file>
+# Rebuilds the shallow file for the scratch repository. Each line is read
+# the way git reads it: its leading object id (40 hex digits, 64 in a
+# sha256 repository), the rest ignored. A line without one fails, as git
+# itself refuses it. An id is kept only when its commit is readable and none
+# of its parents is present in the object store; others are dropped, so the
+# scan walks at least as much history as a push sends.
+_gitleaks_scan_check_shallow() {
+  local file="$1" format="$2" out="$3" line sha parent body keep len=40
+  [ "${format}" = sha1 ] || len=64
+  : > "${out}" || return 1
+  while IFS= read -r line || [ -n "${line}" ]; do
+    if ! [[ "${line}" =~ ^([0-9a-fA-F]{${len}}) ]]; then
+      printf 'Secret scan setup failed: the shallow file has a line without a commit id
+'
+      return 1
+    fi
+    sha="$(printf '%s' "${BASH_REMATCH[1]}" | tr 'A-F' 'a-f')"
+    body="$(_gitleaks_scan_agent_git cat-file commit "${sha}" 2>/dev/null)" || continue
+    keep=true
+    while IFS= read -r parent; do
+      if _gitleaks_scan_agent_git cat-file -e "${parent}" 2>/dev/null; then
+        keep=false
+        break
+      fi
+    done < <(printf '%s
+' "${body}" | sed -n '/^$/q; s/^parent //p')
+    if [ "${keep}" = true ]; then
+      printf '%s
+' "${sha}" >> "${out}" || return 1
+    fi
+  done < "${file}"
+}
+
+# _gitleaks_scan_agent_git <args...> — git in the downloaded repository with
+# replace refs, grafts and the commit-graph ignored.
+_gitleaks_scan_agent_git() {
+  GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null \
+    git -c core.commitGraph=false -c advice.graftFileDeprecated=false "$@"
+}
+
+# _gitleaks_scan_abs <path> — absolute form of a path relative to $PWD.
+_gitleaks_scan_abs() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "${PWD}" "$1" ;;
+  esac
+}
+
+# _gitleaks_scan_setup <workdir>
+# Run inside the scan's subshell with the downloaded repository as the
+# current directory. Creates <workdir>/git (scratch repository) and
+# <workdir>/source (empty --source, working directory and work tree).
+_gitleaks_scan_setup() {
+  local work="$1" objects shallow format midx version=0
+  unset GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML GIT_EXTERNAL_DIFF
+  if ! objects="$(_gitleaks_scan_agent_git rev-parse --git-path objects 2>/dev/null)" \
+    || ! shallow="$(_gitleaks_scan_agent_git rev-parse --git-path shallow 2>/dev/null)"; then
+    printf 'Secret scan setup failed: %s is not a git repository\n' "${PWD}"
+    return 1
+  fi
+  objects="$(_gitleaks_scan_abs "${objects}")"
+  shallow="$(_gitleaks_scan_abs "${shallow}")"
+  if [ ! -d "${objects}" ]; then
+    printf 'Secret scan setup failed: no object directory at %s\n' "${objects}"
+    return 1
+  fi
+  format="$(_gitleaks_scan_agent_git rev-parse --show-object-format 2>/dev/null)" || format=sha1
+  # Read objects the way a push from the downloaded repository does: a pack
+  # entry can be resolved differently with and without the multi-pack-index,
+  # so use the repository's own effective setting. core.commitGraph=false
+  # matches the export from git_graph_policy_init.
+  midx="$(_gitleaks_scan_agent_git config --type=bool --get core.multiPackIndex 2>/dev/null)" \
+    || midx=true
+  [ "${midx}" = false ] || midx=true
+  [ "${format}" = sha1 ] || version=1
+  mkdir -p "${work}/source" "${work}/ext" "${work}/git/objects/info" "${work}/git/refs" || return 1
+  printf '%s\n' "${objects}" > "${work}/git/objects/info/alternates" || return 1
+  printf 'ref: refs/heads/scan\n' > "${work}/git/HEAD" || return 1
+  {
+    printf '[core]\n\trepositoryformatversion = %s\n\tbare = true\n' "${version}"
+    printf '\tcommitGraph = false\n\tmultiPackIndex = %s\n' "${midx}"
+    [ "${format}" = sha1 ] || printf '[extensions]\n\tobjectFormat = %s\n' "${format}"
+  } > "${work}/git/config" || return 1
+  if [ -f "${shallow}" ]; then
+    # Only kept ids are written; the original file is never copied.
+    _gitleaks_scan_check_shallow "${shallow}" "${format}" "${work}/git/shallow" || return 1
+  fi
+}
+
+# _gitleaks_scan_resolve <revision> — full object id of a commit in the
+# downloaded repository.
+_gitleaks_scan_resolve() {
+  _gitleaks_scan_agent_git rev-parse --verify -q --end-of-options "$1^{commit}"
+}
+
+# _gitleaks_scan_resolve_range <log opts> — the same words with every
+# revision replaced by its object id ("A..B", "A...B", "^A", "A"; an empty
+# side of a range is HEAD). Options are kept as they are.
+_gitleaks_scan_resolve_range() {
+  local word left right sep out="" id
+  local -a words
+  read -r -a words <<< "$1"
+  for word in "${words[@]}"; do
+    case "${word}" in
+      -*) out="${out} ${word}"; continue ;;
+    esac
+    sep=""
+    case "${word}" in
+      *...*) sep="..." ;;
+      *..*) sep=".." ;;
+    esac
+    if [ -n "${sep}" ]; then
+      left="${word%%"${sep}"*}"; right="${word#*"${sep}"}"
+      left="$(_gitleaks_scan_resolve "${left:-HEAD}")" || { printf '%s\n' "${word}"; return 1; }
+      right="$(_gitleaks_scan_resolve "${right:-HEAD}")" || { printf '%s\n' "${word}"; return 1; }
+      out="${out} ${left}${sep}${right}"
+    elif [ "${word#^}" != "${word}" ]; then
+      id="$(_gitleaks_scan_resolve "${word#^}")" || { printf '%s\n' "${word}"; return 1; }
+      out="${out} ^${id}"
+    else
+      id="$(_gitleaks_scan_resolve "${word}")" || { printf '%s\n' "${word}"; return 1; }
+      out="${out} ${id}"
+    fi
+  done
+  printf '%s\n' "${out# }"
+}
+
+# _gitleaks_scan_enter <workdir> — point every later git command at the
+# scratch repository and move into the empty source directory.
+_gitleaks_scan_enter() {
+  local work="$1"
+  local name
+  unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR \
+    GIT_INDEX_FILE GIT_NAMESPACE GIT_GRAFT_FILE GIT_SHALLOW_FILE \
+    GIT_ATTR_SOURCE GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
+  # The scratch repository's own config is the whole config: drop config
+  # entries a caller passed through the environment.
+  for name in $(compgen -e); do
+    case "${name}" in GIT_CONFIG_KEY_*|GIT_CONFIG_VALUE_*) unset "${name}" ;; esac
+  done
+  export GIT_DIR="${work}/git"
+  export GIT_WORK_TREE="${work}/source"
+  export GIT_CONFIG_NOSYSTEM=1
+  export GIT_CONFIG_GLOBAL=/dev/null
+  export GIT_ATTR_NOSYSTEM=1
+  export GIT_NO_REPLACE_OBJECTS=1
+  cd "${work}/source" || return 1
+}
+
+# _gitleaks_scan_policy <trusted_commit_id> <workdir>
+# Run after _gitleaks_scan_enter. Writes <workdir>/config.toml and
+# <workdir>/gitleaksignore from the trusted commit, else the default rules
+# and an empty list. An entry that is not a regular file stops the scan.
+_gitleaks_scan_policy() {
+  local commit="$1" work="$2" name out rc
+  printf '[extend]\nuseDefault = true\n' > "${work}/config.toml" || return 1
+  : > "${work}/gitleaksignore" || return 1
+  [ -n "${commit}" ] || return 0
+  # Git does not re-hash packed objects on read, so re-hash the commit
+  # before reading the tree it names.
+  if ! _gitleaks_scan_verify_object commit "${commit}"; then
+    printf 'Secret scan setup failed: trusted commit %s does not match its object id\n' "${commit}"
+    return 1
+  fi
+  for name in .gitleaks.toml .gitleaksignore; do
+    case "${name}" in
+      .gitleaks.toml) out="${work}/config.toml" ;;
+      *) out="${work}/gitleaksignore" ;;
+    esac
+    rc=0
+    _gitleaks_scan_stage_blob "${commit}" "${name}" "${out}" || rc=$?
+    case "${rc}" in
+      0) ;;
+      2) ;;
+      3)
+        printf '%s must be a regular file on the target branch; replace a symlink with the file itself\n' "${name}"
+        return 1
+        ;;
+      *) return 1 ;;
+    esac
+  done
+  _gitleaks_scan_stage_extends "${commit}" "${work}"
+}
+
+# _gitleaks_scan_verify_object <type> <id> — re-hash an object read from the
+# store. Git checks the object it is asked for by id, but not the subtrees it
+# walks into for a path.
+_gitleaks_scan_verify_object() {
+  local type="$1" oid="$2" actual
+  _gls_git cat-file "${type}" "${oid}" > "${_GLS_WORK}/verify" \
+    && actual="$(_gls_git hash-object -t "${type}" --literally --no-filters --stdin < "${_GLS_WORK}/verify")" \
+    && [ "${actual}" = "${oid}" ]
+}
+
+# _gitleaks_scan_stage_blob <commit> <path> <dest>
+# Copy a regular-file blob from the trusted commit. The path is walked one
+# tree at a time and every tree and the blob are checked against their ids.
+# Returns 2 when the path is absent, 3 when it is not a regular file.
+_gitleaks_scan_stage_blob() {
+  local commit="$1" rel="$2" dest="$3" tree rest comp entry meta oid
+  tree="$(_gls_git rev-parse --verify "${commit}^{tree}")" || return 1
+  rest="${rel}"
+  while :; do
+    if ! _gitleaks_scan_verify_object tree "${tree}"; then
+      printf 'Secret scan setup failed: a tree on the path to %s at %s does not match its object id\n' \
+        "${rel}" "${commit}"
+      return 1
+    fi
+    comp="${rest%%/*}"
+    [ -n "${comp}" ] || return 2
+    entry="$(_gls_git -c core.quotePath=false --literal-pathspecs ls-tree "${tree}" -- "${comp}")" \
+      || return 1
+    [ -n "${entry}" ] && [ "${entry#*$'\t'}" = "${comp}" ] || return 2
+    meta="${entry%%$'\t'*}"
+    oid="${meta##* }"
+    [[ "${rest}" == */* ]] || break
+    case "${meta}" in
+      "040000 tree "*) ;;
+      *) return 3 ;;
+    esac
+    tree="${oid}"
+    rest="${rest#*/}"
+  done
+  case "${meta}" in
+    "100644 blob "*|"100755 blob "*) ;;
+    *) return 3 ;;
+  esac
+  if [[ "${rel}" == */* ]]; then mkdir -p -- "${dest%/*}" || return 1; fi
+  # Hash the staged file itself, not a second read of the object.
+  if ! _gls_git cat-file blob "${oid}" > "${dest}" \
+    || [ "$(_gls_git hash-object -t blob --literally --no-filters --stdin < "${dest}")" != "${oid}" ]; then
+    printf 'Secret scan setup failed: %s at %s does not match its object id\n' \
+      "${rel}" "${commit}"
+    return 1
+  fi
+}
+
+# _gitleaks_scan_stage_extends <commit> <workdir>
+# gitleaks resolves `[extend] path` entries against its working directory,
+# so stage the files they name (two levels, like gitleaks_code_scan) from the
+# trusted commit into <workdir>/ext, the directory every scan runs from.
+# Absolute paths, `..` components, control characters and a top-level
+# .gitleaksignore (gitleaks loads it from the working directory) are skipped.
+_gitleaks_scan_stage_extends() {
+  local commit="$1" work="$2" rel l1 rc
+  local -a level1=()
+  [ -n "${commit}" ] || return 0
+  while IFS= read -r rel; do
+    while [[ "${rel}" == ./* ]]; do rel="${rel#./}"; done
+    _gitleaks_scan_valid_extend "${rel}" || continue
+    rc=0
+    _gitleaks_scan_stage_blob "${commit}" "${rel}" "${work}/ext/${rel}" || rc=$?
+    case "${rc}" in
+      0) level1+=("${rel}") ;;
+      2|3) ;;
+      *) return 1 ;;
+    esac
+  done < <(_gitleaks_extract_extend_paths "${work}/config.toml")
+  for l1 in ${level1[@]+"${level1[@]}"}; do
+    while IFS= read -r rel; do
+      while [[ "${rel}" == ./* ]]; do rel="${rel#./}"; done
+      _gitleaks_scan_valid_extend "${rel}" || continue
+      [ -e "${work}/ext/${rel}" ] && continue
+      rc=0
+      _gitleaks_scan_stage_blob "${commit}" "${rel}" "${work}/ext/${rel}" || rc=$?
+      [ "${rc}" -eq 0 ] || [ "${rc}" -eq 2 ] || [ "${rc}" -eq 3 ] || return 1
+    done < <(_gitleaks_extract_extend_paths "${work}/ext/${l1}")
+  done
+}
+
+_gitleaks_scan_valid_extend() {
+  [ "$1" != ".gitleaksignore" ] && _gitleaks_valid_extend_path "$1"
+}
+
+# _gitleaks_scan_run <workdir> <gitleaks args...>
+# Run the verified gitleaks binary (gitleaks_bin) from <workdir>/ext.
+_gitleaks_scan_run() {
+  local work="$1" bin
+  shift
+  # Always the verified binary: GITLEAKS_BIN can come from the job
+  # environment, and a bare PATH lookup is not verified.
+  bin="$(gitleaks_bin)" || return 1
+  ( cd "${work}/ext" && "${bin}" "$@" )
+}
+
+# _gitleaks_scan_prepare <workdir> <trusted_ref>
+# Setup, trusted ref resolution, enter, policy. Sets _GLS_TRUSTED.
+_gitleaks_scan_prepare() {
+  local work="$1" ref="$2"
+  _GLS_TRUSTED=""
+  _gitleaks_scan_setup "${work}" || return 1
+  [ -n "${ref}" ] || return 0
+  # A trusted ref is a pinned object id: a ref name would resolve through
+  # the downloaded repository's own refs.
+  if ! [[ "${ref}" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+    printf 'Secret scan setup failed: trusted commit %s is not a full object id\n' "${ref}"
+    return 1
+  fi
+  if ! _GLS_TRUSTED="$(_gitleaks_scan_resolve "${ref}" 2>/dev/null)"; then
+    printf 'Secret scan setup failed: cannot resolve trusted commit %s\n' "${ref}"
+    return 1
+  fi
+  # In a SHA-256 repository 40 hex digits are a ref name or a prefix.
+  if [ "${_GLS_TRUSTED}" != "${ref}" ]; then
+    printf 'Secret scan setup failed: trusted commit %s is not a full object id\n' "${ref}"
+    return 1
+  fi
+}
+
+# _gitleaks_scan_pipe <workdir> — `gitleaks detect --pipe` of stdin with the
+# policy in <workdir>. Run after _gitleaks_scan_policy.
+# shellcheck disable=SC2317  # not every bundle calls it (cleanup runs from a trap)
+_gitleaks_scan_pipe() {
+  local work="$1"
+  _gitleaks_scan_run "${work}" detect --pipe --source "${work}/source" \
+    --config "${work}/config.toml" --gitleaks-ignore-path "${work}/gitleaksignore" \
+    --ignore-gitleaks-allow --no-color --redact 2>&1
+}
+
+# _gitleaks_scan_unsafe_path <log opts words...>
+# Prints the first path changed in the range that gitleaks' patch parser
+# cannot read (a quoted name ending in a backslash). NUL-separated output,
+# so each name is read without quoting.
+_gitleaks_scan_unsafe_path() {
+  local path listing="${_GLS_WORK}/names"
+  _gls_git log "$@" --no-renames --format= --name-only -z > "${listing}" || return 1
+  while IFS= read -r -d '' path; do
+    path="${path#$'\n'}"
+    case "${path}" in
+      *\\)
+        printf '%s\n' "${path}"
+        break
+        ;;
+    esac
+  done < "${listing}"
+}
+
+# _gitleaks_scan_expected_commits <log opts words...>
+# Prints how many commits gitleaks should count: it counts a commit once a
+# non-deleted, non-binary file yields a text hunk (deletion-only hunks
+# included). Counted with the same git options gitleaks uses; --numstat
+# prints "-" for a binary file even under --text, whose patch gitleaks then
+# reads as text, so it counts too.
+_gitleaks_scan_expected_commits() {
+  local listing
+  listing="$(_gls_git log "$@" --format='tformat:commit %H' --numstat --diff-filter=d)" || return 1
+  printf '%s\n' "${listing}" | LC_ALL=C awk '
+    /^commit [0-9a-f]+$/ { sha = $2; next }
+    sha != "" && NF >= 3 && !(sha in seen) \
+      && ($1 == "-" || ($1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $1 + $2 > 0)) {
+      seen[sha] = 1
+      n++
+    }
+    END { print n + 0 }
+  '
+}
+
+# gitleaks_scan_git <git args...>
+# Run a read-only git command (show, diff) against the repository in the
+# current directory through a fresh scratch repository, so the output does
+# not depend on its config and attributes. Revisions must be object ids. Fails,
+# with git's stderr on stderr, when git fails or writes to stderr.
+# shellcheck disable=SC2317  # not every bundle calls it
+gitleaks_scan_git() (
+  _gitleaks_scan_begin || exit 1
+  _gitleaks_scan_setup "${_GLS_WORK}" >&2 || exit 1
+  _gitleaks_scan_enter "${_GLS_WORK}" || exit 1
+  if ! _gls_git "$@"; then
+    cat "${_GLS_WORK}/git.err" >&2
+    exit 1
+  fi
+)
+
+gitleaks_scan_history() (
+  local trusted_ref="$1" range_opts="$2" work range log_opts expected scanned output unsafe rc=0
+  local -a log_words
+  _gitleaks_scan_begin || exit 1
+  work="${_GLS_WORK}"
+  _gitleaks_scan_prepare "${work}" "${trusted_ref}" || exit 1
+  if ! range="$(_gitleaks_scan_resolve_range "${range_opts}")"; then
+    printf 'Secret scan setup failed: cannot resolve %s in %s\n' "${range}" "${range_opts}"
+    exit 1
+  fi
+  _gitleaks_scan_enter "${work}" || exit 1
+  _gitleaks_scan_policy "${_GLS_TRUSTED}" "${work}" || exit 1
+
+  log_opts="${GITLEAKS_SCAN_GIT_LOG_OPTS} ${range}"
+  read -r -a log_words <<< "${log_opts}"
+  # The same `git log -p -U0` gitleaks runs, first on its own: it must
+  # succeed without writing to stderr.
+  if ! _gls_git log -p -U0 "${log_words[@]}" > /dev/null; then
+    _gitleaks_scan_git_error "git log reported errors for ${range_opts}"
+    exit 1
+  fi
+  if ! unsafe="$(_gitleaks_scan_unsafe_path "${log_words[@]}")"; then
+    _gitleaks_scan_git_error "cannot list changed paths in ${range_opts}"
+    exit 1
+  fi
+  if [ -n "${unsafe}" ]; then
+    printf 'Secret scan incomplete: a changed path ends in a backslash, which gitleaks cannot read (%s)\n' \
+      "${range_opts}"
+    exit 1
+  fi
+  if ! expected="$(_gitleaks_scan_expected_commits "${log_words[@]}")"; then
+    _gitleaks_scan_git_error "cannot list commits in ${range_opts}"
+    exit 1
+  fi
+
+  output="$(_gitleaks_scan_run "${work}" detect --source "${work}/source" \
+    --config "${work}/config.toml" --gitleaks-ignore-path "${work}/gitleaksignore" \
+    --ignore-gitleaks-allow --no-color --log-level info \
+    --log-opts="${log_opts}" --redact 2>&1)" || rc=$?
+  printf '%s\n' "${output}"
+  [ "${rc}" -eq 0 ] || exit "${rc}"
+
+  # gitleaks logs errors from its git child (" ERR [git] ...",
+  # ERR error="stderr is not empty") and still exits 0.
+  if printf '%s\n' "${output}" | grep -qE ' ERR |\[git\]|stderr is not empty|partial scan'; then
+    printf 'Secret scan incomplete: gitleaks reported an error in %s\n' "${range_opts}"
+    exit 1
+  fi
+
+  # gitleaks exits 0 when its git child prints nothing it can parse, so
+  # check its own count against the range.
+  scanned="$(printf '%s\n' "${output}" \
+    | sed -n 's/^.*[^0-9]\([0-9][0-9]*\) commits scanned\..*$/\1/p' | tail -n 1)"
+  if [ "${scanned:-}" != "${expected}" ]; then
+    printf 'Secret scan incomplete: gitleaks scanned %s commit(s), expected %s in %s\n' \
+      "${scanned:-no}" "${expected}" "${range_opts}"
+    exit 1
+  fi
+)
+
+# shellcheck disable=SC2317  # not every bundle calls it (cleanup runs from a trap)
+gitleaks_scan_merges() (
+  local trusted_ref="$1" diff_base="$2" range_opts="$3" work range base head merges sha
+  local -a range_words
+  _gitleaks_scan_begin || exit 1
+  work="${_GLS_WORK}"
+  _gitleaks_scan_prepare "${work}" "${trusted_ref}" || exit 1
+  if ! range="$(_gitleaks_scan_resolve_range "${range_opts}")"; then
+    printf 'Secret scan setup failed: cannot resolve %s in %s\n' "${range}" "${range_opts}"
+    exit 1
+  fi
+  if ! base="$(_gitleaks_scan_resolve "${diff_base}")" \
+    || ! head="$(_gitleaks_scan_resolve HEAD)"; then
+    printf 'Secret scan setup failed: cannot resolve %s or HEAD\n' "${diff_base}"
+    exit 1
+  fi
+  _gitleaks_scan_enter "${work}" || exit 1
+  read -r -a range_words <<< "${range}"
+  if ! merges="$(_gls_git rev-list --merges "${range_words[@]}")"; then
+    _gitleaks_scan_git_error "cannot list merge commits in ${range_opts}"
+    exit 1
+  fi
+  [ -n "${merges}" ] || exit 0
+  _gitleaks_scan_policy "${_GLS_TRUSTED}" "${work}" || exit 1
+  echo "Scanning content introduced by merge commits in ${range_opts}"
+  # The combined diff shows what a merge adds that no parent has; the diff
+  # against diff_base covers content a merge takes from any parent.
+  while IFS= read -r sha; do
+    [ -n "${sha}" ] || continue
+    if ! _gls_git show "${GITLEAKS_SCAN_GIT_DIFF_OPTS[@]}" --no-show-signature --format= --cc \
+      "${sha}" > "${work}/diff"; then
+      _gitleaks_scan_git_error "cannot read merge commit ${sha}"
+      exit 1
+    fi
+    patch_added_lines < "${work}/diff" > "${work}/added" || exit 1
+    _gitleaks_scan_pipe "${work}" < "${work}/added" || exit 1
+  done <<< "${merges}"
+  if ! _gls_git diff "${GITLEAKS_SCAN_GIT_DIFF_OPTS[@]}" "${base}" "${head}" > "${work}/diff"; then
+    _gitleaks_scan_git_error "cannot diff ${diff_base} against HEAD"
+    exit 1
+  fi
+  patch_added_lines < "${work}/diff" > "${work}/added" || exit 1
+  _gitleaks_scan_pipe "${work}" < "${work}/added" || exit 1
+)
+
+# shellcheck disable=SC2317  # not every bundle calls it (cleanup runs from a trap)
+gitleaks_scan_stdin() (
+  local trusted_ref="$1" work
+  _gitleaks_scan_begin || exit 1
+  work="${_GLS_WORK}"
+  _gitleaks_scan_prepare "${work}" "${trusted_ref}" || exit 1
+  _gitleaks_scan_enter "${work}" || exit 1
+  _gitleaks_scan_policy "${_GLS_TRUSTED}" "${work}" || exit 1
+  _gitleaks_scan_pipe "${work}"
+)
+
+# shellcheck disable=SC2317  # not every bundle calls it (cleanup runs from a trap)
+gitleaks_scan_files() (
+  local dir="$1" work
+  case "${dir}" in /*) ;; *) dir="${PWD}/${dir}" ;; esac
+  _gitleaks_scan_begin || exit 1
+  work="${_GLS_WORK}"
+  unset GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
+  printf '[extend]\nuseDefault = true\n' > "${work}/config.toml" || exit 1
+  : > "${work}/gitleaksignore" || exit 1
+  mkdir -p "${work}/ext" || exit 1
+  cd "${work}" || exit 1
+  _gitleaks_scan_run "${work}" detect --source "${dir}" --no-git --config "${work}/config.toml" \
+    --gitleaks-ignore-path "${work}/gitleaksignore" --ignore-gitleaks-allow --no-color \
+    --redact 2>&1
+)
+# END bundled: lib/gitleaks-scan.lib.sh
+# shellcheck source=lib/precommit-gate.lib.sh
+# BEGIN bundled: lib/precommit-gate.lib.sh
+# precommit-gate.lib.sh — Shared pre-commit gate for validation loop and post-scripts.
+#
+# Source from validate-code-output.src.sh / post-code.src.sh / post-fix.src.sh:
+#   source "${SCRIPT_DIR}/lib/precommit-gate.lib.sh"
+#
+# Provides:
+#   precommit_install_deps     — Auto-install pre-commit tool dependencies
+#   precommit_run_gate         — Run pre-commit with optional auto-fix retry
+#
+# Output contract (set by precommit_run_gate, read by callers):
+#   PRECOMMIT_GATE_RESULT       — "pass" | "fail" | "skip"
+#   PRECOMMIT_GATE_CATEGORY     — failure category
+#   PRECOMMIT_GATE_DETAIL       — failure detail text
+#   PRECOMMIT_GATE_SECRET_FAIL  — "true" if secret-scan failed after auto-fix
+#   PRECOMMIT_GATE_SIGNOFF_FAIL — "true" if signed-off-by failed after auto-fix
+#
+# Optional controls (set by callers before calling precommit_run_gate):
+#   PRECOMMIT_GATE_AUTOFIX      — "true" (default) to auto-fix + amend;
+#                                  "false" to check-only (no git writes)
+
+# shellcheck shell=bash
+
+[[ -n "${PRECOMMIT_GATE_SH_LOADED:-}" ]] && return 0
+PRECOMMIT_GATE_SH_LOADED=1
+
+# shellcheck source=gate-run.lib.sh
+# (already bundled: lib/gate-run.lib.sh)
+# shellcheck source=gitleaks-install.lib.sh
+# (already bundled: lib/gitleaks-install.lib.sh)
+# shellcheck source=gitleaks-scan.lib.sh
+# (already bundled: lib/gitleaks-scan.lib.sh)
+
+# ---------------------------------------------------------------------------
+# Signed-off-by trailer helpers
+#
+# Signature verification is not needed to read commit metadata, so every
+# `git log` here passes --no-show-signature.
+#
+# The post-scripts strip an agent's trailer instead of discarding the run.
+# SCAN_RANGE can cover human commits (post-fix widens it to merge-base after a
+# rebase), and a human's sign-off is a DCO attestation that must survive, so
+# every helper is scoped to agent-authored commits.
+# ---------------------------------------------------------------------------
+
+# signoff_bot_email — agent's git identity, exported by the dispatch workflow.
+# Empty means unknown: detection stays broad so a trailer is still noticed, but
+# signoff_strip_range refuses to rewrite rather than risk a human's sign-off.
+signoff_bot_email() {
+  printf '%s' "${GIT_BOT_EMAIL:-${GIT_COMMITTER_EMAIL:-}}"
+}
+
+# commit_author_identity SHA — prints "name<TAB>email". A commit published
+# through the GitHub API (docs/code.md "Signed commits") is authored by the
+# App's bot user and carries the sandbox identity in an `Authored-by: name
+# <email>` trailer. The trailer is the author only when the git author is
+# that bot (name ending in `[bot]`, email GIT_BOT_EMAIL) and the commit
+# carries exactly one; anything else is read from the git author fields.
+commit_author_identity() {
+  local sha="$1" name email trailers
+  IFS=$'\t' read -r name email <<< "$(git log -1 --no-show-signature --format='%an%x09%ae' "${sha}" 2>/dev/null)"
+  if [[ "${name}" == *"[bot]" && "${email}" == "$(signoff_bot_email)" ]]; then
+    trailers="$(git log -1 --no-show-signature --format='%(trailers:key=Authored-by,valueonly)' "${sha}" 2>/dev/null | sed '/^$/d')"
+    if [ "$(printf '%s\n' "${trailers}" | grep -c .)" = "1" ]; then
+      case "${trailers}" in
+        *" <"*">")
+          name="${trailers% <*}"
+          email="${trailers##* <}"
+          email="${email%>}"
+          ;;
+      esac
+    fi
+  fi
+  printf '%s\t%s\n' "${name}" "${email}"
+}
+
+# signoff_is_bot_commit <sha> — 0 when the commit is in scope for rewriting.
+# Author, not committer: a rebase re-stamps the committer onto commits the
+# human wrote. Author is also what the DCO app checks when it waives bots.
+signoff_is_bot_commit() {
+  local _sb_bot _sb_email
+  _sb_bot="$(signoff_bot_email)"
+  [ -z "${_sb_bot}" ] && return 0
+  IFS=$'\t' read -r _ _sb_email <<< "$(commit_author_identity "$1")"
+  [ "${_sb_email}" = "${_sb_bot}" ]
+}
+
+# signoff_count_range <range> — number of in-scope commits carrying a trailer.
+# --first-parent is hardcoded here (not folded into the range string) so a
+# forge-conflict merge's second parent (historical target-branch commits)
+# is never walked; it's a no-op when the range has no merge commits.
+signoff_count_range() {
+  local _sc_n=0 _sc_sha
+  for _sc_sha in $(git rev-list --first-parent "$1" 2>/dev/null); do
+    if signoff_is_bot_commit "${_sc_sha}" \
+       && git log -1 --no-show-signature --format='%B' "${_sc_sha}" | grep -q '^Signed-off-by:'; then
+      _sc_n=$((_sc_n + 1))
+    fi
+  done
+  printf '%s' "${_sc_n}"
+}
+
+# signoff_present_in_range <range> — 0 when an in-scope commit carries one.
+signoff_present_in_range() {
+  [ "$(signoff_count_range "$1")" -gt 0 ]
+}
+
+# signoff_strip_range <range> — drop the trailer from in-scope messages.
+# Diagnoses to stderr and returns non-zero on rewrite failure so callers fail
+# closed. Never touches commits below the range's base.
+signoff_strip_range() {
+  local _ss_range="$1" _ss_bot _ss_tmp _ss_sed _ss_sha
+  local _ss_base="" _ss_tip_n=0 _ss_in_tip=1 _ss_below=0 _ss_shas=""
+  _ss_bot="$(signoff_bot_email)"
+  # Skip line 1 so a message whose subject IS the trailer keeps a subject.
+  _ss_sed='1!{/^Signed-off-by:/d;}'
+
+  # Without an identity every commit looks like the agent's, and the range can
+  # hold a human's DCO sign-off. Refuse rather than guess.
+  if [ -z "${_ss_bot}" ]; then
+    echo "signoff-strip: agent git identity unavailable (GIT_BOT_EMAIL unset)" >&2
+    return 1
+  fi
+
+  # Narrow the rewrite to the contiguous run of agent commits at the tip.
+  # filter-branch re-creates every commit it is handed even when the filter is
+  # cat, and commit-tree cannot reproduce gpgsig, so a human commit inside the
+  # range would lose its signature and change SHA. Agent commits sit at the
+  # tip in practice; an in-scope trailer below a human commit fails closed.
+  # --first-parent (hardcoded, not folded into the range string) keeps a
+  # forge-conflict merge's second parent out of scope; no-op otherwise.
+  for _ss_sha in $(git rev-list --first-parent "${_ss_range}" 2>/dev/null); do
+    if [ "${_ss_in_tip}" -eq 1 ] && signoff_is_bot_commit "${_ss_sha}"; then
+      _ss_tip_n=$((_ss_tip_n + 1))
+      _ss_base="${_ss_sha}"
+      _ss_shas="${_ss_shas} ${_ss_sha}"
+    else
+      _ss_in_tip=0
+      if signoff_is_bot_commit "${_ss_sha}" \
+         && git log -1 --no-show-signature --format='%B' "${_ss_sha}" | grep -q '^Signed-off-by:'; then
+        _ss_below=1
+      fi
+    fi
+  done
+  if [ "${_ss_below}" -eq 1 ]; then
+    echo "signoff-strip: an agent commit with a trailer sits below a non-agent commit; refusing to rewrite past it" >&2
+    return 1
+  fi
+  [ "${_ss_tip_n}" -eq 0 ] && return 0
+
+  # filter-branch refuses on unstaged changes; refresh first because
+  # diff-files is stat-based and a fresh checkout can look dirty.
+  git update-index -q --refresh >/dev/null 2>&1 || true
+  if ! git diff-files --quiet; then
+    echo "signoff-strip: worktree has unstaged changes to tracked files" >&2
+    return 1
+  fi
+
+  if [ "${_ss_tip_n}" -eq 1 ]; then
+    _ss_tmp="$(mktemp)"
+    if ! git log -1 --no-show-signature --format='%B' HEAD | sed "${_ss_sed}" > "${_ss_tmp}"; then
+      rm -f "${_ss_tmp}"
+      echo "signoff-strip: could not read the commit message" >&2
+      return 1
+    fi
+    # --amend re-stamps the committer, so carry the original across.
+    # --only keeps it to the message; a bare --amend would sweep staged
+    # files in past the secret scan.
+    if ! GIT_COMMITTER_NAME="$(git log -1 --no-show-signature --format='%cn' HEAD)" \
+         GIT_COMMITTER_EMAIL="$(git log -1 --no-show-signature --format='%ce' HEAD)" \
+         GIT_COMMITTER_DATE="$(git log -1 --no-show-signature --format='%cD' HEAD)" \
+         git commit --amend --only --no-verify -F "${_ss_tmp}" >/dev/null; then
+      rm -f "${_ss_tmp}"
+      echo "signoff-strip: git commit --amend failed" >&2
+      return 1
+    fi
+    rm -f "${_ss_tmp}"
+    return 0
+  fi
+
+  # filter-branch also refuses on a dirty index. The single-commit path above
+  # tolerates one, because --only keeps staged files out of the commit.
+  if ! git diff-index --quiet --cached HEAD; then
+    echo "signoff-strip: index has staged changes" >&2
+    return 1
+  fi
+
+  # The narrowed range is agent-only by construction; as a second line of
+  # defence the filter rewrites only the commits the walk selected, which
+  # filter-branch names through GIT_COMMIT.
+  # --first-parent (passed to the underlying rev-list, same as the walk above)
+  # keeps a forge-conflict merge's second parent — historical target-branch
+  # commits — out of the rewrite. Without it, filter-branch regenerates every
+  # commit it is handed, including that second-parent history, which changes
+  # its SHAs and breaks the merge's TRUSTED_TARGET_SHA ancestry.
+  if ! FILTER_BRANCH_SQUELCH_WARNING=1 SIGNOFF_SHAS="${_ss_shas} " \
+       git filter-branch -f \
+       --msg-filter 'case "${SIGNOFF_SHAS}" in *" ${GIT_COMMIT} "*) sed '"'${_ss_sed}'"' ;; *) cat ;; esac' \
+       -- --first-parent "${_ss_base}^..HEAD" >/dev/null; then
+    echo "signoff-strip: git filter-branch failed" >&2
+    return 1
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# precommit_install_deps <target_branch> [<target_rev>]
+#
+# Auto-install pre-commit tool dependencies from .pre-commit-tools.yaml.
+# The target branch's copy of .pre-commit-tools.yaml is read from
+# <target_rev> (default: origin/<target_branch>); publishing callers pass
+# the SHA they pinned from a fresh fetch of the target.
+# Looks for resolve-precommit-tools.py and install-precommit-tools.sh
+# relative to the calling script, then in workspace fallback paths.
+# ---------------------------------------------------------------------------
+precommit_install_deps() {
+  local _pid_target_branch="${1:-main}"
+  local _pid_target_rev="${2:-origin/${_pid_target_branch}}"
+
+  if [ ! -f .pre-commit-config.yaml ]; then
+    return 0
+  fi
+
+  # Locate companion scripts.  The BASH_SOURCE-relative lookup covers the
+  # case where the caller (post-code.sh, post-fix.sh) sits next to them;
+  # the workspace fallback covers the common CI layout.
+  local _pid_resolve="" _pid_install=""
+  local _pid_script_dir
+  # BASH_SOURCE[1] is the direct caller of this function (the sourcing
+  # script).  Fall back to BASH_SOURCE[0] (this lib itself, which the
+  # bundler inlines into the caller).
+  _pid_script_dir="$(cd "$(dirname "${BASH_SOURCE[1]:-${BASH_SOURCE[0]}}")" && pwd)"
+
+  if [ -f "${_pid_script_dir}/resolve-precommit-tools.py" ] \
+     && [ -f "${_pid_script_dir}/install-precommit-tools.sh" ]; then
+    _pid_resolve="${_pid_script_dir}/resolve-precommit-tools.py"
+    _pid_install="${_pid_script_dir}/install-precommit-tools.sh"
+  fi
+
+  # Workspace fallback — these companion scripts were never migrated into
+  # this repo, so the BASH_SOURCE lookup above usually misses.
+  if [ -z "${_pid_resolve}" ] || [ -z "${_pid_install}" ]; then
+    local _pid_ws="${CI_PROJECT_DIR:-${GITHUB_WORKSPACE:-}}"
+    if [ -n "${_pid_ws}" ]; then
+      local _pid_cand
+      for _pid_cand in "${_pid_ws}/scripts" "${_pid_ws}/.fullsend/scripts"; do
+        if [ -f "${_pid_cand}/resolve-precommit-tools.py" ] \
+           && [ -f "${_pid_cand}/install-precommit-tools.sh" ]; then
+          _pid_resolve="${_pid_cand}/resolve-precommit-tools.py"
+          _pid_install="${_pid_cand}/install-precommit-tools.sh"
+          break
+        fi
+      done
+    fi
+  fi
+
+  if [ -z "${_pid_resolve}" ] || [ -z "${_pid_install}" ]; then
+    gha_echo warning "Pre-commit tool auto-install skipped: companion scripts not found"
+    gha_echo warning "Pre-commit hooks requiring system tools (e.g. lychee) may fail"
+    return 0
+  fi
+
+  if gate_setpriv_missing; then
+    gha_echo warning "Pre-commit tool auto-install skipped: setpriv is not available"
+    return 0
+  fi
+
+  if [[ -z "${GATE_TMP:-}" || ! -d "${GATE_TMP}" || -L "${GATE_TMP}" ]]; then
+    local _pid_base="${_CLEAN_ROOM_TMPBASE:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}"
+    GATE_TMP="$(mktemp -d "${_pid_base%/}/gate.XXXXXX")" || return 1
+    chmod 700 "${GATE_TMP}" 2>/dev/null || true
+  fi
+  local _pid_manifest="${GATE_TMP}/precommit-manifest.json"
+  local _pid_local_reg="${GATE_TMP}/precommit-tools.yaml"
+  rm -rf -- "${_pid_manifest}" "${_pid_local_reg}"
+  local _pid_args=(".")
+  if git show --text "${_pid_target_rev}:.pre-commit-tools.yaml" \
+       > "${_pid_local_reg}" 2>/dev/null; then
+    _pid_args+=("--local-registry" "${_pid_local_reg}")
+  fi
+  local _pid_rc=0 _pid_jq_rc=0 _pid_inst_rc=0
+  gate_run sh -c 'out="$1"; shift; exec python3 "$@" > "$out"' _ \
+    "${_pid_manifest}" "${_pid_resolve}" "${_pid_args[@]}" || _pid_rc=$?
+  if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then
+    rm -rf -- "${_pid_manifest}" "${_pid_local_reg}"
+    return 1
+  fi
+  if [ "${_pid_rc}" -eq 0 ]; then
+    gate_run sh -c 'test -s "$1" && jq -e ".tools | length > 0" "$1" >/dev/null 2>&1' _ "${_pid_manifest}" || _pid_jq_rc=$?
+    if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then
+      rm -rf -- "${_pid_manifest}" "${_pid_local_reg}"
+      return 1
+    fi
+    if [ "${_pid_jq_rc}" -eq 0 ]; then
+      gate_run bash "${_pid_install}" "${_pid_manifest}" || _pid_inst_rc=$?
+      if [ -n "${GATE_OUTPUT:-}" ]; then print_sanitized_gha_log "${GATE_OUTPUT}"; fi
+      if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then
+        rm -rf -- "${_pid_manifest}" "${_pid_local_reg}"
+        return 1
+      fi
+      if [ "${_pid_inst_rc}" -ne 0 ]; then
+        rm -rf -- "${_pid_manifest}" "${_pid_local_reg}"
+        return "${_pid_inst_rc}"
+      fi
+    fi
+  else
+    if [ -n "${GATE_OUTPUT:-}" ]; then print_sanitized_gha_log "${GATE_OUTPUT}" stderr; fi
+    gha_echo warning "Pre-commit tool resolution failed — continuing without auto-install"
+  fi
+  rm -rf -- "${_pid_manifest}" "${_pid_local_reg}"
+}
+
+# ---------------------------------------------------------------------------
+# _precommit_cached_python
+#
+# pre-commit resolves a hook's language_version through PATH: when
+# default_language_version is set, it asks virtualenv for that interpreter
+# before it can build any language:python hook environment. The GitHub runner
+# images put only the OS python on PATH (3.12 on ubuntu-24.04) and keep newer
+# interpreters in the tool cache, which reaches PATH only after
+# actions/setup-python or astral-sh/setup-uv has run. Neither runs in a
+# harness post-script, so a repo that pins a newer interpreter fails to build
+# its hook environments and the gate fails — even for a docs-only change,
+# because the text-file hooks (trailing-whitespace, end-of-file-fixer) live in
+# a language:python repository.
+#
+# Prints the cached executable for the explicit pre-commit default Python
+# declaration. Exact patch pins must match the executable's version. Project
+# metadata does not select pre-commit's hook interpreter.
+#
+# Uses an interpreter already in the runner's tool cache, on hosted or
+# self-hosted runners. Warns rather than downloading one in a post-script.
+#
+# Never fails the run: no declaration, or an interpreter already on PATH, is a
+# silent no-op. An unsatisfiable one warns and leaves the gate to report the
+# failure as it does today.
+#
+# PRECOMMIT_PYTHON_TOOLCACHE_DIR overrides the tool-cache root (tests).
+# ---------------------------------------------------------------------------
+_precommit_cached_python() {
+  PRECOMMIT_CACHED_PYTHON=""
+  local raw="" spec minor arch candidate version version_dir probe_rc=0
+  local -a version_dirs
+  local cache_dir="${PRECOMMIT_PYTHON_TOOLCACHE_DIR:-${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}/Python}"
+
+  if [ -f .pre-commit-config.yaml ]; then
+    local yq_bin=""
+    if declare -F trusted_tool_path >/dev/null 2>&1 && [[ -n "${TRUSTED_TOOLS_PATH:-}" ]]; then
+      yq_bin="$(trusted_tool_path yq 2>/dev/null || true)"
+    else
+      yq_bin="$(command -v yq 2>/dev/null || true)"
+    fi
+    if ! raw="$(
+      if [[ -n "${yq_bin}" && "$("${yq_bin}" --version 2>/dev/null)" == *mikefarah/yq*" version v4."* ]]; then
+        "${yq_bin}" -r '.default_language_version.python | select(tag == "!!str")' .pre-commit-config.yaml 2>/dev/null
+      elif python3 -I -c 'import yaml' >/dev/null 2>&1; then
+        python3 -I - 2>/dev/null <<'PY'
+import yaml
+
+with open(".pre-commit-config.yaml", encoding="utf-8") as config_file:
+    config = yaml.safe_load(config_file)
+if isinstance(config, dict):
+    versions = config.get("default_language_version")
+    if isinstance(versions, dict) and isinstance(versions.get("python"), str):
+        print(versions["python"])
+PY
+      else
+        # Without a YAML parser, recognize only literal block and single-entry
+        # flow mappings. Aliases and other YAML forms need a proper parser.
+        awk '
+          function print_pin(value, quote) {
+            sub(/^[[:space:]]+/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            quote = substr(value, 1, 1)
+            if ((quote == "\"" || quote == "\047") && substr(value, length(value), 1) == quote)
+              value = substr(value, 2, length(value) - 2)
+            if (value ~ /^(python|cpython-)?[0-9]+\.[0-9]+(\.[0-9]+)?$/)
+              print value
+          }
+          { sub(/[[:space:]]+#.*/, ""); sub(/[[:space:]]+$/, "") }
+          /^default_language_version:([[:space:]]|$)/ {
+            sub(/^default_language_version:[[:space:]]*/, "")
+            if ($0 == "") { in_block = 1; next }
+            if (sub(/^\{[[:space:]]*python:[[:space:]]+/, "") && sub(/\}$/, ""))
+              print_pin($0)
+            exit
+          }
+          in_block && /^(#|$)/ { next }
+          in_block && /^[^[:space:]]/ { exit }
+          in_block {
+            match($0, /^ +/)
+            if (!child_indent) child_indent = RLENGTH
+            if (RLENGTH == child_indent && sub(/^ +python:[[:space:]]+/, "")) {
+              print_pin($0)
+              exit
+            }
+          }
+        ' .pre-commit-config.yaml
+      fi
+)"; then
+      gha_echo warning "Could not read the Python declaration in .pre-commit-config.yaml" >&2
+      return 0
+    fi
+  fi
+  spec="$(printf '%s' "${raw}" | tr -d '[:space:]')"
+  spec="${spec//\"/}"
+  spec="${spec//\'/}"
+  spec="${spec#cpython-}"
+  spec="${spec#python}"
+  [[ "${spec}" =~ ^([0-9]+\.[0-9]+)(\.[0-9]+)?$ ]] || return 0
+  minor="${BASH_REMATCH[1]}"
+
+  [[ "${cache_dir}" == /* ]] || cache_dir="${PWD}/${cache_dir}"
+  if [ "${spec}" = "${minor}" ]; then
+    if gate_has "python${minor}"; then
+      return 0
+    fi
+    version_dirs=("${cache_dir}/${minor}".*)
+  else
+    for candidate in "python${spec}" "python${minor}"; do
+      gate_has "${candidate}" || continue
+      probe_rc=0
+      gate_run "${candidate}" -I --version || probe_rc=$?
+      if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then return 1; fi
+      if [ "${probe_rc}" -eq 0 ] && [ "${GATE_OUTPUT}" = "Python ${spec}" ]; then
+        return 0
+      fi
+    done
+    version_dirs=("${cache_dir}/${spec}")
+  fi
+
+  case "${RUNNER_ARCH:-$(uname -m)}" in
+    X64|x64|x86_64|amd64) arch=x64 ;;
+    ARM64|arm64|aarch64) arch=arm64 ;;
+    *)
+      gha_echo warning "Pre-commit pins Python ${spec}, but the runner architecture has no supported Python tool-cache layout" >&2
+      return 0
+      ;;
+  esac
+
+  for version_dir in "${version_dirs[@]}"; do
+    candidate="${version_dir}/${arch}/bin/python${minor}"
+    [ -x "${candidate}" ] || continue
+    probe_rc=0
+    gate_run "${candidate}" -I --version || probe_rc=$?
+    if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then return 1; fi
+    [ "${probe_rc}" -eq 0 ] || continue
+    version="${GATE_OUTPUT}"
+    if [[ "${version}" == "Python ${spec}" ||
+          ( "${spec}" == "${minor}" && "${version}" == "Python ${minor}."* ) ]]; then
+      PRECOMMIT_CACHED_PYTHON="${candidate}"
+      return 0
+    fi
+  done
+
+  gha_echo warning "Pre-commit pins Python ${spec}, but no matching interpreter was found on PATH or in the ${arch} tool cache" >&2
+  return 0
+}
+
+# Give virtualenv the versioned executable without shadowing the runner's
+# python or pip. Runs in the current shell and leaves output in GATE_OUTPUT.
+_precommit_run_with_python() {
+  local interpreter="$1" link_dir="" rc=0
+  shift
+  if [ -n "${interpreter}" ]; then
+    if [[ -z "${GATE_TMP:-}" || ! -d "${GATE_TMP}" || -L "${GATE_TMP}" ]]; then
+      local _base="${_CLEAN_ROOM_TMPBASE:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}"
+      GATE_TMP="$(mktemp -d "${_base%/}/gate.XXXXXX")" || return 1
+      chmod 700 "${GATE_TMP}" 2>/dev/null || true
+    fi
+    link_dir="$(mktemp -d "${GATE_TMP}/pylink.XXXXXX" 2>/dev/null || true)"
+    if [ -n "${link_dir}" ] && ln -s "${interpreter}" "${link_dir}/${interpreter##*/}"; then
+      echo "Pre-commit interpreter: using ${interpreter}"
+      GATE_PATH_PREFIX="${link_dir}" gate_run pre-commit run --files "$@" || rc=$?
+      rm -rf -- "${link_dir}"
+      return "${rc}"
+    else
+      if [ -n "${link_dir}" ]; then rm -rf -- "${link_dir}"; fi
+      gha_echo warning "Could not expose ${interpreter} to pre-commit"
+    fi
+  fi
+  gate_run pre-commit run --files "$@" || rc=$?
+  return "${rc}"
+}
+
+# ---------------------------------------------------------------------------
+# precommit_run_gate <changed_files_var> <scan_range> <target_branch> <merge_base> [<target_rev>]
+#
+# Run pre-commit on changed files with optional auto-fix retry.
+#
+# Parameters:
+#   $1 — name of a bash array variable holding changed file paths (nameref)
+#   $2 — gitleaks --log-opts for the re-scan after auto-fix: a plain range
+#        (e.g. "abc123..HEAD") or "--first-parent abc123..HEAD" when the
+#        caller detected a merge commit in range. The signoff helpers below
+#        need a plain git-rev-list range, so any "--first-parent " prefix is
+#        stripped before use — they add --first-parent internally instead.
+#   $3 — target branch name (for fallback diff derivation)
+#   $4 — merge-base commit (for diff derivation after auto-fix)
+#   $5 — optional target revision. Publishing callers pass the SHA they
+#        pinned from a fresh fetch of the target. It is the fallback diff
+#        base when $4 is empty (default: origin/<target_branch>), and the
+#        re-scan reads .gitleaks.toml and .gitleaksignore from it. Without
+#        it, or when it is not a full object id, the re-scan uses gitleaks'
+#        default rules.
+#
+# The function always returns 0.  Callers inspect the output variables to
+# decide what to do (post_fail_to_issue, exit 1, etc.).
+#
+# When PRECOMMIT_GATE_AUTOFIX is "false", no git writes occur — the
+# function runs pre-commit once and reports the result.  This is the
+# mode used by the validation-loop script, where the repo is an
+# extracted copy and git amends would be invisible to the sandbox agent.
+# ---------------------------------------------------------------------------
+precommit_run_gate() {
+  local -n _pg_files=$1
+  local _pg_scan_range="$2"
+  local _pg_target_branch="$3"
+  local _pg_merge_base="$4"
+  local _pg_target_rev="${5:-origin/${_pg_target_branch}}"
+  local _pg_target_pinned="${5:+true}"
+  # signoff_* helpers take a plain git-rev-list range and add --first-parent
+  # themselves; strip any "--first-parent " prefix a caller folded into $2
+  # for the gitleaks --log-opts use below, so the two don't fight over quoting.
+  local _pg_plain_range="${_pg_scan_range#--first-parent }"
+  # Scan policy only from a pinned object id; a ref name passed as the diff
+  # base would resolve through the downloaded repository.
+  local _pg_trusted_ref=""
+  if [[ "${5:-}" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then _pg_trusted_ref="$5"; fi
+
+  # Output contract — callers read these after the function returns.
+  # shellcheck disable=SC2034
+  PRECOMMIT_GATE_RESULT="skip"
+  # shellcheck disable=SC2034
+  PRECOMMIT_GATE_CATEGORY=""
+  # shellcheck disable=SC2034
+  PRECOMMIT_GATE_DETAIL=""
+  # shellcheck disable=SC2034
+  PRECOMMIT_GATE_SECRET_FAIL="false"
+  # shellcheck disable=SC2034
+  PRECOMMIT_GATE_SIGNOFF_FAIL="false"
+
+  if [ ! -f .pre-commit-config.yaml ]; then
+    echo "No .pre-commit-config.yaml — skipping pre-commit check"
+    return 0
+  fi
+
+  if gate_setpriv_missing; then
+    # shellcheck disable=SC2034 # output contract read by callers
+    PRECOMMIT_GATE_RESULT="fail"
+    # shellcheck disable=SC2034 # output contract read by callers
+    PRECOMMIT_GATE_CATEGORY="setup-error"
+    # shellcheck disable=SC2034 # output contract read by callers
+    PRECOMMIT_GATE_DETAIL="setpriv is not available. On non-root Linux jobs the pre-commit hooks need it (package util-linux)."
+    return 0
+  fi
+
+  _pg_set_tamper() {
+    # shellcheck disable=SC2034
+    PRECOMMIT_GATE_RESULT="fail" PRECOMMIT_GATE_CATEGORY="gate-tamper"
+    # shellcheck disable=SC2034
+    PRECOMMIT_GATE_DETAIL="${1:-${GATE_TAMPER:-repository state changed during pre-commit gate}}"
+  }
+
+  if ! gate_has pre-commit; then
+    echo "Installing pre-commit..."
+    local _pg_installer="" _pg_irc=0
+    for _pg_installer in pip pip3 pipx; do
+      gate_has "${_pg_installer}" || continue
+      _pg_irc=0
+      gate_run "${_pg_installer}" install "pre-commit==4.5.1" || _pg_irc=$?
+      if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then
+        _pg_set_tamper; return 0
+      fi
+      if [ "${_pg_irc}" -eq 0 ] && gate_has pre-commit; then break; fi
+    done
+  fi
+
+  if ! gate_has pre-commit; then
+    # shellcheck disable=SC2034
+    PRECOMMIT_GATE_RESULT="fail" PRECOMMIT_GATE_CATEGORY="setup-error"
+    # shellcheck disable=SC2034
+    PRECOMMIT_GATE_DETAIL="pre-commit is not available and could not be installed."
+    return 0
+  fi
+
+  echo "Running pre-commit on changed files..."
+  local _pg_output="" _pg_python="" _pg_run_rc=0
+  _precommit_cached_python || true
+  if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then
+    _pg_set_tamper; return 0
+  fi
+  _pg_python="${PRECOMMIT_CACHED_PYTHON:-}"
+  _precommit_run_with_python "${_pg_python}" "${_pg_files[@]}" || _pg_run_rc=$?
+  _pg_output="${GATE_OUTPUT}"
+  if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then
+    print_sanitized_gha_log "${_pg_output}"
+    _pg_set_tamper; return 0
+  fi
+  if [ "${_pg_run_rc}" -eq 0 ]; then
+    print_sanitized_gha_log "${_pg_output}"
+    echo "Pre-commit passed — all hooks clean"
+    # shellcheck disable=SC2034
+    PRECOMMIT_GATE_RESULT="pass"
+    return 0
+  fi
+
+  print_sanitized_gha_log "${_pg_output}"
+
+  # --- Auto-fix retry (only when PRECOMMIT_GATE_AUTOFIX is not "false") ---
+  local -a _pg_dirty=()
+  local _pg_p=""
+  if [ "${PRECOMMIT_GATE_AUTOFIX:-true}" != "false" ]; then
+    while IFS= read -r -d '' _pg_p; do
+      if [ -n "${_pg_p}" ]; then _pg_dirty+=("${_pg_p}"); fi
+    done < <(git --literal-pathspecs diff --ignore-submodules=all HEAD --name-only -z -- "${_pg_files[@]}")
+  fi
+  if [ "${PRECOMMIT_GATE_AUTOFIX:-true}" != "false" ] && [ "${#_pg_dirty[@]}" -gt 0 ]; then
+    gha_echo warning "Pre-commit hooks auto-fixed files — re-staging and retrying"
+    echo "Auto-fixed files:"
+    printf '  %s\n' "${_pg_dirty[@]}"
+    local _pg_old_head="" _pg_old_parents="" _pg_is_merge=0 _pg_expected_parents="" _pg_new_parents=""
+    _pg_old_head="$(git rev-parse HEAD)"
+    _pg_old_parents="$(git rev-parse 'HEAD^@' 2>/dev/null || true)"
+    if git rev-parse -q --verify HEAD^2 >/dev/null 2>&1; then _pg_is_merge=1; fi
+
+    if ! git read-tree HEAD; then
+      _pg_set_tamper "auto-fix could not reset index to HEAD"; return 0
+    fi
+    if ! git --literal-pathspecs add -- "${_pg_dirty[@]}"; then
+      git read-tree HEAD >/dev/null 2>&1 || true
+      _pg_set_tamper "auto-fix could not stage hook-modified files"; return 0
+    fi
+
+    local _pg_di_tmp=""
+    _pg_di_tmp="$(mktemp "${TMPDIR:-/tmp}/pg-di.XXXXXX")" || { _pg_set_tamper "auto-fix could not create diff-index temp file"; return 0; }
+    if ! git diff-index --cached --raw -z HEAD > "${_pg_di_tmp}"; then
+      rm -f "${_pg_di_tmp}"
+      git read-tree HEAD >/dev/null 2>&1 || true
+      _pg_set_tamper "auto-fix git diff-index failed"; return 0
+    fi
+    declare -A _pg_allowed=()
+    for _pg_p in "${_pg_dirty[@]}"; do _pg_allowed["k:${_pg_p}"]=1; done
+    local _pg_meta="" _pg_path="" _pg_sm="" _pg_dm=""
+    # shellcheck disable=SC2094 # file is removed only on the way out of the loop
+    while IFS= read -r -d '' _pg_meta && IFS= read -r -d '' _pg_path; do
+      read -r _pg_sm _pg_dm _ <<< "${_pg_meta#:}"
+      if [[ -z "${_pg_allowed["k:${_pg_path}"]+x}" ]] \
+         || ! { [[ "${_pg_dm}" == "100644" || "${_pg_dm}" == "100755" ]] \
+                || [[ "${_pg_dm}" == "000000" && ( "${_pg_sm}" == "100644" || "${_pg_sm}" == "100755" ) ]]; }; then
+        rm -f "${_pg_di_tmp}"
+        git read-tree HEAD >/dev/null 2>&1 || true
+        _pg_set_tamper "auto-fix staged unexpected path or mode (${_pg_dm} ${_pg_path})"; return 0
+      fi
+    done < "${_pg_di_tmp}"
+    rm -f "${_pg_di_tmp}"
+
+    if (( _pg_is_merge )); then
+      git commit -m "pre-commit: autofix forge-conflict resolution" || { _pg_set_tamper "auto-fix commit failed"; return 0; }
+      _pg_expected_parents="${_pg_old_head}"
+    else
+      git commit --amend --no-edit --allow-empty || { _pg_set_tamper "auto-fix amend failed"; return 0; }
+      _pg_expected_parents="${_pg_old_parents}"
+    fi
+    _pg_new_parents="$(git rev-parse 'HEAD^@' 2>/dev/null || true)"
+    if [[ "${_pg_new_parents}" != "${_pg_expected_parents}" ]]; then
+      _pg_set_tamper "auto-fix commit parent mismatch"; return 0
+    fi
+
+    # Re-run secret scan on the amended commit.
+    echo "Re-running secret scan on amended commit..."
+    local _pg_gl_output=""
+    if ! _pg_gl_output="$(gitleaks_scan_history "${_pg_trusted_ref}" \
+           "${_pg_scan_range}" 2>&1)"; then
+      print_sanitized_gha_log "${_pg_gl_output}" stderr
+      # shellcheck disable=SC2034
+      PRECOMMIT_GATE_SECRET_FAIL="true"
+      # shellcheck disable=SC2034
+      PRECOMMIT_GATE_RESULT="fail"
+      # shellcheck disable=SC2034
+      PRECOMMIT_GATE_CATEGORY="secret-scan"
+      # shellcheck disable=SC2034
+      PRECOMMIT_GATE_DETAIL="${POST_FAILURE_SECRET_SCAN_MESSAGE}"
+      return 0
+    fi
+
+    # Re-check signed-off-by trailers — strip if present (defense-in-depth).
+    if signoff_present_in_range "${_pg_plain_range}"; then
+      gha_echo warning "Signed-off-by trailer found after auto-fix amend — stripping"
+      if ! signoff_strip_range "${_pg_plain_range}"; then
+        # shellcheck disable=SC2034
+        PRECOMMIT_GATE_SIGNOFF_FAIL="true"
+        # shellcheck disable=SC2034
+        PRECOMMIT_GATE_RESULT="fail"
+        # shellcheck disable=SC2034
+        PRECOMMIT_GATE_CATEGORY="signoff-rewrite-failed"
+        # shellcheck disable=SC2034
+        PRECOMMIT_GATE_DETAIL="Could not strip the Signed-off-by trailer added after pre-commit auto-fix."
+        return 0
+      fi
+      if signoff_present_in_range "${_pg_plain_range}"; then
+        # shellcheck disable=SC2034
+        PRECOMMIT_GATE_SIGNOFF_FAIL="true"
+        # shellcheck disable=SC2034
+        PRECOMMIT_GATE_RESULT="fail"
+        # shellcheck disable=SC2034
+        PRECOMMIT_GATE_CATEGORY="signed-off-by"
+        # shellcheck disable=SC2034
+        PRECOMMIT_GATE_DETAIL="Signed-off-by trailer persists after rewrite attempt."
+        return 0
+      fi
+      echo "Signed-off-by trailer removed after auto-fix amend"
+    fi
+
+    # Re-derive changed files after the amend.
+    local _pg_new_changed=""
+    if [ -n "${_pg_merge_base}" ]; then
+      _pg_new_changed="$(git -c core.quotePath=false diff --name-only "${_pg_merge_base}..HEAD")"
+    else
+      if [ "${_pg_target_pinned}" = "true" ]; then
+        _pg_new_changed="$(git -c core.quotePath=false diff --name-only "${_pg_target_rev}..HEAD" 2>/dev/null || true)"
+      else
+        _pg_new_changed="$(git -c core.quotePath=false diff --name-only \
+          "${_pg_target_rev}..HEAD" 2>/dev/null \
+          || git -c core.quotePath=false diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+      fi
+    fi
+
+    if [ -z "${_pg_new_changed}" ]; then
+      # shellcheck disable=SC2034
+      PRECOMMIT_GATE_RESULT="fail"
+      # shellcheck disable=SC2034
+      PRECOMMIT_GATE_CATEGORY="pre-commit-blocked"
+      # shellcheck disable=SC2034
+      PRECOMMIT_GATE_DETAIL="Pre-commit hooks removed all changes; commit is now empty."
+      return 0
+    fi
+
+    _pg_files=()
+    while IFS= read -r _pg_line; do
+      _pg_files+=("${_pg_line}")
+    done <<< "${_pg_new_changed}"
+
+    # Single retry.
+    local _pg_retry_output="" _pg_retry_rc=0
+    _precommit_run_with_python "${_pg_python}" "${_pg_files[@]}" || _pg_retry_rc=$?
+    _pg_retry_output="${GATE_OUTPUT}"
+    if declare -F gate_tampered >/dev/null 2>&1 && gate_tampered; then
+      print_sanitized_gha_log "${_pg_retry_output}"
+      _pg_set_tamper; return 0
+    fi
+    if [ "${_pg_retry_rc}" -eq 0 ]; then
+      print_sanitized_gha_log "${_pg_retry_output}"
+      if git --literal-pathspecs diff --ignore-submodules=all HEAD --name-only -- "${_pg_files[@]}" | grep -q .; then
+        # shellcheck disable=SC2034
+        PRECOMMIT_GATE_RESULT="fail"
+        # shellcheck disable=SC2034
+        PRECOMMIT_GATE_CATEGORY="pre-commit-blocked"
+        # shellcheck disable=SC2034
+        PRECOMMIT_GATE_DETAIL="Retry pre-commit left additional unstaged changes; committed content would diverge from what pre-commit validated."
+        return 0
+      fi
+      echo "Pre-commit passed after auto-fix re-stage"
+      # shellcheck disable=SC2034
+      PRECOMMIT_GATE_RESULT="pass"
+      return 0
+    else
+      print_sanitized_gha_log "${_pg_retry_output}"
+      # shellcheck disable=SC2034
+      PRECOMMIT_GATE_RESULT="fail"
+      # shellcheck disable=SC2034
+      PRECOMMIT_GATE_CATEGORY="pre-commit-blocked"
+      # shellcheck disable=SC2034
+      PRECOMMIT_GATE_DETAIL="${_pg_retry_output}"
+      return 0
+    fi
+  fi
+
+  # No auto-fix attempted (either disabled or no files were modified by hooks).
+  # shellcheck disable=SC2034
+  PRECOMMIT_GATE_RESULT="fail"
+  # shellcheck disable=SC2034
+  PRECOMMIT_GATE_CATEGORY="pre-commit-blocked"
+  # shellcheck disable=SC2034
+  PRECOMMIT_GATE_DETAIL="${_pg_output}"
+}
+# END bundled: lib/precommit-gate.lib.sh
+# shellcheck source=lib/pr-assignee.lib.sh
+# BEGIN bundled: lib/pr-assignee.lib.sh
+# pr-assignee.lib.sh — Resolve and assign a human owner for code-agent PRs.
+#
+# Source from post-code.src.sh (after post-failure-report.lib.sh for gha_echo):
+#   source "${SCRIPT_DIR}/lib/pr-assignee.lib.sh"
+#
+# Precedence (first human match wins):
+#   1. Most recent human /fs-code commenter on the issue (API lookup)
+#   2. First human issue assignee
+#   3. Human issue author
+#
+# Never assigns bots or GitHub Apps. Assignment is best-effort.
+# No workflow TRIGGER_SOURCE plumbing required.
+
+# shellcheck shell=bash
+
+[[ -n "${PR_ASSIGNEE_SH_LOADED:-}" ]] && return 0
+PR_ASSIGNEE_SH_LOADED=1
+
+# Return 0 when login looks like a human GitHub user (not a bot/App).
+is_human_github_user() {
+  local login="${1:-}"
+  if [[ -z "${login}" ]]; then
+    return 1
+  fi
+  case "${login}" in
+    app/*|dependabot) return 1 ;;
+  esac
+  if [[ "${login}" =~ \[bot\]$ ]]; then
+    return 1
+  fi
+  return 0
+}
+
+# From a REST comments JSON array, return the most recent human /fs-code invoker.
+# Accepts REST shape ({user.login, body}) or GraphQL-ish ({author.login, body}).
+# Matches dispatch.yml: first word of the first line is /fs-code (leading
+# whitespace ignored, same as awk '{print $1}').
+find_fs_code_invoker() {
+  local comments_json="${1:-}"
+  if [[ -z "${comments_json}" || "${comments_json}" == "null" ]]; then
+    return 1
+  fi
+
+  local login
+  login="$(echo "${comments_json}" | jq -r '
+    def is_bot:
+      (. == "dependabot") or startswith("app/") or test("\\[bot\\]$");
+    # Guard [0] // "" so null/missing bodies do not abort the whole filter.
+    def first_word:
+      ((. // "") | split("\n")[0] // "" | gsub("\r$"; "")
+        | sub("^[[:space:]]+"; "") | split(" ")[0] // "");
+    [
+      .[]
+      | (.user.login // .author.login // "") as $login
+      | select(($login | length > 0) and ($login | is_bot | not))
+      | select((.body | first_word) == "/fs-code")
+      | $login
+    ] | last // empty
+  ' 2>/dev/null || true)"
+
+  if [[ -n "${login}" ]]; then
+    echo "${login}"
+    return 0
+  fi
+  return 1
+}
+
+# Resolve a human assignee from comments JSON + issue JSON.
+# Prints the login on stdout, or nothing when no human matches.
+# Args: comments_json issue_json
+resolve_pr_assignee_from_context() {
+  local comments_json="${1:-}"
+  local issue_json="${2:-}"
+
+  local invoker
+  invoker="$(find_fs_code_invoker "${comments_json}" || true)"
+  if is_human_github_user "${invoker}"; then
+    echo "${invoker}"
+    return 0
+  fi
+
+  if [[ -z "${issue_json}" ]]; then
+    return 1
+  fi
+
+  local human_assignee
+  human_assignee="$(echo "${issue_json}" | jq -r '
+    [(.assignees // [])[]? | .login? // empty | select(
+      (. | length > 0) and
+      (startswith("app/") | not) and
+      (test("\\[bot\\]$") | not) and
+      (. != "dependabot")
+    )] | .[0] // empty
+  ' 2>/dev/null || true)"
+  if [[ -n "${human_assignee}" ]]; then
+    echo "${human_assignee}"
+    return 0
+  fi
+
+  local author_login
+  author_login="$(echo "${issue_json}" | jq -r '.author.login? // empty' 2>/dev/null || true)"
+  if is_human_github_user "${author_login}"; then
+    echo "${author_login}"
+    return 0
+  fi
+
+  return 1
+}
+
+# Emit a runner warning through gha_echo when available (sanitizes :: / %0A / %0D).
+# Never fall back to raw "::warning::" interpolation — that invites workflow-command injection.
+_pr_assignee_warn() {
+  if declare -F gha_echo >/dev/null 2>&1; then
+    gha_echo warning "$*"
+  else
+    echo "warning: $*" >&2
+  fi
+}
+
+# Fetch issue comments (paginated REST) as a single JSON array. Best-effort.
+fetch_issue_comments_json() {
+  if declare -F forge_get_issue_comments >/dev/null 2>&1; then
+    forge_get_issue_comments
+    return 0
+  fi
+  local raw
+  if ! raw="$(gh api --paginate \
+    "repos/${REPO_FULL_NAME}/issues/${ISSUE_NUMBER}/comments" 2>/dev/null)"; then
+    echo '[]'
+    return 0
+  fi
+  if [[ -z "${raw}" ]]; then
+    echo '[]'
+    return 0
+  fi
+  echo "${raw}" | jq -s 'add // []' 2>/dev/null || echo '[]'
+}
+
+# Resolve using issue comments + assignees/author via forge API.
+resolve_pr_assignee() {
+  local comments_json issue_json
+  comments_json="$(fetch_issue_comments_json)"
+  if declare -F forge_get_issue_details >/dev/null 2>&1; then
+    issue_json="$(forge_get_issue_details || true)"
+  else
+    issue_json="$(gh issue view "${ISSUE_NUMBER}" --repo "${REPO_FULL_NAME}" \
+      --json assignees,author 2>/dev/null || true)"
+  fi
+  resolve_pr_assignee_from_context "${comments_json}" "${issue_json}"
+}
+
+# Best-effort PR assignee: skip when the PR already has assignees.
+# Requires REPO_FULL_NAME; uses gha_echo when available.
+# Note: parameter is target_pr (not pr_number) to avoid SC2153 against PR_NUMBER
+# from post-failure-report.lib.sh once both libs are bundled into post-code.sh.
+maybe_assign_pr() {
+  local target_pr="$1"
+  local existing_count
+  if declare -F forge_get_pr_details >/dev/null 2>&1; then
+    local pr_json
+    pr_json="$(forge_get_pr_details "${target_pr}" "assignees" 2>/dev/null)" || {
+      _pr_assignee_warn "Could not read assignees for PR #${target_pr} — skipping assignment"
+      return 0
+    }
+    existing_count="$(echo "${pr_json}" | jq '[.assignees // .assignee // [] | if type == "array" then .[] else . end] | length' 2>/dev/null || echo "0")"
+  else
+    if ! existing_count="$(gh pr view "${target_pr}" --repo "${REPO_FULL_NAME}" \
+      --json assignees --jq '.assignees | length' 2>/dev/null)"; then
+      _pr_assignee_warn "Could not read assignees for PR #${target_pr} — skipping assignment"
+      return 0
+    fi
+  fi
+  if [[ "${existing_count}" != "0" ]]; then
+    echo "PR #${target_pr} already has assignees — skipping assignment"
+    return 0
+  fi
+
+  local assignee
+  assignee="$(resolve_pr_assignee || true)"
+  if [[ -z "${assignee}" ]]; then
+    echo "No human assignee candidate — leaving PR #${target_pr} unassigned"
+    return 0
+  fi
+  # Defense-in-depth: only pass login-shaped values to the forge assign API.
+  if [[ ! "${assignee}" =~ ^[a-zA-Z0-9_.-]+$ ]]; then
+    _pr_assignee_warn "Unexpected assignee format '${assignee}' — skipping assignment"
+    return 0
+  fi
+
+  echo "Assigning PR #${target_pr} to ${assignee}..."
+  if declare -F forge_assign_pr >/dev/null 2>&1; then
+    forge_assign_pr "${target_pr}" "${assignee}"
+  else
+    local assign_err
+    assign_err="$(gh pr edit "${target_pr}" --repo "${REPO_FULL_NAME}" \
+      --add-assignee "${assignee}" 2>&1)" || {
+      _pr_assignee_warn "Failed to assign PR #${target_pr} to ${assignee} — continuing"
+      if [[ -n "${assign_err}" ]]; then
+        _pr_assignee_warn "${assign_err}"
+      fi
+    }
+  fi
+}
+# END bundled: lib/pr-assignee.lib.sh
+# shellcheck source=lib/branch-guard.lib.sh
+# BEGIN bundled: lib/branch-guard.lib.sh
+# shellcheck shell=bash
+
+# enforce_branch_namespace <branch> <issue_number>
+# Prints the deterministic safe branch name on stdout.
+enforce_branch_namespace() {
+  local branch="$1"
+  local issue_number="$2"
+
+  local slug="${branch##*/}"
+  slug="${slug#"${issue_number}-"}"
+  slug="$(printf '%s' "${slug}" | LC_ALL=C tr '[:upper:]' '[:lower:]' \
+    | LC_ALL=C tr -cs 'a-z0-9-' '-')"
+  if [ "${#slug}" -gt 60 ]; then
+    local hash
+    hash="$(printf '%s' "${slug}" | sha1sum | head -c 8)"
+    slug="$(printf '%s' "${slug}" | head -c 51)-${hash}"
+  fi
+  slug="$(printf '%s' "${slug}" | sed 's/^-*//;s/-*$//')"
+  if [ -z "${slug}" ]; then
+    slug="impl"
+  fi
+  echo "agent/${issue_number}-${slug}"
+}
+
+# pr_body_refs_issue <pr_body> <issue_number>
+# Returns 0 if the PR body references the issue, non-zero otherwise.
+pr_body_refs_issue() {
+  local pr_body="$1"
+  local issue_number="$2"
+
+  printf '%s' "${pr_body}" | tr -d '\r' \
+    | grep -qiE "(Close[sd]?|Fix(e[sd])?|Resolve[sd]?|Related to)[[:space:]]+#${issue_number}([^0-9]|$)"
+}
+
+# classify_branch_vs_pr_head <branch> <expected_branch>
+# Prints one of: "skip", "match", or "mismatch".
+classify_branch_vs_pr_head() {
+  local branch="$1"
+  local expected_branch="$2"
+
+  if [ -z "${expected_branch}" ]; then
+    echo "skip"
+  elif [ "${branch}" = "${expected_branch}" ]; then
+    echo "match"
+  else
+    echo "mismatch"
+  fi
+}
+# END bundled: lib/branch-guard.lib.sh
+# shellcheck source=lib/jira-auth.lib.sh
+# BEGIN bundled: lib/jira-auth.lib.sh
+# shellcheck shell=bash
+# jira-auth.lib.sh — Jira credential-mode selection for host-side scripts.
+#
+# Shared by the Jira triage and scribe ops libraries and post-code.sh, and
+# bundled into each script that sources it. Three credential modes
+# (fullsend#9007, agents#1926):
+#
+#   token + email      — bot user: Basic auth with email:token
+#   token only         — service account: Bearer auth with the token
+#   client credentials — service account OAuth 2.0 client credentials
+#                        (FULLSEND_JIRA_CLIENT_ID and
+#                        FULLSEND_JIRA_CLIENT_SECRET): REST calls use a
+#                        Bearer access token minted on the runner, and the
+#                        fullsend CLI gets the client credentials and mints
+#                        for itself
+#
+# An email that is empty or only whitespace counts as absent. A harness
+# that maps an unset FULLSEND_JIRA_EMAIL to JIRA_USER_EMAIL yields an empty
+# string, and that must select Bearer, never an empty-user Basic header.
+#
+# Every helper takes the token and email as arguments, so callers that
+# withhold the credentials from their environment can pass saved copies.
+# jira_auth_select chooses the mode once; until it is called, the helpers
+# use the token and email they are given (the token modes).
+#
+# The client secret is kept in shell variables only. It never reaches a
+# command line, a file, the output, or an xtrace line: jira_auth_select
+# takes the names of the client ID and secret variables and reads them
+# with xtrace off, jq builds the token request body from its environment
+# and sends it to curl on stdin, and a failed request reports its HTTP
+# status, never the response body.
+
+[[ -n "${JIRA_AUTH_SH_LOADED:-}" ]] && return 0
+JIRA_AUTH_SH_LOADED=1
+
+# Emit a GitHub Actions masking command for a secret. Defined here rather
+# than in a caller's library so every bundle that sources Jira auth can mask
+# a minted token, whatever the agent. Percent signs, CR and LF are escaped
+# because an unescaped line break would end the workflow command.
+_jira_auth_gha_mask() {
+  local value="$1"
+  value="${value//%/%25}"
+  value="${value//$'\r'/%0D}"
+  value="${value//$'\n'/%0A}"
+  printf '::add-mask::%s\n' "${value}"
+}
+
+# Selected mode: "token", "client", or "none". Empty until jira_auth_select.
+JIRA_AUTH_MODE=""
+_JIRA_AUTH_CLIENT_ID=""
+_JIRA_AUTH_CLIENT_SECRET=""
+_JIRA_AUTH_ACCESS_TOKEN=""
+_JIRA_AUTH_EXPIRES_AT=0
+
+# Print the argument with surrounding whitespace removed.
+_jira_auth_trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "${s}"
+}
+
+# Print the email with surrounding whitespace removed. Empty output means
+# no email, which selects Bearer auth.
+#
+# Usage: jira_auth_email <email>
+jira_auth_email() {
+  local email="$1"
+  email="${email#"${email%%[![:space:]]*}"}"
+  email="${email%"${email##*[![:space:]]}"}"
+  printf '%s' "${email}"
+}
+
+# Select the credential mode and set JIRA_AUTH_MODE:
+#   token  — a token is set (the email decides Basic or Bearer per call)
+#   client — the client ID and secret are both set and no token is
+#   none   — nothing is set
+# The client ID and secret are passed as variable names, never values, so
+# a traced call line shows only the names; they are read with xtrace off.
+# Fails, naming the variables but never their values, when a token and
+# client credentials are both set, only one client variable is, or a name
+# is not a shell identifier. Values are trimmed, so one that is only
+# whitespace counts as unset.
+#
+# Usage: jira_auth_select <token> <client-id-var> <client-secret-var>
+jira_auth_select() {
+  local _jas_xtrace=0 _jas_rc=0
+  if [[ $- == *x* ]]; then
+    _jas_xtrace=1
+    set +x
+  fi
+  _jira_auth_select_now "$@" || _jas_rc=$?
+  if [[ "${_jas_xtrace}" -eq 1 ]]; then
+    set -x
+  fi
+  return "${_jas_rc}"
+}
+
+# Locals use a _jas_ prefix, and such names are refused, so the indirect
+# reads see the caller's variables, not these.
+_jira_auth_select_now() {
+  local _jas_name
+  for _jas_name in "$2" "$3"; do
+    if [[ ! "${_jas_name}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ || "${_jas_name}" == _jas_* ]]; then
+      echo "ERROR: jira_auth_select needs the names of the client ID and secret variables" >&2
+      return 1
+    fi
+  done
+  local _jas_token _jas_id _jas_secret
+  _jas_token="$(_jira_auth_trim "$1")"
+  _jas_id="$(_jira_auth_trim "${!2:-}")"
+  _jas_secret="$(_jira_auth_trim "${!3:-}")"
+  if [[ -n "${_jas_token}" && ( -n "${_jas_id}" || -n "${_jas_secret}" ) ]]; then
+    echo "ERROR: set either FULLSEND_JIRA_TOKEN (JIRA_TOKEN) or FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET, not both" >&2
+    return 1
+  fi
+  if [[ -n "${_jas_id}" && -z "${_jas_secret}" ]] || [[ -z "${_jas_id}" && -n "${_jas_secret}" ]]; then
+    echo "ERROR: FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET must be set together" >&2
+    return 1
+  fi
+  _JIRA_AUTH_ACCESS_TOKEN=""
+  _JIRA_AUTH_EXPIRES_AT=0
+  if [[ -n "${_jas_token}" ]]; then
+    JIRA_AUTH_MODE="token"
+  elif [[ -n "${_jas_id}" ]]; then
+    JIRA_AUTH_MODE="client"
+    _JIRA_AUTH_CLIENT_ID="${_jas_id}"
+    _JIRA_AUTH_CLIENT_SECRET="${_jas_secret}"
+  else
+    JIRA_AUTH_MODE="none"
+  fi
+}
+
+# In client-credentials mode, fail unless JIRA_API_URL is set. A minted
+# access token works only through the Atlassian API gateway
+# (https://api.atlassian.com/ex/jira/<cloudId>); the site URL in
+# JIRA_BASE_URL rejects it, so there is no fallback.
+#
+# Usage: jira_auth_require_api_url
+jira_auth_require_api_url() {
+  if [[ "${JIRA_AUTH_MODE}" == "client" && -z "${JIRA_API_URL:-}" ]]; then
+    echo "ERROR: JIRA_API_URL (the Atlassian API gateway URL) must be set when FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET are used; JIRA_BASE_URL does not accept their access tokens" >&2
+    return 1
+  fi
+}
+
+# In client-credentials mode, make sure a usable access token is held:
+# mint one when there is none or it expires within 5 minutes. A no-op in
+# the other modes. The token is kept in a shell variable only and masked
+# before anything else is printed. Mint once in the script's own shell,
+# with stdout not redirected, so the mask line reaches the log and later
+# calls, including those in command substitutions, reuse the token.
+#
+# Usage: jira_auth_mint
+jira_auth_mint() {
+  [[ "${JIRA_AUTH_MODE}" == "client" ]] || return 0
+  local now
+  now="$(date +%s)"
+  if [[ -n "${_JIRA_AUTH_ACCESS_TOKEN}" ]] && (( now < _JIRA_AUTH_EXPIRES_AT - 300 )); then
+    return 0
+  fi
+  local xtrace=0 rc=0
+  if [[ $- == *x* ]]; then
+    xtrace=1
+    set +x
+  fi
+  _jira_auth_mint_now "${now}" || rc=$?
+  if [[ "${xtrace}" -eq 1 ]]; then
+    set -x
+  fi
+  return "${rc}"
+}
+
+# Request an access token the way fullsend does
+# (internal/forge/jira/oauth.go). Called by jira_auth_mint with xtrace off.
+# jq builds the body from the trimmed ID and secret in its environment and
+# curl reads it on stdin; curl -q ignores curl config files.
+_jira_auth_mint_now() {
+  local now="$1"
+  local raw rc=0
+  raw="$(_JIRA_AUTH_ID="${_JIRA_AUTH_CLIENT_ID}" \
+    _JIRA_AUTH_SECRET="${_JIRA_AUTH_CLIENT_SECRET}" \
+    jq -cn '{grant_type: "client_credentials", client_id: env._JIRA_AUTH_ID, client_secret: env._JIRA_AUTH_SECRET}' \
+    | curl -q --proto =https --silent --connect-timeout 10 --max-time 30 \
+      --header "Content-Type: application/json" \
+      --data @- \
+      --write-out '\n%{http_code}' \
+      "https://auth.atlassian.com/oauth/token" 2>/dev/null)" || rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    echo "ERROR: Jira OAuth token request failed (curl exit ${rc})" >&2
+    return 1
+  fi
+  local http_code="${raw##*$'\n'}"
+  local body="${raw%$'\n'*}"
+  [[ "${http_code}" =~ ^[0-9]{3}$ ]] || http_code="unknown"
+  if [[ "${http_code}" != 2?? ]]; then
+    echo "ERROR: Jira OAuth token request failed (HTTP ${http_code})" >&2
+    return 1
+  fi
+  local token expires_in
+  token="$(printf '%s' "${body}" | jq -r '.access_token // empty' 2>/dev/null)" || token=""
+  expires_in="$(printf '%s' "${body}" | jq -r '.expires_in // empty' 2>/dev/null)" || expires_in=""
+  # Atlassian access tokens are JWTs. Anything outside this charset could
+  # break or inject into the workflow command, so it is refused unprinted.
+  if [[ ! "${token}" =~ ^[A-Za-z0-9._~+/=-]+$ ]]; then
+    echo "ERROR: Jira OAuth token response has no usable access_token" >&2
+    return 1
+  fi
+  # ::add-mask:: is a GitHub Actions workflow command. On any other runner
+  # the line is ordinary log output and would print the token, so the mask
+  # is emitted only when GITHUB_ACTIONS is "true".
+  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    # In the script's own shell the mask goes to stdout. In a subshell, such
+    # as a command substitution, stdout may be captured, so it goes to the
+    # main shell's current stdout through /proc when that is a pipe or a
+    # terminal (the runner log), else to stderr. A file or /dev/null there
+    # means the caller redirected stdout around the call.
+    local main_out="/proc/$$/fd/1"
+    if (( BASH_SUBSHELL == 0 )); then
+      _jira_auth_gha_mask "${token}"
+    elif [[ -w "${main_out}" ]] && [[ -p "${main_out}" || -c "${main_out}" ]] \
+      && ! [[ "${main_out}" -ef /dev/null ]]; then
+      _jira_auth_gha_mask "${token}" >> "${main_out}"
+    else
+      _jira_auth_gha_mask "${token}" >&2
+    fi
+  fi
+  [[ "${expires_in}" =~ ^[0-9]+$ ]] || expires_in=3600
+  _JIRA_AUTH_ACCESS_TOKEN="${token}"
+  _JIRA_AUTH_EXPIRES_AT=$((now + expires_in))
+}
+
+# Run curl with the Authorization for the selected mode, followed by the
+# caller's arguments. In client-credentials mode the token and email
+# arguments are ignored and the minted access token is sent as Bearer.
+# Otherwise fails without calling curl when the token is empty.
+#
+# Usage: jira_auth_curl <token> <email> [curl args...]
+jira_auth_curl() {
+  local token="$1"
+  local email
+  email="$(jira_auth_email "$2")"
+  shift 2
+  if [[ "${JIRA_AUTH_MODE}" == "client" ]]; then
+    jira_auth_mint || return 1
+    curl --oauth2-bearer "${_JIRA_AUTH_ACCESS_TOKEN}" "$@"
+    return
+  fi
+  if [[ -z "${token}" ]]; then
+    echo "ERROR: Jira token is empty" >&2
+    return 1
+  fi
+  if [[ -n "${email}" ]]; then
+    curl --user "${email}:${token}" "$@"
+  else
+    curl --oauth2-bearer "${token}" "$@"
+  fi
+}
+
+# Run the fullsend CLI with the Jira credentials it reads from its
+# environment: FULLSEND_JIRA_TOKEN always, FULLSEND_JIRA_EMAIL only for a
+# bot user. In Bearer mode an inherited FULLSEND_JIRA_EMAIL is removed, so
+# the CLI cannot pick Basic auth. In client-credentials mode the CLI gets
+# FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET, with
+# FULLSEND_JIRA_TOKEN and FULLSEND_JIRA_EMAIL removed, and mints for
+# itself, with xtrace off. The values go through the environment, never
+# the command line.
+#
+# Usage: jira_auth_fullsend <fullsend-bin> <token> <email> [cli args...]
+jira_auth_fullsend() {
+  local bin="$1"
+  local token="$2"
+  local email
+  email="$(jira_auth_email "$3")"
+  shift 3
+  if [[ "${JIRA_AUTH_MODE}" == "client" ]]; then
+    local xtrace=0 rc=0
+    if [[ $- == *x* ]]; then
+      xtrace=1
+      set +x
+    fi
+    (
+      unset FULLSEND_JIRA_TOKEN FULLSEND_JIRA_EMAIL
+      FULLSEND_JIRA_CLIENT_ID="${_JIRA_AUTH_CLIENT_ID}" \
+        FULLSEND_JIRA_CLIENT_SECRET="${_JIRA_AUTH_CLIENT_SECRET}" "${bin}" "$@"
+    ) || rc=$?
+    if [[ "${xtrace}" -eq 1 ]]; then
+      set -x
+    fi
+    return "${rc}"
+  fi
+  if [[ -z "${token}" ]]; then
+    echo "ERROR: Jira token is empty" >&2
+    return 1
+  fi
+  if [[ -n "${email}" ]]; then
+    FULLSEND_JIRA_TOKEN="${token}" FULLSEND_JIRA_EMAIL="${email}" "${bin}" "$@"
+  else
+    (
+      unset FULLSEND_JIRA_EMAIL
+      FULLSEND_JIRA_TOKEN="${token}" "${bin}" "$@"
+    )
+  fi
+}
+# END bundled: lib/jira-auth.lib.sh
+# shellcheck source=lib/trusted-target.lib.sh
+# BEGIN bundled: lib/trusted-target.lib.sh
+# shellcheck shell=bash
+# trusted-target.lib.sh — fetch the target branch fresh and pin its SHA once.
+#
+# refs/remotes/origin/<target> in the downloaded repository is a local ref
+# that the sandbox could have moved or deleted. The post-scripts size the
+# authoritative secret scan and the pre-commit file list from the target
+# branch, so they read it from a fresh fetch over the push remote, never from
+# that ref, and reuse the pinned SHA instead of re-reading the mutable ref.
+#
+# The caller provides forge_push_remote_url (the forge ops lib),
+# forge_retry_transient (forge-transient-retry.lib.sh), and
+# _redact_literal_token, print_sanitized_gha_log, sanitize_gha_log_output
+# and _POST_FAILURE_CAT (post-failure-report.lib.sh, loaded first in both
+# post-scripts), and sets TARGET_BRANCH and PUSH_TOKEN.
+
+[[ -n "${TRUSTED_TARGET_SH_LOADED:-}" ]] && return 0
+TRUSTED_TARGET_SH_LOADED=1
+
+
+# Set once by a completed pin and reused for the rest of the process; the
+# library is one-shot by contract — callers must not reset it. The single
+# exception is the controlled re-entry inside the library itself for the
+# moved-target race (see the cat-file check at the end).
+TRUSTED_TARGET_SHA=""
+
+# trusted_target_fetch_pin <fail_fn>
+#
+# Read the tip of refs/heads/${TARGET_BRANCH} from the remote, fetch that
+# branch, and set TRUSTED_TARGET_SHA to the tip ls-remote observed. Later
+# calls reuse the pinned SHA without fetching again.
+#
+# The SHA comes from the ls-remote output parsed in this shell, never from a
+# file or ref read back from the repository afterwards: files under .git can
+# be rewritten by processes this script does not control. ls-remote runs
+# outside the repository against a URL built here, so the repository's own
+# config (url.*.insteadOf and the like) cannot point it elsewhere.
+#
+# The credentialed fetch never runs inside the repository: the branch is
+# fetched into a bare repository created under a fresh empty directory. A
+# second, token-free fetch from that path then moves the objects into this
+# repository, locked to the file transport via GIT_ALLOW_PROTOCOL=file so no
+# protocol.*.allow config, including one planted by the checkout, can allow
+# anything else. The objects land via the FETCH_HEAD file — the refspec has
+# no destination, so no ref is written — and
+# refs/remotes/origin/${TARGET_BRANCH} is then refreshed
+# with update-ref --no-deref for compatibility, but callers must use
+# TRUSTED_TARGET_SHA for decisions.
+# The pin names the commit the remote reported; the integrity of the
+# downloaded object store is the download boundary's concern, not this
+# helper's.
+#
+# <fail_fn> is the caller's failure reporter (post_fail_to_pr or
+# post_fail_to_issue); it is called as `<fail_fn> setup-error <detail>` and
+# must not return.
+#
+# The CA keys Git resolves for the checkout are carried into the probe
+# subshells only, appended after any inherited GIT_CONFIG_* entries, so
+# the caller's environment is never modified by the pin.
+
+# _pin_apply_ca_keys — append the CA keys collected by trusted_target_fetch_pin
+# (in _PIN_CA_*) after any inherited GIT_CONFIG_* entries. Call only inside an
+# isolated probe subshell; the caller's environment is never modified.
+_pin_apply_ca_keys() {
+  [ "${_PIN_CA_COUNT:-0}" -gt 0 ] || return 0
+  local _count="${GIT_CONFIG_COUNT:-0}" _i=0 _name
+  [[ "${_count}" =~ ^[0-9]+$ ]] || _count=0
+  while [ "${_i}" -lt "${_PIN_CA_COUNT}" ]; do
+    _name="_PIN_CA_KEY_${_i}"
+    printf -v "GIT_CONFIG_KEY_${_count}" '%s' "${!_name}"
+    _name="_PIN_CA_VALUE_${_i}"
+    printf -v "GIT_CONFIG_VALUE_${_count}" '%s' "${!_name}"
+    export "GIT_CONFIG_KEY_${_count}" "GIT_CONFIG_VALUE_${_count}"
+    _count=$((_count + 1))
+    _i=$((_i + 1))
+  done
+  export GIT_CONFIG_COUNT="${_count}"
+}
+
+# _pin_release_ca — drop the stashed CA keys from this shell's environment.
+_pin_release_ca() {
+  local _i=0
+  while [ "${_i}" -lt "${_PIN_CA_COUNT:-0}" ]; do
+    unset "_PIN_CA_KEY_${_i}" "_PIN_CA_VALUE_${_i}"
+    _i=$((_i + 1))
+  done
+  unset _PIN_CA_COUNT
+}
+
+# _pin_declares_partial_clone <git -c args...> — succeed when the checkout's
+# config names a promisor remote (extensions.partialClone, any
+# remote.<name>.partialclonefilter with any value, or any
+# remote.<name>.promisor set to true), the config Git reads to decide on an
+# on-demand object fetch. A config read that fails for any other reason
+# counts as a partial clone. Reading config runs nothing.
+_pin_declares_partial_clone() {
+  local rc=0 values line
+  git "$@" config --get extensions.partialClone >/dev/null 2>&1 || rc=$?
+  [ "${rc}" -ne 1 ] && return 0
+  rc=0
+  git "$@" config --get-regexp '^remote\..+\.partialclonefilter$' >/dev/null 2>&1 || rc=$?
+  [ "${rc}" -ne 1 ] && return 0
+  rc=0
+  values="$(git "$@" config --bool --get-regexp '^remote\..+\.promisor$' 2>/dev/null)" || rc=$?
+  [ "${rc}" -eq 1 ] && return 1
+  [ "${rc}" -ne 0 ] && return 0
+  while IFS= read -r line; do
+    [ "${line##* }" = "true" ] && return 0
+  done <<< "${values}"
+  return 1
+}
+
+_PIN_PARTIAL_CLONE_DETAIL="The checkout declares a partial clone; the target pin needs a full object store."
+
+# trusted_target_require_full_object_store <fail_fn>
+#
+# Stop the run through <fail_fn> (`<fail_fn> setup-error <detail>`, must not
+# return) when the checkout declares a partial clone, then export
+# GIT_NO_LAZY_FETCH=1 for the rest of the run. Call it once, before the first
+# repository Git read, on every path: every later Git command, gitleaks
+# included, needs a full object store. Git releases that ignore
+# GIT_NO_LAZY_FETCH rely on the refusal alone.
+trusted_target_require_full_object_store() {
+  local fail_fn="${1:-}"
+  if [ -z "${fail_fn}" ]; then
+    echo "trusted_target_require_full_object_store: missing <fail_fn> argument" >&2
+    exit 2
+  fi
+  if _pin_declares_partial_clone; then
+    "${fail_fn}" setup-error "${_PIN_PARTIAL_CLONE_DETAIL}"
+    exit 1
+  fi
+  export GIT_NO_LAZY_FETCH=1
+}
+
+trusted_target_fetch_pin() {
+  local fail_fn="${1:-}"
+  if [ -z "${fail_fn}" ]; then
+    echo "trusted_target_fetch_pin: missing <fail_fn> argument" >&2
+    exit 2
+  fi
+  local _safe_branch
+  _safe_branch="$(sanitize_gha_log_output "${TARGET_BRANCH}")"
+  local remote_url ls_dir ls_output ls_err_file ls_err ls_rc fetch_output fetch_rc
+  local fetch_dir bare
+  local line sha ref pinned="" matches=0
+  # The repository's own hooks, fsmonitor, alternate-refs command, and ext::
+  # transport commands must not run during these operations (command-line -c
+  # overrides repo config). Uses the same hook/fsmonitor keys as
+  # uncommitted_work_status in post-code. The in-repo cat-file and update-ref
+  # calls also set GIT_NO_LAZY_FETCH=1, plus GIT_ALLOW_PROTOCOL=file for Git
+  # that ignores it (before 2.44.1/2.45.0 and the April 2024 maintenance
+  # releases), so a missing object never triggers a partial-clone fetch.
+  # A checkout that declares a partial clone is refused before either call
+  # runs, since older Git can still fetch from a file:// promisor remote.
+  local pin_cfg=(-c core.hooksPath=/dev/null -c core.fsmonitor=false
+    -c core.useBuiltinFSMonitor=false -c core.alternateRefsCommand=
+    -c protocol.ext.allow=never)
+  if [ -n "${TRUSTED_TARGET_SHA}" ]; then
+    return 0
+  fi
+  if ! git check-ref-format --branch "${TARGET_BRANCH}" >/dev/null 2>&1; then
+    "${fail_fn}" setup-error \
+      "Target branch name is not valid for refs/heads/."
+    exit 1
+  fi
+  if _pin_declares_partial_clone "${pin_cfg[@]}"; then
+    "${fail_fn}" setup-error "${_PIN_PARTIAL_CLONE_DETAIL}"
+    exit 1
+  fi
+  echo "Fetching target branch ${_safe_branch}..."
+  if ! remote_url="$(forge_push_remote_url)" || [ -z "${remote_url}" ]; then
+    "${fail_fn}" setup-error \
+      "Could not build the push remote URL to fetch target branch '${_safe_branch}'."
+    exit 1
+  fi
+  local _pin_origin="${remote_url%"/${REPO_FULL_NAME}.git"}" _pin_user="x-access-token"
+  if [ "${FULLSEND_FORGE:-}" = "gitlab" ]; then _pin_user="oauth2"; fi
+  git_net_auth "${_pin_user}" "${PUSH_TOKEN}" "${_pin_origin}"
+  # Collect the CA keys Git resolves for the checkout — local config plus
+  # system config (the job user's ~/.gitconfig is not read inside the clean
+  # room) — for the isolated probes; nothing else is passed on. Local-scope
+  # keys are allowed by git_sanitize and preserved from the checkout snapshot.
+  # The keys are stashed in _PIN_CA_* and appended inside the probe subshells
+  # only, so this shell's GIT_CONFIG_* is never modified.
+  local _ci_count=0 _ci_line
+  while IFS= read -r -d '' _ci_line; do
+    printf -v "_PIN_CA_KEY_${_ci_count}" '%s' "${_ci_line%%$'\n'*}"
+    printf -v "_PIN_CA_VALUE_${_ci_count}" '%s' "${_ci_line#*$'\n'}"
+    export "_PIN_CA_KEY_${_ci_count}" "_PIN_CA_VALUE_${_ci_count}"
+    _ci_count=$((_ci_count + 1))
+  done < <(git config --null --get-regexp '^http.*(sslcainfo|sslcapath)$' 2>/dev/null)
+  export _PIN_CA_COUNT="${_ci_count}"
+  # Run ls-remote from an empty directory outside the repository, with the
+  # repository-locating variables cleared, so no repo-local config is read.
+  # The token is in this command's argv, as it is for git push URLs here.
+  ls_dir="$(mktemp -d)"
+  ls_err_file="$(mktemp)"
+  if ls_output="$(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
+        GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE
+      # shellcheck disable=SC2030
+      export GIT_CEILING_DIRECTORIES="${ls_dir%/*}"
+      _pin_apply_ca_keys
+      forge_retry_transient git_net -C "${ls_dir}" "${pin_cfg[@]}" ls-remote -- \
+        "${remote_url}" "refs/heads/${TARGET_BRANCH}" 2>"${ls_err_file}")"; then
+    ls_rc=0
+  else
+    ls_rc=$?
+  fi
+  ls_err="$("${_POST_FAILURE_CAT}" "${ls_err_file}")"
+  rm -f "${ls_err_file}"
+  rmdir "${ls_dir}" 2>/dev/null || true
+  ls_err="$(_redact_literal_token "${ls_err}" "${PUSH_TOKEN}")"
+  if [ "${ls_rc}" -ne 0 ]; then
+    print_sanitized_gha_log "${ls_err}" stderr
+    "${fail_fn}" setup-error \
+      "Could not fetch target branch '${_safe_branch}': $(sanitize_failure_detail "${ls_err}")"
+    exit 1
+  fi
+  # ls-remote patterns match ref-name tails; keep only the exact ref.
+  while IFS= read -r line; do
+    [ -z "${line}" ] && continue
+    sha="${line%%$'\t'*}"
+    ref="${line#*$'\t'}"
+    if [ "${ref}" = "refs/heads/${TARGET_BRANCH}" ]; then
+      matches=$((matches + 1))
+      pinned="${sha}"
+    fi
+  done <<< "${ls_output}"
+  if [ "${matches}" -ne 1 ] || [[ ! "${pinned}" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+    "${fail_fn}" setup-error \
+      "Could not resolve target branch '${_safe_branch}' on the remote to a single commit SHA."
+    exit 1
+  fi
+  fetch_rc=0
+  fetch_output=""
+  if GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=file git "${pin_cfg[@]}" cat-file -e "${pinned}^{commit}" 2>/dev/null; then
+    # The pinned commit already arrived with the checkout (the agent forked
+    # from this tip), so the isolated download is skipped; only the tracking
+    # ref is refreshed, without the token.
+    if ! GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=file git "${pin_cfg[@]}" update-ref --no-deref "refs/remotes/origin/${TARGET_BRANCH}" "${pinned}"; then
+      "${fail_fn}" setup-error \
+        "Could not update refs/remotes/origin/${_safe_branch} to the pinned target."
+      exit 1
+    fi
+    _pin_release_ca
+    TRUSTED_TARGET_SHA="${pinned}"
+    echo "Target branch ${_safe_branch} pinned at ${TRUSTED_TARGET_SHA}"
+    return 0
+  else
+    # The credentialed fetch never runs inside the repository either. The
+    # branch is fetched into a bare repository created under a fresh empty
+    # directory (its only config is what git init wrote, from an empty
+    # template). A second, token-free fetch from that path then moves the
+    # objects into this repository through FETCH_HEAD, locked to the file
+    # transport via GIT_ALLOW_PROTOCOL=file — no protocol.*.allow config,
+    # including one planted by the checkout, can turn it into ssh/http —
+    # and the fetch shares the redirected group so its output is redacted
+    # and sanitized. refs/remotes/origin/${TARGET_BRANCH} is written only
+    # after the pinned commit is verified present, with update-ref
+    # --no-deref, so a planted symref there is replaced, never followed.
+    fetch_dir="$(mktemp -d)"
+    bare="${fetch_dir}/target.git"
+    if fetch_output="$(
+          unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
+            GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE
+          # Neither fetch needs PUSH_TOKEN in its environment: the
+          # credentialed one carries it in remote_url's argv.
+          # shellcheck disable=SC2030
+          unset PUSH_TOKEN
+          # shellcheck disable=SC2031
+          export GIT_CEILING_DIRECTORIES="${fetch_dir%/*}"
+          _pin_apply_ca_keys
+          {
+            git -C "${fetch_dir}" "${pin_cfg[@]}" init -q --bare \
+              --template= -b "${TARGET_BRANCH}" "${bare}" &&
+            forge_retry_transient git_net -C "${fetch_dir}" "${pin_cfg[@]}" \
+              --git-dir "${bare}" fetch --no-tags --no-recurse-submodules -- \
+              "${remote_url}" \
+              "+refs/heads/${TARGET_BRANCH}:refs/heads/${TARGET_BRANCH}" &&
+            export GIT_ALLOW_PROTOCOL=file &&
+            ( _GIT_NET_AUTH_KEY="" _GIT_NET_AUTH_VAL="" \
+              git_net "${pin_cfg[@]}" fetch --no-tags --no-recurse-submodules -- \
+                "${bare}" "refs/heads/${TARGET_BRANCH}" )
+          } 2>&1
+        )"; then
+      fetch_rc=0
+    else
+      fetch_rc=$?
+    fi
+    rm -rf "${fetch_dir}" 2>/dev/null || true
+  fi
+  # Redact PUSH_TOKEN before any output can reach a log line or a posted
+  # failure message: print_sanitized_gha_log only strips GHA workflow-command
+  # syntax, not credential values, and forge_mask_token's ::add-mask:: is a
+  # documented no-op on GitLab CI.
+  fetch_output="$(_redact_literal_token "${fetch_output}" "${PUSH_TOKEN}")"
+  if [ "${fetch_rc}" -ne 0 ]; then
+    print_sanitized_gha_log "${fetch_output}" stderr
+    "${fail_fn}" setup-error \
+      "Could not fetch target branch '${_safe_branch}': $(sanitize_failure_detail "${fetch_output}")"
+    exit 1
+  fi
+  if [ -n "${fetch_output}" ]; then
+    print_sanitized_gha_log "${fetch_output}"
+  fi
+  # Non-zero means the pinned commit is considered absent: the run stops.
+  # The remote may have moved between the ls-remote and the fetch
+  # (force-push): the old pinned commit is then not in this fetch.
+  # Re-observe and fetch once more; the nested call sets TRUSTED_TARGET_SHA
+  # itself and exits on a hard failure, so returning from it means success.
+  if ! GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=file git "${pin_cfg[@]}" cat-file -e "${pinned}^{commit}" 2>/dev/null; then
+    if [ "${_PIN_RESOLVED_RETRY:-0}" != "1" ]; then
+      _PIN_RESOLVED_RETRY=1
+      TRUSTED_TARGET_SHA=""
+      trusted_target_fetch_pin "$1"
+      return 0
+    fi
+    "${fail_fn}" setup-error \
+      "Target branch '${_safe_branch}' commit ${pinned} is not present after the fetch."
+    exit 1
+  fi
+  # The pinned commit is verified present, so the tracking ref can be
+  # written to it now — never through a planted symref, and never before
+  # the objects it names are actually in this repository.
+  if ! GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=file git "${pin_cfg[@]}" update-ref --no-deref \
+      "refs/remotes/origin/${TARGET_BRANCH}" "${pinned}"; then
+    "${fail_fn}" setup-error \
+      "Could not update refs/remotes/origin/${_safe_branch} to the pinned target."
+    exit 1
+  fi
+  _pin_release_ca
+  TRUSTED_TARGET_SHA="${pinned}"
+  echo "Target branch ${_safe_branch} pinned at ${TRUSTED_TARGET_SHA}"
+}
+# END bundled: lib/trusted-target.lib.sh
+
+# SCRIPT_DIR is used by code-ops.lib.sh dispatcher to locate forge-specific
+# ops libraries. Not directly referenced in this file.
+# shellcheck disable=SC2034
+SCRIPT_DIR="${SCRIPT_DIR_POST}"
+# shellcheck source=lib/code-ops.lib.sh
+# BEGIN bundled: lib/code-ops.lib.sh
+# shellcheck shell=bash
+# code-ops.lib.sh — Forge-dispatch wrapper for code agent operations.
+#
+# Sources the correct forge-specific ops based on FULLSEND_FORGE.
+# Bundled inline by bundle-sh.sh at build time.
+
+[[ -n "${CODE_OPS_SH_LOADED:-}" ]] && return 0
+CODE_OPS_SH_LOADED=1
+
+# Load the transient-retry helper unconditionally, before forge dispatch, so
+# forge_retry_transient is defined for every forge (including callers in the
+# pre-code scripts that wrap commands outside the forge-specific libs).
+# shellcheck source=forge-transient-retry.lib.sh
+# (already bundled: lib/forge-transient-retry.lib.sh)
+# shellcheck source=forge-push-url.lib.sh
+# BEGIN bundled: lib/forge-push-url.lib.sh
+# shellcheck shell=bash
+# forge-push-url.lib.sh — Push URL builder, per-command git auth, cred_set.
+
+[[ -n "${FORGE_PUSH_URL_SH_LOADED:-}" ]] && return 0
+FORGE_PUSH_URL_SH_LOADED=1
+_GIT_NET_AUTH_KEY="" _GIT_NET_AUTH_VAL=""
+
+_forge_push_url_build() {
+  printf '%s\n' "https://${1}:${3}@${2}/${REPO_FULL_NAME}.git"
+}
+
+cred_set() {
+  local _x=0
+  if [[ $- == *x* ]]; then _x=1; set +x; fi
+  printf -v "$1" '%s' "$2"
+  if [[ -z "${_CLEAN_ROOM_ACTIVE:-}" ]]; then export "${1?}"; fi
+  if (( _x && ! ${_CLEAN_ROOM_NO_XTRACE:-0} )); then set -x; fi
+}
+
+git_net_auth() {
+  local _x=0 b64=""
+  if [[ $- == *x* ]]; then _x=1; set +x; fi
+  if [[ -z "$1" || -z "$2" || -z "${3%/}" ]]; then
+    _GIT_NET_AUTH_KEY="" _GIT_NET_AUTH_VAL=""
+  else
+    b64="$(printf '%s:%s' "$1" "$2" | base64 | tr -d '\r\n')"
+    _GIT_NET_AUTH_KEY="http.${3%/}/.extraHeader"
+    _GIT_NET_AUTH_VAL="Authorization: Basic ${b64}"
+  fi
+  if (( _x && ! ${_CLEAN_ROOM_NO_XTRACE:-0} )); then set -x; fi
+}
+
+git_net() {
+  local _x=0 _rc=0
+  if [[ $- == *x* ]]; then _x=1; set +x; fi
+  if [[ -n "${_GIT_NET_AUTH_KEY:-}" && -n "${_GIT_NET_AUTH_VAL:-}" ]]; then
+    (
+      set +x
+      local c="${GIT_CONFIG_COUNT:-0}"
+      [[ "${c}" =~ ^[0-9]+$ ]] || c=0
+      export "GIT_CONFIG_KEY_${c}=${_GIT_NET_AUTH_KEY}" "GIT_CONFIG_VALUE_${c}=${_GIT_NET_AUTH_VAL}" "GIT_CONFIG_COUNT=$((c + 1))"
+      exec git "$@"
+    ) || _rc=$?
+  else git "$@" || _rc=$?; fi
+  if (( _x && ! ${_CLEAN_ROOM_NO_XTRACE:-0} )); then set -x; fi
+  return "${_rc}"
+}
+
+_forge_set_push_auth() {
+  local user="$1" origin="${2%/}" token="$3" url=""
+  url="${origin}/${REPO_FULL_NAME}.git"
+  git_net_auth "${user}" "${token}" "${origin}"
+  git config --replace-all remote.origin.url "${url}" || return 1
+  git config --get remote.origin.fetch >/dev/null 2>&1 \
+    || git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*' || return 1
+}
+
+_forge_require_head_branch() {
+  local branch="$1" cur=""
+  cur="$(git symbolic-ref -q HEAD 2>/dev/null || true)"
+  if [[ "${cur}" != "refs/heads/${branch}" ]]; then
+    echo "error: HEAD is '${cur:-detached}', expected refs/heads/${branch}" >&2
+    return 1
+  fi
+}
+
+_forge_plain_push_branch() {
+  local branch="$1" sha="" lease=""
+  shift
+  _forge_require_head_branch "${branch}" || return 1
+  sha="$(git rev-parse HEAD)" || return 1
+  if [[ "${1:-}" == "--force-with-lease" ]]; then
+    lease="$(git rev-parse -q --verify "refs/remotes/origin/${branch}")" || {
+      echo "error: no remote-tracking ref origin/${branch} to lease on; refusing the non-fast-forward update" >&2
+      return 1
+    }
+    git_net push --force-with-lease="refs/heads/${branch}:${lease}" origin "${sha}:refs/heads/${branch}" || return
+  else
+    git_net push "$@" origin "${sha}:refs/heads/${branch}" || return
+  fi
+  git update-ref --no-deref "refs/remotes/origin/${branch}" "${sha}" 2>/dev/null || true
+  git config "branch.${branch}.remote" origin || return 1
+  git config "branch.${branch}.merge" "refs/heads/${branch}" || return 1
+}
+# END bundled: lib/forge-push-url.lib.sh
+
+case "${FULLSEND_FORGE:-}" in
+  github)
+# BEGIN bundled: lib/github-code-ops.lib.sh
+# shellcheck shell=bash
+# github-code-ops.lib.sh — GitHub forge operations for code agent scripts.
+#
+# Bundled into pre-code.sh and post-code.sh via code-ops.lib.sh.
+# All functions use the gh CLI and the GitHub REST API.
+#
+# Expected globals (set by caller or forge_parse_issue_url):
+#   REPO_FULL_NAME — owner/repo (e.g., "org/repo")
+#   ISSUE_NUMBER   — issue number
+#
+# Expected env vars:
+#   GH_TOKEN       — GitHub token with appropriate scopes
+
+[[ -n "${GITHUB_CODE_OPS_SH_LOADED:-}" ]] && return 0
+GITHUB_CODE_OPS_SH_LOADED=1
+
+# shellcheck source=forge-transient-retry.lib.sh
+# (already bundled: lib/forge-transient-retry.lib.sh)
+# shellcheck source=forge-push-url.lib.sh
+# (already bundled: lib/forge-push-url.lib.sh)
+# forge_push_branch: a plain git push, or with GITHUB_SIGNED_COMMITS=true the
+# API publish that gets the commits signed by GitHub.
+# shellcheck source=github-signed-push.lib.sh
+# BEGIN bundled: lib/github-signed-push.lib.sh
+# shellcheck shell=bash
+# github-signed-push.lib.sh — Publish local commits through the GitHub Git
+# Data API so GitHub signs them.
+#
+# The sandbox has no signing key, so a pushed commit is unsigned and a
+# ruleset that requires signatures rejects it. GitHub signs the commits it
+# creates for an App installation token itself, as long as the request sets
+# no author, committer or signature. forge_push_branch rebuilds each commit
+# origin lacks (blobs, tree, commit, ref) and moves the local branch onto
+# the result. It takes this path only when GITHUB_SIGNED_COMMITS is "true";
+# otherwise it is a plain `git push`.
+#
+# The rebuilt commit's author is therefore the App's bot user; the sandbox
+# identity survives in an `Authored-by: name <email>` trailer, which
+# post-fix and the fix-history-rewrite skill read.
+#
+# Each blob, tree and commit is one content-creating request, against
+# GitHub's secondary limit of about 80 per minute and 500 per hour.
+#
+# Approach prototyped by Hector Martinez Lopez (@rh-hemartin) in
+# fullsend-ai/agents#357.
+#
+# Expected globals:
+#   GITHUB_SIGNED_COMMITS — "true" publishes through the API; anything else
+#                    is a plain git push
+#   REPO_FULL_NAME — owner/repo
+#   PUSH_TOKEN     — GitHub App installation token (GH_TOKEN as fallback)
+#   GIT_BOT_EMAIL  — the App bot's noreply address; only a commit it
+#                    authored keeps an existing Authored-by trailer
+#   FORGE_PUSHED_SHA_FILE — optional; after a successful push, receives the
+#                    commit origin/BRANCH was published at, which can differ
+#                    from HEAD when the local branch could not be moved
+# origin must carry push credentials (forge_set_push_remote) for the final
+# fetch.
+
+[[ -n "${GITHUB_SIGNED_PUSH_SH_LOADED:-}" ]] && return 0
+GITHUB_SIGNED_PUSH_SH_LOADED=1
+
+# shellcheck source=forge-push-url.lib.sh
+# (already bundled: lib/forge-push-url.lib.sh)
+
+_SIGNED_PUSH_ZERO="0000000000000000000000000000000000000000"
+
+# _signed_push_api METHOD PATH PAYLOAD_FILE — prints the response body. PATH
+# is relative to the repository, or `graphql`. Retries rate-limit and 5xx
+# responses.
+_signed_push_api() {
+  local method="$1" path="$2" payload="$3"
+  local attempt body endpoint err rc
+  err="${_SIGNED_PUSH_DIR}/stderr"
+  case "${path}" in
+    graphql) endpoint="graphql" ;;
+    *) endpoint="repos/${REPO_FULL_NAME}/${path}" ;;
+  esac
+  for attempt in 1 2 3; do
+    rc=0
+    body="$(GH_TOKEN="${PUSH_TOKEN:-${GH_TOKEN:-}}" gh api -X "${method}" \
+      "${endpoint}" --input "${payload}" 2>"${err}")" || rc=$?
+    if [ "${rc}" -eq 0 ]; then
+      printf '%s' "${body}"
+      return 0
+    fi
+    if [ "${attempt}" -eq 3 ] || ! grep -qiE 'rate limit|HTTP 5[0-9][0-9]' "${err}"; then
+      break
+    fi
+    sleep $((attempt * 30))
+  done
+  cat "${err}" >&2
+  # gh prints only the top-level message; errors[] names the rule or object.
+  printf '%s' "${body}" \
+    | jq -r 'select(.message != null) | (.errors // [])[] | .message // tojson' >&2 2>/dev/null
+  return 1
+}
+
+# _signed_push_blob SHA — uploads the local blob SHA and checks that GitHub
+# stored it under the same SHA.
+_signed_push_blob() {
+  local sha="$1" payload="${_SIGNED_PUSH_DIR}/payload" resp got
+  if ! git cat-file blob "${sha}" | base64 | tr -d '\n' \
+      | jq -Rs '{content: ., encoding: "base64"}' > "${payload}"; then
+    echo "error: could not read blob ${sha}" >&2
+    return 1
+  fi
+  resp="$(_signed_push_api POST git/blobs "${payload}")" || return 1
+  got="$(printf '%s' "${resp}" | jq -r '.sha // empty')"
+  if [ "${got}" != "${sha}" ]; then
+    echo "error: GitHub stored blob ${sha} as '${got}'" >&2
+    return 1
+  fi
+}
+
+# _signed_push_mapped SHA — prints the SHA GitHub created for the local
+# commit SHA, or SHA itself when it was not rebuilt (it is on origin).
+_signed_push_mapped() {
+  awk -v sha="$1" '$1 == sha { print $2; found = 1; exit } END { if (!found) print sha }' \
+    "${_SIGNED_PUSH_MAP}"
+}
+
+# _signed_push_base_parent COMMIT — prints the parent whose tree differs
+# from COMMIT's in the fewest paths, so a merge uploads the smaller side.
+# Any parent's tree is already on GitHub (origin, or rebuilt and verified).
+_signed_push_base_parent() {
+  local commit="$1" parent best="" best_n="" n
+  for parent in $(git rev-parse -q "${commit}^@"); do
+    n="$(git diff-tree -r --no-renames --raw "${parent}" "${commit}" | wc -l | tr -d ' ')"
+    if [ -z "${best}" ] || [ "${n}" -lt "${best_n}" ]; then
+      best="${parent}"
+      best_n="${n}"
+    fi
+  done
+  [ -n "${best}" ] && echo "${best}"
+}
+
+# _signed_push_commit COMMIT — rebuilds COMMIT on its rebuilt parents and
+# prints the SHA GitHub created.
+_signed_push_commit() {
+  local commit="$1"
+  local entries="${_SIGNED_PUSH_DIR}/entries" payload="${_SIGNED_PUSH_DIR}/payload"
+  local local_parent base_tree tree new_tree known meta path src_mode dst_mode dst_sha status
+  local parent parents author keep resp sha reason
+  local_parent="$(_signed_push_base_parent "${commit}")" || {
+    echo "error: no commit on origin to build ${commit} on" >&2
+    return 1
+  }
+  base_tree="$(git rev-parse "${local_parent}^{tree}")"
+  tree="$(git rev-parse "${commit}^{tree}")"
+
+  # Blobs GitHub already has: the base tree's, and this push's uploads.
+  known="${_SIGNED_PUSH_DIR}/known-blobs"
+  git ls-tree -r "${base_tree}" | awk '$2 == "blob" { print $3 }' > "${known}"
+
+  # --raw -z entries: ":<src mode> <dst mode> <src sha> <dst sha> <status>\0<path>\0"
+  : > "${entries}"
+  while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+    read -r src_mode dst_mode _ dst_sha status <<< "${meta#:}"
+    if [ "${status}" = "D" ]; then
+      jq -nc --arg p "${path}" --arg m "${src_mode}" \
+        '{path: $p, mode: $m, type: (if $m == "160000" then "commit" else "blob" end), sha: null}'
+    elif [ "${dst_mode}" = "160000" ]; then
+      jq -nc --arg p "${path}" --arg s "${dst_sha}" \
+        '{path: $p, mode: "160000", type: "commit", sha: $s}'
+    else
+      if ! grep -qxF "${dst_sha}" "${known}" "${_SIGNED_PUSH_BLOBS}"; then
+        _signed_push_blob "${dst_sha}" || return 1
+        echo "${dst_sha}" >> "${_SIGNED_PUSH_BLOBS}"
+      fi
+      jq -nc --arg p "${path}" --arg m "${dst_mode}" --arg s "${dst_sha}" \
+        '{path: $p, mode: $m, type: "blob", sha: $s}'
+    fi >> "${entries}"
+  done < <(git diff-tree -r --no-renames -z --raw "${local_parent}" "${commit}")
+
+  if [ -s "${entries}" ]; then
+    jq -sc --arg b "${base_tree}" '{base_tree: $b, tree: .}' "${entries}" > "${payload}"
+    resp="$(_signed_push_api POST git/trees "${payload}")" || return 1
+    new_tree="$(printf '%s' "${resp}" | jq -r '.sha // empty')"
+  else
+    new_tree="${base_tree}"
+  fi
+  if [ "${new_tree}" != "${tree}" ]; then
+    echo "error: tree rebuilt for ${commit} is '${new_tree}', expected ${tree}" >&2
+    return 1
+  fi
+
+  parents="$(for parent in $(git rev-parse "${commit}^@"); do
+    _signed_push_mapped "${parent}"
+  done | jq -Rn '[inputs]')"
+  # A commit the App bot authored came back from GitHub and keeps the
+  # trailer it was published with; any other commit loses every Authored-by
+  # line first, so a crafted one cannot survive. interpret-trailers runs
+  # outside the checkout so a repo-local trailer.*.cmd cannot run here.
+  author="$(git log -1 --format='%an <%ae>' "${commit}")"
+  if [[ "${author}" == *"[bot] <${GIT_BOT_EMAIL:-}>" ]]; then
+    keep=1
+  else
+    # shellcheck disable=SC2016  # awk program, not shell expansion
+    keep='tolower($0) !~ /^authored-by:/'
+  fi
+  git cat-file commit "${commit}" | sed '1,/^$/d' | awk "${keep}" \
+    | git -C "${_SIGNED_PUSH_DIR}" interpret-trailers --no-divider \
+        --if-exists doNothing --trailer "Authored-by: ${author}" \
+    > "${payload}.msg" || {
+    echo "error: could not read the message of ${commit}" >&2
+    return 1
+  }
+  jq -n --rawfile m "${payload}.msg" --arg t "${tree}" --argjson p "${parents}" \
+    '{message: $m, tree: $t, parents: $p}' > "${payload}"
+  resp="$(_signed_push_api POST git/commits "${payload}")" || return 1
+  sha="$(printf '%s' "${resp}" | jq -r '.sha // empty')"
+  if [ -z "${sha}" ]; then
+    echo "error: no sha in the commit response" >&2
+    return 1
+  fi
+  if [ "$(printf '%s' "${resp}" | jq -r '.verification.verified')" != "true" ]; then
+    reason="$(printf '%s' "${resp}" | jq -r '.verification.reason // "unknown"')"
+    # An App installation token always gets a signature; a PAT (eval
+    # harness, local runs) never does.
+    if [ "${PUSH_TOKEN_SOURCE:-}" = "github-app" ]; then
+      echo "error: GitHub did not sign ${sha} (${reason})" >&2
+      return 1
+    fi
+    echo "warning: GitHub did not sign ${sha} (${reason})" >&2
+  fi
+  echo "${sha}"
+}
+
+# _signed_push_repo_id — prints the GraphQL node id of REPO_FULL_NAME.
+_signed_push_repo_id() {
+  local payload="${_SIGNED_PUSH_DIR}/payload" resp id
+  jq -n --arg o "${REPO_FULL_NAME%%/*}" --arg n "${REPO_FULL_NAME#*/}" \
+    '{query: "query($o: String!, $n: String!) { repository(owner: $o, name: $n) { id } }",
+      variables: {o: $o, n: $n}}' > "${payload}"
+  resp="$(_signed_push_api POST graphql "${payload}")" || return 1
+  id="$(printf '%s' "${resp}" | jq -r '.data.repository.id // empty')"
+  if [ -z "${id}" ]; then
+    echo "error: no repository id in the response for ${REPO_FULL_NAME}" >&2
+    return 1
+  fi
+  echo "${id}"
+}
+
+# _forge_record_pushed SHA — writes SHA to FORGE_PUSHED_SHA_FILE when set.
+_forge_record_pushed() {
+  [ -z "${FORGE_PUSHED_SHA_FILE:-}" ] || printf '%s\n' "$1" > "${FORGE_PUSHED_SHA_FILE}"
+}
+
+# _signed_push_update_ref BRANCH BEFORE AFTER FORCE — moves refs/heads/BRANCH
+# from BEFORE (all zeros: create) to AFTER. updateRefs applies it only while
+# the ref is still at BEFORE, the compare-and-swap --force-with-lease needs,
+# and without FORCE only as a fast-forward. A retried request that had
+# already been applied leaves the ref at AFTER, which counts as success.
+_signed_push_update_ref() {
+  local branch="$1" before="$2" after="$3" force="$4"
+  local payload="${_SIGNED_PUSH_DIR}/payload" repo_id current
+  repo_id="$(_signed_push_repo_id)" || return 1
+  jq -n --arg r "${repo_id}" --arg n "refs/heads/${branch}" \
+    --arg b "${before}" --arg a "${after}" --argjson f "${force}" \
+    '{query: "mutation($r: ID!, $u: [RefUpdate!]!) { updateRefs(input: {repositoryId: $r, refUpdates: $u}) { clientMutationId } }",
+      variables: {r: $r, u: [{name: $n, beforeOid: $b, afterOid: $a, force: $f}]}}' > "${payload}"
+  if _signed_push_api POST graphql "${payload}" > /dev/null; then
+    return 0
+  fi
+  current="$(git_net ls-remote --heads origin "refs/heads/${branch}")" || return 1
+  current="${current%%[[:space:]]*}"
+  current="${current:-${_SIGNED_PUSH_ZERO}}"
+  if [ "${current}" = "${after}" ]; then
+    return 0
+  fi
+  if [ "${current}" != "${before}" ]; then
+    echo "error: origin/${branch} moved from ${before} to ${current} (non-fast-forward)" >&2
+  fi
+  return 1
+}
+
+# forge_push_branch BRANCH [--force-with-lease]
+#
+# Drop-in for `git push -u origin BRANCH`: publishes the current branch's
+# commits that origin lacks through the API, updates origin/BRANCH, and
+# moves the local branch and its upstream onto the commits GitHub created.
+# Unless GITHUB_SIGNED_COMMITS is "true", it is that git push.
+# A non-fast-forward update needs --force-with-lease and, as with git, is
+# refused once origin/BRANCH differs from the remote-tracking ref.
+forge_push_branch() {
+  local rc=0 _SIGNED_PUSH_DIR _SIGNED_PUSH_MAP _SIGNED_PUSH_BLOBS
+  if [ "${GITHUB_SIGNED_COMMITS:-false}" != "true" ]; then
+    _forge_plain_push_branch "$@" || return
+    _forge_record_pushed "$(git rev-parse HEAD)"
+    return
+  fi
+  _SIGNED_PUSH_DIR="$(mktemp -d)"
+  _SIGNED_PUSH_MAP="${_SIGNED_PUSH_DIR}/commits"
+  _SIGNED_PUSH_BLOBS="${_SIGNED_PUSH_DIR}/blobs"
+  touch "${_SIGNED_PUSH_MAP}" "${_SIGNED_PUSH_BLOBS}"
+  _forge_push_branch "$@" || rc=$?
+  rm -rf "${_SIGNED_PUSH_DIR}"
+  return "${rc}"
+}
+
+_forge_push_branch() {
+  local branch="$1" mode="${2:-}"
+  local remote_sha lease tip commit commits fetched
+  _forge_require_head_branch "${branch}" || return 1
+  remote_sha="$(git_net ls-remote --heads origin "refs/heads/${branch}")" || {
+    echo "error: could not read origin/${branch}" >&2
+    return 1
+  }
+  remote_sha="${remote_sha%%[[:space:]]*}"
+  if [ "${mode}" = "--force-with-lease" ]; then
+    lease="$(git rev-parse -q --verify "refs/remotes/origin/${branch}")" || {
+      echo "error: no remote-tracking ref origin/${branch} to lease on; refusing the non-fast-forward update" >&2
+      return 1
+    }
+  elif [ -n "${remote_sha}" ] \
+       && ! { git cat-file -e "${remote_sha}^{commit}" 2>/dev/null \
+              && git merge-base --is-ancestor "${remote_sha}" HEAD; }; then
+    # A commit this clone has never fetched cannot be an ancestor of HEAD.
+    echo "error: origin/${branch} is at ${remote_sha}, not an ancestor of HEAD (non-fast-forward)" >&2
+    return 1
+  fi
+
+  # Parents before children: each parent is on origin or already rebuilt.
+  commits="$(git rev-list --reverse --topo-order HEAD --not --remotes=origin)" || return 1
+  tip="$(git rev-parse HEAD)"
+  for commit in ${commits}; do
+    tip="$(_signed_push_commit "${commit}")" || return 1
+    echo "Created signed commit ${tip} for ${commit}"
+    echo "${commit} ${tip}" >> "${_SIGNED_PUSH_MAP}"
+  done
+
+  if [ "${mode}" = "--force-with-lease" ]; then
+    _signed_push_update_ref "${branch}" "${lease}" "${tip}" true || return 1
+  elif [ "${remote_sha}" = "${tip}" ]; then
+    echo "Everything up-to-date"
+  else
+    _signed_push_update_ref "${branch}" "${remote_sha:-${_SIGNED_PUSH_ZERO}}" "${tip}" false || return 1
+  fi
+  _forge_record_pushed "${tip}"
+
+  # The push is complete once the ref moved; failing to move the local
+  # branch is a warning, not a failed push.
+  git_net fetch -q origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" || {
+    echo "warning: origin/${branch} is at ${tip} but could not be fetched; the local branch was not moved" >&2
+    return 0
+  }
+  fetched="$(git rev-parse "refs/remotes/origin/${branch}")"
+  if [ "${fetched}" != "${tip}" ]; then
+    echo "warning: origin/${branch} is at ${fetched} right after the update to ${tip}; the local branch was not moved" >&2
+    return 0
+  fi
+  git reset -q --soft "${tip}" || return 1
+  # Set the upstream as `git push -u` does: --set-upstream-to refuses a
+  # remote-tracking ref outside the fetch refspec, as in a single-branch
+  # clone.
+  git config "branch.${branch}.remote" origin || return 1
+  git config "branch.${branch}.merge" "refs/heads/${branch}" || return 1
+  echo "Branch ${branch} is at ${tip} on origin"
+}
+# END bundled: lib/github-signed-push.lib.sh
+# shellcheck source=github-host.lib.sh
+# BEGIN bundled: lib/github-host.lib.sh
+# shellcheck shell=bash
+# github-host.lib.sh — Shared GitHub host handling for GitHub ops.
+#
+# Derives the GitHub origin the run executes against from GITHUB_SERVER_URL,
+# a GitHub Actions default variable (https://github.com on github.com, the
+# instance URL on GitHub Enterprise Server). Defaults to https://github.com
+# when unset. Issue/PR URL validation, URL parsing and generated links use
+# this origin instead of a hard-coded github.com.
+#
+# Sourced by the github-*-ops.lib.sh files and inlined by the bundler.
+
+[[ -n "${GITHUB_HOST_SH_LOADED:-}" ]] && return 0
+GITHUB_HOST_SH_LOADED=1
+
+# Prints the GitHub origin (https://host[:port]) without a trailing slash.
+# Fails closed when GITHUB_SERVER_URL is not an HTTPS origin.
+_github_server_url() {
+  local origin="${GITHUB_SERVER_URL:-https://github.com}"
+  origin="${origin%/}"
+  if [[ ! "${origin}" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?$ ]]; then
+    echo "ERROR: GITHUB_SERVER_URL is not an HTTPS origin (https://host[:port]): $(printf '%s' "${origin}" | tr -d '\n\r')" >&2
+    return 1
+  fi
+  printf '%s\n' "${origin}"
+}
+
+# Prints the remainder of a URL after "<origin>/" when the URL is on the
+# GitHub origin; fails (printing nothing) when it is on another host.
+_github_url_path() {
+  local url="$1" base
+  base="$(_github_server_url)/" || return 1
+  [[ "${url}" == "${base}"* ]] || return 1
+  printf '%s\n' "${url#"${base}"}"
+}
+# END bundled: lib/github-host.lib.sh
+
+# --- URL handling ---
+
+forge_validate_issue_url() {
+  local url="${1:-${ISSUE_URL:-}}" path
+  if ! path=$(_github_url_path "${url}") \
+    || [[ ! "${path}" =~ ^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+/issues/[0-9]+$ ]]; then
+    echo "ERROR: ISSUE_URL does not match expected GitHub pattern: ${url}" >&2
+    return 1
+  fi
+}
+
+forge_parse_issue_url() {
+  local url="${1:-${ISSUE_URL:-}}"
+  REPO_FULL_NAME=$(_github_url_path "${url}" | sed 's|/issues/.*||')
+  ISSUE_NUMBER=$(basename "${url}")
+}
+
+forge_extract_repo_from_url() {
+  local url="$1"
+  _github_url_path "${url}" | sed -E 's|^([^/]+/[^/]+)/issues/.*|\1|'
+}
+
+forge_extract_issue_from_url() {
+  local url="$1"
+  echo "${url}" | sed -E 's|.*/issues/([0-9]+)$|\1|'
+}
+
+# --- Label operations ---
+
+forge_add_label() {
+  local label="$1"
+  local target="${2:-issue}"
+  local number="${3:-${ISSUE_NUMBER}}"
+  if [ "${target}" = "pr" ]; then
+    gh api "repos/${REPO_FULL_NAME}/issues/${number}/labels" \
+      -f "labels[]=${label}" --silent 2>/dev/null || \
+      gha_echo warning "Failed to apply ${label} label to PR #${number}"
+  else
+    gh api "repos/${REPO_FULL_NAME}/issues/${number}/labels" \
+      -f "labels[]=${label}" --silent 2>/dev/null || true
+  fi
+}
+
+forge_create_label() {
+  local name="$1"
+  local description="$2"
+  local color="$3"
+  gh label create "${name}" --repo "${REPO_FULL_NAME}" \
+    --description "${description}" --color "${color}" \
+    --force 2>/dev/null || true
+}
+
+# --- Comment operations ---
+
+forge_post_issue_comment() {
+  local body="$1"
+  printf '%s' "${body}" | gh issue comment "${ISSUE_NUMBER}" \
+    --repo "${REPO_FULL_NAME}" --body-file -
+}
+
+forge_post_pr_comment() {
+  local target_pr="$1"
+  local body="$2"
+  gh pr comment "${target_pr}" \
+    --repo "${REPO_FULL_NAME}" \
+    --body "${body}"
+}
+
+# --- PR/MR lifecycle ---
+
+forge_list_prs_for_issue() {
+  local issue_number="$1"
+  local bot_login="${2:-fullsend-ai[bot]}"
+  local coder_bot_login="${3:-fullsend-ai-coder[bot]}"
+  local owner="${REPO_FULL_NAME%%/*}"
+  local name="${REPO_FULL_NAME##*/}"
+  # Use closedByPullRequestsReferences to find only PRs with closing keywords
+  # (Fixes #N, Closes #N, etc.) for this issue. This avoids false positives
+  # from text-search matching (e.g., #1 matching #12 in a PR title).
+  #
+  # GraphQL's Bot.login has no "[bot]" suffix, so strip it and check
+  # __typename == "Bot" to avoid false bot matches. `gh api` lacks --arg,
+  # so pipe the JSON through a standalone `jq -r --arg ...` filter.
+  gh api graphql \
+    -f owner="${owner}" -f name="${name}" -F number="${issue_number}" \
+    -f query='
+    query($owner: String!, $name: String!, $number: Int!) {
+      repository(owner: $owner, name: $name) {
+        issue(number: $number) {
+          closedByPullRequestsReferences(first: 50) {
+            nodes {
+              number
+              url
+              author { login __typename }
+              state
+            }
+          }
+        }
+      }
+    }' 2>/dev/null \
+    | jq -r --arg bot "${bot_login%\[bot\]}" --arg coder "${coder_bot_login%\[bot\]}" '
+    .data.repository.issue.closedByPullRequestsReferences.nodes
+    | [.[] | select(.state == "OPEN")
+           | select(.author.__typename != "Bot"
+               or (.author.login != $bot
+                   and .author.login != $coder))]
+    | .[] | "\(.number)\t\(.author.login)\t\(.url)"
+  ' 2>/dev/null || true
+}
+
+forge_list_prs_for_branch() {
+  local branch="$1"
+  local owner="${REPO_FULL_NAME%%/*}"
+  gh pr list --repo "${REPO_FULL_NAME}" --head "${branch}" \
+    --state open --json number,headRepositoryOwner \
+    --jq "[.[] | select((.headRepositoryOwner.login | ascii_downcase) == (\"${owner}\" | ascii_downcase))] | .[0].number // empty" \
+    2>/dev/null
+}
+
+# Single open same-repo PR for this head and base. Zero or multiple
+# matches fail closed — adopting the wrong PR is worse than reporting
+# failure.
+_forge_resolve_existing_pr_url() {
+  local head="$1"
+  local base="$2"
+  local owner="${REPO_FULL_NAME%%/*}"
+  local json matches count url
+  json=$(forge_retry_transient gh pr list \
+    --repo "${REPO_FULL_NAME}" \
+    --head "${head}" \
+    --base "${base}" \
+    --state open \
+    --json number,url,headRepositoryOwner,headRefName,baseRefName) || return 1
+  matches=$(printf '%s' "${json}" | jq -c \
+    --arg owner "${owner}" --arg head "${head}" --arg base "${base}" \
+    '[.[]
+      | select((.headRepositoryOwner.login | ascii_downcase) == ($owner | ascii_downcase))
+      | select(.headRefName == $head)
+      | select(.baseRefName == $base)
+      | .url] | unique') || return 1
+  count=$(printf '%s' "${matches}" | jq 'length') || return 1
+  url=$(printf '%s' "${matches}" | jq -r '.[0] // empty') || return 1
+  if [ "${count}" -ne 1 ] || [ -z "${url}" ]; then
+    return 1
+  fi
+  printf '%s\n' "${url}"
+}
+
+forge_create_pr() {
+  local base="$1"
+  local head="$2"
+  local title="$3"
+  local body="$4"
+  local urlfile rc=0
+  # Call retry in this shell so FORGE_RETRY_LAST_ERROR survives; $(...)
+  # would run it in a subshell and drop the error text.
+  urlfile=$(mktemp) || return 1
+  forge_retry_transient gh pr create \
+    --repo "${REPO_FULL_NAME}" \
+    --head "${head}" \
+    --base "${base}" \
+    --title "${title}" \
+    --body "${body}" >"${urlfile}" || rc=$?
+  if [ "${rc}" -eq 0 ]; then
+    cat "${urlfile}"
+    rm -f "${urlfile}"
+    return 0
+  fi
+  rm -f "${urlfile}"
+  if ! forge_is_already_exists_error "${FORGE_RETRY_LAST_ERROR-}"; then
+    return "${rc}"
+  fi
+  local resolved
+  if ! resolved="$(_forge_resolve_existing_pr_url "${head}" "${base}")"; then
+    echo "PR already exists but could not be resolved for head '${head}' into base '${base}'" >&2
+    return "${rc}"
+  fi
+  _forge_retry_notice "PR create reported already-exists; recovered ${resolved}"
+  printf '%s\n' "${resolved}"
+}
+
+forge_get_pr_url() {
+  local target_pr="$1"
+  gh pr view "${target_pr}" --repo "${REPO_FULL_NAME}" \
+    --json url --jq '.url' 2>/dev/null || true
+}
+
+forge_get_pr_details() {
+  local target_pr="$1"
+  local fields="$2"
+  gh pr view "${target_pr}" --repo "${REPO_FULL_NAME}" \
+    --json "${fields}" 2>/dev/null
+}
+
+forge_set_pr_description() {
+  local target_pr="$1"
+  local body="$2"
+  local payload
+  payload="$(jq -cn --arg body "${body}" '{body: $body}')" || return 1
+  printf '%s' "${payload}" | gh api --method PATCH \
+    "repos/${REPO_FULL_NAME}/pulls/${target_pr}" --input - --silent >/dev/null
+}
+
+forge_assign_pr() {
+  local target_pr="$1"
+  local assignee="$2"
+  local assign_err
+  assign_err="$(gh pr edit "${target_pr}" --repo "${REPO_FULL_NAME}" \
+    --add-assignee "${assignee}" 2>&1)" || {
+    _pr_assignee_warn "Failed to assign PR #${target_pr} to ${assignee} — continuing"
+    if [[ -n "${assign_err}" ]]; then
+      _pr_assignee_warn "${assign_err}"
+    fi
+  }
+}
+
+# --- Repository operations ---
+
+forge_get_default_branch() {
+  local token="${1:-${PUSH_TOKEN:-}}"
+  GH_TOKEN="${token}" gh api "repos/${REPO_FULL_NAME}" --jq '.default_branch' 2>/dev/null || echo 'main'
+}
+
+# forge_push_remote_url — print the push URL without userinfo.
+forge_push_remote_url() {
+  local server
+  server=$(_github_server_url) || return 1
+  printf '%s\n' "${server}/${REPO_FULL_NAME}.git"
+}
+
+forge_set_push_auth() {
+  local server
+  server=$(_github_server_url) || return 1
+  _forge_set_push_auth x-access-token "${server}" "$1"
+}
+
+forge_set_push_remote() {
+  local server url
+  server=$(_github_server_url) || return 1
+  url="$(_forge_push_url_build x-access-token "${server#https://}" "$1")" || return 1
+  git remote set-url origin "${url}"
+}
+
+forge_check_remote_branch() {
+  local branch="$1"
+  git_net ls-remote origin "refs/heads/${branch}" 2>/dev/null | head -1 || true
+}
+
+forge_delete_remote_branch() {
+  local branch="$1"
+  local _del_output
+  _del_output="$(git_net push origin --delete "${branch}" 2>&1)" || {
+    if declare -F print_sanitized_gha_log >/dev/null 2>&1; then
+      print_sanitized_gha_log "${_del_output}"
+    fi
+    gha_echo warning "Failed to delete stale remote branch ${branch}"
+  }
+}
+
+# --- Merge queue / auto-merge ---
+
+forge_check_merge_queue() {
+  local base_branch="$1"
+  local owner="${REPO_FULL_NAME%%/*}"
+  local name="${REPO_FULL_NAME##*/}"
+  gh api graphql -f query="
+    query { repository(owner: \"${owner}\", name: \"${name}\") {
+      mergeQueue(branch: \"${base_branch}\") { id }
+    }}" --jq '.data.repository.mergeQueue.id // empty' 2>/dev/null || true
+}
+
+forge_get_repo_merge_methods() {
+  gh api "repos/${REPO_FULL_NAME}" \
+    --jq '{s:.allow_squash_merge,m:.allow_merge_commit,r:.allow_rebase_merge}' 2>/dev/null || true
+}
+
+forge_enable_auto_merge() {
+  local target_pr="$1"
+  local method_flag="$2"
+  local merge_output
+  # shellcheck disable=SC2086
+  if ! merge_output="$(gh pr merge "${target_pr}" --auto ${method_flag} \
+    --repo "${REPO_FULL_NAME}" 2>&1)"; then
+    print_sanitized_gha_log "${merge_output}"
+    gha_echo warning "Failed to enable auto-merge on PR #${target_pr} — continuing"
+  else
+    print_sanitized_gha_log "${merge_output}"
+  fi
+}
+
+# --- Issue operations ---
+
+# forge_has_sub_issues — whether the GitHub issue has sub-issues (children).
+# Prints a non-negative integer that is non-zero iff children exist. GitHub
+# exposes an exact child count, but callers must treat the result as a
+# truthy/falsy signal only — GitLab's implementation of this same contract
+# can only report 0 or 1 — and must not display it as an exact count in
+# shared (forge-agnostic) messages. Fail-open: prints 0 on API errors so a
+# missing sub-issues field (older GHES) does not skip legitimate leaf work.
+forge_has_sub_issues() {
+  local issue_number="${1:-${ISSUE_NUMBER}}"
+  local owner="${REPO_FULL_NAME%%/*}"
+  local name="${REPO_FULL_NAME##*/}"
+  local count
+  count="$(gh api graphql \
+    -f owner="${owner}" -f name="${name}" -F number="${issue_number}" \
+    -f query='
+    query($owner: String!, $name: String!, $number: Int!) {
+      repository(owner: $owner, name: $name) {
+        issue(number: $number) {
+          subIssues(first: 1) {
+            totalCount
+          }
+        }
+      }
+    }' --jq '.data.repository.issue.subIssues.totalCount // 0' 2>/dev/null || true)"
+  if [[ ! "${count}" =~ ^[0-9]+$ ]]; then
+    echo 0
+    return 0
+  fi
+  echo "${count}"
+}
+
+forge_get_issue_comments() {
+  local raw
+  if ! raw="$(gh api --paginate \
+    "repos/${REPO_FULL_NAME}/issues/${ISSUE_NUMBER}/comments" 2>/dev/null)"; then
+    echo '[]'
+    return 0
+  fi
+  if [[ -z "${raw}" ]]; then
+    echo '[]'
+    return 0
+  fi
+  echo "${raw}" | jq -s 'add // []' 2>/dev/null || echo '[]'
+}
+
+forge_get_issue_details() {
+  gh issue view "${ISSUE_NUMBER}" --repo "${REPO_FULL_NAME}" \
+    --json assignees,author 2>/dev/null || true
+}
+
+# --- CI operations ---
+
+forge_get_workflow_run_url() {
+  local run_repo="${GITHUB_REPOSITORY:-${REPO_FULL_NAME}}"
+  printf '%s/%s/actions/runs/%s' \
+    "${GITHUB_SERVER_URL:-https://github.com}" \
+    "${run_repo}" \
+    "${GITHUB_RUN_ID:-unknown}"
+}
+
+# --- Output operations ---
+
+forge_write_output() {
+  local key="$1"
+  local value="$2"
+  echo "${key}=${value}" >> "${GITHUB_OUTPUT:-/dev/null}"
+}
+
+# --- Workspace operations ---
+
+forge_get_workspace_dir() {
+  echo "${GITHUB_WORKSPACE:-}"
+}
+
+forge_get_repo_dir() {
+  echo "${REPO_DIR:-${GITHUB_WORKSPACE:-}/target-repo}"
+}
+
+forge_append_path() {
+  local dir="$1"
+  echo "${dir}" >> "${GITHUB_PATH:-/dev/null}"
+}
+# END bundled: lib/github-code-ops.lib.sh
+    ;;
+  gitlab)
+# BEGIN bundled: lib/gitlab-code-ops.lib.sh
+# shellcheck shell=bash
+# gitlab-code-ops.lib.sh — GitLab forge operations for code agent scripts.
+#
+# Bundled into pre-code.sh and post-code.sh via code-ops.lib.sh.
+# All functions use curl against the GitLab REST API.
+#
+# Expected globals (set by caller or forge_parse_issue_url):
+#   REPO_FULL_NAME — plain project path (e.g., "group/project")
+#   REPO_ENCODED   — URL-encoded project path (e.g., "group%2Fproject")
+#   ISSUE_NUMBER   — issue IID
+#   GITLAB_HOST    — API host (e.g., "gitlab.com")
+#
+# Expected env vars:
+#   ISSUE_URL      — HTML URL of the issue
+#   GITLAB_TOKEN   — GitLab personal/project access token
+#
+# Token scopes: GITLAB_TOKEN requires minimum scopes:
+#   - api (read/write issues, labels, notes, merge requests)
+
+[[ -n "${GITLAB_CODE_OPS_SH_LOADED:-}" ]] && return 0
+GITLAB_CODE_OPS_SH_LOADED=1
+
+# shellcheck source=gitlab-host-validation.lib.sh
+# BEGIN bundled: lib/gitlab-host-validation.lib.sh
+# shellcheck shell=bash
+# gitlab-host-validation.lib.sh — Shared host validation for GitLab ops.
+#
+# Validates a hostname against CI_SERVER_HOST, a GitLab CI predefined
+# variable set automatically by the runner.
+#
+# Fails closed: rejects when CI_SERVER_HOST is not set.
+#
+# Also derives the trusted origin (scheme, host, and optional port) from
+# CI_SERVER_URL so self-managed instances on non-default HTTPS ports work.
+#
+# Sourced by all gitlab-*-ops.lib.sh files and inlined by the bundler.
+
+[[ -n "${GITLAB_HOST_VALIDATION_SH_LOADED:-}" ]] && return 0
+GITLAB_HOST_VALIDATION_SH_LOADED=1
+
+if ! declare -F _gha_sanitize >/dev/null 2>&1; then
+  _gha_sanitize() {
+    printf '%s' "$1" | tr -d '\n\r' | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g; s/%/%25/g; s/::/%3A%3A/g'
+  }
+fi
+
+_validate_gitlab_host() {
+  local host="$1"
+  if [[ -z "${CI_SERVER_HOST:-}" ]]; then
+    echo "ERROR: CI_SERVER_HOST is not set (set by GitLab CI runner)" >&2
+    return 1
+  fi
+  if [[ ! "${CI_SERVER_HOST}" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+    echo "ERROR: CI_SERVER_HOST contains invalid characters" >&2
+    return 1
+  fi
+  if [[ "${host,,}" != "${CI_SERVER_HOST,,}" ]]; then
+    echo "ERROR: GitLab host '$(_gha_sanitize "${host}")' does not match CI_SERVER_HOST" >&2
+    return 1
+  fi
+}
+
+# Prints the trusted GitLab origin (https://host[:port]) for API requests
+# and generated links. Derived from CI_SERVER_URL, a GitLab CI predefined
+# variable that carries any non-default port; falls back to
+# https://${CI_SERVER_HOST} when CI_SERVER_URL is unset. Fails closed when
+# the origin is not HTTPS or its host does not match CI_SERVER_HOST.
+_gitlab_trusted_origin() {
+  _validate_gitlab_host "${CI_SERVER_HOST:-}" || return 1
+  local origin="${CI_SERVER_URL:-https://${CI_SERVER_HOST}}"
+  if [[ ! "${origin}" =~ ^https://([a-zA-Z0-9._-]+)(:[0-9]+)?$ ]]; then
+    echo "ERROR: CI_SERVER_URL is not an HTTPS origin (https://host[:port]): $(_gha_sanitize "${origin}")" >&2
+    return 1
+  fi
+  local host="${BASH_REMATCH[1]}"
+  _validate_gitlab_host "${host}" || return 1
+  printf '%s\n' "${origin}"
+}
+
+# Validates an origin (https://host[:port]) parsed from an untrusted URL
+# against the trusted CI server origin. Scheme, host, and port must all
+# match: a URL without a port only matches a trusted origin without one.
+_validate_gitlab_origin() {
+  local origin="$1" trusted
+  trusted=$(_gitlab_trusted_origin) || return 1
+  if [[ "${origin,,}" != "${trusted,,}" ]]; then
+    echo "ERROR: GitLab origin '$(_gha_sanitize "${origin}")' does not match CI server origin '$(_gha_sanitize "${trusted}")'" >&2
+    return 1
+  fi
+}
+# END bundled: lib/gitlab-host-validation.lib.sh
+# shellcheck source=forge-push-url.lib.sh
+# (already bundled: lib/forge-push-url.lib.sh)
+# shellcheck source=forge-transient-retry.lib.sh
+# (already bundled: lib/forge-transient-retry.lib.sh)
+
+if ! declare -F gha_echo >/dev/null 2>&1; then
+  gha_echo() { echo "::${1}::${2:-}"; }
+fi
+
+_gitlab_code_api() {
+  local method="$1"
+  shift
+  local endpoint="$1"
+  shift
+  if [[ -z "${GITLAB_HOST:-}" ]]; then
+    echo "ERROR: GITLAB_HOST is not set — call forge_parse_issue_url first" >&2
+    return 1
+  fi
+  _validate_gitlab_host "${GITLAB_HOST}" || return 1
+  (
+    set +x
+    exec curl --fail --silent --show-error \
+      --connect-timeout 10 --max-time 30 \
+      --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
+      --request "${method}" \
+      "https://${GITLAB_HOST}/api/v4${endpoint}" \
+      "$@"
+  )
+}
+
+_gitlab_code_api_with_status() {
+  local method="$1"
+  shift
+  local endpoint="$1"
+  shift
+  if [[ -z "${GITLAB_HOST:-}" ]]; then
+    echo "ERROR: GITLAB_HOST is not set — call forge_parse_issue_url first" >&2
+    return 1
+  fi
+  _validate_gitlab_host "${GITLAB_HOST}" || return 1
+  local err_file
+  err_file=$(mktemp)
+  local raw
+  raw=$(set +x; curl --silent --show-error \
+    --connect-timeout 10 --max-time 30 \
+    --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
+    --request "${method}" \
+    --write-out '\n%{http_code}' \
+    "https://${GITLAB_HOST}/api/v4${endpoint}" \
+    "$@" 2>"${err_file}") || {
+    echo "GitLab API error: curl failed — $(cat "${err_file}")" >&2
+    rm -f "${err_file}"
+    return 1
+  }
+  rm -f "${err_file}"
+  local http_code
+  http_code=$(echo "${raw}" | tail -1)
+  local body
+  body=$(echo "${raw}" | sed '$d')
+  if [[ "${http_code}" -lt 200 || "${http_code}" -ge 300 ]]; then
+    local _truncated
+    _truncated=$(printf '%.200s' "${body}")
+    echo "GitLab API error (HTTP ${http_code}): ${_truncated}" >&2
+    return 1
+  fi
+  echo "${body}"
+}
+
+# --- URL handling ---
+
+forge_validate_issue_url() {
+  local url="${1:-${ISSUE_URL:-}}"
+  if [[ ! "${url}" =~ ^https://[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)+/-/(issues|work_items)/[0-9]+$ ]]; then
+    echo "ERROR: ISSUE_URL does not match expected GitLab pattern: $(_gha_sanitize "${url}")" >&2
+    return 1
+  fi
+  local host
+  host=$(echo "${url}" | sed -E 's|^https://([^/:]+)/.*|\1|')
+  _validate_gitlab_host "${host}" || return 1
+}
+
+forge_parse_issue_url() {
+  local url="${1:-${ISSUE_URL:-}}"
+  GITLAB_HOST=$(echo "${url}" | sed -E 's|^https://([^/:]+)/.*|\1|')
+  REPO_FULL_NAME=$(echo "${url}" | sed -E 's#^https://[^/]+/(.+)/-/(issues|work_items)/[0-9]+$#\1#')
+  REPO_ENCODED=$(printf '%s' "${REPO_FULL_NAME}" | jq -sRr @uri)
+  ISSUE_NUMBER=$(basename "${url}")
+}
+
+forge_extract_repo_from_url() {
+  local url="$1"
+  echo "${url}" | sed -E 's#^https://[^/]+/(.+)/-/(issues|work_items)/[0-9]+$#\1#'
+}
+
+forge_extract_issue_from_url() {
+  local url="$1"
+  echo "${url}" | sed -E 's#.*/(issues|work_items)/([0-9]+)$#\2#'
+}
+
+# --- Label operations ---
+
+forge_add_label() {
+  local label="$1"
+  local target="${2:-issue}"
+  local number="${3:-${ISSUE_NUMBER}}"
+  if [ "${target}" = "pr" ]; then
+    # On GitLab, MRs use the same label update mechanism
+    local mr_iid="${number}"
+    _gitlab_code_api PUT "/projects/${REPO_ENCODED}/merge_requests/${mr_iid}" \
+      --data-urlencode "add_labels=${label}" > /dev/null 2>/dev/null || \
+      gha_echo warning "Failed to apply ${label} label to MR !${mr_iid}"
+  else
+    _gitlab_code_api PUT "/projects/${REPO_ENCODED}/issues/${number}" \
+      --data-urlencode "add_labels=${label}" > /dev/null 2>/dev/null || true
+  fi
+}
+
+forge_create_label() {
+  local name="$1"
+  local description="$2"
+  local color="$3"
+  local clean_color="${color#\#}"
+  _gitlab_code_api POST "/projects/${REPO_ENCODED}/labels" \
+    --data-urlencode "name=${name}" \
+    --data-urlencode "description=${description}" \
+    --data-urlencode "color=#${clean_color}" > /dev/null 2>/dev/null || true
+}
+
+# --- Comment operations ---
+
+forge_post_issue_comment() {
+  local body="$1"
+  _gitlab_code_api POST "/projects/${REPO_ENCODED}/issues/${ISSUE_NUMBER}/notes" \
+    --data-urlencode "body=${body}" > /dev/null
+}
+
+forge_post_pr_comment() {
+  local mr_iid="$1"
+  local body="$2"
+  _gitlab_code_api POST "/projects/${REPO_ENCODED}/merge_requests/${mr_iid}/notes" \
+    --data-urlencode "body=${body}" > /dev/null
+}
+
+# --- MR lifecycle ---
+
+forge_list_prs_for_issue() {
+  local issue_number="$1"
+  local bot_login="${2:-}"
+  local coder_bot_login="${3:-}"
+  # GitLab API: search MRs referencing the issue. Best-effort — GitLab does not
+  # have a direct "MRs linked to issue" endpoint. Fetch open MRs and filter for
+  # closing keywords (Close, Fix, Resolve variants) targeting #<IID>. Plain
+  # mentions without closing keywords are excluded to avoid false positives.
+  local all_mrs="[]"
+  local page=1 max_pages=10
+  while [[ "${page}" -le "${max_pages}" ]]; do
+    local batch
+    batch=$(_gitlab_code_api GET "/projects/${REPO_ENCODED}/merge_requests?state=opened&per_page=100&page=${page}" 2>/dev/null) || {
+      # Fail open on API errors. Warn on stderr, not via gha_echo's stdout —
+      # this function's stdout is captured as the caller's return value.
+      gha_echo warning "forge_list_prs_for_issue: GitLab API failed on page ${page} — failing open (treating as no existing PRs)" >&2
+      break
+    }
+    local count
+    count=$(echo "${batch}" | jq 'length' 2>/dev/null) || break
+    [[ "${count}" -eq 0 ]] && break
+    all_mrs=$(echo "${all_mrs}" "${batch}" | jq -s 'add') || break
+    page=$((page + 1))
+  done
+  # Filter for MRs with closing keywords (Closes, Fixes, Resolves, etc.)
+  # targeting #<IID>. Plain mentions without closing keywords are excluded
+  # to avoid false positives (e.g., "Related: #42" should not block).
+  echo "${all_mrs}" | jq -r --arg issue_number "${issue_number}" \
+    --arg bot1 "${bot_login}" --arg bot2 "${coder_bot_login}" '
+    [.[] | select(
+      ((.title // "") | test("\\b(?:close[sd]?|closing|fix(?:e[sd])?|fixing|resolve[sd]?|resolving):?\\s+(?:(?:[a-zA-Z0-9._/-]+)?#\\d+(?:\\s+and\\s+|\\s*,\\s*|\\s+))*(?:[a-zA-Z0-9._/-]+)?#" + $issue_number + "(?:$|\\W)"; "i")) or
+      ((.description // "") | test("\\b(?:close[sd]?|closing|fix(?:e[sd])?|fixing|resolve[sd]?|resolving):?\\s+(?:(?:[a-zA-Z0-9._/-]+)?#\\d+(?:\\s+and\\s+|\\s*,\\s*|\\s+))*(?:[a-zA-Z0-9._/-]+)?#" + $issue_number + "(?:$|\\W)"; "i"))
+    ) | select(
+      ((.source_branch // "") | test("^agent/" + $issue_number + "-") | not)
+    ) | select(
+      (if $bot1 != "" then (.author.username // "") != $bot1 else true end) and
+      (if $bot2 != "" then (.author.username // "") != $bot2 else true end) and
+      (.author.username // "" | test("\\[bot\\]$") | not) and
+      (.author.username // "" | test("^fullsend") | not) and
+      (.author.username // "" | test("_bot$") | not)
+    )] | .[] | "\(.iid)\t\(.author.username)\t\(.web_url)"
+  ' 2>/dev/null || true
+}
+
+forge_list_prs_for_branch() {
+  local branch="$1"
+  local branch_encoded
+  branch_encoded=$(printf '%s' "${branch}" | jq -sRr @uri)
+  local mrs
+  mrs=$(_gitlab_code_api GET "/projects/${REPO_ENCODED}/merge_requests?state=opened&source_branch=${branch_encoded}" 2>/dev/null) || return 1
+  # Filter to same-project MRs only (exclude fork MRs) — mirrors the GitHub
+  # implementation which filters by headRepositoryOwner.
+  local project_id
+  project_id=$(_gitlab_code_api GET "/projects/${REPO_ENCODED}" 2>/dev/null | jq -r '.id // empty') || true
+  if [[ -z "${project_id}" ]]; then
+    gha_echo warning "Could not resolve project ID for fork-MR filtering — failing closed"
+    return 1
+  fi
+  echo "${mrs}" | jq -r --arg pid "${project_id}" \
+    '[.[] | select(.source_project_id == ($pid | tonumber))] | .[0].iid // empty'
+}
+
+# Single open same-project MR for this source and target. Zero or
+# multiple matches fail closed — adopting the wrong MR is worse than
+# reporting failure.
+_forge_resolve_existing_pr_url() {
+  local head="$1"
+  local base="$2"
+  local head_encoded base_encoded mrs project_json project_id matches count url
+  head_encoded=$(printf '%s' "${head}" | jq -sRr @uri)
+  base_encoded=$(printf '%s' "${base}" | jq -sRr @uri)
+  mrs=$(forge_retry_transient _gitlab_code_api_with_status GET \
+    "/projects/${REPO_ENCODED}/merge_requests?state=opened&source_branch=${head_encoded}&target_branch=${base_encoded}") || return 1
+  project_json=$(forge_retry_transient _gitlab_code_api_with_status GET \
+    "/projects/${REPO_ENCODED}") || return 1
+  project_id=$(printf '%s' "${project_json}" | jq -r '.id // empty') || return 1
+  if [[ -z "${project_id}" ]]; then
+    return 1
+  fi
+  matches=$(printf '%s' "${mrs}" | jq -c \
+    --arg pid "${project_id}" --arg head "${head}" --arg base "${base}" \
+    '[.[]
+      | select(.source_project_id == ($pid | tonumber))
+      | select(.source_branch == $head)
+      | select(.target_branch == $base)
+      | .web_url] | unique') || return 1
+  count=$(printf '%s' "${matches}" | jq 'length') || return 1
+  url=$(printf '%s' "${matches}" | jq -r '.[0] // empty') || return 1
+  if [ "${count}" -ne 1 ] || [ -z "${url}" ]; then
+    return 1
+  fi
+  printf '%s\n' "${url}"
+}
+
+forge_create_pr() {
+  local base="$1"
+  local head="$2"
+  local title="$3"
+  local body="$4"
+  local responsefile rc=0
+  # Call retry in this shell so FORGE_RETRY_LAST_ERROR survives; $(...)
+  # would run it in a subshell and drop the error text.
+  responsefile=$(mktemp) || return 1
+  forge_retry_transient _gitlab_code_api_with_status POST "/projects/${REPO_ENCODED}/merge_requests" \
+    --data-urlencode "source_branch=${head}" \
+    --data-urlencode "target_branch=${base}" \
+    --data-urlencode "title=${title}" \
+    --data-urlencode "description=${body}" >"${responsefile}" || rc=$?
+  if [ "${rc}" -eq 0 ]; then
+    local url
+    url=$(jq -r '.web_url // empty' "${responsefile}")
+    rm -f "${responsefile}"
+    if [[ -z "${url}" ]]; then
+      echo "GitLab API error: MR created but response missing web_url" >&2
+      return 1
+    fi
+    echo "${url}"
+    return 0
+  fi
+  rm -f "${responsefile}"
+  if ! forge_is_already_exists_error "${FORGE_RETRY_LAST_ERROR-}"; then
+    return 1
+  fi
+  local resolved
+  if ! resolved="$(_forge_resolve_existing_pr_url "${head}" "${base}")"; then
+    echo "MR already exists but could not be resolved for source '${head}' into target '${base}'" >&2
     return 1
   fi
   _forge_retry_notice "MR create reported already-exists; recovered ${resolved}"
