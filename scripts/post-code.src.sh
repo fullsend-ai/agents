@@ -469,7 +469,7 @@ _WORK_ITEM_STRIP_JQ='gsub(
 # binds the Jira claim to the exact repository and PR/MR. The shared secret is
 # stashed by clean_room_enter and is never exported to repo-controlled hooks.
 _compute_jira_origin_hmac() {
-  python3 -c 'import base64,hashlib,hmac,sys; key,payload=sys.stdin.buffer.read().split(bytes([0]),1); print(base64.urlsafe_b64encode(hmac.new(key,payload,hashlib.sha256).digest()).rstrip(bytes([61])).decode())'
+  python3 -I -c 'import base64,hashlib,hmac,sys; key,payload=sys.stdin.buffer.read().split(bytes([0]),1); print(base64.urlsafe_b64encode(hmac.new(key,payload,hashlib.sha256).digest()).rstrip(bytes([61])).decode())'
 }
 
 sign_jira_origin_for_pr() {
