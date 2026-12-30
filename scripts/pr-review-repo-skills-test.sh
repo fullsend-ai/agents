@@ -268,6 +268,24 @@ bash "${TOOL}" stage --repo "${SYM2}" --workspace "${TMP}/sym2ok" --selection "$
 check "stage-follows-symlink-references" "Linked reference." \
   "$(cat "${TMP}/sym2ok/repo-skills/correctness/swapped/references/rules.md")"
 
+# The symlink file itself must be covered too, not just its target: a custom
+# list that covers the target but not the link would let a PR add or redirect
+# the link without human approval. An entry ending in `skills/` protects what
+# is under `.agents/skills/` but not the link file `.agents/skills`.
+protected_ws "${TMP}/sym2src" '{"status":"active","paths":["tools/"]}'
+check "list-ignores-unprotected-symlink-source" '[]' \
+  "$(bash "${TOOL}" list --repo "${SYM2}" --workspace "${TMP}/sym2src" | jq -c '.skills')"
+expect_exit "stage-rejects-unprotected-symlink-source" 3 \
+  stage --repo "${SYM2}" --workspace "${TMP}/sym2src" --selection "${TMP}/sym2.json"
+protected_ws "${TMP}/sym2slash" '{"status":"active","paths":["tools/",".agents/skills/"]}'
+check "list-ignores-symlink-source-covered-only-by-trailing-slash-entry" '[]' \
+  "$(bash "${TOOL}" list --repo "${SYM2}" --workspace "${TMP}/sym2slash" | jq -c '.skills')"
+expect_exit "stage-rejects-symlink-source-covered-only-by-trailing-slash-entry" 3 \
+  stage --repo "${SYM2}" --workspace "${TMP}/sym2slash" --selection "${TMP}/sym2.json"
+protected_ws "${TMP}/sym2link" '{"status":"active","paths":["tools/",".agents/skills"]}'
+check "list-follows-symlink-covered-by-exact-entry" '["swapped"]' \
+  "$(bash "${TOOL}" list --repo "${SYM2}" --workspace "${TMP}/sym2link" | jq -c '[.skills[].name]')"
+
 # A regular skills directory must also be covered by an active list: a custom
 # list that omits it means a change there needs no human approval, so it is not
 # read (list or stage). Without an active list (missing, malformed or of unknown

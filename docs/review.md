@@ -217,10 +217,11 @@ files it covers, so the agent can tell when it applies.
 
 Either skills directory can be a tracked symlink to a directory inside the
 repository, such as `.claude/skills -> ../.agents/skills`; it is followed
-only when the target is covered by the active `REVIEW_PROTECTED_PATHS`, so a
-change under the target needs human approval. A link to an unprotected
-directory (for example `.agents/skills -> ../tools/skills` with `tools/` not
-protected) is ignored, as is any link when no active protected-path list is
+only when both the link itself and the target are covered by the active
+`REVIEW_PROTECTED_PATHS`, so a change to the link or under the target needs
+human approval. A link to an unprotected directory (for example
+`.agents/skills -> ../tools/skills` with `tools/` not protected), or a link
+that is itself unprotected, is ignored, as is any link when no active protected-path list is
 staged. Other symlinks, and links that point outside the repository, are
 ignored.
 `.agents/skills` and `.claude/skills` themselves must also be covered by the

@@ -32,8 +32,9 @@
 #          tracked symlink to a directory inside the repository (for example
 #          `.claude/skills -> ../.agents/skills`); it is followed, once, to
 #          its target in the same commit, but only when the same active
-#          list covers every file under the target, so a change under the
-#          target needs human approval. Skipped: names of skills staged
+#          list covers the symlink itself and every file under the target, so
+#          a change to the link or under the target needs human approval.
+#          Skipped: names of skills staged
 #          beside this skill (the harness skills, already loaded; these names
 #          are reserved), every other symlink, nested skills, and SKILL.md
 #          files with no frontmatter `description`.
@@ -199,17 +200,20 @@ _resolve_link() {
 
 # True when every file under directory $1 matches an active protected-path
 # prefix, using the check post-review.sh enforces with (the file path starts
-# with the entry). The list is the one pre-review staged at
-# <workspace>/protected-paths.json; a missing or unparseable file, or any status
-# other than "active", covers nothing (fail closed).
+# with the entry). With a second argument `file`, $1 is a single file (such as
+# a symlink) and is matched as is, without the trailing slash. The list is the
+# one pre-review staged at <workspace>/protected-paths.json; a missing or
+# unparseable file, or any status other than "active", covers nothing (fail
+# closed).
 _protected_covers() {
-  local file="${WORKSPACE}/protected-paths.json" entry
+  local file="${WORKSPACE}/protected-paths.json" entry candidate="$1/"
+  test "${2:-}" = file && candidate="$1"
   test -r "${file}" || return 1
   jq -e '.status == "active" and (.paths | type == "array" and length > 0 and all(.[]; type == "string"))' \
     "${file}" >/dev/null 2>&1 || return 1
   while IFS= read -r entry; do
     test -n "${entry}" || continue
-    [[ "$1/" == "${entry}"* ]] && return 0
+    [[ "${candidate}" == "${entry}"* ]] && return 0
   done < <(jq -r '.paths[]' "${file}")
   return 1
 }
@@ -221,9 +225,10 @@ _protected_covers() {
 # under it would not need human approval. A root that is a
 # tracked symlink to a directory inside the repository (for example
 # `.claude/skills -> ../.agents/skills`) is followed to its target, which
-# `git ls-tree -r` would not do, but only when the target is covered by the
-# active protected paths: a change under it then needs human approval, as a
-# change under the root itself does. Every other symlink is ignored.
+# `git ls-tree -r` would not do, but only when both the symlink file itself
+# and the target are covered by the active protected paths: a change to the
+# link or under the target then needs human approval, as a change under a
+# regular root does. Every other symlink is ignored.
 _skill_roots() {
   local root meta target real
   for root in .agents/skills .claude/skills; do
@@ -236,6 +241,7 @@ _skill_roots() {
       "120000 blob "*)
         target="$(git -C "${REPO}" cat-file blob "${meta##* }")" || continue
         real="$(_resolve_link "$(dirname "${root}")" "${target}")" || continue
+        _protected_covers "${root}" file || continue
         _protected_covers "${real}" || continue
         case "$(git -C "${REPO}" ls-tree --full-tree "${REV}" -- "${real}" | cut -f1)" in
           "040000 tree "*) printf '%s\t%s\n' "${root}" "${real}" ;;
