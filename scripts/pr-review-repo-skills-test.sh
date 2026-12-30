@@ -26,9 +26,19 @@ check() {
   if [[ "$2" == "$3" ]]; then pass "$1"; else fail "$1" "$2" "$3"; fi
 }
 
+# The active protected-path list pre-review stages at
+# <workspace>/protected-paths.json. A regular skills directory is read only when
+# that list covers it, so every workspace that lists skills stages one.
+protected_ws() {
+  mkdir -p "$1"
+  printf '%s' "$2" > "$1/protected-paths.json"
+}
+DEFAULT_PROTECTED='{"status":"active","paths":[".agents/",".claude/","skills/"]}'
+
 WS="${TMP}/ws"
 REPO="${WS}/target-repo"
 mkdir -p "${REPO}"
+protected_ws "${WS}" "${DEFAULT_PROTECTED}"
 git -C "${REPO}" init -q -b main
 git -C "${REPO}" config user.email test@example.com
 git -C "${REPO}" config user.name test
@@ -157,6 +167,7 @@ persona role-other 'role: "synthesis"'
 persona role-quote-mismatch 'role: "dimension'
 persona role-in-comment 'role: # dimension'
 persona role-suffix 'role: dimension-extra'
+protected_ws "${TMP}/copyws" "${DEFAULT_PROTECTED}"
 for p in role-quoted role-single-quoted role-comment role-quoted-comment role-trailing-space; do
   selection "${TMP}/${p}.json" "${REV}" "$(jq -nc --arg p "${p}" '{($p): ["sql-review"]}')"
   got=0
@@ -208,11 +219,6 @@ skill_in() {
 # pre-review stages at <workspace>/protected-paths.json), so a change under it
 # needs human approval. Otherwise a PR could change only the target's files
 # and have them load as trusted review instructions after the merge.
-protected_ws() {
-  mkdir -p "$1"
-  printf '%s' "$2" > "$1/protected-paths.json"
-}
-DEFAULT_PROTECTED='{"status":"active","paths":[".agents/",".claude/","skills/"]}'
 SYM="${TMP}/sym/target-repo"
 mkrepo "${SYM}"
 skill_in "${SYM}" .agents/skills/linked-review/SKILL.md $'---\ndescription: Reviews linked things.\n---\n'
@@ -262,10 +268,10 @@ bash "${TOOL}" stage --repo "${SYM2}" --workspace "${TMP}/sym2ok" --selection "$
 check "stage-follows-symlink-references" "Linked reference." \
   "$(cat "${TMP}/sym2ok/repo-skills/correctness/swapped/references/rules.md")"
 
-# A regular skills directory must also be covered when an active list is
-# staged: a custom list that omits it means a change there needs no human
-# approval, so it is not read (list or stage). Without an active list every
-# changed file is protected, so it is read.
+# A regular skills directory must also be covered by an active list: a custom
+# list that omits it means a change there needs no human approval, so it is not
+# read (list or stage). Without an active list (missing, malformed or of unknown
+# status, below) nothing is covered, so it is not read either.
 protected_ws "${TMP}/symwsno" '{"status":"active","paths":["skills/"]}'
 check "list-ignores-unprotected-regular-roots" '[]' \
   "$(bash "${TOOL}" list --repo "${SYM}" --workspace "${TMP}/symwsno" | jq -c '.skills')"
@@ -277,8 +283,26 @@ expect_exit "stage-rejects-unprotected-regular-roots" 3 \
 protected_ws "${TMP}/regpart" '{"status":"active","paths":[".agents/"]}'
 check "list-reads-covered-regular-root-only" '["folded-plain","next-line","quoted-wrapped","release-notes","sql-review"]' \
   "$(bash "${TOOL}" list --repo "${REPO}" --workspace "${TMP}/regpart" | jq -c '[.skills[].name]')"
-check "list-reads-regular-root-without-list" '["folded-plain","next-line","quoted-wrapped","release-notes","sql-review"]' \
-  "$(bash "${TOOL}" list --repo "${REPO}" --workspace "${TMP}/regnone" | jq -c '[.skills[].name]')"
+
+# A missing, unreadable, malformed or unknown-status list is not an affirmative
+# protection state, so regular roots fail closed there (list and stage).
+mkdir -p "${TMP}/regnone"
+protected_ws "${TMP}/regempty" ''
+protected_ws "${TMP}/regbad" 'not json'
+protected_ws "${TMP}/regarray" '[]'
+protected_ws "${TMP}/regunknown" '{"status":"unknown","paths":[".agents/",".claude/"]}'
+protected_ws "${TMP}/regnostatus" '{"paths":[".agents/",".claude/"]}'
+protected_ws "${TMP}/regnopaths" '{"status":"active","paths":[]}'
+protected_ws "${TMP}/regbadpaths" '{"status":"active","paths":[".agents/",7]}'
+mkdir -p "${TMP}/regdir/protected-paths.json"
+for ws in regnone regempty regbad regarray regunknown regnostatus regnopaths regbadpaths regdir; do
+  check "list-ignores-regular-roots-with-${ws}-list" '[]' \
+    "$(bash "${TOOL}" list --repo "${REPO}" --workspace "${TMP}/${ws}" | jq -c '.skills')"
+  check "list-ignores-regular-roots-with-${ws}-list-claude" '[]' \
+    "$(bash "${TOOL}" list --repo "${SYM}" --workspace "${TMP}/${ws}" | jq -c '.skills')"
+  expect_exit "stage-rejects-regular-roots-with-${ws}-list" 3 \
+    stage --repo "${REPO}" --workspace "${TMP}/${ws}" --selection "${TMP}/regno.json"
+done
 
 # Disabled protection means no changed file needs human approval, so ordinary
 # skills directories are not trusted either (list or stage).
@@ -319,7 +343,7 @@ skill_in "${YML}" .agents/skills/single-escape/SKILL.md $'---\ndescription: \'Re
 skill_in "${YML}" .agents/skills/double-escape/SKILL.md $'---\ndescription: "Reviews \\"quoted\\" code"\n---\n'
 skill_in "${YML}" .agents/skills/bom/SKILL.md $'\xef\xbb\xbf---\ndescription: Reviews BOM files.\n---\n'
 commit_all "${YML}"
-yml_list="$(bash "${TOOL}" list --repo "${YML}")"
+yml_list="$(bash "${TOOL}" list --repo "${YML}" --workspace "${WS}")"
 yml_desc() { jq -r --arg n "$1" '.skills[] | select(.name == $n) | .description' <<<"${yml_list}"; }
 check "list-yaml-indent-indicator" "Reviews indented things." "$(yml_desc indent-indicator)"
 check "list-yaml-block-header-comment" "Reviews kept things." "$(yml_desc keep-indicator)"
@@ -351,8 +375,9 @@ printf 'x\n' > "${BIG}/.agents/skills/accent/references/caf"$'\xc3\xa9'".md"
 git -C "${BIG}" add -A
 git -C "${BIG}" -c user.email=test@example.com -c user.name=test commit -qm base
 BIG_REV="$(git -C "${BIG}" rev-parse HEAD)"
+protected_ws "${TMP}/bigws" "${DEFAULT_PROTECTED}"
 check "list-large-skill-md" '["accent","huge"]' \
-  "$(bash "${TOOL}" list --repo "${BIG}" | jq -c '[.skills[].name] | sort')"
+  "$(bash "${TOOL}" list --repo "${BIG}" --workspace "${TMP}/bigws" | jq -c '[.skills[].name] | sort')"
 selection "${TMP}/big.json" "${BIG_REV}" '{"correctness": ["accent"]}'
 bash "${TOOL}" stage --repo "${BIG}" --workspace "${TMP}/bigws" --selection "${TMP}/big.json" >/dev/null
 check "stage-non-ascii-filename" "x" "$(cat "${TMP}/bigws/repo-skills/correctness/accent/references/caf"$'\xc3\xa9'".md")"

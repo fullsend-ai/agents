@@ -21,21 +21,19 @@
 #          `.claude/skills/<name>/SKILL.md` in that commit's tree (the working
 #          tree and the PR head are never read). <name> must match
 #          ^[a-z0-9][a-z0-9-]{0,63}$; a name in both directories is listed
-#          once, from .agents/skills. When an active protected-path list is
-#          staged at <workspace>/protected-paths.json, a regular skills
-#          directory is read only if an entry of that list covers it (a
-#          directory outside the list needs no human approval, so it is not
-#          trusted); with a missing or unknown list every changed file is
-#          treated as protected and the directory is read; with a disabled
-#          list (enforcement turned off, no human approval) it is not read.
+#          once, from .agents/skills. A regular skills directory is read
+#          only if an entry of the active protected-path list staged at
+#          <workspace>/protected-paths.json covers it: a directory outside
+#          the list needs no human approval, so it is not trusted. A list
+#          that is missing, unreadable, malformed, disabled (enforcement
+#          turned off) or of unknown status covers nothing, so no directory
+#          is read (fail closed).
 #          Either skills directory may itself be a
 #          tracked symlink to a directory inside the repository (for example
 #          `.claude/skills -> ../.agents/skills`); it is followed, once, to
-#          its target in the same commit, but only when every file under the
-#          target starts with an active protected-path prefix from
-#          <workspace>/protected-paths.json (a file that is missing or not
-#          active covers nothing), so a change under the target needs human
-#          approval. Skipped: names of skills staged
+#          its target in the same commit, but only when the same active
+#          list covers every file under the target, so a change under the
+#          target needs human approval. Skipped: names of skills staged
 #          beside this skill (the harness skills, already loaded; these names
 #          are reserved), every other symlink, nested skills, and SKILL.md
 #          files with no frontmatter `description`.
@@ -216,30 +214,10 @@ _protected_covers() {
   return 1
 }
 
-# True when an active protected-path list is staged: the only state in which
-# the list selects which changed files need human approval. A missing,
-# unknown or invalid list makes the review treat every changed file as
-# protected, and a disabled one is the operator's opt-out of enforcement.
-_protected_list_active() {
-  local file="${WORKSPACE}/protected-paths.json"
-  test -r "${file}" || return 1
-  jq -e '.status == "active" and (.paths | type == "array" and length > 0 and all(.[]; type == "string"))' \
-    "${file}" >/dev/null 2>&1
-}
-
-# True when the staged protected-path list says enforcement is disabled: no
-# changed file needs human approval, so a repository skill change would load
-# as trusted review instructions without one.
-_protected_disabled() {
-  local file="${WORKSPACE}/protected-paths.json"
-  test -r "${file}" || return 1
-  jq -e '.status == "disabled"' "${file}" >/dev/null 2>&1
-}
-
 # "<root><TAB><dir>" for each skills root at REV: <root> is .agents/skills or
 # .claude/skills; <dir> is the directory in the tree to read. A regular root
-# is skipped when protection is disabled, or when an active protected-path
-# list does not cover it: a change
+# is skipped unless an active protected-path list covers it (a missing,
+# invalid, disabled or unknown list covers nothing): a change
 # under it would not need human approval. A root that is a
 # tracked symlink to a directory inside the repository (for example
 # `.claude/skills -> ../.agents/skills`) is followed to its target, which
@@ -252,8 +230,7 @@ _skill_roots() {
     meta="$(git -C "${REPO}" ls-tree --full-tree "${REV}" -- "${root}" | cut -f1)"
     case "${meta}" in
       "040000 tree "*)
-        if _protected_disabled; then continue; fi
-        if _protected_list_active && ! _protected_covers "${root}"; then continue; fi
+        _protected_covers "${root}" || continue
         printf '%s\t%s\n' "${root}" "${root}"
         ;;
       "120000 blob "*)

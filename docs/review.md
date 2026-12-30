@@ -223,9 +223,11 @@ directory (for example `.agents/skills -> ../tools/skills` with `tools/` not
 protected) is ignored, as is any link when no active protected-path list is
 staged. Other symlinks, and links that point outside the repository, are
 ignored.
-When `REVIEW_PROTECTED_PATHS` is active, `.agents/skills` and `.claude/skills`
-themselves must also be covered by it (the default list covers `.agents/` and
-`.claude/`); a skills directory outside a custom list is ignored.
+`.agents/skills` and `.claude/skills` themselves must also be covered by the
+active `REVIEW_PROTECTED_PATHS` (the default list covers `.agents/` and
+`.claude/`); a skills directory outside a custom list is ignored. When the
+staged protected-path list is missing, unreadable, malformed, disabled or of
+unknown status, no repository skills are loaded (fail closed).
 A skill with the same name as a skill the review harness stages beside
 `pr-review` (for example `code-review`, `docs-review`, `pr-risk-assessment`
 or `finding-ids`) is never listed, because those names are reserved: pick a
