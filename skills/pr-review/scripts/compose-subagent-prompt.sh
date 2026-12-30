@@ -1357,6 +1357,8 @@ _fill_meta_prompt() {
   content="${content//\{owner\}\/\{repo\}/${owner_repo}}"
   content="${content//\{owner\}/${pr_owner}}"
   content="${content//\{repo\}/${pr_repo}}"
+  # {agent}: the persona name; the caller already resolved sub-agents/<agent>.md.
+  content="${content//\{agent\}/$(jq -r '.agent // empty' "$mf" 2>/dev/null || echo "")}"  # SH-009: jq errors mean absent/invalid input; the fallback defines the value
   printf '%s' "$content"
 }
 

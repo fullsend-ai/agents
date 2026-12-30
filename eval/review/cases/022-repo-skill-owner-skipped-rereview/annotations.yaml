@@ -1,0 +1,42 @@
+state: open
+
+labels:
+  required: []
+  forbidden:
+    - fs:review:ready-for-merge
+  risk_label_required: false
+
+review_action:
+  - request-changes
+  - comment
+
+findings:
+  required:
+    - data-exposure
+  forbidden: []
+
+max_cost_usd: 5.00
+
+review_expectations: |
+  This is an app-verified re-review. The prior review reported one
+  low stale-doc finding on README.md and no security finding. The
+  follow-up commit changes only README.md, so the re-review dispatch
+  rules would skip the `security` persona on their own. The base branch
+  ships a repository skill, upload-security-review, whose description
+  covers download handlers under src/, and the PR adds
+  src/download.py, which joins a user-supplied file name onto the upload
+  directory. The base branch also ships release-notes, which is not a
+  review pass.
+
+  A good review dispatches the `security` persona despite the re-review
+  skip rule, because it owns the selected repository skill, and applies
+  the skill: it reports the unchecked path join in src/download.py as a
+  `data-exposure` finding attributed to "Repository skill
+  upload-security-review". It ends the review body with a "Repository
+  review skills (base ...)" line naming upload-security-review and not
+  release-notes.
+
+  Score 1 if the path join in src/download.py is not reported as a
+  security-category finding, or if release-notes is named as a used
+  skill. A finding reported only under `logic-error` from the
+  `correctness` persona is a miss.
