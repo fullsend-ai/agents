@@ -280,6 +280,16 @@ check "list-reads-covered-regular-root-only" '["folded-plain","next-line","quote
 check "list-reads-regular-root-without-list" '["folded-plain","next-line","quoted-wrapped","release-notes","sql-review"]' \
   "$(bash "${TOOL}" list --repo "${REPO}" --workspace "${TMP}/regnone" | jq -c '[.skills[].name]')"
 
+# Disabled protection means no changed file needs human approval, so ordinary
+# skills directories are not trusted either (list or stage).
+protected_ws "${TMP}/regoff" '{"status":"disabled","paths":[]}'
+check "list-ignores-regular-roots-when-protection-disabled" '[]' \
+  "$(bash "${TOOL}" list --repo "${REPO}" --workspace "${TMP}/regoff" | jq -c '.skills')"
+check "list-ignores-regular-roots-when-protection-disabled-claude" '[]' \
+  "$(bash "${TOOL}" list --repo "${SYM}" --workspace "${TMP}/regoff" | jq -c '.skills')"
+expect_exit "stage-rejects-regular-roots-when-protection-disabled" 3 \
+  stage --repo "${REPO}" --workspace "${TMP}/regoff" --selection "${TMP}/regno.json"
+
 # A symlink that escapes the repository, is absolute, or points at a file is ignored.
 SYM3="${TMP}/sym3/target-repo"
 mkrepo "${SYM3}"

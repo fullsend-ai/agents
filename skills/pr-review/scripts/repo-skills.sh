@@ -25,8 +25,10 @@
 #          staged at <workspace>/protected-paths.json, a regular skills
 #          directory is read only if an entry of that list covers it (a
 #          directory outside the list needs no human approval, so it is not
-#          trusted); with no active list every changed file is treated as
-#          protected and the directory is read. Either skills directory may itself be a
+#          trusted); with a missing or unknown list every changed file is
+#          treated as protected and the directory is read; with a disabled
+#          list (enforcement turned off, no human approval) it is not read.
+#          Either skills directory may itself be a
 #          tracked symlink to a directory inside the repository (for example
 #          `.claude/skills -> ../.agents/skills`); it is followed, once, to
 #          its target in the same commit, but only when every file under the
@@ -225,9 +227,19 @@ _protected_list_active() {
     "${file}" >/dev/null 2>&1
 }
 
+# True when the staged protected-path list says enforcement is disabled: no
+# changed file needs human approval, so a repository skill change would load
+# as trusted review instructions without one.
+_protected_disabled() {
+  local file="${WORKSPACE}/protected-paths.json"
+  test -r "${file}" || return 1
+  jq -e '.status == "disabled"' "${file}" >/dev/null 2>&1
+}
+
 # "<root><TAB><dir>" for each skills root at REV: <root> is .agents/skills or
 # .claude/skills; <dir> is the directory in the tree to read. A regular root
-# is skipped when an active protected-path list does not cover it: a change
+# is skipped when protection is disabled, or when an active protected-path
+# list does not cover it: a change
 # under it would not need human approval. A root that is a
 # tracked symlink to a directory inside the repository (for example
 # `.claude/skills -> ../.agents/skills`) is followed to its target, which
@@ -240,6 +252,7 @@ _skill_roots() {
     meta="$(git -C "${REPO}" ls-tree --full-tree "${REV}" -- "${root}" | cut -f1)"
     case "${meta}" in
       "040000 tree "*)
+        if _protected_disabled; then continue; fi
         if _protected_list_active && ! _protected_covers "${root}"; then continue; fi
         printf '%s\t%s\n' "${root}" "${root}"
         ;;
