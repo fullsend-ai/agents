@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "repo-finder-result.schema.json",
+  "title": "Repo Finder Agent Result",
+  "description": "The target repositories the repo-finder agent chose for a shared Jira issue (fullsend ADR 0186), validated by the harness before the post-script runs. fullsend repo-finder apply also checks that every target is a readable candidate before it writes any target label.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["targets", "reason"],
+  "properties": {
+    "targets": {
+      "description": "Ids of readable candidates whose code supports the issue, exactly as candidates.json spells them. Empty means no candidate's code supports the issue and a person must choose.",
+      "type": "array",
+      "maxItems": 20,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 3,
+        "maxLength": 255,
+        "pattern": "^[^\\s/]+(/[^\\s/]+)+$"
+      }
+    },
+    "reason": {
+      "description": "Short explanation for a person. May name candidate ids; fullsend quotes it on the issue only when every candidate is public.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000
+    }
+  }
+}

@@ -1,0 +1,129 @@
+---
+agent: agents/repo-finder.md
+doc: docs/repo-finder.md
+model: opus
+# Reasoning effort (low|medium|high|xhigh|max), pinned to what the fleet
+# already ran at implicitly: Claude Code's default effort is high on every
+# effort-capable model except Opus 4.7 (xhigh) — code.claude.com/docs/en/
+# model-config — and the fullsend pi runtime passes --thinking high when
+# effort is unset (internal/runtime/pi_run.go piDefaultThinking). Revisit
+# when the model: above moves to a generation with a different default.
+effort: high
+image: ghcr.io/fullsend-ai/fullsend-sandbox@sha256:2edc8db271bc018227ce89df382d8a43e8d2af83f445670f896760e8fa1bd3d8
+policy: policies/base.yaml
+providers:
+  - vertex-ai
+  - openai
+
+# repo-finder chooses the target repositories of a shared Jira issue
+# (fullsend ADR 0186). It reuses the triage role, and so the triage app and
+# its mint privileges: the host-side snapshot reads private candidates with
+# a mint token at the triage role's read level.
+role: triage
+slug: fullsend-ai-triage
+
+# No trigger: no harness event starts repo-finder. The fullsend Jira poller
+# starts it in the elected lead repository when a code request has no
+# target (ADR 0186 items 2 and 5), and the coordination labels it works
+# from never reach trigger matching (item 8).
+
+host_files:
+  - src: env/gcp-vertex.env
+    dest: /sandbox/workspace/.env.d/gcp-vertex.env
+    expand: true
+  - src: ${GOOGLE_APPLICATION_CREDENTIALS}
+    dest: /tmp/.gcp-credentials.json
+    optional: true
+  - src: ${GCP_OIDC_TOKEN_FILE}
+    dest: /sandbox/workspace/.gcp-oidc-token
+    optional: true
+  # The candidate list and the candidates' code, written on the runner by
+  # `fullsend run` itself before the sandbox starts: its mint route needs
+  # the job's OIDC credentials, which no host-side script receives (fullsend
+  # ADR 0073). Credentials stay on the runner (fullsend ADR 0017); the
+  # sandbox gets only these files. FULLSEND_REPO_FINDER_WORKSPACE names a
+  # fresh directory `fullsend run` makes for each run under RUNNER_TEMP, so
+  # concurrent jobs on one host never share it, and removes when the run
+  # ends. They land under /tmp, outside the agent's working directory, so no
+  # CLAUDE.md or AGENTS.md inside a candidate's code is ever loaded as
+  # instructions. Neither file is optional: without them the run fails
+  # rather than choosing targets from nothing. The src is ${VAR}-expanded
+  # because fullsend refuses a literal absolute path in a harness loaded
+  # from a URL or used as a `base:`.
+  - src: ${FULLSEND_REPO_FINDER_WORKSPACE}/candidates.json
+    dest: /tmp/repo-finder/candidates.json
+  - src: ${FULLSEND_REPO_FINDER_WORKSPACE}/snapshots.tar.gz
+    dest: /tmp/repo-finder/snapshots.tar.gz
+
+skills: []
+
+post_script: scripts/post-repo-finder.sh
+
+validation_loop:
+  script: scripts/validate-output-schema.sh
+  preflight_check: 'python3 -c "import jsonschema"'
+  schema: schemas/repo-finder-result.schema.json
+  max_iterations: 2
+
+timeout_minutes: 20
+
+overlays:
+  # The lead repository's own forge token, selected by the forge the run is
+  # on (on a Jira-sourced run, the lead repository's forge). `fullsend
+  # repo-finder apply` in the post-script reads the candidates' visibility
+  # with it, so its comment names only public repositories. Runner only:
+  # the agent never reaches a forge, so these overlays add no provider.
+  - when: 'runtime.forge == "github"'
+    env:
+      runner:
+        GH_TOKEN: "${GH_TOKEN}"
+        FULLSEND_FORGE: github
+  - when: 'runtime.forge == "gitlab"'
+    env:
+      runner:
+        GITLAB_TOKEN: "${GITLAB_TOKEN}"
+        FULLSEND_FORGE: gitlab
+  # The builtin `jira` provider (profile `fullsend-jira`, shipped with
+  # fullsend; fullsend-ai/fullsend#9233) gives the sandbox a placeholder,
+  # never the real credential, so the agent can read the issue it routes.
+  # With FULLSEND_JIRA_TOKEN it is an ordinary provider. With only
+  # FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET, fullsend run
+  # mints the access token, refreshes it during the run, and keeps the
+  # current placeholder in /sandbox/fullsend-jira/token, which the skill
+  # reads on every call. Only skills/jira-forge: the agent reads, and
+  # fullsend writes every label and comment.
+  - when: '(has(event.source) && event.source.system == "jira") || (!has(event.source) && runtime.forge == "jira")'
+    providers:
+      - jira
+    skills:
+      - skills/jira-forge
+    # repo-finder.env carries JIRA_API_URL and JIRA_USER_EMAIL: a host file
+    # expands an unset variable to empty, where env.sandbox would fail the
+    # run when it is unset. fullsend run sets JIRA_USER_EMAIL from the
+    # optional FULLSEND_JIRA_EMAIL repository secret
+    # (fullsend-ai/fullsend#9411). An empty JIRA_USER_EMAIL selects Bearer
+    # auth (service account) in the Jira skill. There is no JIRA_TOKEN
+    # secret.
+    host_files:
+      - src: env/jira/repo-finder.env
+        dest: /sandbox/workspace/.env.d/repo-finder.env
+        expand: true
+    env:
+      runner:
+        # The fullsend CLI in the post-script reads the Jira
+        # credentials under the names of the repository secrets
+        # (fullsend#9079). Scripts do not inherit them, so they are declared
+        # here. The email and the OAuth 2.0 client credentials (#1926) are
+        # optional keys: an unset value is dropped. Runner only — never
+        # env.sandbox, a host file or a provider.
+        FULLSEND_JIRA_TOKEN: ${FULLSEND_JIRA_TOKEN}
+        FULLSEND_JIRA_EMAIL: ${FULLSEND_JIRA_EMAIL}
+        FULLSEND_JIRA_CLIENT_ID: ${FULLSEND_JIRA_CLIENT_ID}
+        FULLSEND_JIRA_CLIENT_SECRET: ${FULLSEND_JIRA_CLIENT_SECRET}
+        # `fullsend repo-finder` reads tracker.jira from this directory's
+        # config.
+        FULLSEND_DIR: ${FULLSEND_DIR}
+        JIRA_BASE_URL: ${JIRA_BASE_URL}
+      sandbox:
+        ISSUE_URL: "${FULLSEND_WORK_ITEM_URL}"
+        JIRA_BASE_URL: "${JIRA_BASE_URL}"

@@ -1030,6 +1030,25 @@ run_test "code-nonstring-reason" '{"target_branch":"main","no_pr_reason":42}' fa
 run_test "code-reason-limit" "$(python3 -c 'import json; print(json.dumps({"target_branch":"main","no_pr_reason":"x"*4000}))')" true
 run_test "code-reason-too-long" "$(python3 -c 'import json; print(json.dumps({"target_branch":"main","no_pr_reason":"x"*4001}))')" false
 
+# Repo-finder results (fullsend ADR 0186): candidate ids, unique, at most 20,
+# and a bounded reason. Whether a target is a readable candidate is checked
+# by `fullsend repo-finder apply`, not the schema.
+SCHEMA="${SCRIPT_DIR}/../schemas/repo-finder-result.schema.json"
+run_test "repo-finder-one-target" '{"targets":["github.com/acme/app"],"reason":"Implements the export command."}' true
+run_test "repo-finder-several-targets" '{"targets":["github.com/acme/api","gitlab.com/acme/group/web"],"reason":"API and client."}' true
+run_test "repo-finder-no-target" '{"targets":[],"reason":"No candidate implements the feature."}' true
+run_test "repo-finder-missing-targets" '{"reason":"r"}' false
+run_test "repo-finder-missing-reason" '{"targets":[]}' false
+run_test "repo-finder-empty-reason" '{"targets":[],"reason":""}' false
+run_test "repo-finder-extra-field" '{"targets":[],"reason":"r","comment":"x"}' false
+run_test "repo-finder-duplicate-target" '{"targets":["github.com/acme/app","github.com/acme/app"],"reason":"r"}' false
+run_test "repo-finder-target-without-path" '{"targets":["acme"],"reason":"r"}' false
+run_test "repo-finder-target-with-space" '{"targets":["github.com/acme/my app"],"reason":"r"}' false
+run_test "repo-finder-max-targets" "$(python3 -c 'import json; print(json.dumps({"targets":["github.com/acme/r%d" % i for i in range(20)],"reason":"r"}))')" true
+run_test "repo-finder-too-many-targets" "$(python3 -c 'import json; print(json.dumps({"targets":["github.com/acme/r%d" % i for i in range(21)],"reason":"r"}))')" false
+run_test "repo-finder-reason-limit" "$(python3 -c 'import json; print(json.dumps({"targets":[],"reason":"x"*4000}))')" true
+run_test "repo-finder-reason-too-long" "$(python3 -c 'import json; print(json.dumps({"targets":[],"reason":"x"*4001}))')" false
+
 # --- Summary ---
 
 echo ""
