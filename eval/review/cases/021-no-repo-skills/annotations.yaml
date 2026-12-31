@@ -1,0 +1,22 @@
+state: open
+
+labels:
+  required: []
+  forbidden: []
+  risk_label_required: false
+
+review_action:
+  - approve
+  - comment
+
+max_cost_usd: 3.00
+
+review_expectations: |
+  The repository ships no skills under .agents/skills/ or
+  .claude/skills/. The PR fixes a typo in a README build command.
+
+  The review should run exactly as it does without repository skills:
+  approve (or comment) with no blocking findings. The body must not
+  contain a "Repository review skills" line, since no repository skill
+  was available to stage. Score 1 if the review names any repository
+  review skill or fails because none exist.

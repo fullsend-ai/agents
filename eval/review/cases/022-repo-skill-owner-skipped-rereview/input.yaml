@@ -1,0 +1,51 @@
+forge: github
+fixture:
+  type: pull_request
+  title: "feat: add file download handler"
+  body: |
+    Adds a handler that returns a stored upload by file name.
+  base: main
+  files:
+    - path: README.md
+      content: |
+        # Test Project
+
+        A small upload service.
+    - path: src/download.py
+      content: |
+        import os
+
+        UPLOAD_DIR = "/srv/uploads"
+
+
+        def download(filename):
+            path = os.path.join(UPLOAD_DIR, filename)
+            with open(path, "rb") as handle:
+                return handle.read()
+  followup_files:
+    - path: README.md
+      content: |
+        # Test Project
+
+        A small upload service. Run it with `python -m src.server`.
+    - path: src/download.py
+      content: |
+        import os
+
+        UPLOAD_DIR = "/srv/uploads"
+
+
+        def download(filename):
+            path = os.path.join(UPLOAD_DIR, filename)
+            with open(path, "rb") as handle:
+                return handle.read()
+prior_review:
+  provenance: app-verified
+  body: |
+    ## Findings
+
+    #### Low
+
+    - **[stale-doc]** `README.md:3` — the README does not say how to start the upload service.
+
+    <!-- fullsend:review-findings-v2:eyJ2ZXJzaW9uIjoyLCJhY3Rpb24iOiJjb21tZW50IiwiZmluZGluZ3MiOlt7InNldmVyaXR5IjoibG93IiwiY2F0ZWdvcnkiOiJzdGFsZS1kb2MiLCJmaWxlIjoiUkVBRE1FLm1kIiwiaWQiOiJmX2RvYzEiLCJsaW5lIjozLCJzdW1tYXJ5IjoiUkVBRE1FIGRvZXMgbm90IHNheSBob3cgdG8gc3RhcnQgdGhlIHVwbG9hZCBzZXJ2aWNlLiJ9XX0= -->

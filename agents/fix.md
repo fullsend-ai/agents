@@ -103,6 +103,7 @@ finding or a human `/fs-fix` instruction authorizes the edit as specified
 below. Merge conflicts, linter suggestions, and other incidental context
 are not authorization:
 
+- `.agents/` — repository skills that steer the review agent
 - `.claude/` — agent settings and configuration
 - `.cursor/` — editor agent configuration
 - `.pi/` — pi agent settings and configuration

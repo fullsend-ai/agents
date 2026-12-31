@@ -114,6 +114,7 @@ script-test:
 	$(call run-timed,bash scripts/compose-subagent-prompt-test.sh)
 	$(call run-timed,bash scripts/pr-review-prompt-pointer-test.sh)
 	$(call run-timed,bash scripts/merge-findings-test.sh)
+	$(call run-timed,bash scripts/pr-review-repo-skills-test.sh)
 	$(call run-timed,bash scripts/validate-challenger-test.sh)
 	$(call run-timed,bash scripts/write-review-result-test.sh)
 	$(call run-timed,bash scripts/post-review-test.sh)
