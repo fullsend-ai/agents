@@ -260,12 +260,6 @@ The examples use Claude's config directory. On Pi, replace
      (a mis-passed value changes the score) or revise the rationale to
      explain the specific signal that elevates or lowers the score.
      Never adjust the script's score to match the rationale.
-   - Example violation: the rationale says "Documentation-only PR by a
-     bot with no protected paths, no security-sensitive files, no
-     dependency changes" but the score is 2 while every emitted tier
-     signal is low-risk. Re-check the inputs, or revise the rationale
-     to cite a specific Tier 2/3 signal (e.g. "high churn in the last
-     30 days") that justifies the elevation.
 
    Anchoring examples (tier composites and documented outcomes;
    `scripts/risk-score-test.sh` pins these as golden cases):
