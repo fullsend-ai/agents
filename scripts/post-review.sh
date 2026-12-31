@@ -3617,7 +3617,20 @@ jq --arg marker "${PROJECTION_MARKER}" --argjson known_ids "${KNOWN_FINDING_IDS}
     . as $in | strip_reserved | if . == $in then . else strip_reserved_fixpoint end;
   .body = (
     if (.body | type) == "string" then .body else "" end
+    # Only the triage post-script may post a live triage-state marker: on
+    # GitLab one Analyst token serves the review, triage, prioritize, retro
+    # and scribe roles, so a review note from the same account would pass
+    # the author check of agents/triage.md step 2e. Escape every state
+    # marker and triage sticky opener the agent body carries (the same
+    # gsub triage_state_neutralize runs) AFTER strip_reserved_fixpoint:
+    # removing a reserved substring can join its neighbours into a live
+    # marker (a body holding triage<!-- sticky:history-start -->-state
+    # strips to one), so the escape must see the body the strip leaves.
+    # The "Previous run" fold summaries that function also escapes stay
+    # live here: they are the review history format that strip_reserved
+    # manages.
     | strip_reserved_fixpoint
+    | gsub("(?i)<(?=!--+\\s*(triage-state|fullsend\\s*:\\s*triage-))"; "&lt;")
   )
   # The marker leads the body: sticky truncation cuts from the end, so a
   # very long review must never lose its ledger.

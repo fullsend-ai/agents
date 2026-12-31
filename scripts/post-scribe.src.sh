@@ -35,6 +35,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/scribe-ops.lib.sh
 source "${SCRIPT_DIR}/lib/scribe-ops.lib.sh"
+# shellcheck source=lib/triage-state.lib.sh
+source "${SCRIPT_DIR}/lib/triage-state.lib.sh"
 
 # ::add-mask:: is GHA-only; on other runners the echo would print the token.
 if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
@@ -353,6 +355,13 @@ if [[ "${TOPIC_COUNT}" -gt 0 ]]; then
 
   TOPIC=$(jq -r ".topics[${i}].topic" "${RESULT_FILE}")
   SUMMARY=$(jq -r ".topics[${i}].summary" "${RESULT_FILE}")
+  # Only the triage post-script may post a live triage-state marker: on
+  # GitLab one Analyst token serves the review, triage, prioritize, retro
+  # and scribe roles, so a scribe note from the same account would pass
+  # agents/triage.md step 2e's author check. Escape every state marker and
+  # "Previous run" fold summary the agent summary carries, so the gates and
+  # the length check below measure the text that is posted.
+  SUMMARY=$(triage_state_neutralize "${SUMMARY}") || exit 1
   CONFIDENCE=$(jq -r ".topics[${i}].confidence" "${RESULT_FILE}")
   ISSUE_NUM=$(jq -r ".topics[${i}].existing_issue // empty" "${RESULT_FILE}")
   OMIT=$(jq -r ".topics[${i}].omit_reason // empty" "${RESULT_FILE}")
