@@ -459,7 +459,7 @@ _CR_ID_USER_NAME="" _CR_ID_USER_EMAIL=""
 _CR_BASE_SET=0 _CR_BASE_REFS="" _CR_BASE_SYMREF="" _CR_BASE_HEAD="" _CR_BASE_CFG_SHA="" _CR_BASE_OP_STATE=""
 _CR_LAST_PRE_CONFIG_SHA="" _CR_LAST_HAD_WORKTREE_CFG=0
 
-_CR_STASH_FIXED=" PUSH_TOKEN GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_WORKFLOW_TOKEN REVIEW_TOKEN GITLAB_TOKEN CI_JOB_TOKEN FULLSEND_JOB_TOKEN FULLSEND_FORGE_TOKEN FULLSEND_GITLAB_POLLER_TOKEN FULLSEND_GITLAB_ANALYST_TOKEN FULLSEND_GITLAB_CODER_TOKEN FULLSEND_BOT_ROLE_TOKEN FULLSEND_DISPATCH_SECRET FULLSEND_ID_TOKEN CI_REPOSITORY_URL CI_REGISTRY_PASSWORD CI_DEPENDENCY_PROXY_PASSWORD ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_RUNTIME_TOKEN GOOGLE_APPLICATION_CREDENTIALS GCP_OIDC_TOKEN_FILE FULLSEND_GCP_OIDC_URL FULLSEND_GCP_OIDC_AUTH_FILE CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE OTEL_EXPORTER_OTLP_HEADERS JIRA_TOKEN JIRA_USER_EMAIL FULLSEND_JIRA_TOKEN FULLSEND_JIRA_EMAIL FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET "
+_CR_STASH_FIXED=" PUSH_TOKEN GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_WORKFLOW_TOKEN REVIEW_TOKEN GITLAB_TOKEN CI_JOB_TOKEN FULLSEND_JOB_TOKEN FULLSEND_FORGE_TOKEN FULLSEND_GITLAB_POLLER_TOKEN FULLSEND_GITLAB_ANALYST_TOKEN FULLSEND_GITLAB_CODER_TOKEN FULLSEND_BOT_ROLE_TOKEN FULLSEND_DISPATCH_SECRET FULLSEND_ID_TOKEN CI_REPOSITORY_URL CI_REGISTRY_PASSWORD CI_DEPENDENCY_PROXY_PASSWORD ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_RUNTIME_TOKEN GOOGLE_APPLICATION_CREDENTIALS GCP_OIDC_TOKEN_FILE FULLSEND_GCP_OIDC_URL FULLSEND_GCP_OIDC_AUTH_FILE CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE OTEL_EXPORTER_OTLP_HEADERS JIRA_TOKEN JIRA_USER_EMAIL FULLSEND_JIRA_TOKEN FULLSEND_JIRA_EMAIL FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET FULLSEND_JIRA_ORIGIN_HMAC_KEY "
 
 clean_room_fatal() {
   trap - ERR
@@ -1181,6 +1181,15 @@ clean_room_enter() {
 }
 # END bundled: lib/clean-room.lib.sh
 CLEAN_ROOM_TOOLS="git jq curl python3" CLEAN_ROOM_FORGE=1 clean_room_enter "$@"
+
+# Keep the signing key in the trusted shell only. Remove it from the process
+# environment before any later helper, forge client, hook, or CLI is launched.
+_jira_origin_key_xtrace=0; [[ $- == *x* ]] && _jira_origin_key_xtrace=1; set +x
+_jira_origin_hmac_key_saved="${FULLSEND_JIRA_ORIGIN_HMAC_KEY:-}"
+unset FULLSEND_JIRA_ORIGIN_HMAC_KEY
+export -n _jira_origin_hmac_key_saved
+if (( _jira_origin_key_xtrace && ! ${_CLEAN_ROOM_NO_XTRACE:-0} )); then set -x; fi
+unset _jira_origin_key_xtrace
 
 _jira_token_saved="${JIRA_TOKEN:-}"
 _jira_email_saved="${JIRA_USER_EMAIL:-}"
@@ -5871,6 +5880,15 @@ forge_get_pr_details() {
     --json "${fields}" 2>/dev/null
 }
 
+forge_set_pr_description() {
+  local target_pr="$1"
+  local body="$2"
+  local payload
+  payload="$(jq -cn --arg body "${body}" '{body: $body}')" || return 1
+  printf '%s' "${payload}" | gh api --method PATCH \
+    "repos/${REPO_FULL_NAME}/pulls/${target_pr}" --input - --silent >/dev/null
+}
+
 forge_assign_pr() {
   local target_pr="$1"
   local assignee="$2"
@@ -6428,6 +6446,13 @@ forge_get_pr_details() {
   local mr_iid="$1"
   local _fields="$2"  # accepted for interface parity but GitLab returns all fields
   _gitlab_code_api GET "/projects/${REPO_ENCODED}/merge_requests/${mr_iid}" 2>/dev/null
+}
+
+forge_set_pr_description() {
+  local mr_iid="$1"
+  local body="$2"
+  _gitlab_code_api PUT "/projects/${REPO_ENCODED}/merge_requests/${mr_iid}" \
+    --data-urlencode "description=${body}" >/dev/null
 }
 
 forge_assign_pr() {
@@ -7112,6 +7137,79 @@ if [ -n "${FULLSEND_TRACKER:-}" ] && [ -n "${FULLSEND_WORK_ITEM_SOURCE:-}" ] \
   exit 1
 fi
 WORK_ITEM_TRACKER="${FULLSEND_TRACKER:-${FULLSEND_WORK_ITEM_SOURCE:-}}"
+
+_WORK_ITEM_STRIP_JQ='gsub(
+  "(?<keep>"
+  + "\\\\[\\\\`]"
+  + "|(?<![^\\n]) {0,3}(?<bf>`{3,})[^\\n`]*\\n(?:[\\s\\S]*?\\n)? {0,3}\\k<bf>`*[ \\t]*(?![^\\n])"
+  + "|(?<![^\\n]) {0,3}(?<tf>~{3,})[^\\n]*\\n(?:[\\s\\S]*?\\n)? {0,3}\\k<tf>~*[ \\t]*(?![^\\n])"
+  + "|<!--(?!\\s*fullsend:work-item\\b)(?:(?!<!--\\s*fullsend:work-item\\b)[\\s\\S])*?(?:-->|(?=<!--\\s*fullsend:work-item\\b)|\\z)"
+  + "|<\\?[\\s\\S]*?\\?>"
+  + "|<!\\[CDATA\\[[\\s\\S]*?\\]\\]>"
+  + "|<![A-Za-z]+\\s[^>]*>"
+  + "|</[A-Za-z][A-Za-z0-9-]*\\s*>"
+  + "|<[A-Za-z][A-Za-z0-9-]*(?:\\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\\s*=\\s*(?:[^\\s\"\\x27=<>`]+|\\x27[^\\x27]*\\x27|\"[^\"]*\"))?)*\\s*/?>"
+  + "|<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\\s<>]*>"
+  + "|<[A-Za-z0-9.!#$%&\\x27*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*>"
+  + "|(?<!`)(?<t>`+)(?!`)(?:[^\\n]|\\n(?![ \\t]*\\n))*?(?<!`)\\k<t>(?!`)"
+  + ")|<!--\\s*fullsend:work-item\\b(?:[\\s\\S]*?-->)?"
+  ; (.keep // ""); "i")'
+
+# The description marker is only an origin hint. The signature is added by
+# this runner-side post-script after the forge returns the PR/MR number, so it
+# binds the Jira claim to the exact repository and PR/MR. The shared secret is
+# stashed by clean_room_enter and is never exported to repo-controlled hooks.
+_compute_jira_origin_hmac() {
+  python3 -I -c 'import base64,hashlib,hmac,sys; key,payload=sys.stdin.buffer.read().split(bytes([0]),1); print(base64.urlsafe_b64encode(hmac.new(key,payload,hashlib.sha256).digest()).rstrip(bytes([61])).decode())'
+}
+
+sign_jira_origin_for_pr() {
+  local target_pr="$1" pr_url="$2" body="$3" stripped payload signature record updated
+  [[ "${WORK_ITEM_TRACKER}" == "jira" ]] || return 0
+  if [[ -z "${_jira_origin_hmac_key_saved:-}" ]]; then
+    gha_echo warning "Jira origin signing key is not configured; Jira access will remain disabled for fix runs"
+    return 0
+  fi
+  if (( ${#_jira_origin_hmac_key_saved} < 32 )); then
+    gha_echo error "FULLSEND_JIRA_ORIGIN_HMAC_KEY must contain at least 32 bytes"
+    return 1
+  fi
+  [[ "${target_pr}" =~ ^[1-9][0-9]*$ && "${pr_url##*/}" == "${target_pr}" ]] || {
+    gha_echo error "Could not bind Jira origin to the created PR/MR number"
+    return 1
+  }
+  [[ "${body}" == *"### Post-script verification"* ]] || {
+    gha_echo error "Cannot sign Jira origin without the managed post-script verification footer"
+    return 1
+  }
+
+  # Remove live origin claims from the current description before writing the
+  # runner-owned record. Markdown code examples are preserved by this parser.
+  stripped="${body}"
+  while :; do
+    updated="$(printf '%s' "${stripped}" | jq -Rrs "${_WORK_ITEM_STRIP_JQ}")" || return 1
+    [[ "${updated}" == "${stripped}" ]] && break
+    stripped="${updated}"
+  done
+
+  payload="$(printf 'fullsend:jira-origin:v1\n%s\n%s\n%s\njira\n%s\n%s' \
+    "${FULLSEND_FORGE}" "${REPO_FULL_NAME}" "${target_pr}" "${WORK_ITEM_KEY}" "${WORK_ITEM_URL}")"
+  local _sign_xtrace=0; [[ $- == *x* ]] && _sign_xtrace=1; set +x
+  if signature="$(printf '%s\0%s' "${_jira_origin_hmac_key_saved}" "${payload}" | _compute_jira_origin_hmac)"; then
+    :
+  else
+    if (( _sign_xtrace && ! ${_CLEAN_ROOM_NO_XTRACE:-0} )); then set -x; fi
+    return 1
+  fi
+  if (( _sign_xtrace && ! ${_CLEAN_ROOM_NO_XTRACE:-0} )); then set -x; fi
+  record="$(jq -nr --arg key "${WORK_ITEM_KEY}" --arg url "${WORK_ITEM_URL}" --arg signature "${signature}" \
+    '{source:"jira",key:$key,url:$url,signature:$signature} | tojson | gsub("<"; "\\u003c") | gsub(">"; "\\u003e")')" || return 1
+  updated="${stripped}
+
+<!-- fullsend:work-item ${record} -->"
+  forge_retry_transient forge_set_pr_description "${target_pr}" "${updated}"
+  echo "Signed Jira origin for PR/MR ${target_pr}"
+}
 
 if [ -n "${WORK_ITEM_TRACKER}" ] \
    && [ "${WORK_ITEM_TRACKER}" != "${FULLSEND_FORGE}" ]; then
@@ -7952,6 +8050,15 @@ if [ -n "${EXISTING_PR_NUM}" ]; then
   echo "PR: ${EXISTING_PR_URL}"
   forge_write_output "pr_url" "${EXISTING_PR_URL}"
 
+  if [ "${WORK_ITEM_TRACKER}" = "jira" ] && [ -n "${_jira_origin_hmac_key_saved:-}" ]; then
+    EXISTING_PR_DETAILS="$(forge_get_pr_details "${EXISTING_PR_NUM}" "body")" \
+      || post_fail_to_issue jira-origin-signing-failed "Could not read existing PR/MR description for Jira origin signing"
+    EXISTING_PR_BODY="$(printf '%s' "${EXISTING_PR_DETAILS}" | jq -r '.body // .description // ""')" \
+      || post_fail_to_issue jira-origin-signing-failed "Could not parse existing PR/MR description for Jira origin signing"
+    sign_jira_origin_for_pr "${EXISTING_PR_NUM}" "${EXISTING_PR_URL}" "${EXISTING_PR_BODY}" \
+      || post_fail_to_issue jira-origin-signing-failed "Could not attach authenticated Jira origin to PR/MR ${EXISTING_PR_NUM}"
+  fi
+
   # This path exits before the PR body is assembled, so the note goes here.
   if [ "${SIGNOFF_STRIPPED}" = "true" ] && declare -F forge_post_pr_comment >/dev/null; then
     forge_retry_transient forge_post_pr_comment "${EXISTING_PR_NUM}" \
@@ -8113,22 +8220,6 @@ fi
 # of the text, or stops before a work-item opener, which is still removed.
 # Indented code is not recognized, so a comment there
 # is removed.
-_WORK_ITEM_STRIP_JQ='gsub(
-  "(?<keep>"
-  + "\\\\[\\\\`]"
-  + "|(?<![^\\n]) {0,3}(?<bf>`{3,})[^\\n`]*\\n(?:[\\s\\S]*?\\n)? {0,3}\\k<bf>`*[ \\t]*(?![^\\n])"
-  + "|(?<![^\\n]) {0,3}(?<tf>~{3,})[^\\n]*\\n(?:[\\s\\S]*?\\n)? {0,3}\\k<tf>~*[ \\t]*(?![^\\n])"
-  + "|<!--(?!\\s*fullsend:work-item\\b)(?:(?!<!--\\s*fullsend:work-item\\b)[\\s\\S])*?(?:-->|(?=<!--\\s*fullsend:work-item\\b)|\\z)"
-  + "|<\\?[\\s\\S]*?\\?>"
-  + "|<!\\[CDATA\\[[\\s\\S]*?\\]\\]>"
-  + "|<![A-Za-z]+\\s[^>]*>"
-  + "|</[A-Za-z][A-Za-z0-9-]*\\s*>"
-  + "|<[A-Za-z][A-Za-z0-9-]*(?:\\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\\s*=\\s*(?:[^\\s\"\\x27=<>`]+|\\x27[^\\x27]*\\x27|\"[^\"]*\"))?)*\\s*/?>"
-  + "|<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\\s<>]*>"
-  + "|<[A-Za-z0-9.!#$%&\\x27*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*>"
-  + "|(?<!`)(?<t>`+)(?!`)(?:[^\\n]|\\n(?![ \\t]*\\n))*?(?<!`)\\k<t>(?!`)"
-  + ")|<!--\\s*fullsend:work-item\\b(?:[\\s\\S]*?-->)?"
-  ; (.keep // ""); "i")'
 while :; do
   _commit_body_clean="$(printf '%s' "${COMMIT_BODY}" | jq -Rrs "${_WORK_ITEM_STRIP_JQ}")"
   [ "${_commit_body_clean}" = "${COMMIT_BODY}" ] && break
@@ -8194,8 +8285,8 @@ else
   ISSUE_REFERENCE="Closes #${ISSUE_NUMBER}"
 fi
 
-# Keep the originating work item in the managed footer so later fix runs
-# can distinguish Jira-originated work from an incidental link in the body.
+# Publish only an unsigned locator during PR creation; it is not trusted until
+# the runner obtains the PR/MR number and replaces it with the HMAC record.
 WORK_ITEM_ORIGIN=""
 if [ "${WORK_ITEM_TRACKER}" = "jira" ]; then
   WORK_ITEM_ORIGIN="$(jq -nr --arg key "${WORK_ITEM_KEY}" --arg url "${WORK_ITEM_URL}" \
@@ -8209,11 +8300,12 @@ PR_BODY="${DESCRIPTION}
 
 ${ISSUE_REFERENCE}
 
-### Post-script verification${WORK_ITEM_ORIGIN}
+### Post-script verification
 
 - [x] Branch is not main/master (\`${BRANCH}\`)
 - [x] Secret scan passed (gitleaks — \`${SCAN_RANGE}\`)
 ${PR_BODY_SCAN_LINE}${COMMIT_BODY_SCAN_LINE}${SIGNOFF_STRIPPED_LINE}"
+PR_BODY+="${WORK_ITEM_ORIGIN}"
 
 PR_CREATE_STDERR=$(mktemp)
 if ! PR_URL=$(forge_create_pr \
@@ -8242,6 +8334,10 @@ forge_write_output "pr_url" "${PR_URL}"
 # .github/scripts/check-e2e-authorization-test.sh for trusted-actor rules.
 # Note: variable name is PR_NUMBER_FROM_URL (not PR_NUMBER) to avoid SC2153.
 PR_NUMBER_FROM_URL="${PR_URL##*/}"
+if [ "${WORK_ITEM_TRACKER}" = "jira" ]; then
+  sign_jira_origin_for_pr "${PR_NUMBER_FROM_URL}" "${PR_URL}" "${PR_BODY}" \
+    || post_fail_to_issue jira-origin-signing-failed "Could not attach authenticated Jira origin to PR/MR ${PR_NUMBER_FROM_URL}"
+fi
 forge_ensure_label "fs:review:ready"
 forge_add_label "fs:review:ready" "pr" "${PR_NUMBER_FROM_URL}"
 

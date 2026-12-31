@@ -65,6 +65,7 @@ See [Customizing with AGENTS.md](https://fullsend.sh/docs/guides/user/customizin
 | `CODE_JIRA_STARTED_TRANSITION` | Named Jira transition after Jira preflight accepts the run, before sandbox creation; configure through a derived harness's `env.runner`. See [Jira workflow transitions](#jira-workflow-transitions). | `"off"` (disabled) | Exact Jira transition name, or `"off"` |
 | `CODE_JIRA_PR_READY_TRANSITION` | Named Jira transition to execute after the post-script confirms an open, non-draft PR/MR; configure through a derived harness's `env.runner`. See [Jira workflow transitions](#jira-workflow-transitions). | `"off"` (disabled) | Exact Jira transition name, or `"off"` |
 | `CODE_JIRA_PARENT_CONTEXT_MAX_HOPS` | How many Jira parent levels the agent reads for context on Jira-sourced runs, counting the immediate parent as level 1. See [Jira parent context](#jira-parent-context). Sandbox only. | `"1"` | Positive integer; anything else falls back to `1` |
+| `FULLSEND_JIRA_ORIGIN_HMAC_KEY` | Secret used by the trusted runner post-script to sign Jira-origin records. Runner only; never put it in `env.sandbox`. | unset | At least 32 bytes; configure the same secret for code signing and fix verification |
 | `CODE_ALLOWED_TARGET_BRANCHES` | Restricts which branches the code agent can target when pushing. Declared in `env.runner` of `harness/code.yaml`, so it can be set in the agent's `harness:` block or a derived harness's `env.runner`. See [Allowed target branches](#allowed-target-branches). The post-code script validates the agent's chosen target branch against it before pushing. It is never injected into the sandbox. | `""` (repo default branch only, auto-detected via forge API; falls back to `main`) | Comma-separated branch names (e.g. `main,develop`) or `*` for any branch |
 | `FULLSEND_FORGE` | Forge platform. Set automatically by the harness overlay `env` section (matched via `when: 'runtime.forge == "<platform>"'`). | (set by harness) | `"github"`, `"gitlab"` |
 | `FULLSEND_TRACKER` | Source tracker for the work item (matches triage convention). When set to `"jira"`, the code agent reads the Jira work item directly via provider-backed Jira API access (fullsend's builtin `jira` provider handles credential injection at the network layer). Set by the Jira-source overlay in `harness/code.yaml`. | (unset — forge-native) | `"jira"` |
@@ -498,11 +499,11 @@ vars. Key differences from single-forge setup:
   tracker comes from `FULLSEND_TRACKER`, or from `FULLSEND_WORK_ITEM_SOURCE`
   (exported by `fullsend run`) when that is unset. If both are set and
   disagree, the run stops.
-- **Jira origin metadata** — newly created Jira-originated PRs and MRs
-  include a `fullsend:work-item` HTML comment in the managed post-script
-  verification footer. Its JSON records `source: "jira"`, `key`, and `url`
-  from the code run. The run stops before pushing the branch when the key,
-  URL, and `JIRA_BASE_URL` disagree. Fix-agent description updates preserve
+- **Jira origin metadata** — the trusted post-script adds a signed
+  `fullsend:work-item` HTML comment to the managed post-script verification
+  footer after the forge returns the PR/MR number. The signature binds the
+  forge, repository, PR/MR number, work-item key, and URL. The run stops before
+  pushing the branch when the key, URL, and `JIRA_BASE_URL` disagree. Fix-agent description updates preserve
   this record, and `fullsend:work-item` comments in agent-written descriptions
   are dropped, except literal examples inside Markdown code spans or closed
   fenced blocks. If an existing origin record falls outside the preserved footer,
@@ -542,16 +543,23 @@ vars. Key differences from single-forge setup:
     selected credentials. `fullsend run` sets `JIRA_USER_EMAIL` from
     `FULLSEND_JIRA_EMAIL`.
   - The legacy `JIRA_TOKEN` and `JIRA_USER_EMAIL` secrets are no longer read.
+  - Configure `FULLSEND_JIRA_ORIGIN_HMAC_KEY` as a protected runner secret on
+    GitHub Actions or a protected, masked CI/CD variable on GitLab. Generate a
+    random value with at least 32 bytes of entropy and keep it identical for
+    code-run signing and fix-run verification. Without it, the post-script
+    omits the trusted signature and fix runs keep Jira access disabled.
   - The builtin `jira` provider needs a fullsend release that includes
     [fullsend-ai/fullsend#9233](https://github.com/fullsend-ai/fullsend/pull/9233);
     the `JIRA_USER_EMAIL` mapping needs
     [fullsend-ai/fullsend#9411](https://github.com/fullsend-ai/fullsend/issues/9411).
 
-  The post-script takes the Jira credentials out of its environment before
-  it runs any git command, so repo-controlled hooks, including the one that
-  fires when it renames the agent branch, cannot read them from their
-  environment or from a parent's `/proc/<pid>/environ`; only the Jira writes
-  receive them. These are the same account the Jira poller treats as its own, so the update does not
+  The post-script takes the Jira credentials and origin-signing key out of its
+  inherited environment before it runs git commands, so repo-controlled hooks,
+  including the one that fires when it renames the agent branch, cannot read
+  them from their environment or from a parent's `/proc/<pid>/environ`. Jira
+  credentials are restored only for Jira API writes; the signing key stays in
+  the trusted shell and reaches the signer through stdin. These are the same
+  account the Jira poller treats as its own, so the update does not
   dispatch agents. If the PR/MR link write fails,
   the step fails, even though the PR/MR already exists. The branch, commits,
   PR/MR, review and merge stay on the code host: GitHub targets get a GitHub

@@ -289,6 +289,9 @@ overlays:
         # scripts/lib/jira-auth.lib.sh refuses them next to a token.
         FULLSEND_JIRA_CLIENT_ID: "${FULLSEND_JIRA_CLIENT_ID}"
         FULLSEND_JIRA_CLIENT_SECRET: "${FULLSEND_JIRA_CLIENT_SECRET}"
+        # Used only by the trusted post-script to sign the PR/MR origin record.
+        # The runner-only value is never included in the sandbox environment.
+        FULLSEND_JIRA_ORIGIN_HMAC_KEY: "${FULLSEND_JIRA_ORIGIN_HMAC_KEY}"
         # `fullsend issues` reads tracker.jira from this directory's config.
         FULLSEND_DIR: "${FULLSEND_DIR}"
         ISSUE_URL: "${FULLSEND_WORK_ITEM_URL}"

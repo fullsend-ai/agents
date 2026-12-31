@@ -316,6 +316,13 @@ forge_get_pr_details() {
   _gitlab_code_api GET "/projects/${REPO_ENCODED}/merge_requests/${mr_iid}" 2>/dev/null
 }
 
+forge_set_pr_description() {
+  local mr_iid="$1"
+  local body="$2"
+  _gitlab_code_api PUT "/projects/${REPO_ENCODED}/merge_requests/${mr_iid}" \
+    --data-urlencode "description=${body}" >/dev/null
+}
+
 forge_assign_pr() {
   local mr_iid="$1"
   local assignee="$2"

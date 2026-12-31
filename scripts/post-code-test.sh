@@ -5350,6 +5350,11 @@ chmod +x "${JIRA_INT_MOCK_BIN}/git"
 cat > "${JIRA_INT_MOCK_BIN}/gh" <<MOCKEOF
 #!/usr/bin/env bash
 echo "gh \$*" >> "${JIRA_INT_FORGE_LOG}"
+if [[ "\$1 \$2" == "api --method" && "\$3" == "PATCH" ]]; then
+  cat >> "${JIRA_INT_FORGE_LOG}"
+  printf '\n' >> "${JIRA_INT_FORGE_LOG}"
+  exit 0
+fi
 case "\$1 \$2" in
   "api -X")      echo "unexpected Git Data API call: \$*" >&2; exit 99 ;;
   "api repos/"*) echo "main"; exit 0 ;;
@@ -5460,7 +5465,7 @@ chmod +x "${JIRA_INT_MOCK_BIN}/fullsend"
 # hooks (it runs repo-controlled code in the real tool).
 cat > "${JIRA_INT_MOCK_BIN}/pre-commit" <<MOCKEOF
 #!/usr/bin/env bash
-echo "pre-commit jira-token=\${JIRA_TOKEN:-unset} jira-email=\${JIRA_USER_EMAIL:-unset} fullsend-token=\${FULLSEND_JIRA_TOKEN:-unset} fullsend-email=\${FULLSEND_JIRA_EMAIL:-unset} client-id=\${FULLSEND_JIRA_CLIENT_ID:-unset} client-secret=\${FULLSEND_JIRA_CLIENT_SECRET:+set}" >> "${JIRA_INT_PRECOMMIT_LOG}"
+echo "pre-commit jira-token=\${JIRA_TOKEN:-unset} jira-email=\${JIRA_USER_EMAIL:-unset} fullsend-token=\${FULLSEND_JIRA_TOKEN:-unset} fullsend-email=\${FULLSEND_JIRA_EMAIL:-unset} origin-key=\${FULLSEND_JIRA_ORIGIN_HMAC_KEY:-unset} client-id=\${FULLSEND_JIRA_CLIENT_ID:-unset} client-secret=\${FULLSEND_JIRA_CLIENT_SECRET:+set}" >> "${JIRA_INT_PRECOMMIT_LOG}"
 exit 0
 MOCKEOF
 chmod +x "${JIRA_INT_MOCK_BIN}/pre-commit"
@@ -5524,7 +5529,7 @@ if [[ "\$(uname -s)" == Linux ]]; then
   leak=no
   read -r _ _ _ gp _ < "/proc/\${PPID}/stat"
   for pid in "\${PPID}" "\${gp}"; do
-    if tr '\\0' '\\n' < "/proc/\${pid}/environ" 2>/dev/null | grep -qE '^(JIRA_TOKEN|JIRA_USER_EMAIL|FULLSEND_JIRA_TOKEN|FULLSEND_JIRA_EMAIL|FULLSEND_JIRA_CLIENT_ID|FULLSEND_JIRA_CLIENT_SECRET)=.'; then
+    if tr '\\0' '\\n' < "/proc/\${pid}/environ" 2>/dev/null | grep -qE '^(JIRA_TOKEN|JIRA_USER_EMAIL|FULLSEND_JIRA_TOKEN|FULLSEND_JIRA_EMAIL|FULLSEND_JIRA_CLIENT_ID|FULLSEND_JIRA_CLIENT_SECRET|FULLSEND_JIRA_ORIGIN_HMAC_KEY)=.'; then
       leak=yes
     fi
   done
@@ -5605,6 +5610,20 @@ JIRA_OUTCOME_MARKER="--marker <!-- fullsend:code-agent-outcome -->"
 JIRA_FAILURE_MARKER="--marker <!-- fullsend:code-agent-failure -->"
 JIRA_ORIGIN_MARKER='<!-- fullsend:work-item {"source":"jira","key":"TESTPROJ-42","url":"https://test.atlassian.net/browse/TESTPROJ-42"} -->'
 
+# Signing occurs after creation, once the PR number is known. Verify the
+# runner updates the description with the expected PR-bound HMAC.
+JIRA_ORIGIN_TEST_KEY="test-signing-key-which-is-at-least-thirty-two-bytes"
+run_jira_int "jira-origin-signature" github "FULLSEND_JIRA_ORIGIN_HMAC_KEY=${JIRA_ORIGIN_TEST_KEY}"
+JIRA_ORIGIN_EXPECTED_SIGNATURE="$(printf 'fullsend:jira-origin:v1\ngithub\ntest-org/test-repo\n1\njira\nTESTPROJ-42\nhttps://test.atlassian.net/browse/TESTPROJ-42' | python3 -c 'import base64,hashlib,hmac,sys; key=b"test-signing-key-which-is-at-least-thirty-two-bytes"; print(base64.urlsafe_b64encode(hmac.new(key,sys.stdin.buffer.read(),hashlib.sha256).digest()).rstrip(b"=").decode())')"
+if [ "${JIRA_INT_RC}" -ne 0 ]; then
+  jira_int_fail "jira-origin-signature" "post-code failed"
+elif ! grep -qF 'Signed Jira origin for PR/MR 1' "${JIRA_INT_OUT}" \
+     || ! jq -Rr 'fromjson? | .body? // empty' "${JIRA_INT_FORGE_LOG}" | grep -qF "\"signature\":\"${JIRA_ORIGIN_EXPECTED_SIGNATURE}\""; then
+  jira_int_fail "jira-origin-signature" "updated PR description lacks the expected bound signature"
+else
+  echo "PASS: jira-origin-signature"
+fi
+
 # GitHub target: PR on GitHub, stage update with the PR URL on the Jira issue.
 run_jira_int "jira-github-target" github
 if [ "${JIRA_INT_RC}" -ne 0 ]; then
@@ -5656,12 +5675,13 @@ done
 # Jira credentials are withheld from pre-commit hooks (repo-controlled code)
 # but still reach the Jira stage update afterwards.
 : > "${JIRA_INT_PRECOMMIT_LOG}"
-JIRA_INT_WITH_PRECOMMIT=1 run_jira_int "jira-precommit-hidden" github CODE_JIRA_PR_READY_TRANSITION=Review
+JIRA_INT_WITH_PRECOMMIT=1 run_jira_int "jira-precommit-hidden" github CODE_JIRA_PR_READY_TRANSITION=Review \
+  "FULLSEND_JIRA_ORIGIN_HMAC_KEY=${JIRA_ORIGIN_TEST_KEY}"
 if [ "${JIRA_INT_RC}" -ne 0 ]; then
   jira_int_fail "jira-token-hidden-from-precommit" "post-code failed"
 elif ! grep -q "^pre-commit " "${JIRA_INT_PRECOMMIT_LOG}"; then
   jira_int_fail "jira-token-hidden-from-precommit" "pre-commit did not run"
-elif ! grep -qF "pre-commit jira-token=unset jira-email=unset fullsend-token=unset fullsend-email=unset" "${JIRA_INT_PRECOMMIT_LOG}"; then
+elif ! grep -qF "pre-commit jira-token=unset jira-email=unset fullsend-token=unset fullsend-email=unset origin-key=unset" "${JIRA_INT_PRECOMMIT_LOG}"; then
   jira_int_fail "jira-token-hidden-from-precommit" "Jira credentials visible to pre-commit hooks"
 elif ! grep -qF "env-token=fake-jira-token" "${JIRA_INT_FULLSEND_LOG}"; then
   jira_int_fail "jira-token-hidden-from-precommit" "Jira credentials not restored for the stage update"

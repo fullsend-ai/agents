@@ -220,6 +220,15 @@ forge_get_pr_details() {
     --json "${fields}" 2>/dev/null
 }
 
+forge_set_pr_description() {
+  local target_pr="$1"
+  local body="$2"
+  local payload
+  payload="$(jq -cn --arg body "${body}" '{body: $body}')" || return 1
+  printf '%s' "${payload}" | gh api --method PATCH \
+    "repos/${REPO_FULL_NAME}/pulls/${target_pr}" --input - --silent >/dev/null
+}
+
 forge_assign_pr() {
   local target_pr="$1"
   local assignee="$2"
