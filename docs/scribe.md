@@ -156,6 +156,8 @@ fullsend agent add .fullsend/scribe.yaml --name scribe --fullsend-dir .
 | `SCRIBE_JIRA_PROJECT` | yes (Jira) | Project key for backlog reads and new issues |
 | `SCRIBE_JIRA_ISSUE_TYPE` | no | Issue type for new issues (default: `Task`) |
 | `SCRIBE_JIRA_LABELS` | no | Comma-separated allowlist of labels scribe may apply to Jira issues (default: `fs:scribe:meeting-notes`) |
+| `SCRIBE_JIRA_ACCEPTANCE_FIELD` | no | Jira textarea field ID for Acceptance Criteria. When unset, criteria stay in the description. See [Opt-in Jira fields](#opt-in-jira-fields) |
+| `SCRIBE_JIRA_ACTIVITY_TYPE_FIELD` | no | Jira single-select field ID for Activity Type. When unset, no Activity Type is written. See [Opt-in Jira fields](#opt-in-jira-fields) |
 | `JIRA_BASE_URL` | yes (Jira) | `https://<site>.atlassian.net` (Jira Cloud only); used for links |
 | `JIRA_API_URL` | yes (OAuth mode) | Where REST calls go: the Atlassian API gateway for the site. `fullsend run` does not set it for scribe, because scribe runs are not Jira-sourced. In token mode it falls back to `JIRA_BASE_URL` when unset |
 | `FULLSEND_JIRA_TOKEN` | yes (token mode) | Jira API token, set as a repository secret. The harness above maps it to `JIRA_TOKEN` for the scripts |
@@ -209,7 +211,9 @@ Behavior:
   Jira create metadata. It fails if the issue type is missing or the
   project requires fields scribe does not set, or the create screen has no
   Description field. If the screen has no Labels field, labels are omitted
-  from created issues with a warning.
+  from created issues with a warning. This preflight also applies when
+  [opt-in Jira fields](#opt-in-jira-fields) are configured: they are written
+  after creation and cannot satisfy fields required at creation without a default.
 - On live runs, an issue whose summary exactly matches an existing issue
   in the project is skipped, so rerunning on the same notes does not
   create duplicates. If the lookup cannot prove absence (the title has no
@@ -233,17 +237,72 @@ directory's `config.yaml` (`FULLSEND_DIR`).** `pre-scribe.sh` fails before
 the agent runs when `FULLSEND_DIR` is unset. The post-script validates CLI
 availability at preflight time (including dry-run) and fails with a clear
 error if the subcommand is missing.
-Labels are applied in a follow-up REST `PUT /issue/{key}` call because
-the CLI does not yet support a `--labels` flag; a label PUT failure is
-recorded in the run summary and Slack notification so operators can fix
-labels manually. The surrounding validation (createmeta checks, duplicate
+Labels are applied individually with `fullsend issues add-label` after
+creation. A failed label update is recorded in the run summary and Slack
+notification so operators can fix missing labels manually. The surrounding
+validation (createmeta checks, duplicate
 detection, content gates) remains in the post-script. This is not an
 adoption or fork of
 [konflux-ci/scribe4jira](https://github.com/konflux-ci/scribe4jira). It
 keeps all writes host-side with the same content gates as the GitHub and
-GitLab paths. It covers only new issues in one project and issue type, so
-scribe4jira behaviors such as custom field mappings are left out. Maintainers
-can revisit convergence with scribe4jira under #1676.
+GitLab paths. It covers only new issues in one project and issue type. Generic
+custom field mappings remain out of scope (#1676).
+
+#### Opt-in Jira fields
+
+Set either or both in your harness override's `env.runner` block (example field IDs):
+
+```yaml
+env:
+  runner:
+    SCRIBE_JIRA_ACCEPTANCE_FIELD: "customfield_10718"
+    SCRIBE_JIRA_ACTIVITY_TYPE_FIELD: "customfield_10464"
+```
+
+- `SCRIBE_JIRA_ACCEPTANCE_FIELD` targets a Jira textarea field. Scribe routes
+  the separately emitted criteria (or the legacy `## Acceptance criteria`
+  section) to that field as an Atlassian Document Format (ADF) list. Checked
+  and unchecked markers remain visible as symbols, not interactive tasks.
+  Scribe also keeps the checklist in the description. It never rewrites the
+  description after creation, so it cannot overwrite a user or automation edit.
+  The same sensitive-content, suspicious-Unicode and 15,000-character gates
+  apply. When unset, or on GitHub/GitLab, criteria appear only in the description.
+- `SCRIBE_JIRA_ACTIVITY_TYPE_FIELD` targets a Jira single-select field. Scribe
+  reads the configured project and issue type's create metadata before the
+  agent runs and passes eligible option names, not IDs, in `activity_types`.
+  It excludes disabled, ambiguous and unsafe labels and labels longer than 128
+  characters. If more than 100 options are enabled, it supplies an empty list
+  rather than a partial one. Keep team-specific priorities and tie-breaks in
+  your downstream agent guidance, not the shared prompt.
+  The agent omits Activity Type when no option clearly fits. Before writing,
+  Scribe checks the emitted label against current Jira metadata and warns when
+  it cannot resolve an exact, eligible match. When unset, Scribe does not
+  discover or write Activity Type.
+
+Fields must be editable on the new issue. Activity Type must also be on the
+create screen for the configured project and issue type. Scribe stops before
+creating issues if it can't find that field there, the field isn't single-select,
+or it has no enabled options with usable IDs. If Acceptance Criteria is on the
+create screen, Scribe checks that it's a textarea. If it's absent, Scribe warns
+once and still attempts the edit, since an edit-only textarea can be valid.
+
+Each field is written independently after creation through `fullsend issues
+set-fields`, so Jira rejecting one cannot block the other or fail the run.
+Acceptance Criteria requires a Fullsend build with Jira `set-fields --field-file`
+support (fullsend#10631); Activity Type uses `set-fields --field`. If the
+installed CLI lacks a required flag, Scribe logs an upgrade warning and skips
+only the unsupported updates in live and dry runs. Issue creation still proceeds
+in live mode.
+Fullsend retries transient field edits; Scribe does not replay issue creation.
+Scribe skips field
+writes if the runner's Jira REST endpoint cannot be verified against the site
+in the URL returned by Fullsend. Field warnings appear in logs, the step
+summary and Slack (when configured). Dry
+runs show the planned field routing without creating or updating issues.
+
+If Jira rejects the Acceptance Criteria edit, the checklist remains in the
+description. After correcting field configuration or permissions, copy it to
+the textarea manually; rerunning skips the existing issue as a duplicate.
 
 Meeting-derived content is sensitive. Run Jira-backed scribe in a private
 deployment and keep CI logs and artifacts private, including on dry-runs.
