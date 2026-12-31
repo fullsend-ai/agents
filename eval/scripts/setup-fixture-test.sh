@@ -5,7 +5,9 @@
 # found on retry is reused only with the visibility this run asked for; the
 # snapshot push is retried (STUB_PUSH_FAILURES fails the first N pushes); and
 # the repo name is recorded for teardown-fixture.sh as soon as it exists, so a
-# later failure still leaves the record behind (#1736).
+# later failure still leaves the record behind (#1736). A case repo/ that is
+# present but is not a directory is refused before anything is created, and
+# every case repo/ in this tree is checked to resolve.
 #
 # gh, git, sleep and uuidgen are stubs that record their arguments; yq and jq
 # are the real ones. The script needs bash 4 (mapfile), so it runs under the
@@ -281,6 +283,59 @@ YAML
   rm -rf "$ROOT"
 else
   echo "SKIP: /bin/bash is not older than 4.4; empty-array expansion case not run"
+fi
+
+# --- A case repo/ that is present but is not a directory is refused before
+# anything is created: a symlink whose target is missing, and the plain file a
+# checkout without symlink support writes in the link's place. Both used to
+# fall through to the stub README, so the case ran against an empty repo. ---
+for kind in "a dangling symlink" "a plain file"; do
+  ROOT="$(mktemp -d)"; setup_fixture "$ROOT"
+  if [[ "$kind" == "a dangling symlink" ]]; then
+    ln -s ../no-such-repo "${ROOT}/case/repo"
+  else
+    printf '../../repos/webapp' > "${ROOT}/case/repo"
+  fi
+  RC=0
+  OUT=$(run_sf "$ROOT" 2>&1) || RC=$?
+  if [[ $RC -eq 1 ]] \
+    && echo "$OUT" | grep -q "ERROR: ${ROOT}/case/repo exists but is not a directory" \
+    && ! gh_calls "$ROOT" | grep -q "repo create"; then
+    pass "a case repo that is ${kind} is refused before gh repo create"
+  else
+    fail "a case repo that is ${kind} is refused before gh repo create (rc=$RC, output: $OUT)"
+  fi
+  rm -rf "$ROOT"
+done
+
+# --- A repo symlink that resolves is still accepted ---
+ROOT="$(mktemp -d)"; setup_fixture "$ROOT"
+mkdir "${ROOT}/shared-repo"
+echo "content" > "${ROOT}/shared-repo/file.txt"
+ln -s ../shared-repo "${ROOT}/case/repo"
+RC=0
+OUT=$(run_sf "$ROOT" 2>&1) || RC=$?
+if [[ $RC -eq 0 ]] && gh_calls "$ROOT" | grep -q "^repo create " && ! echo "$OUT" | grep -q "ERROR"; then
+  pass "a case repo symlink that resolves to a directory is accepted"
+else
+  fail "a case repo symlink that resolves to a directory is accepted (rc=$RC, output: $OUT)"
+fi
+rm -rf "$ROOT"
+
+# --- Every case repo/ in this tree resolves to a directory, so a renamed or
+# removed eval/<agent>/repos/<name> fails here, where no credentials are
+# needed, and not only when the eval runs. ---
+BROKEN=""
+for case_dir in "${SCRIPT_DIR}"/../*/cases/*/; do
+  case_repo="${case_dir}repo"
+  if [[ ( -e "$case_repo" || -L "$case_repo" ) && ! -d "$case_repo" ]]; then
+    BROKEN+=" ${case_repo#"${SCRIPT_DIR}/../"}"
+  fi
+done
+if [[ -z "$BROKEN" ]]; then
+  pass "every eval case repo/ resolves to a directory"
+else
+  fail "every eval case repo/ resolves to a directory (broken:${BROKEN})"
 fi
 
 echo
