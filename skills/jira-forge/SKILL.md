@@ -44,11 +44,10 @@ PROJECT_KEY="${ISSUE_KEY%-*}"
 echo "issue ${ISSUE_KEY}, project ${PROJECT_KEY}"
 ```
 
-Shell variables do not carry over between commands either, so the blocks
-below derive `ISSUE_KEY` again where they use it. In JQL, replace
-`<PROJECT_KEY>` with the project key printed above (the issue key up to
-its last `-`). The sandbox command check blocks a shell variable inside
-`--data-urlencode`.
+Shell variables do not carry over between commands, so the blocks
+below derive `ISSUE_KEY` again. In JQL, replace `<PROJECT_KEY>` with the
+project key printed above. The sandbox command check blocks a shell
+variable inside `--data-urlencode`.
 
 Jira Cloud only (v1) — the issue host must be `*.atlassian.net`. Jira
 Server/Data Center is not supported.
@@ -66,9 +65,16 @@ ISSUE_KEY="${ISSUE_URL##*/browse/}"
 curl --fail-with-body --silent "${JIRA_AUTH_FLAG}" "${JIRA_AUTH}" \
   "${JIRA_API_URL:-${JIRA_BASE_URL}}/rest/api/3/issue/${ISSUE_KEY}"
 
-# List issue comments (newest first, so the most recent reply is on page one)
+# List comments, newest first; expand=properties adds each one's properties
+# (fullsend's marker: key "fullsend.sticky-marker", value
+# {"marker": "<!-- fullsend:... -->"}, else in the body). Body rules are
+# "rule" nodes; folds are "expand" nodes titled "Previous run...".
 curl --fail-with-body --silent "${JIRA_AUTH_FLAG}" "${JIRA_AUTH}" \
-  "${JIRA_API_URL:-${JIRA_BASE_URL}}/rest/api/3/issue/${ISSUE_KEY}/comment?orderBy=-created&maxResults=50"
+  "${JIRA_API_URL:-${JIRA_BASE_URL}}/rest/api/3/issue/${ISSUE_KEY}/comment?orderBy=-created&maxResults=50&expand=properties"
+
+# The account fullsend posts as; match its accountId to author.accountId.
+curl --fail-with-body --silent "${JIRA_AUTH_FLAG}" "${JIRA_AUTH}" \
+  "${JIRA_API_URL:-${JIRA_BASE_URL}}/rest/api/3/myself"
 
 # List open issues in the project
 curl --fail-with-body --silent "${JIRA_AUTH_FLAG}" "${JIRA_AUTH}" \
@@ -80,16 +86,16 @@ curl --fail-with-body --silent "${JIRA_AUTH_FLAG}" "${JIRA_AUTH}" \
 
 **Requesting fields:** `/rest/api/3/search/jql` returns only `id` and `key`
 unless you pass `fields`. Always request the fields you need (e.g.
-`fields=summary,status,labels`) — otherwise every result is an opaque issue
-key with nothing to compare against, and duplicate detection silently finds
-nothing.
+`fields=summary,status,labels`) — otherwise every result is an opaque key
+and duplicate detection silently finds nothing.
 
 **Pagination:** The `/rest/api/3/search/jql` endpoint uses `nextPageToken`
 (not `startAt`). To page through results, pass `&nextPageToken=<token>` from
 the previous response's `nextPageToken` field. Stop when the field is absent
 or null. Comment listing is a separate endpoint and still uses
 `startAt`/`maxResults`; a single page returns at most `maxResults` comments,
-so use `orderBy=-created` when you only need the latest replies.
+so use `orderBy=-created` for the latest replies only. To read every comment,
+repeat with `&startAt=N` (adding each page's count) until a page is empty.
 
 **Error handling:** Always use `--fail-with-body` so HTTP errors (e.g. 410
 Gone) cause curl to exit non-zero instead of silently returning an error body
@@ -105,9 +111,9 @@ count. The same
 response carries the parent's own `parent` field, which names the next
 ancestor. Replace `<parent-key>` with the key printed by the first command.
 Run each command as its own call; shell options do not carry over between
-calls, so each block sets `pipefail` itself. `pipefail` makes a failed request
-exit non-zero instead of looking like an issue with no parent; treat a non-zero
-exit as a failed read.
+calls, so each block sets `pipefail` itself: a failed request exits non-zero
+instead of looking like an issue with no parent; treat a non-zero exit as a
+failed read.
 
 ```bash
 set -o pipefail
