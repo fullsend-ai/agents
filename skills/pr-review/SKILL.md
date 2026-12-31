@@ -487,15 +487,21 @@ be absent from the result JSON.
    mapping); no manual read is needed.
 3. **Fetch prior risk assessment (re-reviews only).** If this is a
    re-review (step 2a found a non-empty `prior-review.txt` and
-   `PRIOR_REVIEW_PROVENANCE` is `app-verified`), fetch the prior risk
-   assessment from the PR's sticky comment using the forge API:
+   `PRIOR_REVIEW_PROVENANCE` is `app-verified`), read the prior risk
+   assessment the review pre-script verified on the host. The pre-script
+   (`scripts/pre-review.sh`) authenticates each risk-marker comment's
+   actor with `fullsend bot-role` (ADR 0107: a bot is identified by its
+   registered role, not its App name) and writes the verified comment —
+   the only kind trusted, so a contributor cannot forge a low-score
+   comment with the risk marker — to the file at `$PRIOR_RISK_FILE`:
 
    ```bash
-   # GitHub — authenticate against the expected bot identity to prevent
-   # a contributor forging a low-score comment with the risk marker:
-   PRIOR_RISK_COMMENT=$(gh api --paginate \
-     "repos/$REPO_FULL_NAME/issues/$PR_NUMBER/comments" \
-     --jq '[.[] | select(.body | contains("<!-- fullsend:risk-assessment -->")) | select(.performed_via_github_app.slug == "fullsend-ai-review" or .user.login == "fullsend-ai-review[bot]")] | last // empty')
+   # Read only the host-verified result; never list comments or match
+   # authors by App name here:
+   PRIOR_RISK_COMMENT=""
+   if test -n "${PRIOR_RISK_FILE:-}" && test -s "${PRIOR_RISK_FILE}"; then
+     PRIOR_RISK_COMMENT=$(jq -c '.' "${PRIOR_RISK_FILE}")
+   fi
    ```
 
    If found, extract the prior score, level, and rationale from the
@@ -514,9 +520,9 @@ be absent from the result JSON.
    ```
 
    Parse these into `prior_risk_score`, `prior_risk_level`, and
-   `prior_risk_rationale`. If no prior risk comment exists (first
-   review or comment was deleted), skip — the sub-agent will operate
-   without anchoring.
+   `prior_risk_rationale`. If `PRIOR_RISK_COMMENT` is empty (first
+   review, the comment was deleted, or its author did not verify),
+   skip — the sub-agent will operate without anchoring.
 
 4. Compose the spawn prompt with the composer script (`scripts/compose-subagent-prompt.sh`,
    invoked exactly as step 4 items 1–2 document — same output files,

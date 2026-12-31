@@ -17,6 +17,8 @@
 #   REVIEW_PROTECTED_PATHS — protected path prefixes; resolved and staged
 #                         for the agent (see below)
 #   RUNNER_TEMP         — directory the resolved protected paths are staged in
+#   PRIOR_RISK_FILE     — prior risk-assessment comment; rewritten to the
+#                         bot-role-verified comment JSON, or emptied
 #
 # A closed/merged PR, a REVIEW_SKIP_AUTHORS author, or a push re-review of a
 # cleanly approved PR with an unchanged file set writes skipped=true via the
@@ -2044,6 +2046,25 @@ if [[ -n "${PRIOR_REVIEW_FILE:-}" && -f "${PRIOR_REVIEW_FILE}" ]]; then
   esac
 fi
 
+# Prior risk assessment handoff (#2050): the host file the prior-risk block
+# below rewrites and harness/review.yaml's host_files entry both name. No
+# runner exports PRIOR_RISK_FILE, so default it to a runner path scoped to
+# this CI job (the ${RUNNER_TEMP} pattern of harness/code.yaml: GitLab
+# defaults RUNNER_TEMP to /tmp, which concurrent jobs can share, so the job
+# identifiers keep one job from replacing or erasing another's file);
+# without RUNNER_TEMP or a job identifier (GITHUB_RUN_ID or CI_JOB_ID, the
+# _triage_components_dir rule) it stays unset and everything fails closed,
+# so a jobless run never shares another's file. Emptied here, before any
+# early exit, so stale runner content never reaches the sandbox unverified.
+if [[ -z "${PRIOR_RISK_FILE:-}" && -n "${RUNNER_TEMP:-}" ]] &&
+  { [[ -n "${GITHUB_RUN_ID:-}" ]] || [[ -n "${CI_JOB_ID:-}" ]]; }; then
+  PRIOR_RISK_FILE="${RUNNER_TEMP}/fullsend-review-prior-risk/run-${GITHUB_RUN_ID:-}-${GITHUB_RUN_ATTEMPT:-}-${GITHUB_JOB:-}-${CI_JOB_ID:-}/prior-risk.json"
+  mkdir -p -- "$(dirname -- "${PRIOR_RISK_FILE}")" || PRIOR_RISK_FILE=""
+fi
+if [[ -n "${PRIOR_RISK_FILE:-}" && -f "${PRIOR_RISK_FILE}" ]]; then
+  : > "${PRIOR_RISK_FILE}"
+fi
+
 # ---------------------------------------------------------------------------
 # Check PR state — skip review on merged or closed PRs
 # ---------------------------------------------------------------------------
@@ -2193,6 +2214,54 @@ if [[ "${REVIEW_GIT_FETCH_DEPTH:-}" == "0" ]]; then
       fi
     else
       echo "::warning::Cannot deepen clone — missing credentials or unsupported forge"
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Prior risk assessment (#2050): verify its author on the host and hand the
+# verified comment to the sandbox through $PRIOR_RISK_FILE. ADR 0107
+# identifies a bot by its registered role, not its App name, so only a
+# <!-- fullsend:risk-assessment --> marker comment whose actor resolves to
+# role "review" through `fullsend bot-role` is trusted — never an App name
+# (FULLSEND_SLUG, fullsend-ai-review) and never an account type. The lookup
+# is not gated on the re-review conditions: a first review verifies nothing,
+# so the file stays empty. Anything else — a wrong role, no_match, or a
+# lookup that cannot complete — leaves the file empty too: fail closed.
+# The listing walks the marker comments newest-first and stops at the first
+# verified one, so forged markers after it cost nothing — and at a lookup
+# that cannot complete, which fails closed the same way instead of silently
+# using an older assessment in place of the unanswerable newest one.
+# ---------------------------------------------------------------------------
+if [[ -n "${PRIOR_RISK_FILE:-}" ]]; then
+  if [[ "${REVIEW_RISK_ASSESSMENT_ENABLED:-false}" == "true" && "${FULLSEND_FORGE}" == "github" ]]; then
+    _prior_risk_verified=""
+    _prior_risk_lookup_failed=false
+    _prior_risk_pages=""
+    if ! _prior_risk_pages="$(GH_TOKEN="${REVIEW_TOKEN}" gh api --paginate --slurp \
+      "repos/${REPO}/issues/${PR_NUMBER}/comments" 2>/dev/null)"; then
+      echo "::notice::Prior risk assessment author could not be verified — scoring without anchor"
+      _prior_risk_pages=""
+    fi
+    while IFS= read -r _prior_risk_comment; do
+      _prior_risk_node_id="$(printf '%s' "${_prior_risk_comment}" | jq -r '.node_id')"
+      _prior_risk_role=""
+      if ! _prior_risk_role="$(fullsend bot-role --entity "${FULLSEND_ENTITY_ID:-}" --comment "${_prior_risk_node_id}" 2>/dev/null)"; then
+        # a lookup that cannot complete stops the search: an older
+        # assessment must never silently stand in for the newest one
+        _prior_risk_lookup_failed=true
+        break
+      fi
+      if [[ "${_prior_risk_role}" == "review" ]]; then
+        _prior_risk_verified="${_prior_risk_comment}"
+        break
+      fi
+    done < <(printf '%s' "${_prior_risk_pages}" | jq -c --arg m '<!-- fullsend:risk-assessment -->' \
+        'add // [] | [.[] | select(.body | contains($m))] | reverse | .[]')
+    if [[ -n "${_prior_risk_verified}" ]]; then
+      printf '%s\n' "${_prior_risk_verified}" > "${PRIOR_RISK_FILE}"
+    elif [[ "${_prior_risk_lookup_failed}" == "true" ]]; then
+      echo "::notice::Prior risk assessment author could not be verified — scoring without anchor"
     fi
   fi
 fi
