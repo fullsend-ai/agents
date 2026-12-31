@@ -108,9 +108,13 @@ Calibrate investigation to the diff size and nature. If a
 `scope_constraint` was provided in the context package, it is a hard
 limit — do not exceed it.
 
-**Trivial diffs (under 20 changed lines, value-only changes):**
+The diff size is the `Changed lines` value in the context package's
+`### Change size` section. Use that number; do not count lines
+yourself. If the section is absent, treat the diff as non-trivial.
 
-- **Tool-call cap: ≤5 total.** Read only the diff, `pr_body_path`, and,
+**Trivial diffs (`Changed lines` under 20, value-only changes):**
+
+- Keep exploration minimal. Read only the diff, `pr_body_path`, and,
   if a linked issue exists, the issue. Do not read any other files.
 - Do NOT read CLAUDE.md, AGENTS.md, or ADRs for value-only changes.
 - Do NOT read Makefiles, kustomization files, workflow files, shell
@@ -125,7 +129,7 @@ limit — do not exceed it.
 - After verifying scope, STOP and return findings immediately. Do not
   explore further.
 
-**Non-trivial diffs (20+ changed lines or structural changes):**
+**Non-trivial diffs (`Changed lines` 20 or more, or structural changes):**
 
 - Read CLAUDE.md, AGENTS.md, and any ADRs referenced by changed files
   before evaluating coherence.

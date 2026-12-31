@@ -51,12 +51,15 @@ exhaustive.
 
 ## Exploration budget
 
-Before exploring context files, assess the diff size and nature.
+Before exploring context files, assess the diff size and nature. The
+diff size is the `Changed lines` value in the context package's
+`### Change size` section. Use that number; do not count lines
+yourself. If the section is absent, treat the diff as non-trivial.
 
-**Trivial diffs (under 20 changed lines, single concern):**
+**Trivial diffs (`Changed lines` under 20, single concern):**
 
-- Read only the changed files plus at most 3 sibling files in the same
-  directory.
+- Read only the changed files plus the few sibling files in the same
+  directory needed to confirm the local pattern.
 - Do not read files outside the directory of each changed file.
   A YAML config change does not require reading Go, Python, or other
   source files elsewhere in the repo.
@@ -65,11 +68,11 @@ Before exploring context files, assess the diff size and nature.
   provides sufficient information.
 - Do not run `git log` or `git blame` searches. Commit history is not
   needed to evaluate style on a small change.
-- Aim for under 10 tool calls total.
+- Keep exploration minimal — this is a small change.
 
-**Non-trivial diffs (20+ changed lines or multiple concerns):**
+**Non-trivial diffs (`Changed lines` 20 or more, or multiple concerns):**
 
-- Read 3-5 existing files in the same package/directory as the changed
+- Read a few existing files in the same package/directory as the changed
   files to extract the established patterns before evaluating.
 
 ## Early exit criteria

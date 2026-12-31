@@ -150,6 +150,9 @@ check "dimension: untrusted fence exactly once" \
 check "dimension: guard flag last" test "$(tail -1 "${P}")" = "REVIEW_SUB_AGENT_TRUE"
 check "dimension: dispatch is the pi listed shape" test "$(cat "${WORK}/dim.dispatch")" = '{"subagent_type":"correctness"}'
 check "dimension: no marker file was created" no_marker
+check "dimension: change size file count from pr-files.json" has_line "${P}" "Files changed: 7"
+check "dimension: change size line count sums additions and deletions" \
+  has_line "${P}" "Changed lines (additions + deletions): 35"
 
 # Same data through --manifest mode, with the manifest built by jq --arg: the
 # workspace mode must render byte-identical output.
@@ -243,6 +246,8 @@ check "challenger: no marker file was created" no_marker
 compose own --agent style-conventions --runtime-kind none --dep-scope own --scope-level trivial
 check "dep-scope own: changed files from dep-scope/files" test "$(section "${WORK}/own.prompt" '### Changed files')" = "${N2}"
 check "dep-scope own: scope block first" test "$(head -1 "${WORK}/own.prompt")" = "## Scope constraint (HARD LIMIT — set by orchestrator)"
+check "dep-scope own: change size stays whole-PR" \
+  has_line "${WORK}/own.prompt" "Changed lines (additions + deletions): 35"
 printf '%s\n' 'full diff' > "${WS}/pr-full-diff.txt"
 printf '%s\n' 'This PR carries commits `abc1234` from open PR(s) `#7`.' > "${WS}/dependency-scope.md"
 compose full --agent security --runtime-kind none --dep-scope full --dependency-scope "${WS}/dependency-scope.md"
@@ -305,6 +310,8 @@ WS="${WS_SAVED}"
 check "gitlab: project path from references.full, on an http instance under a sub-path" \
   has_line "${WORK}/gldim.prompt" "You are reviewing PR #9 in grp/sub/proj."
 check "gitlab: no commit messages on GitLab" has_line "${WORK}/gldim.prompt" "omitted; false; false"
+check "gitlab: change size counted from the diff lines" \
+  has_line "${WORK}/gldim.prompt" "Changed lines (additions + deletions): 3"
 check "gitlab: no marker file was created" no_marker
 
 # --- fail closed --------------------------------------------------------------------
