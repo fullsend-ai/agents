@@ -46,7 +46,8 @@
 #                   (*_quality), the live-model behaviour checks
 #                   (finding_expectations, required_labels,
 #                   forbidden_labels, risk_label_present, expected_files,
-#                   expected_state, expected_review_action)
+#                   expected_state, expected_review_action,
+#                   removed_symbols, fixture_checks)
 #                   and the max_turns/max_cost budget judges still run and
 #                   report, but their thresholds are dropped at runtime.
 #                   If unset, defaults to "release" when running as a
@@ -58,7 +59,7 @@
 #                   "full". Any other value is an error.
 #   EVAL_TIMEOUT  — per-case runner timeout in seconds, honoured only when
 #                   the agent's eval.yaml execution.env does not set it
-#                   (code, review and fix pin 1700, retro 540; triage uses
+#                   (review and fix pin 1700, code 1100, retro 540; triage uses
 #                   the environment, default 1800)
 #   EVAL_FORGE    — forge passed as fullsend run --forge (default github)
 #   EVAL_SANDBOX_BINARY — a specific Linux fullsend binary to copy into the
@@ -290,13 +291,14 @@ yq_expr=".dataset.path = \"${CASES_DIR}\""
 # "_quality", e.g. review_quality/triage_quality), the live-model behaviour
 # checks (finding_expectations, required_labels, forbidden_labels,
 # risk_label_present, expected_files, expected_state,
-# expected_review_action) and the max_turns/max_cost budget
+# expected_review_action, removed_symbols, fixture_checks) and the
+# max_turns/max_cost budget
 # judges. score.py's detect_regressions() only gates on judges with a
 # thresholds: entry, so dropping these leaves them running and reported but
 # out of the pass/fail decision. The deterministic contract judges
 # (pr_created, new_commit, sandbox_started) keep their thresholds. The
 # checked-in eval.yaml keeps every threshold; only the runtime copy drops them.
-yq_expr+=' | .thresholds |= with_entries(select(.key | test("^(finding_expectations|required_labels|forbidden_labels|risk_label_present|expected_files|expected_state|expected_review_action|max_turns|max_cost)$|_quality$") | not))'
+yq_expr+=' | .thresholds |= with_entries(select(.key | test("^(finding_expectations|required_labels|forbidden_labels|risk_label_present|expected_files|expected_state|expected_review_action|removed_symbols|fixture_checks|max_turns|max_cost)$|_quality$") | not))'
 yq "$yq_expr" "$EVAL_YAML_SRC" > "$EVAL_YAML"
 HARNESS_DIR="${AGENT_EVAL_HARNESS_DIR:-${EVAL_DIR}/.agent-eval-harness}"
 

@@ -10,7 +10,8 @@
 # score.py summary, newest first, 1 to 3 of them.
 #
 # Behaviour checks (finding_expectations, required_labels, forbidden_labels,
-# risk_label_present, expected_files, expected_state, expected_review_action)
+# risk_label_present, expected_files, expected_state, expected_review_action,
+# removed_symbols)
 # with a min_pass_rate: a case fails the check when its per_case value is
 # false in at least 2 of the given runs.
 # The nightly pass rate is the share of cases (scored in at least one run)
@@ -29,7 +30,9 @@
 # pre_agent_failures() rule: a non-zero exit that is not a timeout (-1, 124,
 # 137) with no turns, no cost and no tokens. Without a run_result.json every
 # case counts as reached. Budget judges and the contract judges are not
-# aggregated.
+# aggregated. Neither is eval/code's fixture_checks: its build/test gate is
+# off in CI, so it cannot see an emptied or failing test and has no vote
+# until the gate runs in a sandbox (fullsend-ai/agents#2517).
 #
 # Prints one line per judge and a final "NIGHTLY VERDICT: PASS|FAIL" line.
 # When GITHUB_STEP_SUMMARY is set, also appends a Markdown table to it.
@@ -127,7 +130,7 @@ done
 REACHED='.per_case // {} | to_entries[]
   | select(.key as $k | strenv(NR) | contains("," + $k + ",") | not)'
 
-BEHAVIOUR_CHECKS=(finding_expectations required_labels forbidden_labels risk_label_present expected_files expected_state expected_review_action)
+BEHAVIOUR_CHECKS=(finding_expectations required_labels forbidden_labels risk_label_present expected_files expected_state expected_review_action removed_symbols)
 
 overall="PASS"
 lines=()

@@ -121,7 +121,8 @@ other judges run and are reported, but don't fail the run:
   `triage_quality`)
 - live-model behaviour checks: `finding_expectations`, `required_labels`,
   `forbidden_labels`, `risk_label_present`, `expected_files`,
-  `expected_state`, `expected_review_action`
+  `expected_state`, `expected_review_action`, `removed_symbols`,
+  `fixture_checks`
 - the `max_turns`/`max_cost` budget judges
 
 Their thresholds stay in each `eval.yaml`; `run-functional.sh` drops
@@ -175,11 +176,21 @@ eval/scripts/aggregate-nightly.sh eval/review/eval.yaml \
 
 - **Behaviour checks** (`finding_expectations`, `required_labels`,
   `forbidden_labels`, `risk_label_present`, `expected_files`,
-  `expected_state`, `expected_review_action`) with a `min_pass_rate`: a
+  `expected_state`, `expected_review_action`, `removed_symbols`) with a
+  `min_pass_rate`: a
   case fails the check when it is `false` in at least
   2 of the given runs. The nightly pass rate is the share of cases that
   do not fail, and is compared with `min_pass_rate`. A flake that hits a
   different case each night passes; a case that keeps failing does not.
+- **`fixture_checks`** (code) is reported in every run but has no vote
+  here and no threshold. Its build/test gate runs code the agent
+  wrote, so it is off unless `EVAL_HOST_GO_CHECKS=1`, which CI never
+  sets. In CI the judge sees only the test functions the PR head declares,
+  read from its `*_test.go` files without running anything: it catches a
+  test named in `preserved_tests` that was deleted, but not one that was
+  emptied or no longer passes, and not a PR head that fails to compile.
+  It gets a vote once the gate runs in a sandbox
+  ([#2517](https://github.com/fullsend-ai/agents/issues/2517)).
 - **Quality judges** (`*_quality`) with a `min_mean`: the verdict fails
   when the median of 3 non-null per-run means is below `min_mean`. With
   fewer than 3, the judge reports "insufficient history" and does not
@@ -206,8 +217,9 @@ summaries that exist: a missing previous run is not an error.
 
 ### Linting cases
 
-Validate that all test cases have the required annotations before
-running:
+Validate that all test cases have the required annotations, and that a
+case whose `repo` is a symlink points at a directory, before running
+(`make script-test` runs `lint-cases.sh` over every agent):
 
 ```bash
 bash eval/lint-cases.sh <agent>
@@ -284,12 +296,13 @@ calls during both execution and scoring.
 | Variable | Description |
 |----------|-------------|
 | `FULLSEND_DIR` | Path to the fullsend scaffold directory. Defaults to the repo root. |
-| `EVAL_TIMEOUT` | Runner timeout in seconds, honoured only when the agent's `eval.yaml` `execution.env` does not set it. The code, review and fix evals pin `1700` and retro pins `540` there, which replaces any value in the environment; triage uses the environment, defaulting to `1800` (30 min). |
+| `EVAL_TIMEOUT` | Runner timeout in seconds, honoured only when the agent's `eval.yaml` `execution.env` does not set it. The review and fix evals pin `1700`, code pins `1100` and retro pins `540` there, which replaces any value in the environment; triage uses the environment, defaulting to `1800` (30 min). |
 | `EVAL_REPO_VISIBILITY` | Visibility of the ephemeral repos `setup-fixture.sh` creates: `private` (the default: a fixture is a throwaway copy of someone else's repository, and a public copy is indexed, scanned and acted on by automation as if it were meant to be published) or `public`; any other value is an error before anything is created. The snapshot commit and push bypass the developer's local git hooks only for `private`; for `public` the hooks (a secret scanner, for one) run and the script warns. The CI evals use the default. |
 | `EVAL_RUNTIME` | Run every case under this runtime (`claude`, `codex` or `pi`) via `fullsend run --runtime`, instead of the workspace config. |
 | `EVAL_MODEL` | Model override for every case (alias, id or `provider/id`, e.g. `google-vertex/gemini-2.5-flash`) via `fullsend run --model`. |
 | `EVAL_EFFORT` | Effort override via `fullsend run --effort`. |
 | `EVAL_FORGE` | Forge passed to `fullsend run --forge`. Defaults to `github`; a local run otherwise resolves no forge and fullsend's pre-code step fails. |
+| `EVAL_HOST_GO_CHECKS` | `1` switches on the build/test gate behind code's `fixture_checks` judge: `capture-fixture.sh` then runs `go build` and `go test` on the PR head the agent wrote, on the host, with no sandbox: only go's own environment is emptied, so a test can still read any file the user can, on Linux the environment of the processes that started it, and the network. Unset or any other value records a skip that lists the PR head's test functions instead. CI never sets it; set it only where that exposure is acceptable. |
 | `EVAL_SANDBOX_BINARY` | Optional: a specific Linux `fullsend` binary to copy into the sandbox, passed as `fullsend run --fullsend-binary`. Unset, `fullsend` picks the binary itself: its own executable on Linux, and on another OS a Linux build it fetches or makes. |
 | `OPENAI_API_KEY` | Passed through to `fullsend run` for the pi and codex runtimes when set (kept on the runner per ADR 0092). |
 | `EVAL_TIER` | `full` or `release` — see [Tiers](#tiers) above. Defaults to `release` under a cross-repo Actions `workflow_call`, `full` otherwise. |
