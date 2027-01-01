@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # harness-jira-test.sh — Verify Jira provider/profile configuration and
-# credential boundary in triage, code, and prioritize harness files.
+# credential boundary in triage, code, prioritize, and repo-finder harness
+# files.
 #
 # Run from the repo root: bash scripts/harness-jira-test.sh
 
@@ -121,7 +122,7 @@ check_runner_mapping "${TRIAGE_HARNESS}" triage FULLSEND_JIRA_CLIENT_SECRET '${F
 # never reach the sandbox, so no sandbox env, Jira host file or provider
 # entry may reference them. The builtin jira provider reads them inside
 # fullsend and gives the sandbox only a placeholder.
-for f in "${TRIAGE_HARNESS}" "${REPO_ROOT}/harness/code.yaml"; do
+for f in "${TRIAGE_HARNESS}" "${REPO_ROOT}/harness/code.yaml" "${REPO_ROOT}/harness/repo-finder.yaml"; do
   name="$(basename "${f}" .yaml)"
   if jira_overlay_field "${f}" "(.env.sandbox // {}) | to_entries | .[] | .key + \"=\" + .value" | grep -qF 'FULLSEND_JIRA_'; then
     assert_fail "${name}-no-fullsend-jira-in-sandbox" "FULLSEND_JIRA_* referenced in env.sandbox"
@@ -508,6 +509,56 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# Repo-finder harness tests (fullsend ADR 0186). The fullsend CLI in the pre-
+# and post-script reads the Jira repository secrets under their own names;
+# the agent only reads the issue, so the Jira overlay gives it no skill that
+# writes labels.
+# ---------------------------------------------------------------------------
+REPO_FINDER_HARNESS="${REPO_ROOT}/harness/repo-finder.yaml"
+
+check_builtin_jira_provider "${REPO_FINDER_HARNESS}" repo-finder
+
+if jira_overlay_has "${REPO_FINDER_HARNESS}" "(.env.sandbox // {}) | keys | .[]" "JIRA_TOKEN"; then
+  assert_fail "repo-finder-jira-token-not-in-sandbox" "JIRA_TOKEN found in sandbox env"
+else
+  assert_pass "repo-finder-jira-token-not-in-sandbox"
+fi
+
+for key in FULLSEND_JIRA_TOKEN FULLSEND_JIRA_EMAIL FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET FULLSEND_DIR; do
+  check_runner_mapping "${REPO_FINDER_HARNESS}" repo-finder "${key}" "\${${key}}"
+done
+
+repo_finder_skills="$(jira_overlay_field "${REPO_FINDER_HARNESS}" "(.skills // []) | .[]")"
+if [[ "${repo_finder_skills}" == "skills/jira-forge" ]]; then
+  assert_pass "repo-finder-jira-skills-read-only"
+else
+  assert_fail "repo-finder-jira-skills-read-only" "Jira overlay skills are '${repo_finder_skills//$'\n'/ }', want only skills/jira-forge"
+fi
+
+if jira_overlay_has "${REPO_FINDER_HARNESS}" "(.env.sandbox // {}) | keys | .[]" "JIRA_BASE_URL"; then
+  assert_pass "repo-finder-jira-base-url-in-sandbox"
+else
+  assert_fail "repo-finder-jira-base-url-in-sandbox" "JIRA_BASE_URL missing from sandbox env"
+fi
+
+REPO_FINDER_ENV="${REPO_ROOT}/env/jira/repo-finder.env"
+if [ -f "${REPO_FINDER_ENV}" ]; then
+  if grep -qF "JIRA_TOKEN" "${REPO_FINDER_ENV}"; then
+    assert_fail "repo-finder-env-file-no-token" "JIRA_TOKEN found in ${REPO_FINDER_ENV}"
+  else
+    assert_pass "repo-finder-env-file-no-token"
+  fi
+  if grep -qF 'export JIRA_USER_EMAIL=' "${REPO_FINDER_ENV}" \
+    && ! jira_overlay_has "${REPO_FINDER_HARNESS}" "(.env.sandbox // {}) | keys | .[]" "JIRA_USER_EMAIL"; then
+    assert_pass "repo-finder-jira-email-in-sandbox-host-file"
+  else
+    assert_fail "repo-finder-jira-email-in-sandbox-host-file" "JIRA_USER_EMAIL must come from env/jira/repo-finder.env, not env.sandbox"
+  fi
+else
+  assert_fail "repo-finder-env-file-no-token" "${REPO_FINDER_ENV} not found"
+fi
+
+# ---------------------------------------------------------------------------
 # Skill-level tests: sandbox curl commands use the opaque provider
 # placeholder with Basic auth (--user "${JIRA_USER_EMAIL}:<token>")
 # when JIRA_USER_EMAIL is set, and Bearer auth (--oauth2-bearer) when it
@@ -607,7 +658,7 @@ done
 # JIRA_API_URL reaches the sandbox through an expanded .env.d host file and
 # never through env.runner/env.sandbox: a ${VAR} there fails the run when the
 # host variable is unset, and older fullsend releases do not set it.
-for harness_file in "${TRIAGE_HARNESS}" "${CODE_HARNESS}"; do
+for harness_file in "${TRIAGE_HARNESS}" "${CODE_HARNESS}" "${REPO_ROOT}/harness/repo-finder.yaml"; do
   harness_name="$(basename "${harness_file}" .yaml)"
   env_src="$(jira_overlay_field "${harness_file}" \
     '.host_files[]? | select(.dest == "*/.env.d/*" and .expand == true) | .src')"

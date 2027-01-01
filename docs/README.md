@@ -11,6 +11,7 @@ Reference documentation for the default agents shipped by fullsend.
 | [Fix](fix.md) | Addresses review feedback on open PRs |
 | [Retro](retro.md) | Analyzes completed workflows and proposes system improvements |
 | [Scribe](scribe.md) | Maps meeting notes to issue backlog updates and new issues |
+| [Repo Finder](repo-finder.md) | Chooses the target repositories for a Jira issue that several repositories share |
 
 ### Guides
 

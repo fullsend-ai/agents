@@ -13,6 +13,7 @@ First-class agents for the [fullsend](https://github.com/fullsend-ai/fullsend) p
 | **Prioritize** | Scores issues using the RICE framework | Schedule, `/fs-prioritize` | claude, pi |
 | **Retro** | Analyzes completed workflows and proposes improvements | PR close, `/fs-retro` | claude, pi, codex (experimental, [local runs only](docs/retro.md#runtime-support)) |
 | **Scribe** | Maps meeting notes to issue backlog updates and new issues | Schedule | claude, pi |
+| **Repo Finder** | Chooses the target repositories for a Jira issue that several repositories share | Started by the shared Jira poller | claude, pi |
 
 On a Jira issue, comments do not start agents ([fullsend ADR 0096](https://github.com/fullsend-ai/fullsend/blob/main/docs/ADRs/0096-request-agents-on-jira-by-label-only.md)): add the `ready-for-triage` or `ready-to-code` label instead of commenting `/fs-triage` or `/fs-code`.
 
