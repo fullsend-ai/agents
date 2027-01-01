@@ -153,10 +153,11 @@ request-changes verdict does. Eligibility differs by forge:
   `fullsend-no-fix` also accepted) still blocks the run. The
   eligibility gate needs a fullsend release carrying
   [fullsend#10329](https://github.com/fullsend-ai/fullsend/pull/10329);
-  on builds without it — the pinned build and stable v0.59.0
-  included — only the legacy `fullsend-no-fix` label is enforced
-  (the `fs:fix:no-fix` spelling is not recognized there), so a
-  rejected human-authored MR can still start a fix run there.
+  on builds without it — the pinned build (v0.56.1-rc.1) and
+  v0.59.0 included — only the legacy `fullsend-no-fix`
+  label is enforced (the `fs:fix:no-fix` spelling is not
+  recognized there), so a rejected human-authored MR can still
+  start a fix run there.
 
 With the close enabled the loop does not continue: the review
 pre-script skips closed PRs, so a fix push cannot start another review
